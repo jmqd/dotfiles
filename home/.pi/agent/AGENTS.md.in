@@ -78,3 +78,4 @@
 - Keep each commit to one reviewable concern.
 - Keep each commit subject to 50 characters or fewer. Wrap body lines at 72 characters.
 - Do not amend or rewrite commits unless the user explicitly asks. Do not push unless the user explicitly asks.
+- Do not post, reply to, resolve, or react to PR or issue comments unless the user explicitly asks for that action. Permission to push or to address feedback does not include replying.
