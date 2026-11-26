@@ -197,7 +197,9 @@ in
         tcpdump
 
         # Compiler, ELF, DWARF, and post-link analysis.
-        binutils
+        # The clang wrapper (rust.nix) also ships ld, as and ar, and both
+        # wrappers default to priority 10; keep binutils' copies.
+        (lib.hiPrio binutils)
         elfutils
         llvmPackages.bolt
         llvmPackages.llvm
