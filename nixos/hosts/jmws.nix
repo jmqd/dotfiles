@@ -123,7 +123,30 @@ in
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
       PermitRootLogin = "no";
+      # Hybrid post-quantum key exchange only, so recorded sessions stay
+      # confidential against a future quantum computer. Every client
+      # that logs in here runs OpenSSH 10 or newer.
+      KexAlgorithms = [
+        "mlkem768x25519-sha256"
+        "sntrup761x25519-sha512"
+        "sntrup761x25519-sha512@openssh.com"
+      ];
     };
+    # No RSA host key. Clients pin ed25519; the hybrid ML-DSA key serves
+    # clients that enable ssh-mldsa44-ed25519@openssh.com.
+    hostKeys = [
+      {
+        path = "/etc/ssh/ssh_host_ed25519_key";
+        type = "ed25519";
+      }
+      {
+        path = "/etc/ssh/ssh_host_mldsa44_ed25519_key";
+        type = "mldsa44-ed25519";
+      }
+    ];
+    # Only keys declared in this file grant access; ~/.ssh/authorized_keys
+    # is ignored.
+    authorizedKeysInHomedir = false;
   };
   services.tailscale = {
     enable = true;
@@ -214,7 +237,7 @@ in
     # The Mac workstation's key, for deploying and checking jmws over the
     # tailnet (the homelab's glass also depends on jmws's NAS).
     openssh.authorizedKeys.keys = [
-      "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQCkwoUSir+GH4HkiP6wDCFY6Jw6uNISiYps7yalRSc/glr+JlFnLmheXbgK5NffLnFpvGm6brYWIsKAVvOiD6qyH032NBHjreFK6w0hMe14fV6UFJoB+5JRNmHW99P+q1DcvrWfAMZdvjK0jyVf5GHhp2uUQJeeAM3/IXBUnpyjj6bw863TCvJGD6VEcdj8KEU/1E1HYkwJonSWOtwHSidNwnpbLBTcIwb0sPfJ620fQxl9Sh/JLLP90Jnoxn6mxdoK/SYBnYlISqQ/fWpzvjMVe6qEfnI2qRGra8eoMFqDyoMG7dFl5AwkkWhHl4z7kB8PemB7441GFeb5BHRt71sJchi8Hdod2XzdrJ7N9J6Mtm5G1k15RARHM4NQJtiilgljfg3S5tj7YOvgdkyhAb+IJJQIAJHQ8rhx2Ob26PMb02s7LIuZvwcv+0/KnjmmdJ2UFkhEU3YicTpSiSshMmpLG3JUbAbl3iab/xxLfdXBjoHFTabHXpIHdjXO0at8qHD3hhkmn96SazgRRJhKCYBGiWoU2Fk9I3XuFEhOuh9hwqKPbt3E5lMFCoBSGCT88lR+FByzx7bsn6GTKD3KR0difUE1RAa1w7miPWjJasf9XBESf9sbxxSaL24CNLvcnGwxnTY7DrL3A8SHLtuRjzCvcl+KlkcP03grhLgRQqPV6Q== j@jm.dev"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbIEICd9sWrub0CxLzE3DJQfr+x+r8fO3ZlhCj5rVgp j@jm.dev"
     ];
   };
 
