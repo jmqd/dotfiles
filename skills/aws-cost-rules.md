@@ -4,7 +4,7 @@ Rules for finding and removing AWS spend that buys nothing: paid add-on features
 
 This first pass goes deepest on value-added services that can usually be turned off or narrowed without touching a production workload: CloudTrail, CloudWatch, AWS Config and the security services. Network paths, retention, idle resources and version surcharges are covered at the level of their most common findings. Rightsizing and commitment discounts appear in the taxonomy but have no rules yet.
 
-Sibling file: [gcp-cost-rules.md](gcp-cost-rules.md) covers Google Cloud with the same finding classes. The method families here (`SPEND`, `PROOF`, `CUT`) are provider-neutral, and the sibling refers to them.
+Sibling files: [gcp-cost-rules.md](gcp-cost-rules.md) covers Google Cloud and [cloudflare-cost-rules.md](cloudflare-cost-rules.md) covers Cloudflare, with the same finding classes. The method families here (`SPEND`, `PROOF`, `CUT`) are provider-neutral, and the siblings refer to them.
 
 ## How to use this file
 

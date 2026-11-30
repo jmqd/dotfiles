@@ -4,7 +4,7 @@ Rules for finding and removing Google Cloud spend that buys nothing: paid tiers 
 
 The advice is conservative. Every saving is paired with what it gives up, and nothing here removes the one complete copy of audit logs or baseline threat detection.
 
-Sibling file: [aws-cost-rules.md](aws-cost-rules.md). It holds the provider-neutral method: principles (`SPEND`), proving that something is unused (`PROOF`) and removing it safely (`CUT`). The method families in this file add only what is specific to Google Cloud.
+Sibling files: [aws-cost-rules.md](aws-cost-rules.md) and [cloudflare-cost-rules.md](cloudflare-cost-rules.md). The AWS file holds the provider-neutral method: principles (`SPEND`), proving that something is unused (`PROOF`) and removing it safely (`CUT`). The method families in this file add only what is specific to Google Cloud.
 
 ## How to use this file
 
