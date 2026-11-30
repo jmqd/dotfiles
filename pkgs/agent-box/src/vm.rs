@@ -47,6 +47,9 @@ pub fn ensure_vm(workroot: &Path, size: &VmSize) -> anyhow::Result<()> {
         let status = Command::new("colima")
             .args([
                 "start",
+                // Leave the user's active Docker context alone; agent-box
+                // addresses this VM by its own context name.
+                "--activate=false",
                 "--profile",
                 PROFILE,
                 "--vm-type",
@@ -207,6 +210,16 @@ pub fn stage_flake(workroot: &Path, source: &Path) -> anyhow::Result<PathBuf> {
         "could not copy {} into the work root",
         source.display()
     );
+    // The source is a read-only store path and `cp -R` keeps its modes.
+    // macOS refuses to move a directory the mover cannot write (its `..`
+    // entry changes), and the temp dir could not clean up after a failure.
+    let status = Command::new("chmod")
+        .arg("-R")
+        .arg("u+w")
+        .arg(&copy)
+        .status()
+        .context("failed to run chmod")?;
+    ensure!(status.success(), "could not make the staged flake writable");
     std::fs::rename(&copy, &staged).context("could not finish staging the flake")?;
     Ok(staged)
 }
@@ -313,4 +326,32 @@ pub async fn run_session(session: Session<'_>) -> anyhow::Result<ExitStatus> {
         .await
         .context("failed to run docker")?;
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn stage_flake_copies_a_read_only_store_path() {
+        let store = tempfile::tempdir().unwrap();
+        let source = store.path().join("abc-source");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("flake.nix"), "{}").unwrap();
+        for dir in [source.join("sub"), source.clone()] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let workroot = tempfile::tempdir().unwrap();
+
+        let staged = stage_flake(workroot.path(), &source).unwrap();
+
+        assert_eq!(staged, workroot.path().join(".agent-box/flakes/abc-source"));
+        assert_eq!(std::fs::read(staged.join("flake.nix")).unwrap(), b"{}");
+        assert_eq!(stage_flake(workroot.path(), &source).unwrap(), staged);
+        // Let the temp dir delete the read-only source.
+        for dir in [source.clone(), source.join("sub")] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 }
