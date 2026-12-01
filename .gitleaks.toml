@@ -18,3 +18,14 @@ description = "Vendored oh-my-zsh dotenv README sample tokens"
 paths = [
   '''^\.oh-my-zsh/plugins/dotenv/README\.md$''',
 ]
+
+[[allowlists]]
+description = "Agent Feedback manifest key: an RSA public key that pins the extension ID"
+condition = "AND"
+paths = [
+  '''^projects/agent-feedback/extension/manifest\.json$''',
+]
+# DER SubjectPublicKeyInfo header of an RSA-2048 public key, base64.
+regexes = [
+  '''^MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA''',
+]
