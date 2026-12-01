@@ -1,8 +1,6 @@
 {
   lib,
   rustPlatform,
-  pkg-config,
-  sqlite,
   runCommandLocal,
   symlinkJoin,
 }:
@@ -23,9 +21,6 @@ let
       ];
     };
     cargoLock.lockFile = ./Cargo.lock;
-
-    nativeBuildInputs = [ pkg-config ];
-    buildInputs = [ sqlite ];
 
     meta = {
       description = "Store browser page feedback for coding agents and read it back";

@@ -375,9 +375,9 @@ terminal is tmux inside tmux, else WezTerm; `--terminal wezterm|tmux` overrides.
 for a coding agent. Right-click an element in Chrome, choose **Leave feedback
 for agent**, type a note, and press Enter. The extension sends the note, with
 URL, element selector and attributes, selection, and browser context, through
-a native messaging host into SQLite at
-`~/.local/share/agent-feedback/feedback.db`. A failed save keeps the draft
-open with the error.
+a native messaging host into a [Turso](https://github.com/tursodatabase/turso)
+database at `~/.local/share/agent-feedback/feedback.db`. A failed save keeps
+the draft open with the error.
 
 Read notes with the CLI:
 
@@ -390,6 +390,12 @@ agent-feedback list --include-consumed      # taken notes stay recoverable
 
 `take` marks notes consumed only after printing them, so a failed write
 leaves them pending.
+
+Turso lets one process open the file at a time. The host and the CLI each
+hold it for one operation and wait up to 5 seconds for the other to finish.
+Do not open the file with `sqlite3` or `tursodb` while Chrome or the CLI may
+use it: Turso does not support SQLite in another process, and its
+experimental multi-process mode has open data-loss bugs.
 
 Home Manager copies the extension to
 `~/.local/share/agent-feedback/extension` and registers the host for Chrome

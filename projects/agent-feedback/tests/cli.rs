@@ -7,6 +7,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -161,4 +162,37 @@ fn local_files_are_separate_sites() {
     );
     let a = cli(&home, &["list", "--site", "file:///tmp/a.html"]);
     assert_eq!(feedback_of(&a), ["A"]);
+}
+
+#[test]
+fn a_save_during_take_waits_and_stays_pending() {
+    let home = TempDir::new().unwrap();
+    // Enough output to fill the pipe, so `take` blocks mid-print while it
+    // holds the database open.
+    let long = "x".repeat(2000);
+    let seeds: Vec<Value> = (0..100)
+        .map(|i| save(&format!("s{i}"), "https://a.example/", &long))
+        .collect();
+    host(&home, &seeds);
+
+    let mut take = Command::new(env!("CARGO_BIN_EXE_agent-feedback"))
+        .arg("take")
+        .env("HOME", home.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = take.stdout.take().unwrap();
+    let mut output = vec![0u8; 1];
+    stdout.read_exact(&mut output).unwrap();
+
+    std::thread::scope(|scope| {
+        let late = scope.spawn(|| host(&home, &[save("late", "https://a.example/", "Late note")]));
+        std::thread::sleep(Duration::from_millis(300));
+        stdout.read_to_end(&mut output).unwrap();
+        assert!(take.wait().unwrap().success());
+        let taken: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(taken["count"], 100);
+        assert_eq!(late.join().unwrap()[0]["ok"], true);
+    });
+    assert_eq!(feedback_of(&cli(&home, &["list"])), ["Late note"]);
 }

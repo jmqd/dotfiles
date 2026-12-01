@@ -2,6 +2,7 @@
 //! speaks length-prefixed JSON over stdio; stdout carries only replies.
 
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use agent_feedback::{Error, Note, Saved, Store, default_db_path};
@@ -18,7 +19,7 @@ enum Request {
 }
 
 fn main() -> ExitCode {
-    let mut store = default_db_path().and_then(|path| Store::open(&path));
+    let db_path = default_db_path();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     loop {
@@ -35,8 +36,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let reply = match &mut store {
-            Ok(store) => handle(store, &message).unwrap_or_else(|err| failure(&err)),
+        let reply = match &db_path {
+            Ok(path) => {
+                pollster::block_on(handle(path, &message)).unwrap_or_else(|err| failure(&err))
+            }
             Err(err) => failure(err),
         };
         if let Err(err) = write_message(&mut stdout, &reply) {
@@ -46,13 +49,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn handle(store: &mut Store, message: &[u8]) -> Result<Value, Error> {
+/// Opens the store per request: Turso locks the file while it is open, and
+/// the CLI must be able to get in between saves.
+async fn handle(db_path: &Path, message: &[u8]) -> Result<Value, Error> {
     let request: Request = serde_json::from_slice(message)
         .map_err(|err| Error::InvalidNote(format!("bad request: {err}")))?;
     match request {
         Request::Save { note } => {
             let note = Note::parse(note)?;
-            let outcome = store.save(&note)?;
+            let outcome = Store::open(db_path).await?.save(&note).await?;
             Ok(json!({
                 "ok": true,
                 "duplicate": outcome.saved == Saved::Duplicate,

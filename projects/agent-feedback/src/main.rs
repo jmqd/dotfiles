@@ -41,7 +41,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    match pollster::block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("agent-feedback: {err}");
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), Error> {
+async fn run(cli: Cli) -> Result<(), Error> {
     let path = match cli.db {
         Some(path) => path,
         None => default_db_path()?,
@@ -59,7 +59,7 @@ fn run(cli: Cli) -> Result<(), Error> {
     match cli.command {
         Command::Path => writeln!(out, "{}", path.display())?,
         Command::Sites => {
-            for site in Store::open(&path)?.sites()? {
+            for site in Store::open(&path).await?.sites().await? {
                 writeln!(out, "{}\t{}", site.pending, site.site)?;
             }
         }
@@ -67,16 +67,22 @@ fn run(cli: Cli) -> Result<(), Error> {
             site,
             include_consumed,
         } => {
-            let notes = Store::open(&path)?.list(Selection {
-                site: site.as_deref(),
-                include_consumed,
-            })?;
+            let notes = Store::open(&path)
+                .await?
+                .list(Selection {
+                    site: site.as_deref(),
+                    include_consumed,
+                })
+                .await?;
             print_json(&mut out, &export(site.as_deref(), notes))?;
         }
         Command::Take { site } => {
-            Store::open(&path)?.take(site.as_deref(), |notes| {
-                print_json(&mut out, &export(site.as_deref(), notes))
-            })?;
+            Store::open(&path)
+                .await?
+                .take(site.as_deref(), |notes| {
+                    print_json(&mut out, &export(site.as_deref(), notes))
+                })
+                .await?;
         }
     }
     Ok(())
