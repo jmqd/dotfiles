@@ -369,20 +369,36 @@ made by `omp wt add` from the current HEAD; uncommitted changes stay behind. Eve
 path, branch and worktree entry is checked before anything is created. The
 terminal is tmux inside tmux, else WezTerm; `--terminal wezterm|tmux` overrides.
 
-## Agent feedback userscript
+## Agent feedback
 
-[`userscripts/agent-feedback.user.js`](userscripts/agent-feedback.user.js)
-collects page feedback for a coding agent. Alt/Option+right-click an element,
-type a note, and press Enter. The corner badge's **Copy & clear** copies every
-note for the current origin as one JSON document, with URL, time, element
-selector and attributes, selection, and browser context. It clears only the
-notes it copied.
+[`projects/agent-feedback`](projects/agent-feedback) collects page feedback
+for a coding agent. Right-click an element in Chrome, choose **Leave feedback
+for agent**, type a note, and press Enter. The extension sends the note, with
+URL, element selector and attributes, selection, and browser context, through
+a native messaging host into SQLite at
+`~/.local/share/agent-feedback/feedback.db`. A failed save keeps the draft
+open with the error.
 
-Home Manager links it to
-`~/.local/share/userscripts/agent-feedback.user.js`. Install it in
-Tampermonkey or Violentmonkey; in Chrome 138+, enable **Allow User Scripts** on
-the extension's details page. For a one-off session, paste it into the DevTools
-console.
+Read notes with the CLI:
+
+```sh
+agent-feedback sites                        # pending counts per origin
+agent-feedback list --site https://example.com
+agent-feedback take --site https://example.com  # print, then mark consumed
+agent-feedback list --include-consumed      # taken notes stay recoverable
+```
+
+`take` marks notes consumed only after printing them, so a failed write
+leaves them pending.
+
+Home Manager copies the extension to
+`~/.local/share/agent-feedback/extension` and registers the host for Chrome
+and Chromium. Load it once: open `chrome://extensions`, turn on **Developer
+mode**, choose **Load unpacked**, and pick that directory. The manifest key
+pins the ID to `dnmbmpladojdfamhgopjbjjccooocmjl`, which the host requires.
+After a switch that changes the extension, press its reload button. Tabs open
+before the extension loaded need a reload. For `file://` pages, enable
+**Allow access to file URLs** on the extension's details page.
 
 ## Thermal logging
 

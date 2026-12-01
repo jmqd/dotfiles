@@ -1,0 +1,35 @@
+[package]
+name = "agent-feedback"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Store browser page feedback for coding agents and read it back"
+
+[[bin]]
+name = "agent-feedback"
+path = "src/main.rs"
+
+[[bin]]
+name = "agent-feedback-host"
+path = "src/bin/agent-feedback-host.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+rusqlite = "0.43.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.clippy]
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = true

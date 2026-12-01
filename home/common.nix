@@ -47,6 +47,7 @@ let
 in
 {
   imports = [
+    ./agent-feedback.nix
     ./direnv.nix
     ./emacs.nix
     ./env.nix

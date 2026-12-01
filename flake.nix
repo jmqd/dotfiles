@@ -189,6 +189,8 @@
             zoekt = pkgs.callPackage ./pkgs/zoekt { };
           };
 
+          agent-feedback = pkgs.callPackage ./projects/agent-feedback { inherit rustPlatform; };
+
           omp-phone = pkgs.callPackage ./projects/omp-phone { inherit rustPlatform; };
 
           spotify-export = pkgs.callPackage ./projects/spotify-export { inherit rustPlatform; };
@@ -295,6 +297,7 @@
                 local.trueflow
               ]
               ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ local.codex-desktop ];
+              programs.agent-feedback.package = local.agent-feedback;
               services.omp-phone.package = local.omp-phone;
               programs.voxtype = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
                 enable = true;
@@ -700,6 +703,7 @@
           };
 
           packages = {
+            agent-feedback = local.agent-feedback;
             antigravity-cli = antigravityCliPkg;
             claude-code = claudeCodePkg;
             flow = flowPkg;
@@ -728,6 +732,7 @@
           };
 
           checks = {
+            agent-feedback = local.agent-feedback;
             antigravity-cli = antigravityCliPkg;
             bootstrap-rust-tests = bootstrapRustTests;
             claude-code = claudeCodePkg;

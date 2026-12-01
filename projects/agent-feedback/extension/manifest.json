@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Agent Feedback",
+  "version": "2.0.0",
+  "description": "Right-click any element to leave a note for a coding agent. Notes go to a local database read by the agent-feedback CLI.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtXtQ7h8NpEcoMQRcZsG8bYB3ErFSpn5ljPs/WQn4GenV2w+mXwwm+HGHHwqsriFNpnwIB/FLjty9EYByxDP3VDv4gON6Os2yHGZKxV7s/AanRRItKjuPXTdEFUxMDzBOZTR7kponF1bWgDRb2ZgeO+tDgSR0n5av8XDIlf0TrSX2dHjdD8Nh/fzl+G8vXtI/nMjVhCunZUPaVsOfIzgh7xWiiyCM3buDcXvNiI2h8cOiu+BSo09UDt9Zecxu8s66mz4VILrcE+pI8Euj//5Rh4L9jBeffMJkVNyg6MMaShF+9vVYKoMxRXl0TF6+SsSwaLKFyqj5RRalStoo+hTZHwIDAQAB",
+  "permissions": ["contextMenus", "nativeMessaging"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}
