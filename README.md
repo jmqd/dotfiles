@@ -389,7 +389,8 @@ agent-feedback list --include-consumed      # taken notes stay recoverable
 ```
 
 `take` marks notes consumed only after printing them, so a failed write
-leaves them pending.
+leaves them pending. It closes the database while printing, so piping it into
+a pager does not block saves from the browser.
 
 Turso lets one process open the file at a time. The host and the CLI each
 hold it for one operation and wait up to 5 seconds for the other to finish.

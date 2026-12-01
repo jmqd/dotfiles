@@ -188,19 +188,21 @@ pub struct Selection<'a> {
 
 #[derive(Debug)]
 pub struct StoredNote {
+    seq: i64,
     site: String,
     consumed_at: Option<String>,
     note: Map<String, Value>,
 }
 
 impl StoredNote {
-    /// Reads the columns `site, consumed_at, note_json`.
+    /// Reads the columns `seq, site, consumed_at, note_json`.
     fn from_row(row: &Row) -> Result<Self, Error> {
-        let json: String = row.get(2)?;
+        let json: String = row.get(3)?;
         let note = serde_json::from_str(&json).map_err(|err| Error::CorruptRow(err.to_string()))?;
         Ok(StoredNote {
-            site: row.get(0)?,
-            consumed_at: row.get(1)?,
+            seq: row.get(0)?,
+            site: row.get(1)?,
+            consumed_at: row.get(2)?,
             note,
         })
     }
@@ -311,42 +313,48 @@ impl Store {
         select(&self.conn, selection).await
     }
 
-    /// Hands pending notes to `emit`, then marks them consumed. `emit` runs
-    /// inside the write transaction, so a failed emit leaves every note
-    /// pending, and no note saved meanwhile is marked without being emitted.
-    pub async fn take<T>(
-        &mut self,
-        site: Option<&str>,
-        emit: impl FnOnce(Vec<StoredNote>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    /// Marks exactly these notes consumed; notes saved since they were read
+    /// stay pending.
+    async fn mark_consumed(&mut self, seqs: &[i64]) -> Result<(), Error> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
-        let notes = select(
-            &tx,
-            Selection {
-                site,
-                include_consumed: false,
-            },
-        )
-        .await?;
-        let result = match emit(notes) {
-            Ok(result) => result,
-            Err(err) => {
-                tx.rollback().await?;
-                return Err(err);
-            }
-        };
-        tx.execute(
-            "UPDATE notes SET consumed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE consumed_at IS NULL AND (?1 IS NULL OR site = ?1)",
-            (site,),
-        )
-        .await?;
+        let mut update = tx
+            .prepare(
+                "UPDATE notes SET consumed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE seq = ?1 AND consumed_at IS NULL",
+            )
+            .await?;
+        for &seq in seqs {
+            update.execute((seq,)).await?;
+        }
+        drop(update);
         tx.commit().await?;
-        Ok(result)
+        Ok(())
     }
+}
+
+/// Hands pending notes to `emit`, then marks them consumed. The database is
+/// closed while `emit` runs, so a slow reader such as a pager does not lock
+/// out browser saves. A failed emit leaves every note pending; two
+/// overlapping takes may both emit a note, but none is lost.
+pub async fn take<T>(
+    path: &Path,
+    site: Option<&str>,
+    emit: impl FnOnce(Vec<StoredNote>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let notes = Store::open(path)
+        .await?
+        .list(Selection {
+            site,
+            include_consumed: false,
+        })
+        .await?;
+    let seqs: Vec<i64> = notes.iter().map(|note| note.seq).collect();
+    let result = emit(notes)?;
+    Store::open(path).await?.mark_consumed(&seqs).await?;
+    Ok(result)
 }
 
 /// Turso reports a held file lock only as a generic error with this text.
@@ -374,7 +382,7 @@ async fn open_waiting_for_lock(path: &str) -> Result<Database, Error> {
 async fn select(conn: &Connection, selection: Selection<'_>) -> Result<Vec<StoredNote>, Error> {
     let mut rows = conn
         .query(
-            "SELECT site, consumed_at, note_json FROM notes
+            "SELECT seq, site, consumed_at, note_json FROM notes
              WHERE (?1 IS NULL OR site = ?1) AND (?2 OR consumed_at IS NULL)
              ORDER BY seq",
             (selection.site, selection.include_consumed),

@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use agent_feedback::{Error, Selection, Store, default_db_path, export};
+use agent_feedback::{Error, Selection, Store, default_db_path, export, take};
 use clap::{Parser, Subcommand};
 
 /// Read page feedback saved by the Agent Feedback Chrome extension.
@@ -77,12 +77,10 @@ async fn run(cli: Cli) -> Result<(), Error> {
             print_json(&mut out, &export(site.as_deref(), notes))?;
         }
         Command::Take { site } => {
-            Store::open(&path)
-                .await?
-                .take(site.as_deref(), |notes| {
-                    print_json(&mut out, &export(site.as_deref(), notes))
-                })
-                .await?;
+            take(&path, site.as_deref(), |notes| {
+                print_json(&mut out, &export(site.as_deref(), notes))
+            })
+            .await?;
         }
     }
     Ok(())
