@@ -1,0 +1,351 @@
+# Switchboard Design
+
+Status: **Stages 1 to 3 are built (2026-12-04). Stage 4 has not started.**
+
+The code is in [`projects/switchboard`](../projects/switchboard). This document
+records the design and where the build departed from the first plan.
+
+## Goal
+
+Show every open omp session on this machine as one web page: what each session
+is, which pull requests, issues, commits, and Slack threads it relates to, and
+which sessions relate to each other. Every related object carries a label of
+at most 50 characters, links to its source when it has one, and opens to its
+full metadata and original data.
+
+## Shape
+
+`switchboard` is a Rust daemon. It reads session state from disk, never writes
+to it, and serves an embedded page at `http://switchboard.localhost:8788`. It
+calls `omp -p` for the few judgments that need a model. Home Manager installs
+it from a Nix derivation and starts it at login.
+
+Reasons for a daemon, in order of weight:
+
+1. **Every input is already on disk and documented.** Session JSONL, the title
+   slot, idle recaps, the ownership lease, and terminal breadcrumbs are
+   specified in omp's `session.md`. A reader needs no cooperation from running
+   sessions, so it covers sessions that started before it was installed.
+2. **A web page needs one owning process.** An extension runs once per session,
+   so no session can own the port.
+3. **A skill is the wrong tool.** It would spend a full agent turn to rebuild
+   the graph on each refresh. A skill can still consume the graph through
+   `switchboard dump` or the HTTP API.
+
+It is separate from `omp-phone` because that daemon knows only connected live
+sessions and guards prompt delivery behind WebAuthn; a read-only index with
+outbound GitHub calls is a different trust boundary.
+
+## Decisions
+
+Settled with the user on 2026-12-04.
+
+1. **Slack threads are inferred** from a permalink or from pasted Slack
+   content. There is no Slack API resolver. Any object whose identity or title
+   a model produced carries `inferred: true`, and the page marks it.
+2. **Every related object has a label of at most 50 characters** and opens to
+   a detail view with all metadata and the original data.
+3. **The graph shows live sessions only.** Sessions from the last 7 days sit in
+   a fold-down that loads when opened.
+4. **Model calls use Opus 5.5 at low reasoning.**
+5. **The legacy `~/.pi` archive is indexed** as a second session root.
+6. **The name is `switchboard`**, served at `switchboard.localhost`.
+7. **The graph is two columns of SVG drawn by the server**, with no JavaScript
+   library and no zoom.
+8. **State lives in a local Turso database.**
+9. **The daemon starts at login** through Home Manager.
+
+## Findings that shape the design
+
+Measured on this machine on 2026-12-04 against omp 19.1.0.
+
+- **Liveness is one cheap call.** `omp session lease --json -- <id>...` reports
+  which sessions a running omp owns without claiming them. All 270 top-level
+  ids took 71 ms and returned five held. One held session was last written
+  more than two days earlier, so a modification-time cutoff would hide live
+  sessions. The daemon must not `flock` the sidecar files in
+  `~/.omp/run/session-owners` itself: holding the lock makes a concurrent omp
+  writer fork its session.
+- **omp already names and summarizes.** Current files start with a fixed
+  256-byte title slot, and each idle recap is in the transcript as a
+  `model_usage` entry with purpose `recap`. The daemon therefore never opens
+  omp's `history.db`.
+- **URL text alone is a poor relationship signal.** In the 120 newest sessions,
+  206 distinct (session, PR or issue) pairs exist; 186 appear only in tool
+  output, and two sessions carry 34 and 102 references. Provenance must grade
+  every edge.
+- **`gh` calls carry intent.** The created PR's URL appears in the *result* of
+  `gh pr create`, so the extractor pairs each call with its result.
+- **No Slack permalink or pasted Slack thread exists in these sessions.** The
+  Slack rules are untested against real input.
+- **Lineage headers are rare.** None of the 120 newest headers carries
+  `parentSession`.
+- **Related sessions share files, but not by Jaccard.** Pairs working in one
+  area shared 8 to 13 written files: 35 to 40% of the smaller session's
+  writes, but at most 17% of the union, because one session is usually much
+  larger.
+- **Subagents do real work.** 2,012 nested subagent transcripts sit under 270
+  top-level sessions. Their references belong to the root session.
+- **`pi` on this machine is omp.** The `pi` binary is a symlink to `omp`, so a
+  session started as `pi` is an omp session with a lease.
+  `~/.pi/agent/sessions` is a legacy archive: 85 files, none written since
+  June, with the same v3 entry shapes and no title slot, recaps, or lease.
+- **Headless model calls work and leave no trace.** `omp -p --no-session
+  --no-tools --no-extensions --no-skills --no-rules --no-context-files
+  --no-title --model anthropic/claude-opus-5-5:low` with the prompt on stdin
+  creates no session file. A summary took about 7 s.
+- **Turso locks its file per process.** One switchboard process owns a state
+  directory at a time.
+
+## Architecture
+
+```text
+~/.omp/agent/sessions/**.jsonl      omp session lease      git      gh
+~/.pi/agent/sessions/**.jsonl              |                |        |
+            |                              |                |        |
+            v                              v                v        v
+   +------------------------------ switchboard serve ---------------------+
+   | discover -> scan -> infer Slack -> resolve -> narrate -> relate       |
+   |                                                                       |
+   |   switchboard.db (Turso): transcript facts, lookups, branches,        |
+   |                           model replies                               |
+   |                                                                       |
+   |   /  /graph.svg  /api/graph  /api/history  /api/objects/{id}          |
+   |   /api/objects/{id}/sightings/{n}  /api/events                        |
+   +----------------------------------------------------------------------+
+            ^                                              |
+   browser on loopback                     omp -p (names, summaries,
+                                           initiatives, Slack inference)
+```
+
+One task owns the engine and the database. It rebuilds the graph every 5 s and
+after each model reply, and swaps the result in for the HTTP handlers. Nothing
+under `~/.omp` or `~/.pi` is ever written.
+
+### Scope
+
+- **Graph.** Live sessions only.
+- **History.** Sessions that are not live and were modified in the last 7 days
+  (`--history-days`). Built when the page opens the fold-down. It asks the
+  model nothing; it uses replies already stored.
+- **Roots.** `~/.omp/agent`, each `~/.omp/profiles/*/agent`, and the legacy
+  `~/.pi/agent`. The pi archive has no lease, so its sessions can appear only
+  in history, and none is recent enough today.
+
+### Transcript scan
+
+Each transcript is read incrementally. The cursor stores device, inode, byte
+offset, and a hash of the 4 KiB before the offset; a mismatch means the file
+was rewritten and triggers a full rescan. A line without its newline is left
+for the next scan. Unknown entry types are skipped. A header `version` above 3
+marks the session unsupported: it is listed by title with no extracted facts.
+Facts are stored per transcript with a rules version, so a change to the
+extraction rules rescans everything once.
+
+Subagent transcripts under the session's artifact directory are scanned too
+and attributed to the session. Advisor transcripts are not.
+
+### Objects
+
+An object's identity is one of:
+
+- **Anchored**: taken from a URL or a command result. GitHub keys are
+  `owner/repo#number` (GitHub redirects between `/pull/N` and `/issues/N`, so
+  one key covers both until looked up) and `owner/repo@sha`. A Slack key is
+  workspace, channel, and thread timestamp.
+- **Inferred**: a Slack thread known only from pasted text. It has a
+  fingerprint and no URL.
+
+An object's title comes from the source system (GitHub, through `gh`), from the
+model, or from the key alone, such as `owner/repo#412` or
+`Slack C0123ABCD · 12 Mar 10:42`. `inferred` is true when the model produced
+the identity or the title, and the detail view says which. The model never
+produces a URL, an anchored key, or a merge.
+
+A GitHub comment or review anchor and a Slack reply are evidence on the edge to
+their parent, not nodes; the edge keeps the anchor URLs.
+
+GitHub lookups run only for objects linked at `viewed` strength or more. Open
+objects are looked up again after 10 minutes, settled ones after a day.
+
+### Edges from a session to an object
+
+Strongest first:
+
+| Kind | Evidence |
+| --- | --- |
+| `created` | Result of `gh pr create` or `gh issue create` |
+| `branch` | The PR whose head is the branch checked out in the session's directory |
+| `acted` | `gh pr merge`, `close`, `comment`, `review`, `edit`, or a `gh api` call that sends a body |
+| `pasted` | A URL or pasted thread text in a user message |
+| `viewed` | `gh pr view`, `diff`, `checks`; a `pr://` or `issue://` read |
+| `mentioned` | The URL appears anywhere else |
+
+A `gh` command with no target on its command line takes the first PR or issue
+URL of its result. A failed `gh pr create` that prints an existing PR is graded
+`viewed`. A user message in a subagent transcript is the parent agent's task
+text, so its references are `mentioned`, not `pasted`. Each edge keeps a count
+and up to 20 sightings per transcript: entry id, byte offset, time, and the
+matched text. `mentioned` edges are hidden by default and never relate two
+sessions.
+
+### Relations between sessions
+
+| Kind | Rule |
+| --- | --- |
+| `lineage` | `parentSession` or `continuationOf` in the header names the other session |
+| `sharedObject` | Both link one object at `viewed` strength or more |
+| `sameBranch` | Same repository and branch, other than `main`, `master`, or a detached `HEAD` |
+| `fileOverlap` | At least three written files in common, making up at least 30% of the smaller session's writes |
+| `initiative` | The model put both in one named group |
+
+The branch is sampled with `git rev-parse --abbrev-ref HEAD` while a session is
+live and remembered afterwards.
+
+### Liveness and activity
+
+Liveness is `live` (lease held), `notLive` (lease queried and not held), or
+`unknown` (the root has no lease, or the query failed; the page then says
+why). The daemon never infers an open session from a modification time.
+
+Activity comes from the transcript tail, with no model:
+
+- `waitingOnUser`: an unresolved `tool_approval_requested`, or an `ask` tool
+  call with no result.
+- `working`: the tail is a user message, a tool result, or a tool call with no
+  result.
+- `idle`: the tail is an assistant message that stopped or was aborted.
+- `closed` or `interrupted` for a session that is not live, by its
+  `session_exit` record and whether the tail was mid-turn.
+
+### Original data
+
+The database stores where each sighting lives, not its text. The detail view
+reads the transcript when asked: an excerpt of at most 4 KiB around the match,
+or the whole entry up to 256 KiB. An entry that a transcript rewrite removed
+answers `410` with `evidenceUnavailable`; the object and its edge remain. For
+an inferred Slack thread, the original data is the pasted message.
+
+### Model use
+
+A build never waits for the model. It uses the replies already stored and
+records the questions it still wants answered; at most two run at a time, and
+the reply triggers a rebuild.
+
+- **Name.** An omp title is kept verbatim. The model names only untitled
+  sessions.
+- **Summary.** A recap written after the latest user message is used as it is.
+  Otherwise the model writes a summary from the title, the first prompt, the
+  last five prompts, the latest assistant text, and the labels of strongly
+  linked objects.
+- **Initiatives.** One question takes every live session and the previous
+  grouping, and returns named groups of two or more.
+- **Slack title.** For a linked thread, from the user message around the link.
+- **Slack thread.** For a user message with at least two lines that carry a
+  time of day, whether it holds a pasted thread, and if so its title,
+  participants, channel, and line range.
+
+Rules:
+
+- Each question has a digest of the model and the inputs that decide it. A
+  reply is stored under the digest whatever it says, so a question is asked
+  again only when its inputs change.
+- Each reply is parsed into a typed value. A reply that does not parse, names
+  an unknown session, assigns a session twice, or gives a line range outside
+  the message is no answer: the session stays unnamed or ungrouped, and no
+  object is created.
+- A call that fails outright is not stored; model use pauses for five minutes.
+- A paste in the same message as exactly one Slack link describes that linked
+  thread and creates no second object.
+- Two pastes are one thread when they share three identifying lines or half of
+  all their identifying lines. Lines are normalized; those under 20 characters
+  identify nothing unless the paste has no longer ones.
+
+### Web page
+
+Static assets are embedded in the binary. The server draws the graph as SVG:
+sessions on the left in initiative boxes, objects on the right ordered by the
+mean position of the sessions that link them, edges styled by kind, and arcs
+between related sessions. About 500 lines of plain JavaScript add selection,
+the strength and repository filters, the history fold-down, and live refresh
+over server-sent events. Below 820 px the graph is hidden and the list of
+session cards remains.
+
+### Interfaces
+
+- `switchboard serve [--port] [--poll-seconds]`.
+- `switchboard dump [--session <id>] [--history]`: print the graph as JSON
+  once. It asks the model's open questions before printing.
+- Flags for the state directory, session roots, history window, model, and the
+  `omp`, `gh`, and `git` binaries, plus `--no-llm` and `--no-network`.
+- `services.switchboard` in Home Manager: `enable`, `package`, `port`,
+  `model`, `ompBin`, `ghBin`, `gitBin`.
+
+## Security
+
+- Session transcripts are untrusted input. Model calls run with `--no-tools`,
+  so injected text can at worst corrupt a label or fabricate an object that is
+  marked inferred. The page inserts model output and excerpts as text, the SVG
+  is escaped by the server, and links come only from the extractor.
+- The object and evidence endpoints return transcript text, which can hold
+  secrets. The server binds loopback only, refuses a request whose `Host` is
+  not its own (DNS rebinding) or whose `Sec-Fetch-Site` is neither
+  `same-origin` nor `none`, serves GET only, and sends no CORS headers and a
+  `default-src 'self'` content security policy.
+- The database holds titles, summaries, lookup records, model replies, file
+  paths, and line hashes, but no transcript text. Its directory is mode 0700.
+- `gh` reads its token from the keyring; the daemon never sees it.
+- Remote access is out of scope. Because the page serves transcript text, any
+  later exposure through Tailscale Serve needs the full omp-phone
+  authentication pattern, not only an allowlist.
+
+## Verification
+
+`cargo test` drives `switchboard dump` and the HTTP API against synthetic
+session directories, with `omp`, `gh`, and `git` replaced by stand-ins that
+print fixture files. It covers edge grading, liveness, activity, subagents,
+Slack links, appends and rewrites, unsupported versions, relations, the branch
+edge, history, the drawn graph, object detail and evidence, the request
+guards, the single-process lock, and every model task with usable, unusable,
+and failing replies. Seeded property tests cover the label limit, XML
+escaping, and the law that incremental scans equal one full scan for any split
+of a transcript into appends. The Nix build runs the same tests.
+
+Checked by hand in a browser against the real sessions: the list, graph,
+panels, filters, history, and related-session navigation, at desktop and phone
+widths, with no console errors. Screenshots were not available.
+
+## Departures from the first plan
+
+- **File overlap** uses the share of the smaller session's writes, with at
+  least three files, instead of a Jaccard index of 0.3. On real sessions the
+  Jaccard rule found no pair at all.
+- **Recaps** come from the transcript, not from `history.db`.
+- **The summary question** leaves the latest assistant text out of its digest,
+  so a summary is written once per user prompt rather than once per turn.
+- **The initiative question** leaves summaries out of its digest for the same
+  reason.
+- **Excerpts** load per sighting through
+  `/api/objects/{id}/sightings/{n}` rather than inside the object response.
+- **An aborted turn** counts as idle.
+- **`dump`** cannot share a state directory with a running daemon.
+- **The graph** is server-drawn SVG rather than Cytoscape.js.
+
+## Stage 4, not started
+
+An omp extension with `/graph` (open the page) and `/link <url>`, which would
+append a namespaced `custom` entry that the daemon reads as a `pinned` edge.
+
+## Risks
+
+- **Slack rules are untested.** No Slack link or paste exists on this machine.
+  The candidate rule, the prompts, and the merge thresholds need real pastes.
+- **Format drift.** The reader depends on omp's session format, pinned at
+  19.1.0 in `pins/omp.json`.
+- **Lease coverage.** Only a session that has written holds a lease. A freshly
+  opened session with no turn is invisible until its first reply.
+- **Model cost.** Bounded by stored replies, the gap-only rule, and the absence
+  of model calls for history. A summary is still one Opus call per user prompt
+  in each session that is mid-turn.
+- **Label width.** The SVG does not measure text, so a label of wide glyphs can
+  overrun its box.
