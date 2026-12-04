@@ -13,12 +13,11 @@ use sha2::{Digest, Sha256};
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, Resolution, SourceKind, State};
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
-use crate::refs;
 use crate::relate::{self, Reason, Subject};
-use crate::run::run;
 use crate::store::{self, About, Store, StoredResolution, Used};
 use crate::think::{Ask, Inference, PasteFacts};
 use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
+use crate::worktree::{self, Worktree, WorktreeView};
 
 pub struct Config {
     pub roots: Vec<Root>,
@@ -44,8 +43,7 @@ const UNRESOLVED_TTL: i64 = 30 * 60;
 const RESOLVE_BACKOFF: Duration = Duration::from_secs(120);
 /// Lookup requests per refresh, so one refresh stays short.
 const RESOLVE_BATCHES: usize = 3;
-/// How long a sampled git branch and its pull request are trusted.
-const BRANCH_TTL: Duration = Duration::from_secs(30);
+/// How long a branch's pull request lookup is trusted.
 const BRANCH_PR_TTL: Duration = Duration::from_secs(600);
 /// Seconds between two marks of one stored row as used. Cleaning counts in
 /// days, so a row is not written on every build.
@@ -175,6 +173,9 @@ pub struct SessionView {
     pub repository: Option<String>,
     /// Git branch last seen while the session was open.
     pub branch: Option<String>,
+    /// Git working tree and its uncommitted state, when in a repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeView>,
     pub title: String,
     pub title_origin: TitleOrigin,
     pub summary: Option<Summary>,
@@ -389,6 +390,7 @@ impl MergedEdge {
 pub(crate) struct Assembled {
     pub(crate) repository: Option<String>,
     pub(crate) branch: Option<String>,
+    pub(crate) worktree: Option<Worktree>,
     pub(crate) subagents: usize,
     pub(crate) edges: BTreeMap<ObjectKey, MergedEdge>,
     pub(crate) files: BTreeSet<String>,
@@ -409,10 +411,7 @@ pub struct Engine {
     heads: HashMap<PathBuf, CachedHead>,
     transcripts: HashMap<PathBuf, Loaded>,
     resolutions: HashMap<ObjectKey, (i64, Resolution)>,
-    /// GitHub repository of each working directory seen.
-    repos: HashMap<String, Option<String>>,
-    /// Branch checked out in each working directory, and when it was sampled.
-    checkouts: HashMap<String, (Instant, Option<String>)>,
+    worktrees: worktree::Cache,
     /// Branch each session was last seen on, by session id.
     branches: HashMap<String, String>,
     /// Pull request of each (repository, branch), and when it was looked up.
@@ -473,8 +472,7 @@ impl Engine {
             heads: HashMap::new(),
             transcripts: HashMap::new(),
             resolutions: HashMap::new(),
-            repos: HashMap::new(),
-            checkouts: HashMap::new(),
+            worktrees: worktree::Cache::default(),
             branches: HashMap::new(),
             branch_prs: HashMap::new(),
             resolve_after: None,
@@ -915,7 +913,12 @@ impl Engine {
     /// Scans a session's transcripts and merges their facts.
     async fn assemble(&mut self, session: &Discovered) -> Result<Assembled, store::Error> {
         let header = &session.head.header;
-        let repository = self.repository(&header.cwd).await;
+        let is_live = session.liveness == Liveness::Live;
+        let worktree = self
+            .worktrees
+            .probe(&self.cfg.git, &header.cwd, is_live)
+            .await;
+        let repository = worktree.as_ref().and_then(|wt| wt.repository.clone());
         let subagents = discover::subagent_transcripts(&session.file.path);
         let id = &header.id;
         self.scan(
@@ -972,7 +975,12 @@ impl Engine {
             });
         }
 
-        let branch = self.branch(session).await?;
+        let branch = self
+            .record_branch(
+                session,
+                worktree.as_ref().and_then(|wt| wt.sample.branch.as_deref()),
+            )
+            .await?;
         if let (Some(repository), Some(branch)) = (&repository, &branch)
             && let Some(key) = self.branch_pull_request(repository, branch).await?
             && self.concerns(&key, header.created.as_deref())
@@ -989,6 +997,7 @@ impl Engine {
         Ok(Assembled {
             repository,
             branch,
+            worktree,
             subagents: subagents.len(),
             edges,
             files,
@@ -1067,36 +1076,13 @@ impl Engine {
         Ok(())
     }
 
-    async fn git(&self, cwd: &str, args: &[&str]) -> Option<String> {
-        if !Path::new(cwd).is_dir() {
-            return None;
-        }
-        let mut command = vec!["-C", cwd];
-        command.extend_from_slice(args);
-        run(&self.cfg.git, &command, None, None, Duration::from_secs(10))
-            .await
-            .ok()
-            .filter(|output| output.success)
-            .map(|output| output.stdout.trim().to_owned())
-            .filter(|text| !text.is_empty())
-    }
-
-    /// The GitHub repository behind a working directory's `origin` remote.
-    async fn repository(&mut self, cwd: &str) -> Option<String> {
-        if let Some(known) = self.repos.get(cwd) {
-            return known.clone();
-        }
-        let repository = self
-            .git(cwd, &["remote", "get-url", "origin"])
-            .await
-            .and_then(|url| refs::repo_of_remote(&url));
-        self.repos.insert(cwd.to_owned(), repository.clone());
-        repository
-    }
-
-    /// The branch a session works on: sampled from its directory while it is
+    /// The branch a session works on: sampled from its worktree while it is
     /// open, remembered afterwards.
-    async fn branch(&mut self, session: &Discovered) -> Result<Option<String>, store::Error> {
+    async fn record_branch(
+        &mut self,
+        session: &Discovered,
+        sampled: Option<&str>,
+    ) -> Result<Option<String>, store::Error> {
         let id = &session.head.header.id;
         let now = unix_seconds();
         if mark_due(self.marked.branches.get(id), now) {
@@ -1106,23 +1092,15 @@ impl Engine {
         if session.liveness != Liveness::Live {
             return Ok(self.branches.get(id).cloned());
         }
-        let cwd = &session.head.header.cwd;
-        let sampled = match self.checkouts.get(cwd) {
-            Some((at, branch)) if at.elapsed() < BRANCH_TTL => branch.clone(),
-            _ => {
-                let branch = self.git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-                self.checkouts
-                    .insert(cwd.clone(), (Instant::now(), branch.clone()));
-                branch
-            }
-        };
-        if let Some(branch) = &sampled
-            && self.branches.get(id) != Some(branch)
+        if let Some(branch) = sampled
+            && self.branches.get(id).map(String::as_str) != Some(branch)
         {
             self.store.put_branch(id, branch, now).await?;
-            self.branches.insert(id.clone(), branch.clone());
+            self.branches.insert(id.clone(), branch.to_owned());
         }
-        Ok(sampled.or_else(|| self.branches.get(id).cloned()))
+        Ok(sampled
+            .map(str::to_owned)
+            .or_else(|| self.branches.get(id).cloned()))
     }
 
     /// Whether a branch's pull request belongs to a session that began at
@@ -1328,6 +1306,7 @@ impl Engine {
             },
             repository: parts.repository.clone(),
             branch: parts.branch.clone(),
+            worktree: parts.worktree.as_ref().map(|wt| wt.view(&self.cfg.home)),
             title,
             title_origin,
             summary,

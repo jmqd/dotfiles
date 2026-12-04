@@ -1,0 +1,271 @@
+//! Probes git working trees: their root directory, `origin` repository,
+//! checked-out branch, ahead/behind counts and uncommitted paths.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::refs;
+use crate::run::run;
+
+/// How long a sampled worktree status is reused across builds.
+const STATUS_TTL: Duration = Duration::from_secs(30);
+/// Most uncommitted paths kept per worktree, and most shown in [`WorktreeView`].
+const MAX_DIRTY_PATHS: usize = 500;
+const VIEW_DIRTY_PATHS: usize = 25;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sample {
+    pub branch: Option<String>,
+    pub head_oid: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Absolute paths of tracked modified, added, renamed or conflicted files.
+    pub modified_paths: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub root: String,
+    pub repository: Option<String>,
+    pub sample: Sample,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeView {
+    pub path: String,
+    /// `path` with the home directory written `~`.
+    pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub dirty_count: usize,
+    pub modified_files: Vec<String>,
+}
+
+impl Worktree {
+    pub fn view(&self, home: &Path) -> WorktreeView {
+        let root_path = Path::new(&self.root);
+        let folder = match root_path.strip_prefix(home) {
+            Ok(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
+            Ok(inside) => format!("~/{}", inside.display()),
+            Err(_) => self.root.clone(),
+        };
+        let modified_files = self
+            .sample
+            .modified_paths
+            .iter()
+            .take(VIEW_DIRTY_PATHS)
+            .map(|abs| {
+                Path::new(abs)
+                    .strip_prefix(root_path)
+                    .ok()
+                    .and_then(|rel| rel.to_str())
+                    .unwrap_or(abs)
+                    .to_owned()
+            })
+            .collect();
+        WorktreeView {
+            path: self.root.clone(),
+            folder,
+            head_oid: self.sample.head_oid.clone(),
+            ahead: self.sample.ahead,
+            behind: self.sample.behind,
+            dirty_count: self.sample.modified_paths.len(),
+            modified_files,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Cache {
+    /// Working directory -> canonical git worktree root (`None` outside git).
+    roots: HashMap<String, Option<String>>,
+    /// Worktree root -> GitHub `owner/name` of `origin`.
+    repos: HashMap<String, Option<String>>,
+    /// Worktree root -> latest sampled status.
+    samples: HashMap<String, (Instant, Sample)>,
+}
+
+impl Cache {
+    /// Resolves the worktree root and `origin` repository of `cwd`. When
+    /// `live` is true, also refreshes branch and uncommitted file status.
+    pub async fn probe(&mut self, git: &Path, cwd: &str, live: bool) -> Option<Worktree> {
+        if !Path::new(cwd).is_dir() {
+            return None;
+        }
+        let root = match self.roots.get(cwd) {
+            Some(known) => known.clone()?,
+            None => {
+                let detected = git_out(git, cwd, &["rev-parse", "--show-toplevel"])
+                    .await
+                    .map(|out| {
+                        if Path::new(&out).is_dir() {
+                            out
+                        } else {
+                            cwd.to_owned()
+                        }
+                    });
+                self.roots.insert(cwd.to_owned(), detected.clone());
+                detected?
+            }
+        };
+        let repository = match self.repos.get(&root) {
+            Some(known) => known.clone(),
+            None => {
+                let repo = git_out(git, &root, &["remote", "get-url", "origin"])
+                    .await
+                    .and_then(|url| refs::repo_of_remote(&url));
+                self.repos.insert(root.clone(), repo.clone());
+                repo
+            }
+        };
+        let sample = if !live {
+            self.samples
+                .get(&root)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default()
+        } else if let Some((at, sample)) = self.samples.get(&root)
+            && at.elapsed() < STATUS_TTL
+        {
+            sample.clone()
+        } else {
+            let mut sample = git_out(
+                git,
+                &root,
+                &["status", "--porcelain=v2", "--branch", "-uno"],
+            )
+            .await
+            .map(|out| parse_porcelain_v2(&out, &root))
+            .unwrap_or_default();
+            if sample.branch.is_none() {
+                sample.branch = git_out(git, &root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+            }
+            self.samples
+                .insert(root.clone(), (Instant::now(), sample.clone()));
+            sample
+        };
+        Some(Worktree {
+            root,
+            repository,
+            sample,
+        })
+    }
+}
+
+async fn git_out(git: &Path, cwd: &str, args: &[&str]) -> Option<String> {
+    let mut command = vec!["-C", cwd];
+    command.extend_from_slice(args);
+    run(git, &command, None, None, Duration::from_secs(10))
+        .await
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| output.stdout.trim_end_matches(['\r', '\n']).to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Parses `git status --porcelain=v2 --branch -uno` output relative to `root`.
+pub fn parse_porcelain_v2(output: &str, root: &str) -> Sample {
+    let mut sample = Sample::default();
+    let root_path = Path::new(root);
+    for line in output.lines() {
+        if let Some(meta) = line.strip_prefix("# ") {
+            if let Some(oid) = meta.strip_prefix("branch.oid ") {
+                let oid = oid.trim();
+                if oid != "(initial)" && !oid.is_empty() {
+                    sample.head_oid = Some(oid[..oid.len().min(12)].to_owned());
+                }
+            } else if let Some(head) = meta.strip_prefix("branch.head ") {
+                let head = head.trim();
+                if !head.is_empty() {
+                    sample.branch = Some(if head == "(detached)" {
+                        "HEAD".to_owned()
+                    } else {
+                        head.to_owned()
+                    });
+                }
+            } else if let Some(ab) = meta.strip_prefix("branch.ab ") {
+                for token in ab.split_whitespace() {
+                    if let Some(ahead) = token.strip_prefix('+') {
+                        sample.ahead = ahead.parse().unwrap_or(0);
+                    } else if let Some(behind) = token.strip_prefix('-') {
+                        sample.behind = behind.parse().unwrap_or(0);
+                    }
+                }
+            }
+            continue;
+        }
+        if sample.modified_paths.len() >= MAX_DIRTY_PATHS {
+            continue;
+        }
+        let rel = if line.starts_with("1 ") {
+            nth_field_rest(line, 8)
+        } else if line.starts_with("2 ") {
+            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\t<origPath>`
+            nth_field_rest(line, 9).map(|both| both.split('\t').next().unwrap_or(both))
+        } else if line.starts_with("u ") {
+            nth_field_rest(line, 10)
+        } else {
+            None
+        };
+        if let Some(rel) = rel.filter(|p| !p.is_empty()) {
+            let joined: PathBuf = root_path.join(rel);
+            if let Some(text) = joined.to_str() {
+                sample.modified_paths.insert(text.to_owned());
+            }
+        }
+    }
+    sample
+}
+
+/// Returns the slice starting at the `skip`-th space-separated field (0-based).
+fn nth_field_rest(line: &str, skip: usize) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..skip {
+        let space = rest.find(' ')?;
+        rest = rest[space + 1..].trim_start_matches(' ');
+    }
+    (!rest.is_empty()).then_some(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_branch_ahead_behind_and_dirty_paths_from_porcelain_v2() {
+        let raw = "\
+# branch.oid 0123456789abcdef0123456789abcdef01234567
+# branch.head feat/wal-lock
+# branch.upstream origin/feat/wal-lock
+# branch.ab +3 -1
+1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/wal.rs
+1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb dir with spaces/lib.rs
+2 R. N... 100644 100644 100644 aaaaaaa bbbbbbb R100 src/renamed.rs\tsrc/old.rs
+u UU N... 100644 100644 100644 100644 a b c src/conflict.rs
+";
+        let sample = parse_porcelain_v2(raw, "/work/repo");
+        assert_eq!(sample.branch.as_deref(), Some("feat/wal-lock"));
+        assert_eq!(sample.head_oid.as_deref(), Some("0123456789ab"));
+        assert_eq!((sample.ahead, sample.behind), (3, 1));
+        let expected = BTreeSet::from([
+            "/work/repo/dir with spaces/lib.rs".to_owned(),
+            "/work/repo/src/conflict.rs".to_owned(),
+            "/work/repo/src/renamed.rs".to_owned(),
+            "/work/repo/src/wal.rs".to_owned(),
+        ]);
+        assert_eq!(sample.modified_paths, expected);
+    }
+
+    #[test]
+    fn detached_and_initial_headers_map_cleanly() {
+        let raw = "# branch.oid (initial)\n# branch.head (detached)\n";
+        let sample = parse_porcelain_v2(raw, "/w");
+        assert_eq!(sample.head_oid, None);
+        assert_eq!(sample.branch.as_deref(), Some("HEAD"));
+    }
+}

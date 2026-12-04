@@ -1963,3 +1963,54 @@ fn a_slack_link_takes_its_title_from_text_pasted_beside_it_or_from_its_message()
     assert_eq!(object["label"], "Slack C0123ABCD · 12 Mar 10:42");
     assert_eq!(object["inferred"], false);
 }
+
+#[test]
+fn worktree_probe_resolves_subdirectory_root_and_uncommitted_files() {
+    let world = World::new();
+    let sub = world.path("proj/crates/api");
+    fs::create_dir_all(&sub).unwrap();
+    let status = "\
+# branch.oid abcdef0123456789abcdef0123456789abcdef01
+# branch.head feat/worktree
+# branch.ab +2 -1
+1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb crates/api/src/lib.rs
+";
+    fs::write(world.path("git-status"), status).unwrap();
+    let git_script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *--show-toplevel*) printf '%s\\n' '{}' ;;\n\
+         *--porcelain=v2*) exec cat '{}' ;;\n\
+         *rev-parse*) exec cat '{}' ;;\n\
+         *) exec cat '{}' ;;\n\
+         esac\n",
+        world.path("proj").display(),
+        world.path("git-status").display(),
+        world.path("branch").display(),
+        world.path("remote").display(),
+    );
+    world.program("git", &git_script);
+    world.session_with_header(
+        "s1",
+        "Subdir work",
+        json!({ "cwd": sub }),
+        &[user("u1", "edit api")],
+    );
+    world.hold(&["s1"]);
+
+    let graph = world.dump_with(&["--no-network"]);
+    let s1 = session(&graph, "s1");
+    assert_eq!(s1["folder"], "~/proj/crates/api");
+    assert_eq!(s1["branch"], "feat/worktree");
+    assert_eq!(
+        s1["worktree"],
+        json!({
+            "path": world.path("proj"),
+            "folder": "~/proj",
+            "headOid": "abcdef012345",
+            "ahead": 2,
+            "behind": 1,
+            "dirtyCount": 1,
+            "modifiedFiles": ["crates/api/src/lib.rs"],
+        })
+    );
+}
