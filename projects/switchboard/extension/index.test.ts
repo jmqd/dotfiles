@@ -56,16 +56,13 @@ async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
     daemon.close(() => closed.resolve());
     return closed.promise;
   });
-  let received = 0;
   async function next(type: string): Promise<Record<string, unknown>> {
     for (;;) {
-      while (frames.length <= received) {
-        const arrived = Promise.withResolvers<void>();
-        wake = arrived.resolve;
-        await arrived.promise;
-      }
-      const frame = frames[received++]!;
-      if (frame.type === type) return frame;
+      const idx = frames.findIndex(frame => frame.type === type);
+      if (idx !== -1) return frames.splice(idx, 1)[0]!;
+      const arrived = Promise.withResolvers<void>();
+      wake = arrived.resolve;
+      await arrived.promise;
     }
   }
 
@@ -96,12 +93,16 @@ async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
     abort: async () => { host.aborts++; },
     ui: { notify: () => {} },
   };
+  const commands = new Map<string, (args: string, context: unknown) => Promise<void>>();
   const pi = {
     on: (event: string, handler: (event: unknown, context: unknown) => void) => { handlers.set(event, handler); },
     sendUserMessage: (text: string, options: unknown) => { host.sent.push({ text, options }); },
-    registerCommand: () => {},
+    registerCommand: (name: string, spec: { handler: (args: string, context: unknown) => Promise<void> }) => {
+      commands.set(name, spec.handler);
+    },
   };
-  const emit = (event: string, payload: unknown = {}): void => handlers.get(event)!(payload, context);
+  const emit = (event: string, payload: unknown = {}): void => handlers.get(event)?.(payload, context);
+  const slash = (name: string, args: string): Promise<void> => commands.get(name)!(args, context);
   switchboard(pi as unknown as Parameters<typeof switchboard>[0]);
   cleanup.push(() => emit("session_shutdown"));
 
@@ -110,7 +111,7 @@ async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
     client!.write(JSON.stringify({ type: "command", requestId: "r1", ...fields }) + "\n");
     return next("result");
   }
-  return { emit, next, command, host, stateDir, tick: () => { for (const tick of ticks) tick(); }, connections: () => connections };
+  return { emit, slash, next, command, host, stateDir, tick: () => { for (const tick of ticks) tick(); }, connections: () => connections };
 }
 
 test("a session says who it is, when it works, and what it is writing", { timeout: 10_000 }, async t => {
@@ -148,12 +149,21 @@ test("a command from the page acts on the session the terminal shows", { timeout
   await next("hello");
 
   assert.deepEqual(await command({ session: "session-1", action: "prompt", text: "run the tests" }), { type: "result", requestId: "r1", ok: true });
-  // During a turn the message waits for the turn to end.
+  // During a turn the message waits for the turn to end and reports its queue.
   host.idle = false;
   await command({ session: "session-1", action: "prompt", text: "then commit" });
+  assert.deepEqual(await next("hello"), {
+    type: "hello",
+    session: "session-1",
+    working: false,
+    queued: ["then commit"],
+  });
+  // Steering mid-turn delivers immediately with deliverAs: "steer".
+  await command({ session: "session-1", action: "prompt", text: "stop and fix lint", deliverAs: "steer" });
   assert.deepEqual(host.sent, [
     { text: "run the tests", options: undefined },
     { text: "then commit", options: { deliverAs: "followUp" } },
+    { text: "stop and fix lint", options: { deliverAs: "steer" } },
   ]);
 
   // The page sends a message again under the same id when it could not
@@ -162,8 +172,8 @@ test("a command from the page acts on the session the terminal shows", { timeout
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.equal((await command({ session: "session-1", action: "prompt", text: "ship it", promptId: "p1" })).ok, true);
   }
-  assert.deepEqual(host.sent.slice(2), [{ text: "ship it", options: undefined }]);
-  host.sent.length = 2;
+  assert.deepEqual(host.sent.slice(3), [{ text: "ship it", options: undefined }]);
+  host.sent.length = 3;
 
   assert.equal((await command({ session: "session-1", action: "abort" })).ok, true);
   assert.equal(host.aborts, 1);
@@ -174,12 +184,40 @@ test("a command from the page acts on the session the terminal shows", { timeout
   assert.equal((await command({ session: "session-1", action: "erase" })).ok, false);
   host.sessionId = "session-2";
   assert.equal((await command({ session: "session-1", action: "prompt", text: "hello" })).ok, false);
-  assert.equal(host.sent.length, 2);
+  assert.equal(host.sent.length, 3);
   assert.equal(host.aborts, 1);
 
   // The switch itself tells the daemon which session the terminal now shows.
   emit("session_switch");
   assert.equal((await next("hello")).session, "session-2");
+});
+
+test("tool execution and /link frames reach the daemon", { timeout: 10_000 }, async t => {
+  const { emit, slash, next } = await setup(t);
+  emit("session_start");
+  await next("hello");
+
+  emit("agent_start");
+  await next("hello");
+  emit("tool_execution_start", { toolName: "bash" });
+  assert.deepEqual(await next("hello"), {
+    type: "hello",
+    session: "session-1",
+    working: true,
+    activeTool: "bash",
+  });
+  emit("tool_execution_end", { toolName: "bash" });
+  assert.deepEqual(await next("hello"), {
+    type: "hello",
+    session: "session-1",
+    working: true,
+  });
+
+  await slash("link", "https://github.com/acme/widgets/pull/77");
+  assert.deepEqual(await next("pin"), {
+    type: "pin",
+    target: "https://github.com/acme/widgets/pull/77",
+  });
 });
 
 test("a run without a terminal user interface is not shared", { timeout: 10_000 }, async t => {

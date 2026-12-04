@@ -26,6 +26,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::acp::DeliveryMode;
+
 const SOCKET: &str = "extension.sock";
 /// Longest frame a session may send.
 const LINE_BYTES: usize = 256 * 1024;
@@ -37,10 +39,17 @@ const ANSWER: Duration = Duration::from_secs(10);
 
 /// A connected session, as the page sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LinkView {
     pub session: String,
     /// The agent is in the middle of a turn.
     pub working: bool,
+    /// Currently executing tool name, when reported by the extension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    /// Follow-up messages queued behind the active turn.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
 }
 
 /// The text a session's assistant has written so far in an unfinished message.
@@ -53,7 +62,11 @@ pub struct Partial {
 pub enum Action {
     /// Send this text as the user. A session that already took a message
     /// under the same `id` says so again without taking it twice.
-    Prompt { text: String, id: Option<String> },
+    Prompt {
+        text: String,
+        id: Option<String>,
+        deliver_as: DeliveryMode,
+    },
     /// Stop the turn under way.
     Abort,
 }
@@ -73,6 +86,8 @@ pub struct Links {
     state: Mutex<State>,
     views: watch::Sender<Arc<Vec<LinkView>>>,
     partials: broadcast::Sender<Partial>,
+    pins: mpsc::UnboundedSender<(String, String)>,
+    pins_rx: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
     changed: Notify,
 }
 
@@ -89,6 +104,8 @@ struct State {
 struct Link {
     connection: u64,
     working: bool,
+    active_tool: Option<String>,
+    queued: Vec<String>,
     commands: mpsc::Sender<String>,
 }
 
@@ -100,14 +117,22 @@ struct Pending {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Frame {
+    #[serde(rename_all = "camelCase")]
     Hello {
         session: String,
         working: bool,
+        #[serde(default)]
+        active_tool: Option<String>,
+        #[serde(default)]
+        queued: Vec<String>,
     },
     Partial {
         text: String,
     },
     Changed,
+    Pin {
+        target: String,
+    },
     #[serde(rename_all = "camelCase")]
     Result {
         request_id: String,
@@ -119,12 +144,22 @@ enum Frame {
 
 impl Links {
     pub fn new() -> Arc<Links> {
+        let (pins, pins_rx) = mpsc::unbounded_channel();
         Arc::new(Links {
             state: Mutex::default(),
             views: watch::Sender::new(Arc::default()),
             partials: broadcast::Sender::new(64),
+            pins,
+            pins_rx: Mutex::new(Some(pins_rx)),
             changed: Notify::new(),
         })
+    }
+
+    pub fn take_pins(&self) -> Option<mpsc::UnboundedReceiver<(String, String)>> {
+        self.pins_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Accepts sessions on the socket in `state_dir` until the process ends.
@@ -192,14 +227,31 @@ impl Links {
                 .insert(request.clone(), Pending { connection, answer });
             (request, commands, answered)
         };
-        let (name, text, prompt) = match &action {
-            Action::Prompt { text, id } => ("prompt", Some(text.as_str()), id.as_deref()),
-            Action::Abort => ("abort", None, None),
+        let frame = match &action {
+            Action::Prompt {
+                text,
+                id,
+                deliver_as,
+            } => {
+                let mut f = json!({
+                    "type": "command", "requestId": request, "session": session,
+                    "action": "prompt", "text": text, "promptId": id,
+                });
+                if *deliver_as != DeliveryMode::FollowUp
+                    && let Some(obj) = f.as_object_mut()
+                {
+                    obj.insert(
+                        "deliverAs".into(),
+                        serde_json::to_value(deliver_as).unwrap_or_default(),
+                    );
+                }
+                f
+            }
+            Action::Abort => json!({
+                "type": "command", "requestId": request, "session": session,
+                "action": "abort", "text": null, "promptId": null,
+            }),
         };
-        let frame = json!({
-            "type": "command", "requestId": request, "session": session,
-            "action": name, "text": text, "promptId": prompt,
-        });
         if commands.send(frame.to_string()).await.is_err() {
             self.lock().pending.remove(&request);
             return Err(CommandError::NotConnected);
@@ -229,6 +281,8 @@ impl Links {
             .map(|(session, link)| LinkView {
                 session: session.clone(),
                 working: link.working,
+                active_tool: link.active_tool.clone(),
+                queued: link.queued.clone(),
             })
             .collect();
         views.sort_by(|a, b| a.session.cmp(&b.session));
@@ -306,7 +360,12 @@ impl Links {
         frame: Frame,
     ) -> bool {
         match frame {
-            Frame::Hello { session, working } => {
+            Frame::Hello {
+                session,
+                working,
+                active_tool,
+                queued,
+            } => {
                 if !valid_id(&session) {
                     return false;
                 }
@@ -327,6 +386,12 @@ impl Links {
                     Link {
                         connection,
                         working,
+                        active_tool: active_tool.filter(|t| !t.is_empty() && t.len() <= 128),
+                        queued: queued
+                            .into_iter()
+                            .filter(|q| !q.is_empty())
+                            .take(16)
+                            .collect(),
                         commands: commands.clone(),
                     },
                 );
@@ -340,6 +405,14 @@ impl Links {
                 }
             }
             Frame::Changed => self.changed.notify_one(),
+            Frame::Pin { target } => {
+                if let Some(session) = bound.clone()
+                    && !target.trim().is_empty()
+                    && target.len() <= 4096
+                {
+                    drop(self.pins.send((session, target)));
+                }
+            }
             Frame::Result {
                 request_id,
                 ok,

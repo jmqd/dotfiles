@@ -154,6 +154,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/graph", get(graph))
         .route("/api/history", get(history))
         .route("/api/sessions/{id}/conversation", get(conversation))
+        .route("/api/sessions/{id}/entries/{entry_id}", get(session_entry))
         .route("/api/sessions/{id}/prompt", post(prompt))
         .route("/api/sessions/{id}/abort", post(abort))
         .route("/api/objects/{id}", get(object))
@@ -335,6 +336,40 @@ async fn conversation(
 }
 
 #[derive(Deserialize)]
+struct EntryQuery {
+    #[serde(default)]
+    scope: Scope,
+}
+
+/// Returns the full unclipped text of one conversation entry or tool result.
+async fn session_entry(
+    State(shared): State<Arc<Shared>>,
+    Path((id, entry_id)): Path<(String, String)>,
+    Query(query): Query<EntryQuery>,
+) -> Response {
+    if !links::valid_id(&entry_id) {
+        return failure(StatusCode::BAD_REQUEST, "malformed entry id");
+    }
+    let Some((harness, path)) = shared
+        .scoped(query.scope)
+        .and_then(|snapshot| snapshot.transcripts.get(&id).cloned())
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let read =
+        tokio::task::spawn_blocking(move || harness::read_entry_by_id(harness, &path, &entry_id))
+            .await;
+    match read {
+        Ok(Ok(entry)) => Json(entry).into_response(),
+        Ok(Err(EvidenceError::Unavailable)) => failure(StatusCode::NOT_FOUND, "unknown entry"),
+        Ok(Err(EvidenceError::Io(err))) => {
+            failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
 struct ObjectQuery {
     /// Which list the object was opened from.
     #[serde(default)]
@@ -466,17 +501,18 @@ async fn prompt(
     let action = Action::Prompt {
         text: body.text,
         id: body.id,
+        deliver_as: body.deliver_as.unwrap_or_default(),
     };
-    command(&shared, &id, action, body.deliver_as.unwrap_or_default()).await
+    command(&shared, &id, action).await
 }
 
 /// Stops the turn an open session is in.
 async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    command(&shared, &id, Action::Abort, DeliveryMode::FollowUp).await
+    command(&shared, &id, Action::Abort).await
 }
 
-async fn command(shared: &Shared, id: &str, action: Action, delivery: DeliveryMode) -> Response {
-    match command_checked(shared, id, action, delivery).await {
+async fn command(shared: &Shared, id: &str, action: Action) -> Response {
+    match command_checked(shared, id, action).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(resp) => resp,
     }
@@ -519,15 +555,14 @@ async fn lookup_session_meta(
     Some((view.harness, view.cwd.clone(), view.control_mode))
 }
 
-async fn command_checked(
-    shared: &Shared,
-    id: &str,
-    action: Action,
-    delivery: DeliveryMode,
-) -> Result<(), Response> {
+async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<(), Response> {
     if shared.acp.is_hosted(id) {
         let outcome = match action {
-            Action::Prompt { text, id: pid } => shared.acp.prompt(id, text, pid, delivery).await,
+            Action::Prompt {
+                text,
+                id: pid,
+                deliver_as,
+            } => shared.acp.prompt(id, text, pid, deliver_as).await,
             Action::Abort => shared.acp.cancel(id).await,
         };
         return outcome.map_err(|why| failure(StatusCode::BAD_GATEWAY, &why));
@@ -549,7 +584,11 @@ async fn command_checked(
         };
     }
     // Lazy wake: replying to a closed `ResumableViaAcp` session resumes it over ACP.
-    if let Action::Prompt { text, id: pid } = action
+    if let Action::Prompt {
+        text,
+        id: pid,
+        deliver_as,
+    } = action
         && let Some((harness, cwd, ControlMode::ResumableViaAcp)) =
             lookup_session_meta(shared, id).await
     {
@@ -560,7 +599,7 @@ async fn command_checked(
             .map_err(|why| failure(StatusCode::BAD_GATEWAY, &why))?;
         return shared
             .acp
-            .prompt(&resumed, text, pid, delivery)
+            .prompt(&resumed, text, pid, deliver_as)
             .await
             .map_err(|why| failure(StatusCode::BAD_GATEWAY, &why));
     }
@@ -708,8 +747,11 @@ async fn dispatch_action(
             match command_checked(
                 &shared,
                 &session,
-                Action::Prompt { text, id },
-                deliver_as.unwrap_or_default(),
+                Action::Prompt {
+                    text,
+                    id,
+                    deliver_as: deliver_as.unwrap_or_default(),
+                },
             )
             .await
             {
@@ -718,7 +760,7 @@ async fn dispatch_action(
             }
         }
         DaemonAction::SessionAbort { session } => {
-            match command_checked(&shared, &session, Action::Abort, DeliveryMode::FollowUp).await {
+            match command_checked(&shared, &session, Action::Abort).await {
                 Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
                 Err(resp) => resp,
             }

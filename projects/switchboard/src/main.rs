@@ -745,6 +745,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let mut calls = 0;
     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
 
+    let mut pins = links.take_pins();
     let mut ticks = tokio::time::interval(poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
@@ -764,6 +765,20 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             () = acp.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+            }
+            Some((session, target)) = async {
+                match pins.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match engine.pin_object(&session, &target, None).await {
+                    Ok(_) => {
+                        publish(&mut engine, &shared).await;
+                        start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                    }
+                    Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
+                }
             }
             Some((digest, reply)) = answered.recv() => {
                 calls -= 1;

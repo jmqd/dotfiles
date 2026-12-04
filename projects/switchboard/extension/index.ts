@@ -52,6 +52,8 @@ export default function switchboard(pi: ExtensionAPI): void {
   let connectStarted = 0;
   let nextConnect = 0;
   let working = false;
+  let activeTool: string | undefined;
+  let queued: string[] = [];
   let partial = "";
   let changed = false;
   // What the daemon was last told over the current connection.
@@ -68,7 +70,14 @@ export default function switchboard(pi: ExtensionAPI): void {
       socket.destroy();
       return;
     }
-    const hello = JSON.stringify({ type: "hello", session: ctx.sessionManager.getSessionId(), working });
+    const helloPayload: Record<string, unknown> = {
+      type: "hello",
+      session: ctx.sessionManager.getSessionId(),
+      working,
+    };
+    if (activeTool) helloPayload.activeTool = activeTool;
+    if (queued.length > 0) helloPayload.queued = queued;
+    const hello = JSON.stringify(helloPayload);
     if (hello !== toldHello) {
       socket.write(hello + "\n");
       toldHello = hello;
@@ -107,8 +116,19 @@ export default function switchboard(pi: ExtensionAPI): void {
           throw new Error("A message holds 1 to 32000 characters");
         }
         if (typeof message.promptId !== "string" || !taken.includes(message.promptId)) {
-          // A message sent during a turn waits for the turn to end.
-          pi.sendUserMessage(message.text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+          const mode = message.deliverAs === "steer" || message.deliverAs === "aside"
+            ? message.deliverAs
+            : "followUp";
+          if (ctx.isIdle() && mode === "followUp") {
+            pi.sendUserMessage(message.text, undefined);
+          } else {
+            pi.sendUserMessage(message.text, { deliverAs: mode as "steer" | "followUp" });
+            if (mode === "followUp") {
+              queued.push(message.text.trim().slice(0, 120).toWellFormed());
+              if (queued.length > 16) queued.shift();
+              flush();
+            }
+          }
           if (typeof message.promptId === "string" && taken.push(message.promptId) > 64) taken.shift();
         }
       } else if (message.action === "abort") {
@@ -190,6 +210,8 @@ export default function switchboard(pi: ExtensionAPI): void {
     if (stopped) return;
     ctx = context;
     working = !context.isIdle();
+    activeTool = undefined;
+    queued = [];
     partial = "";
     changed = true;
     flush();
@@ -207,9 +229,26 @@ export default function switchboard(pi: ExtensionAPI): void {
   pi.on("agent_end", (event, context) => {
     if (stopped) return;
     ctx = context;
-    if (!event.willContinue && !context.hasPendingMessages()) working = false;
+    activeTool = undefined;
+    if (!event.willContinue && !context.hasPendingMessages()) {
+      working = false;
+      queued = [];
+    }
     partial = "";
     changed = true;
+    flush();
+  });
+  pi.on("tool_execution_start", event => {
+    if (stopped) return;
+    const name = record(event)?.toolName;
+    if (typeof name === "string" && name) {
+      activeTool = name;
+      flush();
+    }
+  });
+  pi.on("tool_execution_end", () => {
+    if (stopped) return;
+    activeTool = undefined;
     flush();
   });
   pi.on("message_update", event => {
@@ -221,6 +260,7 @@ export default function switchboard(pi: ExtensionAPI): void {
   pi.on("message_end", event => {
     if (stopped) return;
     if (assistantText(event.message) !== undefined) partial = "";
+    if (record(event.message)?.role === "user" && queued.length > 0) queued.shift();
     changed = true;
     flush();
   });
@@ -240,6 +280,22 @@ export default function switchboard(pi: ExtensionAPI): void {
           : `Not connected to switchboard: ${lastError}`,
         connected ? "info" : "warning",
       );
+    },
+  });
+  pi.registerCommand("link", {
+    description: "Pin a GitHub PR, issue, Slack thread, or URL to this session in Switchboard",
+    handler: async (args, context) => {
+      const target = typeof args === "string" ? args.trim() : "";
+      if (!target) {
+        context.ui.notify("Usage: /link <url-or-owner/repo#number>", "warning");
+        return;
+      }
+      if (socket?.readyState !== "open") {
+        context.ui.notify(`Not connected to switchboard: ${lastError}`, "warning");
+        return;
+      }
+      socket.write(JSON.stringify({ type: "pin", target: target.toWellFormed() }) + "\n");
+      context.ui.notify(`Pinned ${target} in Switchboard`, "info");
     },
   });
 }

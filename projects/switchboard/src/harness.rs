@@ -1520,6 +1520,60 @@ pub fn read_entry(
     }
 }
 
+/// Reads an entry by its conversation turn/entry id (`GET /api/sessions/{id}/entries/{entry_id}`).
+pub fn read_entry_by_id(
+    harness: HarnessKind,
+    path: &Path,
+    entry_id: &str,
+) -> Result<EntryText, EvidenceError> {
+    let sighting = Sighting {
+        entry_id: entry_id.to_owned(),
+        offset: 0,
+        at: None,
+        needle: String::new(),
+    };
+    match harness {
+        HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Gemini => {
+            read_entry(harness, path, &sighting)
+        }
+        HarnessKind::Claude | HarnessKind::Antigravity | HarnessKind::Codex => {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(EvidenceError::Unavailable);
+                }
+                Err(err) => return Err(EvidenceError::Io(err)),
+            };
+            let reader = BufReader::new(file);
+            for (idx, line) in reader.lines().enumerate() {
+                let line = line.map_err(EvidenceError::Io)?;
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let matches = match harness {
+                    HarnessKind::Claude => {
+                        val.get("uuid").and_then(Value::as_str) == Some(entry_id)
+                            || format!("line-{idx}") == entry_id
+                    }
+                    HarnessKind::Antigravity => {
+                        let step = val
+                            .get("step_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(idx as u64);
+                        format!("step-{step}-{idx}") == entry_id
+                    }
+                    HarnessKind::Codex => format!("line-{idx}") == entry_id,
+                    _ => false,
+                };
+                if matches {
+                    return Ok(render_generic_value(harness, &val));
+                }
+            }
+            Err(EvidenceError::Unavailable)
+        }
+    }
+}
+
 fn read_gemini_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, EvidenceError> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,

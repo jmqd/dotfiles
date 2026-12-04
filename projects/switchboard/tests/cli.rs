@@ -2874,3 +2874,61 @@ exit 3
     assert!(log.contains("\"steering\":true"), "{log}");
     assert!(log.contains("\"optionId\":\"allow_once\""), "{log}");
 }
+
+#[test]
+fn bridge_supports_steering_queue_pinning_and_full_entry_loading() {
+    let world = World::new();
+    let long_prompt = format!("LONG-START-{}", "x".repeat(18_000));
+    world.session("s1", "Bridge session", &[user("u-long", &long_prompt)]);
+    world.hold(&["s1"]);
+    let server = world.serve();
+
+    // Conversation clips at 16,000 chars; `/entries/{id}` returns the full 18,011 chars.
+    let conv = server.get("/api/sessions/s1/conversation");
+    assert_eq!(conv["turns"][0]["truncated"], true);
+    assert_eq!(conv["turns"][0]["text"].as_str().unwrap().len(), 16_000);
+    let full = server.get("/api/sessions/s1/entries/u-long");
+    assert_eq!(full["truncated"], false);
+    assert_eq!(full["text"].as_str().unwrap().len(), long_prompt.len());
+
+    // Extension connects with activeTool + queued follow-up and pins via `/link`.
+    let mut extension = world.extension();
+    extension.say(json!({
+        "type": "hello",
+        "session": "s1",
+        "working": true,
+        "activeTool": "bash",
+        "queued": ["after tests, push"]
+    }));
+    let mut events = server.events();
+    events.next("links", |links| {
+        *links
+            == json!([{
+                "session": "s1",
+                "working": true,
+                "activeTool": "bash",
+                "queued": ["after tests, push"]
+            }])
+    });
+
+    extension.say(json!({
+        "type": "pin",
+        "target": "https://github.com/acme/widgets/pull/101"
+    }));
+    let with_pin =
+        server.wait_for(|g| edges(g, "s1").contains(&pair("acme/widgets#101", "pinned")));
+    assert_eq!(session(&with_pin, "s1")["controlMode"], "bridgeAttached");
+
+    // Steering command forwards `"deliverAs": "steer"` over extension.sock.
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| {
+            server.post(
+                "/api/sessions/s1/prompt",
+                json!({"text": "steer right now", "id": "m-steer", "deliverAs": "steer"}),
+            )
+        });
+        let cmd = extension.answer(json!({"ok": true}));
+        assert_eq!(cmd["deliverAs"], "steer");
+        assert_eq!(sent.join().unwrap().0, 204);
+    });
+}
