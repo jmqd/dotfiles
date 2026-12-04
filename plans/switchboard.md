@@ -724,3 +724,19 @@ offers three unforced choices:
 4. **Phase 4 — `switchboard-desktop` Nix package**: thin native WebView wrapper
    installed onto `PATH` via `services.switchboard`, with auto-token sign-in,
    global hotkey, and waiting-session indicator.
+
+## To do
+
+- [ ] **Prompt transforms before send**: add a composer button (and a
+  `SPC`-leader command) that runs the draft in the input box through an
+  ordered series of transform actions before anything enters the session
+  context. The user reviews the rewritten draft, then sends, edits, or
+  reverts it. Example transform: "Rewrite this prompt the way an expert in
+  the domain would write it. What am I not asking for that I should?"
+  - Transforms are named, reusable prompt templates; a pipeline chains
+    them in a defined order, each one taking the previous output.
+  - Run transforms out of band (a separate model call), never inside the
+    target session, so the session context only sees the final prompt.
+  - Keep the original draft so the user can diff against it and undo.
+  - Configure transforms and pipelines through `services.switchboard`
+    options alongside the keymap settings.
