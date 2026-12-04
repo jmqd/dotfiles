@@ -48,7 +48,7 @@ impl World {
         fs::write(world.path("remote"), "git@github.com:Acme/Widgets.git\n").unwrap();
         // Each stand-in prints a fixture file, chosen by one word of its arguments.
         for (program, word, matched, otherwise) in [
-            ("gh", "headRefName", "gh-branch.json", "gh.json"),
+            ("gh", "headRefName:", "gh-branch.json", "gh.json"),
             ("git", "rev-parse", "branch", "remote"),
         ] {
             let script = format!(
@@ -2013,4 +2013,116 @@ fn worktree_probe_resolves_subdirectory_root_and_uncommitted_files() {
             "modifiedFiles": ["crates/api/src/lib.rs"],
         })
     );
+}
+
+#[test]
+fn branch_and_object_lookups_share_one_batch_and_surface_checks_and_reviews() {
+    let world = World::new();
+    let log = world.path("gh.calls");
+    let reply = world.path("gh-batch.json");
+    fs::write(
+        &reply,
+        json!({
+            "data": {
+                "r0": {
+                    "t7": {
+                        "__typename": "Issue",
+                        "number": 7,
+                        "issueState": "OPEN",
+                        "title": "Track WAL race",
+                        "url": "https://github.com/acme/widgets/issues/7"
+                    },
+                    "b0": {
+                        "nodes": [{
+                            "__typename": "PullRequest",
+                            "number": 12,
+                            "prState": "OPEN",
+                            "isDraft": false,
+                            "title": "Fix WAL race",
+                            "url": "https://github.com/acme/widgets/pull/12",
+                            "updatedAt": "2026-01-03T00:00:00Z",
+                            "headRefName": "fix-wal",
+                            "baseRefName": "main",
+                            "reviewDecision": "CHANGES_REQUESTED",
+                            "mergeStateStatus": "BLOCKED",
+                            "reviewThreads": {
+                                "totalCount": 1,
+                                "nodes": [{
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": { "nodes": [{
+                                        "url": "https://github.com/acme/widgets/pull/12#discussion_r77",
+                                        "path": "src/wal.rs",
+                                        "line": 42,
+                                        "bodyText": "Check lock order",
+                                        "author": { "login": "ana" }
+                                    }] }
+                                }]
+                            },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "statusCheckRollup": {
+                                            "state": "FAILURE",
+                                            "contexts": { "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "test",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED",
+                                                "detailsUrl": "https://github.com/acme/widgets/actions/runs/9/job/1"
+                                            }] }
+                                        }
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    world.program(
+        "gh",
+        &format!(
+            "#!/bin/sh\nprintf 'call\\n' >>'{}'\nexec cat '{}'\n",
+            log.display(),
+            reply.display()
+        ),
+    );
+    fs::write(world.path("branch"), "fix-wal\n").unwrap();
+    world.session(
+        "s1",
+        "WAL fix",
+        &[user(
+            "u1",
+            "fixing https://github.com/acme/widgets/issues/7",
+        )],
+    );
+    world.hold(&["s1"]);
+
+    let graph = world.dump();
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert_eq!(
+        edges(&graph, "s1"),
+        [
+            pair("#12 Fix WAL race", "branch"),
+            pair("#7 Track WAL race", "pasted"),
+        ]
+    );
+    let pr = graph["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["label"] == "#12 Fix WAL race")
+        .unwrap();
+    assert_eq!(pr["ciState"], "failure");
+    assert_eq!(pr["reviewDecision"], "changesRequested");
+    assert_eq!(pr["mergeState"], "blocked");
+    assert_eq!(pr["unresolvedThreads"], 1);
+    assert_eq!(pr["headBranch"], "fix-wal");
+    assert_eq!(pr["baseBranch"], "main");
+    assert_eq!(pr["anchors"].as_array().unwrap().len(), 2);
 }

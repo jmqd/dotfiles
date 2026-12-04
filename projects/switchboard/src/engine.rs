@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::discover::{self, Head, Root, SessionFile};
-use crate::github::{self, Resolution, SourceKind, State};
+use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, Reason, Subject};
 use crate::store::{self, About, Store, StoredResolution, Used};
@@ -233,6 +233,10 @@ pub enum InferredField {
     Title,
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectView {
@@ -243,6 +247,20 @@ pub struct ObjectView {
     /// Absent for an object known only from pasted text.
     pub url: Option<String>,
     pub state: StateView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_state: Option<CiState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_state: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unresolved_threads: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<ObjectAnchor>,
     /// A model produced the object's identity or title.
     pub inferred: bool,
 }
@@ -626,7 +644,7 @@ impl Engine {
             assembled.push(self.assemble(session).await?);
         }
         let inferences = self.infer_slack(participants, shown, &mut assembled, thinking);
-        let wanted: Vec<ObjectKey> = assembled
+        let mut wanted: Vec<ObjectKey> = assembled
             .iter()
             .zip(shown)
             .filter(|(_, shown)| **shown)
@@ -634,7 +652,43 @@ impl Engine {
             .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
             .map(|(key, _)| key.clone())
             .collect();
-        self.resolve(wanted).await?;
+        let mut wanted_branches: Vec<(String, String)> = Vec::new();
+        for parts in &assembled {
+            if let (Some(repo), Some(branch)) = (&parts.repository, &parts.branch)
+                && !relate::TRUNKS.contains(&branch.as_str())
+            {
+                let pair = (repo.clone(), branch.clone());
+                if let Some((at, Some(key))) = self.branch_prs.get(&pair)
+                    && (at.elapsed() < BRANCH_PR_TTL || !self.may_resolve())
+                {
+                    wanted.push(key.clone());
+                } else {
+                    wanted_branches.push(pair);
+                }
+            }
+        }
+        self.resolve(wanted, wanted_branches).await?;
+
+        for (session, parts) in participants.iter().zip(&mut assembled) {
+            if let (Some(repo), Some(branch)) = (&parts.repository, &parts.branch)
+                && !relate::TRUNKS.contains(&branch.as_str())
+                && let Some((_, Some(key))) = self
+                    .branch_prs
+                    .get(&(repo.clone(), branch.clone()))
+                    .cloned()
+                && self.concerns(&key, session.head.header.created.as_deref())
+            {
+                let edge = parts
+                    .edges
+                    .entry(key)
+                    .or_insert_with(|| MergedEdge::of(EdgeKind::Branch));
+                edge.kind = edge.kind.max(EdgeKind::Branch);
+                edge.hint = Some(KindHint::PullRequest);
+                edge.note = Some(format!(
+                    "The session works on branch {branch}, the head of this pull request."
+                ));
+            }
+        }
 
         let mut hints: BTreeMap<ObjectKey, KindHint> = BTreeMap::new();
         for parts in &assembled {
@@ -981,19 +1035,6 @@ impl Engine {
                 worktree.as_ref().and_then(|wt| wt.sample.branch.as_deref()),
             )
             .await?;
-        if let (Some(repository), Some(branch)) = (&repository, &branch)
-            && let Some(key) = self.branch_pull_request(repository, branch).await?
-            && self.concerns(&key, header.created.as_deref())
-        {
-            let edge = edges
-                .entry(key)
-                .or_insert_with(|| MergedEdge::of(EdgeKind::Branch));
-            edge.kind = edge.kind.max(EdgeKind::Branch);
-            edge.hint = Some(KindHint::PullRequest);
-            edge.note = Some(format!(
-                "The session works on branch {branch}, the head of this pull request."
-            ));
-        }
         Ok(Assembled {
             repository,
             branch,
@@ -1122,53 +1163,6 @@ impl Engine {
         }
     }
 
-    /// The pull request whose head is `branch`. Trunk branches have none worth
-    /// linking, and a failed lookup pauses lookups rather than guessing.
-    async fn branch_pull_request(
-        &mut self,
-        repository: &str,
-        branch: &str,
-    ) -> Result<Option<ObjectKey>, store::Error> {
-        if relate::TRUNKS.contains(&branch) {
-            return Ok(None);
-        }
-        let cache_key = (repository.to_owned(), branch.to_owned());
-        if let Some((at, key)) = self.branch_prs.get(&cache_key)
-            && (at.elapsed() < BRANCH_PR_TTL || !self.may_resolve())
-        {
-            return Ok(key.clone());
-        }
-        if !self.may_resolve() {
-            return Ok(None);
-        }
-        match github::branch_pull_request(&self.cfg.gh, repository, branch).await {
-            Ok(found) => {
-                let key = match found {
-                    Some((key, source)) => {
-                        let stored = StoredResolution {
-                            key,
-                            fetched_at: unix_seconds(),
-                            resolution: Resolution::Resolved(source),
-                        };
-                        self.store.put_resolution(&stored).await?;
-                        self.resolutions
-                            .insert(stored.key.clone(), (stored.fetched_at, stored.resolution));
-                        Some(stored.key)
-                    }
-                    None => None,
-                };
-                self.branch_prs
-                    .insert(cache_key, (Instant::now(), key.clone()));
-                Ok(key)
-            }
-            Err(err) => {
-                eprintln!("branch lookup failed, pausing lookups: {err}");
-                self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
-                Ok(None)
-            }
-        }
-    }
-
     fn may_resolve(&self) -> bool {
         self.cfg.network
             && self
@@ -1176,8 +1170,14 @@ impl Engine {
                 .is_none_or(|until| Instant::now() >= until)
     }
 
-    /// Looks up objects that were never looked up or whose answer has aged.
-    async fn resolve(&mut self, wanted: Vec<ObjectKey>) -> Result<(), store::Error> {
+    /// Looks up objects and branch pull requests that were never looked up or
+    /// whose cached answer has aged, batching both into one GraphQL query per
+    /// chunk.
+    async fn resolve(
+        &mut self,
+        wanted: Vec<ObjectKey>,
+        wanted_branches: Vec<(String, String)>,
+    ) -> Result<(), store::Error> {
         let now = unix_seconds();
         for key in &wanted {
             if mark_due(self.marked.objects.get(key), now) {
@@ -1188,7 +1188,7 @@ impl Engine {
         if !self.may_resolve() {
             return Ok(());
         }
-        let mut due: Vec<ObjectKey> = wanted
+        let mut due_keys: Vec<ObjectKey> = wanted
             .into_iter()
             .filter(|key| matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. }))
             .filter(|key| match self.resolutions.get(key) {
@@ -1205,12 +1205,37 @@ impl Engine {
                 }
             })
             .collect();
-        due.sort();
-        due.dedup();
-        for batch in due.chunks(github::BATCH).take(RESOLVE_BATCHES) {
-            match github::resolve(&self.cfg.gh, batch).await {
-                Ok(resolved) => {
-                    for (key, resolution) in resolved {
+        due_keys.sort();
+        due_keys.dedup();
+
+        let mut due_branches: Vec<(String, String)> = wanted_branches
+            .into_iter()
+            .filter(|pair| {
+                self.branch_prs
+                    .get(pair)
+                    .is_none_or(|(at, _)| at.elapsed() >= BRANCH_PR_TTL)
+            })
+            .collect();
+        due_branches.sort();
+        due_branches.dedup();
+
+        let mut key_at = 0;
+        let mut branch_at = 0;
+        for _ in 0..RESOLVE_BATCHES {
+            if key_at >= due_keys.len() && branch_at >= due_branches.len() {
+                break;
+            }
+            let take_keys = (due_keys.len() - key_at).min(github::BATCH);
+            let room = github::BATCH - take_keys;
+            let take_branches = (due_branches.len() - branch_at).min(room);
+            let keys_slice = &due_keys[key_at..key_at + take_keys];
+            let branches_slice = &due_branches[branch_at..branch_at + take_branches];
+            key_at += take_keys;
+            branch_at += take_branches;
+
+            match github::resolve_batch(&self.cfg.gh, keys_slice, branches_slice).await {
+                Ok(batch) => {
+                    for (key, resolution) in batch.objects {
                         let stored = StoredResolution {
                             key,
                             fetched_at: now,
@@ -1220,9 +1245,30 @@ impl Engine {
                         self.resolutions
                             .insert(stored.key, (stored.fetched_at, stored.resolution));
                     }
+                    let stamped = Instant::now();
+                    for (pair, found) in batch.branches {
+                        let key = match found {
+                            Some((key, source)) => {
+                                let stored = StoredResolution {
+                                    key,
+                                    fetched_at: now,
+                                    resolution: Resolution::Resolved(Box::new(source)),
+                                };
+                                self.store.put_resolution(&stored).await?;
+                                self.marked.objects.insert(stored.key.clone(), now);
+                                self.resolutions.insert(
+                                    stored.key.clone(),
+                                    (stored.fetched_at, stored.resolution),
+                                );
+                                Some(stored.key)
+                            }
+                            None => None,
+                        };
+                        self.branch_prs.insert(pair, (stamped, key));
+                    }
                 }
                 Err(err) => {
-                    eprintln!("object lookup failed, pausing lookups: {err}");
+                    eprintln!("GitHub lookup failed, pausing lookups: {err}");
                     self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
                     break;
                 }
@@ -1331,7 +1377,7 @@ impl Engine {
     ) -> ObjectDetail {
         let cached = self.resolutions.get(key);
         let source = match cached {
-            Some((_, Resolution::Resolved(source))) => Some(source),
+            Some((_, Resolution::Resolved(source))) => Some(source.as_ref()),
             _ => None,
         };
         let kind = match (key, source.map(|s| s.kind), hint) {
@@ -1389,6 +1435,13 @@ impl Engine {
                     .map(|s| s.url.clone())
                     .or_else(|| key.url_with_hint(hint)),
                 state,
+                ci_state: source.and_then(|s| s.ci_state),
+                review_decision: source.and_then(|s| s.review_decision),
+                merge_state: source.and_then(|s| s.merge_state.clone()),
+                unresolved_threads: source.map_or(0, |s| s.unresolved_threads),
+                head_branch: source.and_then(|s| s.head_branch.clone()),
+                base_branch: source.and_then(|s| s.base_branch.clone()),
+                anchors: source.map(|s| s.anchors.clone()).unwrap_or_default(),
                 inferred: inference.is_some(),
             },
             key: key.canonical(),
