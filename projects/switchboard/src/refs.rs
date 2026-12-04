@@ -64,10 +64,15 @@ static GIT_REMOTE: LazyLock<Regex> = LazyLock::new(|| {
 static REPO_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$").expect("static pattern"));
 
+/// GitHub numbers start at 1; a 0 comes from a placeholder such as `pr://0`.
+fn thread_number(text: &str) -> Option<u64> {
+    text.parse().ok().filter(|number| *number > 0)
+}
+
 fn github(owner: &str, name: &str, number: &str) -> Option<ObjectKey> {
     Some(ObjectKey::GitHub {
         repo: format!("{owner}/{name}").to_lowercase(),
-        number: number.parse().ok()?,
+        number: thread_number(number)?,
     })
 }
 
@@ -155,7 +160,7 @@ pub fn repo_of_remote(url: &str) -> Option<String> {
 /// The object named by a `pr://` or `issue://` path.
 pub fn internal_uri(path: &str, default_repo: Option<&str>) -> Option<ObjectKey> {
     let m = INTERNAL_URI.captures(path)?;
-    let number = m[3].parse().ok()?;
+    let number = thread_number(&m[3])?;
     let repo = match (m.get(1), m.get(2)) {
         (Some(owner), Some(name)) => format!("{}/{}", owner.as_str(), name.as_str()).to_lowercase(),
         _ => default_repo?.to_owned(),
@@ -400,7 +405,7 @@ fn gh_thread_call(
             let repo = repo_flag.as_deref().or(default_repo)?;
             Some(ObjectKey::GitHub {
                 repo: repo.to_owned(),
-                number: word.parse().ok()?,
+                number: thread_number(word)?,
             })
         } else {
             find(word)
@@ -624,6 +629,10 @@ mod tests {
         );
         assert_eq!(internal_uri("issue://X/Y/3", None), Some(gh("x/y", 3)));
         assert_eq!(internal_uri("pr://12", None), None);
+        // GitHub numbers start at 1.
+        assert_eq!(internal_uri("pr://0", Some("a/b")), None);
+        assert_eq!(find("https://github.com/a/b/pull/0"), []);
+        assert_eq!(gh_calls("gh pr view 0", Some("a/b"))[0].target, None);
         assert_eq!(
             repo_of_remote("git@github.com:Acme/Widgets.git\n").as_deref(),
             Some("acme/widgets")

@@ -12,9 +12,34 @@ use crate::object::ObjectKey;
 /// smaller set, while their share of the union stays under 20% because one
 /// session is usually much larger.
 const FILE_OVERLAP_MIN: f64 = 0.3;
-/// Smallest number of written files two sessions must have in common; two
-/// sessions often both touch a README and a lock file.
+/// Smallest number of written files two sessions must have in common.
 const FILE_OVERLAP_MIN_FILES: usize = 3;
+/// Files most sessions in a repository touch in passing. On real sessions
+/// they alone linked unrelated work: pairs that shared `README.md`,
+/// `flake.nix` and one more file were 40% of all file-overlap pairs.
+const HOUSEKEEPING: [&str; 21] = [
+    ".gitignore",
+    "bun.lock",
+    "bun.lockb",
+    "cargo.lock",
+    "cargo.toml",
+    "changelog.md",
+    "flake.lock",
+    "flake.nix",
+    "go.mod",
+    "go.sum",
+    "justfile",
+    "makefile",
+    "package-lock.json",
+    "package.json",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "pyproject.toml",
+    "readme.md",
+    "todo.md",
+    "uv.lock",
+    "yarn.lock",
+];
 /// Common files named in a reason.
 const FILE_EXAMPLES: usize = 5;
 /// Branches that sessions share by default, which says nothing about them.
@@ -70,6 +95,20 @@ pub enum Reason {
 /// For each subject, the indexes of the subjects it relates to and why.
 pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
     let mut related = vec![Vec::new(); subjects.len()];
+    // The files that say what a session worked on.
+    let files: Vec<BTreeSet<&String>> = subjects
+        .iter()
+        .map(|subject| {
+            subject
+                .files
+                .iter()
+                .filter(|path| {
+                    let name = path.rsplit('/').next().unwrap_or_default().to_lowercase();
+                    !HOUSEKEEPING.contains(&name.as_str())
+                })
+                .collect()
+        })
+        .collect();
     for (i, a) in subjects.iter().enumerate() {
         for (j, b) in subjects.iter().enumerate().skip(i + 1) {
             let (mut for_a, mut for_b) = (Vec::new(), Vec::new());
@@ -103,8 +142,8 @@ pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
                     branch: branch.to_owned(),
                 });
             }
-            let common: Vec<&String> = a.files.intersection(b.files).collect();
-            let smaller = a.files.len().min(b.files.len());
+            let common: Vec<&String> = files[i].intersection(&files[j]).copied().collect();
+            let smaller = files[i].len().min(files[j].len());
             if common.len() >= FILE_OVERLAP_MIN_FILES
                 && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
             {

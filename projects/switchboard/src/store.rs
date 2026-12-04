@@ -103,10 +103,13 @@ pub struct StoredResolution {
 impl Store {
     pub async fn open(path: &Path) -> Result<Store, Error> {
         if let Some(parent) = path.parent() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::create_dir_all(parent)?;
-            // Facts name private repositories and file paths.
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            use std::os::unix::fs::DirBuilderExt;
+            // Facts name private repositories and file paths. The mode applies
+            // only to directories created here, never to one that exists.
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
         let utf8 = path.to_str().ok_or_else(|| {
             Error::Io(std::io::Error::other(format!(
@@ -122,6 +125,13 @@ impl Store {
         };
         let mut conn = db.connect()?;
         migrate(&mut conn).await?;
+        // The directory may be one the user already had; the files are ours.
+        for file in [path.to_owned(), path.with_extension("db-wal")] {
+            use std::os::unix::fs::PermissionsExt;
+            if file.exists() {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
         Ok(Store { conn, _db: db })
     }
 

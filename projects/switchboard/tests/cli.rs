@@ -933,6 +933,18 @@ fn sessions_relate_through_shared_objects_common_files_and_lineage() {
         [("edit2".to_owned(), reasons(&["fileOverlap"]))]
     );
     assert_eq!(related(&graph, "edit3"), []);
+
+    // Files every session touches in passing relate nothing.
+    let housekeeping = [
+        writes("a1", "c1", "README.md"),
+        writes("a2", "c2", "flake.nix"),
+        writes("a3", "c3", "Cargo.lock"),
+        writes("a4", "c4", "docs/README.md"),
+    ];
+    world.session("hub1", "H1", &housekeeping);
+    world.session("hub2", "H2", &housekeeping);
+    world.hold(&["hub1", "hub2"]);
+    assert_eq!(related(&world.dump(), "hub1"), []);
     assert_eq!(related(&graph, "noise1"), []);
 
     let child = graph["sessions"]
@@ -982,6 +994,28 @@ fn a_session_on_a_feature_branch_links_to_that_branch_s_pull_request() {
             "s2".to_owned(),
             vec!["sharedObject".to_owned(), "sameBranch".to_owned()]
         )]
+    );
+
+    // A branch name is reused: a pull request that merged before the session
+    // began is not this session's, and one that merged since is.
+    let merged = |updated: &str| {
+        json!({"data": {"repository": {"pullRequests": {"nodes": [{
+            "__typename": "PullRequest", "number": 12, "prState": "MERGED", "isDraft": false,
+            "title": "Fix lease", "url": "https://github.com/acme/widgets/pull/12",
+            "createdAt": "2025-06-01T00:00:00Z", "updatedAt": updated,
+            "author": {"login": "jmq"}}]}}}})
+    };
+    world.branch("fix-lease", merged("2025-06-02T00:00:00Z"));
+    let graph = world.dump();
+    assert_eq!(graph["objects"], json!([]));
+    assert_eq!(
+        related(&graph, "s1"),
+        [("s2".to_owned(), vec!["sameBranch".to_owned()])]
+    );
+    world.branch("fix-lease", merged("2026-01-03T00:00:00Z"));
+    assert_eq!(
+        edges(&world.dump(), "s1"),
+        [pair("#12 Fix lease", "branch")]
     );
 }
 

@@ -175,7 +175,7 @@ Strongest first:
 | Kind | Evidence |
 | --- | --- |
 | `created` | Result of `gh pr create` or `gh issue create` |
-| `branch` | The PR whose head is the branch checked out in the session's directory |
+| `branch` | The PR whose head is the branch checked out in the session's directory, when it is open or changed after the session began (branch names are reused) |
 | `acted` | `gh pr merge`, `close`, `comment`, `review`, `edit`, or a `gh api` call that sends a body |
 | `pasted` | A URL or pasted thread text in a user message |
 | `viewed` | `gh pr view`, `diff`, `checks`; a `pr://` or `issue://` read |
@@ -197,6 +197,7 @@ Rules for `gh` commands, each drawn from a command seen in real sessions:
   program is not.
 - `acted` records the attempt. The result of one command inside a script
   cannot be told apart, so a refused merge still counts.
+- A number 0 names nothing; `pr://0` appeared in a real session.
 
 A user message in a subagent transcript is the parent agent's task text, so
 its references are `mentioned`, not `pasted`. Each edge keeps a count and up
@@ -204,8 +205,8 @@ to 20 sightings per transcript: entry id, byte offset, time, and the matched
 text. `mentioned` edges are hidden by default and never relate two sessions.
 
 Over the last 70 days of real sessions these rules gave 48 `created`, 7
-`acted`, 9 `viewed`, 3 `pasted`, and 572 `mentioned` edges across 165
-sessions, and related 68 of those sessions to at least one other.
+`acted`, 8 `viewed`, 3 `pasted`, and 572 `mentioned` edges across 165
+sessions, and related 57 of those sessions to at least one other.
 
 ### Relations between sessions
 
@@ -214,7 +215,7 @@ sessions, and related 68 of those sessions to at least one other.
 | `lineage` | `parentSession` or `continuationOf` in the header names the other session |
 | `sharedObject` | Both link one object at `viewed` strength or more |
 | `sameBranch` | Same repository and branch, other than `main`, `master`, or a detached `HEAD` |
-| `fileOverlap` | At least three written files in common, making up at least 30% of the smaller session's writes |
+| `fileOverlap` | At least three written files in common, making up at least 30% of the smaller session's writes. Housekeeping files (`README.md`, `flake.nix`, manifests, lock files) do not count: on real sessions they alone made up 40% of the file-overlap pairs |
 | `initiative` | The model put both in one named group |
 
 The branch is sampled with `git rev-parse --abbrev-ref HEAD` while a session is
@@ -311,7 +312,8 @@ session cards remains.
   `same-origin` nor `none`, serves GET only, and sends no CORS headers and a
   `default-src 'self'` content security policy.
 - The database holds titles, summaries, lookup records, model replies, file
-  paths, and line hashes, but no transcript text. Its directory is mode 0700.
+  paths, and line hashes, but no transcript text. A directory it creates is
+  mode 0700, and its files are mode 0600.
 - `gh` reads its token from the keyring; the daemon never sees it.
 - Remote access is out of scope. Because the page serves transcript text, any
   later exposure through Tailscale Serve needs the full omp-phone

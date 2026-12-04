@@ -421,14 +421,16 @@ A session is open when a running omp holds its ownership lease
 evidence: `created` (`gh pr create`), `branch` (the pull request of the
 branch checked out in the session's directory), `acted` (`gh pr merge`, a
 comment), `pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or
-`mentioned` (the URL only appears in output). It looks up titles and states
-with `gh` for links graded `viewed` or stronger.
+`mentioned` (the URL only appears in output). `acted` records the attempt: a
+merge that GitHub refused still counts. It looks up titles and states with
+`gh` for links graded `viewed` or stronger.
 
 The page draws open sessions on the left and their objects on the right. Two
 sessions are related when they link the same object, work on the same
 non-trunk branch, wrote at least three of the same files making up 30% of the
-smaller session's writes, or one continues the other. Sessions closed within
-the last 7 days load in a fold-down below the open ones.
+smaller session's writes, or one continues the other. Housekeeping files such
+as `README.md`, `flake.nix`, and lock files do not count. Sessions closed
+within the last 7 days load in a fold-down below the open ones.
 
 A model, reached through `omp -p` with no tools, fills three gaps. It names
 sessions omp has not titled and summarizes those whose recap predates the
@@ -447,7 +449,9 @@ on loopback only, answers GET only, and refuses requests with a foreign
 `Host` or a cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
 
 ```sh
-switchboard dump --state-dir "$(mktemp -d)"   # print the graph as JSON once
+# Print the graph as JSON once. Without --no-llm a fresh state directory
+# asks the model about every open session again.
+switchboard dump --no-llm --state-dir "$(mktemp -d)"
 switchboard dump --history --state-dir "$(mktemp -d)"   # recent closed sessions
 curl -s http://switchboard.localhost:8788/api/graph   # ask the running daemon
 ```

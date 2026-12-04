@@ -840,6 +840,7 @@ impl Engine {
         let branch = self.branch(session).await?;
         if let (Some(repository), Some(branch)) = (&repository, &branch)
             && let Some(key) = self.branch_pull_request(repository, branch).await?
+            && self.concerns(&key, header.created.as_deref())
         {
             let edge = edges
                 .entry(key)
@@ -966,6 +967,25 @@ impl Engine {
             self.branches.insert(id.clone(), branch.clone());
         }
         Ok(sampled.or_else(|| self.branches.get(id).cloned()))
+    }
+
+    /// Whether a branch's pull request belongs to a session that began at
+    /// `session_created`. Branch names are reused, so a settled pull request
+    /// counts only when it changed after the session began.
+    fn concerns(&self, key: &ObjectKey, session_created: Option<&str>) -> bool {
+        let Some((_, Resolution::Resolved(source))) = self.resolutions.get(key) else {
+            return false;
+        };
+        match source.state {
+            Some(State::Open | State::Draft) => true,
+            // ISO-8601 UTC timestamps order as text.
+            Some(State::Merged | State::Closed) | None => {
+                match (source.updated_at.as_deref(), session_created) {
+                    (Some(updated), Some(created)) => updated >= created,
+                    _ => false,
+                }
+            }
+        }
     }
 
     /// The pull request whose head is `branch`. Trunk branches have none worth
