@@ -156,6 +156,15 @@ test("a command from the page acts on the session the terminal shows", { timeout
     { text: "then commit", options: { deliverAs: "followUp" } },
   ]);
 
+  // The page sends a message again under the same id when it could not
+  // learn whether the first one arrived: the session must not hear it twice.
+  host.idle = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal((await command({ session: "session-1", action: "prompt", text: "ship it", promptId: "p1" })).ok, true);
+  }
+  assert.deepEqual(host.sent.slice(2), [{ text: "ship it", options: undefined }]);
+  host.sent.length = 2;
+
   assert.equal((await command({ session: "session-1", action: "abort" })).ok, true);
   assert.equal(host.aborts, 1);
 

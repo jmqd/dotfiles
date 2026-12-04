@@ -58,6 +58,9 @@ export default function switchboard(pi: ExtensionAPI): void {
   let toldHello = "";
   let toldPartial = "";
   let lastError = "the switchboard daemon is not running";
+  // Ids of the latest messages taken from the page. The page sends a message
+  // again under the same id when it could not learn whether it arrived.
+  const taken: string[] = [];
 
   function flush(): void {
     if (!ctx || socket?.readyState !== "open") return;
@@ -103,8 +106,11 @@ export default function switchboard(pi: ExtensionAPI): void {
         if (typeof message.text !== "string" || !message.text.trim() || message.text.length > MAX_PROMPT) {
           throw new Error("A message holds 1 to 32000 characters");
         }
-        // A message sent during a turn waits for the turn to end.
-        pi.sendUserMessage(message.text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+        if (typeof message.promptId !== "string" || !taken.includes(message.promptId)) {
+          // A message sent during a turn waits for the turn to end.
+          pi.sendUserMessage(message.text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+          if (typeof message.promptId === "string" && taken.push(message.promptId) > 64) taken.shift();
+        }
       } else if (message.action === "abort") {
         await ctx.abort();
       } else {

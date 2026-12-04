@@ -51,8 +51,9 @@ pub struct Partial {
 }
 
 pub enum Action {
-    /// Send this text as the user.
-    Prompt(String),
+    /// Send this text as the user. A session that already took a message
+    /// under the same `id` says so again without taking it twice.
+    Prompt { text: String, id: Option<String> },
     /// Stop the turn under way.
     Abort,
 }
@@ -187,13 +188,13 @@ impl Links {
                 .insert(request.clone(), Pending { connection, answer });
             (request, commands, answered)
         };
-        let (name, text) = match &action {
-            Action::Prompt(text) => ("prompt", Some(text.as_str())),
-            Action::Abort => ("abort", None),
+        let (name, text, prompt) = match &action {
+            Action::Prompt { text, id } => ("prompt", Some(text.as_str()), id.as_deref()),
+            Action::Abort => ("abort", None, None),
         };
         let frame = json!({
             "type": "command", "requestId": request, "session": session,
-            "action": name, "text": text,
+            "action": name, "text": text, "promptId": prompt,
         });
         if commands.send(frame.to_string()).await.is_err() {
             self.lock().pending.remove(&request);
@@ -361,8 +362,8 @@ impl Links {
     }
 }
 
-/// Session ids name files and travel in URLs.
-fn valid_id(id: &str) -> bool {
+/// Session and message ids name files and travel in URLs and frames.
+pub fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()

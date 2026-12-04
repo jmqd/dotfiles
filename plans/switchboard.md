@@ -337,8 +337,11 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   409 no terminal connected and nothing sent, 502 the session refused and
   why, 504 unknown. Unknown covers a command that was sent and never
   answered, whether time ran out or the terminal's connection closed: the
-  session may have acted. The daemon never resends, and the page says the
-  outcome is unknown, as it does when its own request to the daemon fails.
+  session may have acted. The daemon never resends. The page says the
+  outcome is unknown, as it does when its own request to the daemon fails,
+  and may send again: each message carries an id the page made, a resend of
+  the same text reuses it, and the extension takes a message under one id
+  only once (it remembers the last 64, until its omp exits).
 - **Live text.** omp writes a message to the transcript when it is complete.
   Text in progress comes from the extension (the last 8000 characters, four
   times a second) and is shown below the turns until the finished message
@@ -411,9 +414,12 @@ stand-in daemon and a stand-in omp host.
 Checked by hand in a browser against the real sessions: the list, graph,
 panels, filters, history, and related-session navigation, at desktop and phone
 widths, with no console errors. Replies were checked against a real omp
-session with the extension loaded and the Nix-built binary: a message typed
-on the page, the answer streaming in, Stop, sending by keyboard alone, the
-phone width, and the daemon stopping and restarting under an open page.
+session with the extension loaded. With the Nix-built binary and the
+packaged extension: a message typed on the page and its answer, the note on
+a session that is not connected, and one message id sent twice arriving
+once. With a development build: the answer streaming in, Stop, sending by
+keyboard alone, the phone width, and the daemon stopping and restarting
+under an open page.
 
 ## Departures from the first plan
 

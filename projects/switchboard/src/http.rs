@@ -27,7 +27,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::auth::Token;
 use crate::conversation;
 use crate::engine::Snapshot;
-use crate::links::{Action, CommandError, Links};
+use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
 use crate::svg;
 use crate::transcript::{self, EvidenceError};
@@ -396,6 +396,9 @@ const PROMPT_CHARS: usize = 32_000;
 #[derive(Deserialize)]
 struct Prompt {
     text: String,
+    /// Names this message, so that sending it again after an unknown
+    /// outcome cannot say it twice.
+    id: Option<String>,
 }
 
 /// Types `text` into an open session as its user.
@@ -410,7 +413,14 @@ async fn prompt(
             "a message holds 1 to 32000 characters",
         );
     }
-    command(&shared, &id, Action::Prompt(body.text)).await
+    if body.id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+        return failure(StatusCode::BAD_REQUEST, "malformed message id");
+    }
+    let action = Action::Prompt {
+        text: body.text,
+        id: body.id,
+    };
+    command(&shared, &id, action).await
 }
 
 /// Stops the turn an open session is in.

@@ -1447,11 +1447,16 @@ fn what_is_typed_on_the_page_reaches_the_session_only_through_its_extension() {
 
     std::thread::scope(|scope| {
         // The session says it took the message, and the page is told so.
-        let sent = scope.spawn(|| prompt("run the tests"));
+        // The message's id travels with it, so a resend can be recognised.
+        let sent = scope.spawn(|| {
+            let body = json!({"text": "run the tests", "id": "msg-1"});
+            server.post("/api/sessions/s1/prompt", body)
+        });
         let command = extension.answer(json!({"ok": true}));
         assert_eq!(
-            (&command["action"], &command["session"], &command["text"]),
-            (&json!("prompt"), &json!("s1"), &json!("run the tests"))
+            command,
+            json!({"type": "command", "requestId": command["requestId"], "session": "s1",
+                   "action": "prompt", "text": "run the tests", "promptId": "msg-1"})
         );
         assert_eq!(sent.join().unwrap().0, 204);
 
@@ -1469,10 +1474,12 @@ fn what_is_typed_on_the_page_reaches_the_session_only_through_its_extension() {
         assert_eq!(stopped.join().unwrap().0, 204);
     });
 
-    // Nothing is sent for an empty message, an overlong one, or a session
-    // that is not listed.
+    // Nothing is sent for an empty message, an overlong one, a message id
+    // that is not a plain name, or a session that is not listed.
     assert_eq!(prompt("  \n").0, 400);
     assert_eq!(prompt(&"x".repeat(32_001)).0, 400);
+    let odd = json!({"text": "go", "id": "../1"});
+    assert_eq!(server.post("/api/sessions/s1/prompt", odd).0, 400);
     let elsewhere = server.post("/api/sessions/nope/prompt", json!({"text": "go"}));
     assert_eq!(elsewhere.0, 404);
 

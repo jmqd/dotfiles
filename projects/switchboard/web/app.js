@@ -587,6 +587,12 @@ const drafts = new Map();
 /** The session the reply box belongs to, and whether a message is on its way. */
 let composing = null;
 let sending = false;
+/**
+ * The message last sent whose arrival is not known: `{ session, text, id }`.
+ * Sending the same text again reuses the id, and the session takes a message
+ * under one id only once.
+ */
+let attempt = null;
 
 /** Shows the reply box for an open session's conversation, and hides it otherwise. */
 function drawComposer(session, scope) {
@@ -636,7 +642,7 @@ async function act(action, body) {
     $("composer-status").textContent = !error
       ? ""
       : unsure
-        ? `Unsure: ${error}. Read the conversation before trying again.`
+        ? `Unsure: ${error}. Trying again is safe: the session takes the same message once.`
         : `Not done: ${error}.`;
   }
   return { id, ok };
@@ -648,7 +654,11 @@ async function sendMessage() {
   sending = true;
   $("composer-send").disabled = true;
   $("composer-status").textContent = "Sending…";
-  const { id, ok } = await act("prompt", { text });
+  if (attempt?.session !== composing || attempt.text !== text) {
+    attempt = { session: composing, text, id: crypto.randomUUID() };
+  }
+  const { id, ok } = await act("prompt", { text, id: attempt.id });
+  if (ok) attempt = null;
   sending = false;
   if (ok && composing === id) {
     $("composer-text").value = "";
