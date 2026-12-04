@@ -23,6 +23,11 @@
       url = "github:djgoku/sops/v0.2.1";
       flake = false;
     };
+    # Source of turso_merge_pr (pkgs/turso-merge-pr). Tracks main.
+    turso = {
+      url = "github:tursodatabase/turso";
+      flake = false;
+    };
     trueflow = {
       url = "github:trueflow-dev/trueflow";
       inputs.flake-utils.follows = "flake-utils";
@@ -48,6 +53,7 @@
       rust-overlay,
       notion-cli,
       trueflow,
+      turso,
       voxtype,
       emacs-sops,
       home-manager,
@@ -160,6 +166,8 @@
           trueflow = trueflowBySystem.${system};
 
           omp = pkgs.callPackage ./pkgs/omp { };
+
+          turso-merge-pr = pkgs.callPackage ./pkgs/turso-merge-pr { inherit turso; };
 
           oracle = pkgs.callPackage ./pkgs/oracle { };
 
@@ -283,6 +291,9 @@
           };
 
           config = lib.mkMerge [
+            # Host modules such as home/hosts/work-macos.nix add their own
+            # local packages.
+            { _module.args.localPkgs = local; }
             # A prebuilt download, so lite homes that skip customCli keep it.
             { home.packages = [ local.antigravity-cli ]; }
             (lib.mkIf config.jmq.packageSets.customCli.enable {
@@ -718,6 +729,7 @@
             pi = piPkg;
             secrets-lint = secretsLint;
             spotify-export = local.spotify-export;
+            turso-merge-pr = local.turso-merge-pr;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             voxtype = voxtypePkg;
@@ -752,6 +764,7 @@
             secrets-lint = secretsLintCheck;
             shellcheck-bin-scripts = shellcheckCheck;
             shfmt-bin-scripts = shfmtCheck;
+            turso-merge-pr = local.turso-merge-pr;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             voxtype = voxtypePkg;

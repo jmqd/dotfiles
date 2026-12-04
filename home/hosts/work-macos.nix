@@ -1,4 +1,4 @@
-{ lib, ... }:
+{ lib, localPkgs, ... }:
 {
   # Corporate TLS inspection CAs often live only in the keychain or in
   # /etc/ssl/cert.pem; a pinned bundle would break CLI and Nix fetches.
@@ -13,4 +13,6 @@
   # The personal Mac's GCP project would become the silent default for work
   # Google tooling (client libraries, Terraform, gemini-cli).
   home.sessionVariables.GOOGLE_CLOUD_PROJECT = lib.mkForce null;
+
+  home.packages = [ localPkgs.turso-merge-pr ];
 }
