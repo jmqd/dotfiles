@@ -24,10 +24,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
+use crate::acp::{AcpHub, DeliveryMode};
 use crate::actions::{self, DaemonAction};
 use crate::auth::Token;
 use crate::engine::Snapshot;
-use crate::harness;
+use crate::harness::{self, ControlMode, HarnessKind};
 use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
 use crate::svg;
@@ -90,6 +91,8 @@ pub struct Shared {
     pub cookie: String,
     /// Connections from the sessions themselves.
     pub links: Arc<Links>,
+    /// Sessions hosted directly by Switchboard over ACP.
+    pub acp: Arc<AcpHub>,
     pub open_bin: std::path::PathBuf,
     pub editor_bin: std::path::PathBuf,
 }
@@ -435,14 +438,17 @@ fn excerpt(text: &str, needle: &str) -> (String, bool) {
 const PROMPT_CHARS: usize = 32_000;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Prompt {
     text: String,
     /// Names this message, so that sending it again after an unknown
     /// outcome cannot say it twice.
     id: Option<String>,
+    #[serde(default)]
+    deliver_as: Option<DeliveryMode>,
 }
 
-/// Types `text` into an open session as its user.
+/// Types `text` into an open or ACP-resumable session as its user.
 async fn prompt(
     State(shared): State<Arc<Shared>>,
     Path(id): Path<String>,
@@ -461,39 +467,104 @@ async fn prompt(
         text: body.text,
         id: body.id,
     };
-    command(&shared, &id, action).await
+    command(&shared, &id, action, body.deliver_as.unwrap_or_default()).await
 }
 
 /// Stops the turn an open session is in.
 async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    command(&shared, &id, Action::Abort).await
+    command(&shared, &id, Action::Abort, DeliveryMode::FollowUp).await
 }
 
-async fn command(shared: &Shared, id: &str, action: Action) -> Response {
-    match command_checked(shared, id, action).await {
+async fn command(shared: &Shared, id: &str, action: Action, delivery: DeliveryMode) -> Response {
+    match command_checked(shared, id, action, delivery).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(resp) => resp,
     }
 }
 
-async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<(), Response> {
-    if !shared.live().transcripts.contains_key(id) {
-        return Err(failure(StatusCode::NOT_FOUND, "unknown session"));
+async fn ensure_history(shared: &Shared) -> Option<Arc<Snapshot>> {
+    if let Some(existing) = shared.scoped(Scope::History) {
+        return Some(existing);
     }
-    match shared.links.command(id, action).await {
-        Ok(()) => Ok(()),
-        Err(CommandError::NotConnected) => Err(failure(
-            StatusCode::CONFLICT,
-            "the session is not connected to switchboard",
-        )),
-        // Sending again could deliver the message twice, so the caller is
-        // told the outcome is unknown rather than that it failed.
-        Err(CommandError::Unanswered) => Err(failure(
-            StatusCode::GATEWAY_TIMEOUT,
-            "the session did not answer; it may or may not have acted",
-        )),
-        Err(CommandError::Refused(why)) => Err(failure(StatusCode::BAD_GATEWAY, &why)),
+    let (reply, answer) = oneshot::channel();
+    shared.jobs.send(Job::History { reply }).await.ok()?;
+    let built = answer.await.ok()?.ok()?;
+    *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&built));
+    Some(built)
+}
+
+fn infer_harness_from_id(id: &str) -> HarnessKind {
+    if id.starts_with("claude:") {
+        HarnessKind::Claude
+    } else if id.starts_with("agy:") {
+        HarnessKind::Antigravity
+    } else if id.starts_with("gemini:") {
+        HarnessKind::Gemini
+    } else if id.starts_with("codex:") {
+        HarnessKind::Codex
+    } else {
+        HarnessKind::Omp
     }
+}
+
+async fn lookup_session_meta(
+    shared: &Shared,
+    id: &str,
+) -> Option<(HarnessKind, String, ControlMode)> {
+    if let Some(view) = shared.live().graph.sessions.iter().find(|s| s.id == id) {
+        return Some((view.harness, view.cwd.clone(), view.control_mode));
+    }
+    let hist = ensure_history(shared).await?;
+    let view = hist.graph.sessions.iter().find(|s| s.id == id)?;
+    Some((view.harness, view.cwd.clone(), view.control_mode))
+}
+
+async fn command_checked(
+    shared: &Shared,
+    id: &str,
+    action: Action,
+    delivery: DeliveryMode,
+) -> Result<(), Response> {
+    if shared.acp.is_hosted(id) {
+        let outcome = match action {
+            Action::Prompt { text, id: pid } => shared.acp.prompt(id, text, pid, delivery).await,
+            Action::Abort => shared.acp.cancel(id).await,
+        };
+        return outcome.map_err(|why| failure(StatusCode::BAD_GATEWAY, &why));
+    }
+    if shared.live().transcripts.contains_key(id) {
+        return match shared.links.command(id, action).await {
+            Ok(()) => Ok(()),
+            Err(CommandError::NotConnected) => Err(failure(
+                StatusCode::CONFLICT,
+                "the session is not connected to switchboard",
+            )),
+            // Sending again could deliver the message twice, so the caller is
+            // told the outcome is unknown rather than that it failed.
+            Err(CommandError::Unanswered) => Err(failure(
+                StatusCode::GATEWAY_TIMEOUT,
+                "the session did not answer; it may or may not have acted",
+            )),
+            Err(CommandError::Refused(why)) => Err(failure(StatusCode::BAD_GATEWAY, &why)),
+        };
+    }
+    // Lazy wake: replying to a closed `ResumableViaAcp` session resumes it over ACP.
+    if let Action::Prompt { text, id: pid } = action
+        && let Some((harness, cwd, ControlMode::ResumableViaAcp)) =
+            lookup_session_meta(shared, id).await
+    {
+        let resumed = shared
+            .acp
+            .resume_session(harness, id, &cwd)
+            .await
+            .map_err(|why| failure(StatusCode::BAD_GATEWAY, &why))?;
+        return shared
+            .acp
+            .prompt(&resumed, text, pid, delivery)
+            .await
+            .map_err(|why| failure(StatusCode::BAD_GATEWAY, &why));
+    }
+    Err(failure(StatusCode::NOT_FOUND, "unknown session"))
 }
 
 async fn ui_config() -> Response {
@@ -619,7 +690,12 @@ async fn dispatch_action(
             }
             Json(actions::ok_response(None, Some(format!("terminal {tty}")))).into_response()
         }
-        DaemonAction::SessionPrompt { session, text, id } => {
+        DaemonAction::SessionPrompt {
+            session,
+            text,
+            id,
+            deliver_as,
+        } => {
             if text.trim().is_empty() || text.chars().count() > PROMPT_CHARS {
                 return failure(
                     StatusCode::BAD_REQUEST,
@@ -629,22 +705,107 @@ async fn dispatch_action(
             if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
-            match command_checked(&shared, &session, Action::Prompt { text, id }).await {
-                Ok(()) => Json(actions::ok_response(None, None)).into_response(),
+            match command_checked(
+                &shared,
+                &session,
+                Action::Prompt { text, id },
+                deliver_as.unwrap_or_default(),
+            )
+            .await
+            {
+                Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
                 Err(resp) => resp,
             }
         }
         DaemonAction::SessionAbort { session } => {
-            match command_checked(&shared, &session, Action::Abort).await {
-                Ok(()) => Json(actions::ok_response(None, None)).into_response(),
+            match command_checked(&shared, &session, Action::Abort, DeliveryMode::FollowUp).await {
+                Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
                 Err(resp) => resp,
+            }
+        }
+        DaemonAction::AcpSpawn {
+            harness,
+            cwd,
+            prompt,
+        } => {
+            if cwd.trim().is_empty() {
+                return failure(StatusCode::BAD_REQUEST, "cwd cannot be empty");
+            }
+            let init = prompt.filter(|p| !p.trim().is_empty()).map(|p| (p, None));
+            match shared.acp.create_session(harness, cwd.trim(), init).await {
+                Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        DaemonAction::AcpResume { session, cwd } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            let (harness, known_cwd) = lookup_session_meta(&shared, &session)
+                .await
+                .map(|(h, c, _)| (h, c))
+                .unwrap_or_else(|| (infer_harness_from_id(&session), String::new()));
+            let effective_cwd = cwd.unwrap_or(known_cwd);
+            match shared
+                .acp
+                .resume_session(harness, &session, &effective_cwd)
+                .await
+            {
+                Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        DaemonAction::AcpFork {
+            session,
+            cwd,
+            prompt,
+        } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            let (harness, known_cwd) = lookup_session_meta(&shared, &session)
+                .await
+                .map(|(h, c, _)| (h, c))
+                .unwrap_or_else(|| (infer_harness_from_id(&session), String::new()));
+            let effective_cwd = cwd.unwrap_or(known_cwd);
+            match shared
+                .acp
+                .fork_session(harness, &session, &effective_cwd, prompt)
+                .await
+            {
+                Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        DaemonAction::AcpClose { session } => match shared.acp.close_session(&session).await {
+            Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
+            Err(why) => failure(StatusCode::BAD_REQUEST, &why),
+        },
+        DaemonAction::ResolvePermission {
+            session,
+            request_id,
+            option_id,
+        } => {
+            if !links::valid_id(&session)
+                || request_id.trim().is_empty()
+                || option_id.trim().is_empty()
+            {
+                return failure(StatusCode::BAD_REQUEST, "malformed permission resolution");
+            }
+            match shared
+                .acp
+                .resolve_permission(&session, &request_id, &option_id)
+                .await
+            {
+                Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
+                Err(why) => failure(StatusCode::BAD_REQUEST, &why),
             }
         }
     }
 }
 
-/// `version` when the graph changes, `links` when a session connects,
-/// disconnects, or starts or ends a turn, and `partial` as one writes.
+/// `version` when the graph changes, `links`/`acp` when sessions connect,
+/// request permissions or start/end turns, and `partial` as one writes.
 async fn events(
     State(shared): State<Arc<Shared>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -652,11 +813,22 @@ async fn events(
         .map(|version| Event::default().event("version").data(version.to_string()));
     let links = WatchStream::new(shared.links.views())
         .filter_map(|views| Event::default().event("links").json_data(&*views).ok());
+    let acp_state = WatchStream::new(shared.acp.views())
+        .filter_map(|views| Event::default().event("acp").json_data(&*views).ok());
     // A reader that fell behind skips to the newer text.
-    let partials = BroadcastStream::new(shared.links.partials())
-        .filter_map(|partial| partial.ok())
+    let link_partials = BroadcastStream::new(shared.links.partials()).filter_map(|p| p.ok());
+    let acp_partials = BroadcastStream::new(shared.acp.partials()).filter_map(|p| p.ok());
+    let partials = link_partials
+        .merge(acp_partials)
         .filter_map(|partial| Event::default().event("partial").json_data(partial).ok());
-    Sse::new(versions.merge(links).merge(partials).map(Ok)).keep_alive(KeepAlive::default())
+    Sse::new(
+        versions
+            .merge(links)
+            .merge(acp_state)
+            .merge(partials)
+            .map(Ok),
+    )
+    .keep_alive(KeepAlive::default())
 }
 
 #[cfg(test)]

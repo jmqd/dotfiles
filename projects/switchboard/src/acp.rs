@@ -1,0 +1,858 @@
+//! Agent Client Protocol (ACP v1, JSON-RPC 2.0 over stdio) session driver.
+//!
+//! Spawns per-session or per-harness ACP subprocesses (`omp acp`, `agy acp`,
+//! `gemini --acp`, `claude-code-acp`) to create, resume, fork, prompt, steer,
+//! cancel, and answer interactive tool-permission requests from Switchboard.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+
+use crate::harness::HarnessKind;
+use crate::links::Partial;
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_PARTIAL_CHARS: usize = 8_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryMode {
+    #[default]
+    FollowUp,
+    Steer,
+    Aside,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionOptionView {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionView {
+    /// Switchboard request handle passed back to `ResolvePermission`.
+    pub request_id: String,
+    /// Graph session id (`<id>` for omp, `<harness>:<id>` otherwise).
+    pub session: String,
+    pub tool_call_id: Option<String>,
+    pub title: String,
+    pub options: Vec<PermissionOptionView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionView {
+    pub session: String,
+    pub harness: HarnessKind,
+    pub cwd: String,
+    pub working: bool,
+    pub supports_steering: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpStateView {
+    pub sessions: Vec<AcpSessionView>,
+    pub permissions: Vec<PermissionView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpBinaries {
+    pub omp: PathBuf,
+    pub agy: PathBuf,
+    pub gemini: PathBuf,
+    pub claude_acp: PathBuf,
+}
+
+impl AcpBinaries {
+    fn command_for(
+        &self,
+        harness: HarnessKind,
+    ) -> Result<(&Path, &'static [&'static str]), String> {
+        match harness {
+            HarnessKind::Omp => Ok((&self.omp, &["acp"])),
+            HarnessKind::Antigravity => Ok((&self.agy, &["acp"])),
+            HarnessKind::Gemini => Ok((&self.gemini, &["--acp"])),
+            HarnessKind::Claude => Ok((&self.claude_acp, &[])),
+            HarnessKind::Pi | HarnessKind::Codex => {
+                Err(format!("{harness:?} does not expose an ACP server"))
+            }
+        }
+    }
+}
+
+pub struct AcpHub {
+    bins: AcpBinaries,
+    state: Mutex<HubState>,
+    views: watch::Sender<Arc<AcpStateView>>,
+    partials: broadcast::Sender<Partial>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct HubState {
+    counter: u64,
+    sessions: HashMap<String, HostedSession>,
+    permissions: HashMap<String, PendingPermission>,
+}
+
+struct HostedSession {
+    raw_id: String,
+    harness: HarnessKind,
+    cwd: String,
+    working: bool,
+    partial: String,
+    supports_steering: bool,
+    taken_prompts: Vec<String>,
+    peer: Arc<RpcPeer>,
+}
+
+struct PendingPermission {
+    view: PermissionView,
+    rpc_id: Value,
+    peer: Arc<RpcPeer>,
+}
+
+struct RpcPeer {
+    tx: mpsc::Sender<String>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    next_id: Mutex<u64>,
+    _child: Mutex<Child>,
+}
+
+impl RpcPeer {
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (id, rx) = {
+            let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
+            *next += 1;
+            let id = *next;
+            let (tx, rx) = oneshot::channel();
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, tx);
+            (id, rx)
+        };
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if self.tx.send(msg.to_string()).await.is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return Err("ACP process closed its input".into());
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("ACP process exited before answering".into()),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err(format!("ACP {method} timed out"))
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.tx
+            .send(msg.to_string())
+            .await
+            .map_err(|_| "ACP process closed its input".to_owned())
+    }
+
+    async fn respond(&self, id: Value, result: Value) -> Result<(), String> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        });
+        self.tx
+            .send(msg.to_string())
+            .await
+            .map_err(|_| "ACP process closed its input".to_owned())
+    }
+
+    fn kill(&self) {
+        let mut child = self._child.lock().unwrap_or_else(|e| e.into_inner());
+        drop(child.start_kill());
+    }
+}
+
+impl AcpHub {
+    pub fn new(bins: AcpBinaries) -> Arc<AcpHub> {
+        Arc::new(AcpHub {
+            bins,
+            state: Mutex::default(),
+            views: watch::Sender::new(Arc::default()),
+            partials: broadcast::Sender::new(64),
+            changed: Notify::new(),
+        })
+    }
+
+    pub fn views(&self) -> watch::Receiver<Arc<AcpStateView>> {
+        self.views.subscribe()
+    }
+
+    pub fn snapshot(&self) -> Arc<AcpStateView> {
+        Arc::clone(&self.views.borrow())
+    }
+
+    pub fn partials(&self) -> broadcast::Receiver<Partial> {
+        self.partials.subscribe()
+    }
+
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    pub fn is_hosted(&self, session_id: &str) -> bool {
+        self.lock().sessions.contains_key(session_id)
+    }
+
+    pub fn session_state(&self, session_id: &str) -> Option<(bool, bool)> {
+        let state = self.lock();
+        let hosted = state.sessions.get(session_id)?;
+        let waiting_perm = state
+            .permissions
+            .values()
+            .any(|p| p.view.session == session_id);
+        Some((hosted.working, waiting_perm))
+    }
+
+    pub fn hosted_sessions(&self) -> Vec<AcpSessionView> {
+        self.snapshot().sessions.clone()
+    }
+
+    /// Spawns a fresh ACP session (`session/new`) and optionally sends its initial prompt.
+    pub async fn create_session(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        cwd: &str,
+        initial_prompt: Option<(String, Option<String>)>,
+    ) -> Result<String, String> {
+        let (peer, caps) = self.spawn_peer(harness, cwd).await?;
+        let reply = peer
+            .request(
+                "session/new",
+                json!({ "cwd": cwd, "mcpServers": [] }),
+                SESSION_RPC_TIMEOUT,
+            )
+            .await?;
+        let raw_id = reply
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("ACP session/new returned no sessionId")?
+            .to_owned();
+        let full_id = harness.format_id(&raw_id);
+        self.register(full_id.clone(), raw_id, harness, cwd.to_owned(), caps, peer);
+        if let Some((text, prompt_id)) = initial_prompt {
+            self.prompt(&full_id, text, prompt_id, DeliveryMode::FollowUp)
+                .await?;
+        }
+        Ok(full_id)
+    }
+
+    /// Resumes an existing session over ACP (`session/resume`, falling back to `session/load`).
+    pub async fn resume_session(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        session_id: &str,
+        cwd: &str,
+    ) -> Result<String, String> {
+        let full_id = harness.format_id(harness.raw_id(session_id));
+        if self.is_hosted(&full_id) {
+            return Ok(full_id);
+        }
+        let raw_id = harness.raw_id(&full_id).to_owned();
+        let effective_cwd = if cwd.is_empty() { "." } else { cwd };
+        let (peer, caps) = self.spawn_peer(harness, effective_cwd).await?;
+        let params = json!({
+            "sessionId": raw_id,
+            "cwd": effective_cwd,
+            "mcpServers": [],
+        });
+        if peer
+            .request("session/resume", params.clone(), SESSION_RPC_TIMEOUT)
+            .await
+            .is_err()
+        {
+            peer.request("session/load", params, SESSION_RPC_TIMEOUT)
+                .await?;
+        }
+        self.register(
+            full_id.clone(),
+            raw_id,
+            harness,
+            effective_cwd.to_owned(),
+            caps,
+            peer,
+        );
+        Ok(full_id)
+    }
+
+    /// Forks an existing session into a new ACP-hosted session (`session/fork`),
+    /// and optionally sends an initial prompt on the fork.
+    pub async fn fork_session(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        source_session_id: &str,
+        cwd: &str,
+        initial_prompt: Option<String>,
+    ) -> Result<String, String> {
+        let raw_source = harness.raw_id(source_session_id).to_owned();
+        let effective_cwd = if cwd.is_empty() { "." } else { cwd };
+        let (peer, caps) = self.spawn_peer(harness, effective_cwd).await?;
+        let reply = peer
+            .request(
+                "session/fork",
+                json!({
+                    "sessionId": raw_source,
+                    "cwd": effective_cwd,
+                    "mcpServers": [],
+                }),
+                SESSION_RPC_TIMEOUT,
+            )
+            .await?;
+        let new_raw = reply
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("ACP session/fork returned no sessionId")?
+            .to_owned();
+        let full_id = harness.format_id(&new_raw);
+        self.register(
+            full_id.clone(),
+            new_raw,
+            harness,
+            effective_cwd.to_owned(),
+            caps,
+            peer,
+        );
+        if let Some(text) = initial_prompt
+            && !text.trim().is_empty()
+        {
+            self.prompt(&full_id, text, None, DeliveryMode::FollowUp)
+                .await?;
+        }
+        Ok(full_id)
+    }
+
+    /// Sends a prompt or steering message to an ACP-hosted session.
+    pub async fn prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        prompt_id: Option<String>,
+        delivery: DeliveryMode,
+    ) -> Result<(), String> {
+        let (peer, raw_id, steer) = {
+            let mut state = self.lock();
+            let hosted = state
+                .sessions
+                .get_mut(session_id)
+                .ok_or("session is not hosted over ACP")?;
+            if let Some(pid) = &prompt_id {
+                if hosted.taken_prompts.contains(pid) {
+                    return Ok(());
+                }
+                hosted.taken_prompts.push(pid.clone());
+                if hosted.taken_prompts.len() > 64 {
+                    hosted.taken_prompts.remove(0);
+                }
+            }
+            let steer = delivery == DeliveryMode::Steer && hosted.supports_steering;
+            hosted.working = true;
+            let out = (Arc::clone(&hosted.peer), hosted.raw_id.clone(), steer);
+            self.publish(&state);
+            out
+        };
+
+        let mut params = json!({
+            "sessionId": raw_id,
+            "prompt": [{ "type": "text", "text": text }],
+        });
+        if steer && let Some(obj) = params.as_object_mut() {
+            obj.insert("_meta".into(), json!({ "steering": true }));
+        }
+
+        let hub = Arc::clone(self);
+        let sid = session_id.to_owned();
+        tokio::spawn(async move {
+            if let Err(err) = peer
+                .request("session/prompt", params, Duration::from_secs(3600))
+                .await
+            {
+                eprintln!("ACP prompt on {sid} ended with error: {err}");
+            }
+            {
+                let mut state = hub.lock();
+                if let Some(hosted) = state.sessions.get_mut(&sid) {
+                    hosted.working = false;
+                    hosted.partial.clear();
+                }
+                hub.publish(&state);
+            }
+            drop(hub.partials.send(Partial {
+                session: sid,
+                text: String::new(),
+            }));
+            hub.changed.notify_one();
+        });
+        Ok(())
+    }
+
+    /// Cancels the active turn of an ACP-hosted session (`session/cancel`).
+    pub async fn cancel(&self, session_id: &str) -> Result<(), String> {
+        let (peer, raw_id) = {
+            let state = self.lock();
+            let hosted = state
+                .sessions
+                .get(session_id)
+                .ok_or("session is not hosted over ACP")?;
+            (Arc::clone(&hosted.peer), hosted.raw_id.clone())
+        };
+        peer.notify("session/cancel", json!({ "sessionId": raw_id }))
+            .await
+    }
+
+    /// Closes an ACP-hosted session and terminates its subprocess.
+    pub async fn close_session(&self, session_id: &str) -> Result<(), String> {
+        let removed = {
+            let mut state = self.lock();
+            let hosted = state
+                .sessions
+                .remove(session_id)
+                .ok_or("session is not hosted over ACP")?;
+            let cancelled: Vec<PendingPermission> = state
+                .permissions
+                .extract_if(|_, p| p.view.session == session_id)
+                .map(|(_, p)| p)
+                .collect();
+            self.publish(&state);
+            (hosted, cancelled)
+        };
+        let (hosted, cancelled) = removed;
+        for perm in cancelled {
+            drop(
+                perm.peer
+                    .respond(
+                        perm.rpc_id,
+                        json!({ "outcome": { "outcome": "cancelled" } }),
+                    )
+                    .await,
+            );
+        }
+        drop(
+            hosted
+                .peer
+                .request(
+                    "session/close",
+                    json!({ "sessionId": hosted.raw_id }),
+                    Duration::from_secs(3),
+                )
+                .await,
+        );
+        hosted.peer.kill();
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Answers an interactive `session/request_permission` prompt.
+    pub async fn resolve_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        option_id: &str,
+    ) -> Result<(), String> {
+        let perm = {
+            let mut state = self.lock();
+            let matches = state
+                .permissions
+                .get(request_id)
+                .is_some_and(|p| p.view.session == session_id);
+            if !matches {
+                return Err("unknown or already resolved permission request".into());
+            }
+            let perm = state
+                .permissions
+                .remove(request_id)
+                .ok_or("unknown permission request")?;
+            self.publish(&state);
+            perm
+        };
+        perm.peer
+            .respond(
+                perm.rpc_id,
+                json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id,
+                    }
+                }),
+            )
+            .await?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    async fn spawn_peer(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        cwd: &str,
+    ) -> Result<(Arc<RpcPeer>, AgentCaps), String> {
+        let (bin, args) = self.bins.command_for(harness)?;
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("SWITCHBOARD_DISABLED", "1")
+            .kill_on_drop(true);
+        if !cwd.is_empty() && Path::new(cwd).is_dir() {
+            cmd.current_dir(cwd);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("cannot start {} for ACP: {err}", bin.display()))?;
+        let stdin = child.stdin.take().ok_or("missing ACP stdin")?;
+        let stdout = child.stdout.take().ok_or("missing ACP stdout")?;
+        let (tx, rx) = mpsc::channel::<String>(32);
+        tokio::spawn(write_lines(stdin, rx));
+
+        let peer = Arc::new(RpcPeer {
+            tx,
+            pending: Mutex::default(),
+            next_id: Mutex::new(0),
+            _child: Mutex::new(child),
+        });
+        tokio::spawn(read_lines(
+            Arc::clone(self),
+            harness,
+            Arc::clone(&peer),
+            stdout,
+        ));
+
+        let init = peer
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false,
+                    },
+                    "clientInfo": { "name": "switchboard", "version": "0.2.0" },
+                }),
+                INIT_TIMEOUT,
+            )
+            .await?;
+        let supports_steering = init
+            .get("agentCapabilities")
+            .and_then(|c| c.get("_meta"))
+            .and_then(|m| m.get("steering"))
+            .and_then(|s| s.get("supported"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok((peer, AgentCaps { supports_steering }))
+    }
+
+    fn register(
+        &self,
+        full_id: String,
+        raw_id: String,
+        harness: HarnessKind,
+        cwd: String,
+        caps: AgentCaps,
+        peer: Arc<RpcPeer>,
+    ) {
+        let mut state = self.lock();
+        state.sessions.insert(
+            full_id,
+            HostedSession {
+                raw_id,
+                harness,
+                cwd,
+                working: false,
+                partial: String::new(),
+                supports_steering: caps.supports_steering,
+                taken_prompts: Vec::new(),
+                peer,
+            },
+        );
+        self.publish(&state);
+        self.changed.notify_one();
+    }
+
+    fn handle_incoming(self: &Arc<Self>, harness: HarnessKind, peer: &Arc<RpcPeer>, msg: Value) {
+        let method = msg.get("method").and_then(Value::as_str);
+        let id = msg.get("id").cloned();
+        match (method, id) {
+            // Response to a request Switchboard sent.
+            (None, Some(id_val)) => {
+                let Some(num) = id_val.as_u64() else { return };
+                let waiter = peer
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&num);
+                if let Some(waiter) = waiter {
+                    let outcome = if let Some(err) = msg.get("error") {
+                        let reason = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP error")
+                            .to_owned();
+                        Err(reason)
+                    } else {
+                        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                    };
+                    drop(waiter.send(outcome));
+                }
+            }
+            // Agent notification: `session/update`.
+            (Some("session/update"), None) => {
+                let Some(params) = msg.get("params") else {
+                    return;
+                };
+                let Some(raw_sid) = params.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let full_id = harness.format_id(raw_sid);
+                let update = params.get("update");
+                let kind = update
+                    .and_then(|u| u.get("sessionUpdate"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if kind == "agent_message_chunk" {
+                    let delta = update
+                        .and_then(|u| u.get("content"))
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !delta.is_empty() {
+                        let text = {
+                            let mut state = self.lock();
+                            let Some(hosted) = state.sessions.get_mut(&full_id) else {
+                                return;
+                            };
+                            hosted.partial.push_str(delta);
+                            trim_tail_chars(&mut hosted.partial, MAX_PARTIAL_CHARS);
+                            hosted.partial.clone()
+                        };
+                        drop(self.partials.send(Partial {
+                            session: full_id,
+                            text,
+                        }));
+                    }
+                } else {
+                    self.changed.notify_one();
+                }
+            }
+            // Agent request: `session/request_permission`.
+            (Some("session/request_permission"), Some(rpc_id)) => {
+                let Some(params) = msg.get("params") else {
+                    return;
+                };
+                let Some(raw_sid) = params.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let full_id = harness.format_id(raw_sid);
+                let tool_call = params.get("toolCall");
+                let tool_call_id = tool_call
+                    .and_then(|t| t.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let title = tool_call
+                    .and_then(|t| t.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool permission requested")
+                    .to_owned();
+                let options: Vec<PermissionOptionView> = params
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|opt| {
+                                Some(PermissionOptionView {
+                                    option_id: opt.get("optionId")?.as_str()?.to_owned(),
+                                    name: opt
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Select")
+                                        .to_owned(),
+                                    kind: opt
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("allow_once")
+                                        .to_owned(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut state = self.lock();
+                state.counter += 1;
+                let request_id = format!("perm-{}", state.counter);
+                let view = PermissionView {
+                    request_id: request_id.clone(),
+                    session: full_id,
+                    tool_call_id,
+                    title,
+                    options,
+                };
+                state.permissions.insert(
+                    request_id,
+                    PendingPermission {
+                        view,
+                        rpc_id,
+                        peer: Arc::clone(peer),
+                    },
+                );
+                self.publish(&state);
+                self.changed.notify_one();
+            }
+            // Unsupported client-capability request from agent: return JSON-RPC Method not found.
+            (Some(_), Some(rpc_id)) => {
+                let peer = Arc::clone(peer);
+                tokio::spawn(async move {
+                    let err_msg = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": { "code": -32601, "message": "Method not supported by Switchboard" },
+                    });
+                    drop(peer.tx.send(err_msg.to_string()).await);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_disconnect(&self, peer: &Arc<RpcPeer>) {
+        let mut state = self.lock();
+        let before_sessions = state.sessions.len();
+        let before_perms = state.permissions.len();
+        state.sessions.retain(|_, s| !Arc::ptr_eq(&s.peer, peer));
+        state.permissions.retain(|_, p| !Arc::ptr_eq(&p.peer, peer));
+        if state.sessions.len() != before_sessions || state.permissions.len() != before_perms {
+            self.publish(&state);
+            self.changed.notify_one();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, state: &HubState) {
+        let mut sessions: Vec<AcpSessionView> = state
+            .sessions
+            .iter()
+            .map(|(id, s)| AcpSessionView {
+                session: id.clone(),
+                harness: s.harness,
+                cwd: s.cwd.clone(),
+                working: s.working,
+                supports_steering: s.supports_steering,
+            })
+            .collect();
+        sessions.sort_by(|a, b| a.session.cmp(&b.session));
+        let mut permissions: Vec<PermissionView> =
+            state.permissions.values().map(|p| p.view.clone()).collect();
+        permissions.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        let next = AcpStateView {
+            sessions,
+            permissions,
+        };
+        self.views.send_if_modified(|held| {
+            let differs = **held != next;
+            if differs {
+                *held = Arc::new(next);
+            }
+            differs
+        });
+    }
+}
+
+struct AgentCaps {
+    supports_steering: bool,
+}
+
+fn trim_tail_chars(text: &mut String, max_chars: usize) {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return;
+    }
+    if let Some((byte_idx, _)) = text.char_indices().nth(count - max_chars) {
+        text.drain(..byte_idx);
+    }
+}
+
+async fn write_lines(mut stdin: ChildStdin, mut rx: mpsc::Receiver<String>) {
+    while let Some(line) = rx.recv().await {
+        if stdin.write_all(line.as_bytes()).await.is_err()
+            || stdin.write_all(b"\n").await.is_err()
+            || stdin.flush().await.is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn read_lines(
+    hub: Arc<AcpHub>,
+    harness: HarnessKind,
+    peer: Arc<RpcPeer>,
+    stdout: ChildStdout,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            hub.handle_incoming(harness, &peer, val);
+        }
+    }
+    peer.pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    hub.handle_disconnect(&peer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_tail_chars_preserves_multibyte_boundaries() {
+        let mut s = format!("prefix{}", "漢".repeat(10));
+        trim_tail_chars(&mut s, 5);
+        assert_eq!(s, "漢".repeat(5));
+    }
+}

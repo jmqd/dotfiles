@@ -1,6 +1,7 @@
 //! Maps live omp sessions to the pull requests, issues and threads they touch,
 //! and serves the result as a local web page.
 
+mod acp;
 mod actions;
 mod auth;
 mod conversation;
@@ -31,6 +32,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use crate::acp::{AcpBinaries, AcpHub, DeliveryMode};
 use crate::actions::DaemonAction;
 use crate::discover::Root;
 use crate::engine::{Config, Engine};
@@ -81,9 +83,18 @@ struct Common {
     /// The omp executable, asked which sessions are open
     #[arg(long, global = true, default_value = "omp")]
     omp_bin: PathBuf,
+    /// The Antigravity CLI executable (`agy acp`)
+    #[arg(long, global = true, default_value = "agy")]
+    agy_bin: PathBuf,
+    /// The Gemini CLI executable (`gemini --acp`)
+    #[arg(long, global = true, default_value = "gemini")]
+    gemini_bin: PathBuf,
     /// The Claude Code executable, asked which sessions are open
     #[arg(long, global = true, default_value = "claude")]
     claude_bin: PathBuf,
+    /// The Claude ACP adapter executable
+    #[arg(long, global = true, default_value = "claude-code-acp")]
+    claude_acp_bin: PathBuf,
     /// `lsof`, asked which lock and rollout files are open
     #[arg(long, global = true, default_value = "lsof")]
     lsof_bin: PathBuf,
@@ -183,15 +194,48 @@ enum ActCommand {
         #[arg(long)]
         line: Option<u32>,
     },
-    /// Send a prompt to an open session.
+    /// Send a prompt or steering message to an open or resumable session.
     Prompt {
         session: String,
         text: String,
         #[arg(long)]
         id: Option<String>,
+        #[arg(long)]
+        steer: bool,
     },
     /// Abort the active turn of an open session.
     Abort { session: String },
+    /// Spawn a new ACP-hosted session (`omp`, `agy`, `gemini` or `claude`).
+    Spawn {
+        #[arg(long, default_value = "omp")]
+        harness: String,
+        #[arg(long)]
+        cwd: String,
+        #[arg(long)]
+        prompt: Option<String>,
+    },
+    /// Resume a closed session under Switchboard's ACP client.
+    Resume {
+        session: String,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// Fork a session into a new ACP-hosted session.
+    Fork {
+        session: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+    },
+    /// Close an ACP-hosted session.
+    CloseSession { session: String },
+    /// Answer a pending ACP permission request.
+    Approve {
+        session: String,
+        request_id: String,
+        option_id: String,
+    },
 }
 
 fn config(common: Common) -> Result<Config, String> {
@@ -267,7 +311,10 @@ fn config(common: Common) -> Result<Config, String> {
         roots,
         state_dir,
         omp: common.omp_bin,
+        agy: common.agy_bin,
+        gemini: common.gemini_bin,
         claude: common.claude_bin,
+        claude_acp: common.claude_acp_bin,
         lsof: common.lsof_bin,
         gh: common.gh_bin,
         git: common.git_bin,
@@ -482,10 +529,60 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         ActCommand::Unsupersede { donor } => DaemonAction::UnmarkSuperseded { donor },
         ActCommand::OpenUrl { url } => DaemonAction::OpenUrl { url },
         ActCommand::OpenEditor { path, line } => DaemonAction::OpenEditor { path, line },
-        ActCommand::Prompt { session, text, id } => {
-            DaemonAction::SessionPrompt { session, text, id }
-        }
+        ActCommand::Prompt {
+            session,
+            text,
+            id,
+            steer,
+        } => DaemonAction::SessionPrompt {
+            session,
+            text,
+            id,
+            deliver_as: Some(if steer {
+                DeliveryMode::Steer
+            } else {
+                DeliveryMode::FollowUp
+            }),
+        },
         ActCommand::Abort { session } => DaemonAction::SessionAbort { session },
+        ActCommand::Spawn {
+            harness,
+            cwd,
+            prompt,
+        } => {
+            let kind = match harness.as_str() {
+                "omp" => HarnessKind::Omp,
+                "agy" | "antigravity" => HarnessKind::Antigravity,
+                "gemini" => HarnessKind::Gemini,
+                "claude" => HarnessKind::Claude,
+                other => return Err(format!("unsupported ACP harness {other:?}")),
+            };
+            DaemonAction::AcpSpawn {
+                harness: kind,
+                cwd,
+                prompt,
+            }
+        }
+        ActCommand::Resume { session, cwd } => DaemonAction::AcpResume { session, cwd },
+        ActCommand::Fork {
+            session,
+            cwd,
+            prompt,
+        } => DaemonAction::AcpFork {
+            session,
+            cwd,
+            prompt,
+        },
+        ActCommand::CloseSession { session } => DaemonAction::AcpClose { session },
+        ActCommand::Approve {
+            session,
+            request_id,
+            option_id,
+        } => DaemonAction::ResolvePermission {
+            session,
+            request_id,
+            option_id,
+        },
     };
     let body = serde_json::to_value(&action).map_err(|e| e.to_string())?;
     if let Some(reply) = actions::daemon_request(
@@ -556,7 +653,12 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         }
         DaemonAction::FocusTerminal { .. }
         | DaemonAction::SessionPrompt { .. }
-        | DaemonAction::SessionAbort { .. } => {
+        | DaemonAction::SessionAbort { .. }
+        | DaemonAction::AcpSpawn { .. }
+        | DaemonAction::AcpResume { .. }
+        | DaemonAction::AcpFork { .. }
+        | DaemonAction::AcpClose { .. }
+        | DaemonAction::ResolvePermission { .. } => {
             Err("switchboard serve is not running for this state directory".into())
         }
     }
@@ -577,14 +679,22 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let state_dir = cfg.state_dir.clone();
     let open_bin = cfg.open.clone();
     let editor_bin = cfg.editor.clone();
+    let acp_bins = AcpBinaries {
+        omp: cfg.omp.clone(),
+        agy: cfg.agy.clone(),
+        gemini: cfg.gemini.clone(),
+        claude_acp: cfg.claude_acp.clone(),
+    };
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-    let first = engine.refresh().await.map_err(|e| e.to_string())?;
     // After the engine: holding the database is what makes this the one
     // daemon of the state directory, and so the owner of its socket.
     let links = links::Links::new();
     links
         .listen(&state_dir)
         .map_err(|err| format!("cannot listen for sessions: {err}"))?;
+    let acp = AcpHub::new(acp_bins);
+    engine.attach_runtime(Arc::clone(&links), Arc::clone(&acp));
+    let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         .await
@@ -610,6 +720,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         token,
         cookie: format!("switchboard-{port}"),
         links: Arc::clone(&links),
+        acp: Arc::clone(&acp),
         open_bin,
         editor_bin,
     });
@@ -647,6 +758,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             }
             // A session finished a message: show it now, not at the next look.
             () = links.changed() => {
+                publish(&mut engine, &shared).await;
+                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+            }
+            () = acp.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
             }

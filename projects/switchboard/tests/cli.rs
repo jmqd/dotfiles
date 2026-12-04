@@ -2702,3 +2702,175 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
         format!("-n +42 -- {}", target_file.display())
     );
 }
+
+#[test]
+fn acp_drives_spawn_streaming_permissions_steering_fork_and_lazy_resume() {
+    let world = World::new();
+    let acp_log = world.path("acp.log");
+    // Closed session `s-closed` sits on disk without an active terminal lease.
+    world.session("s-closed", "Closed work", &[user("u1", "start")]);
+    world.hold(&[]);
+
+    // Pure POSIX sh ACP stand-in supporting initialize, new, resume, fork,
+    // streaming chunks, interactive permission requests, steering, and close.
+    let acp_script = format!(
+        r#"#!/bin/sh
+case "$*" in
+*lease*) exec cat '{}' ;;
+*acp*)
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >>'{}'
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"_meta":{{"steering":{{"supported":true}}}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-new-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/fork"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-fork-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+      *'"need-perm"'*)
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Checking permission..."}}}}}}}}\n' "$sid"
+        printf '{{"jsonrpc":"2.0","id":"srv-perm-1","method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-1","title":"Run test suite"}},"options":[{{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}},{{"optionId":"reject_once","name":"Reject","kind":"reject_once"}}]}}}}\n' "$sid"
+        IFS= read -r perm_reply
+        printf '%s\n' "$perm_reply" >>'{}'
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":" Approved!"}}}}}}}}\n' "$sid"
+        ;;
+      esac
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+    esac
+  done
+  exit 0
+  ;;
+esac
+exit 3
+"#,
+        world.path("lease.json").display(),
+        acp_log.display(),
+        acp_log.display()
+    );
+    world.program("omp", &acp_script);
+
+    let server = world.serve();
+    let mut events = server.events();
+
+    // 1. Spawn a fresh ACP session and verify it appears live with `acpHosted`.
+    let proj = world.path("proj");
+    let spawn_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "acpSpawn",
+            "harness": "omp",
+            "cwd": proj.to_str().unwrap(),
+        })
+        .to_string(),
+    );
+    assert_eq!(spawn_reply.status, 200, "{}", spawn_reply.body);
+    let spawned: Value = serde_json::from_str(&spawn_reply.body).unwrap();
+    assert_eq!(spawned["sessionId"], "acp-new-1");
+
+    let graph = server.wait_for(|g| {
+        g["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "acp-new-1")
+    });
+    assert_eq!(session(&graph, "acp-new-1")["controlMode"], "acpHosted");
+
+    // 2. Prompt with `need-perm`: stream partial chunk, surface WaitingOnUser + permission, then approve!
+    let (status, _) = server.post(
+        "/api/actions",
+        json!({
+            "type": "sessionPrompt",
+            "session": "acp-new-1",
+            "text": "need-perm",
+            "deliverAs": "steer"
+        }),
+    );
+    assert_eq!(status, 200);
+
+    events.next("partial", |p| {
+        p["session"] == "acp-new-1" && p["text"] == "Checking permission..."
+    });
+    let blocked_graph =
+        server.wait_for(|g| !g["pendingPermissions"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(
+        session(&blocked_graph, "acp-new-1")["activity"],
+        "waitingOnUser"
+    );
+    let req_id = blocked_graph["pendingPermissions"][0]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        blocked_graph["pendingPermissions"][0]["title"],
+        "Run test suite"
+    );
+
+    let (perm_status, _) = server.post(
+        "/api/actions",
+        json!({
+            "type": "resolvePermission",
+            "session": "acp-new-1",
+            "requestId": req_id,
+            "optionId": "allow_once"
+        }),
+    );
+    assert_eq!(perm_status, 200);
+    events.next("partial", |p| {
+        p["session"] == "acp-new-1" && p["text"] == "Checking permission... Approved!"
+    });
+
+    // 3. Lazy resume: replying to closed `s-closed` wakes it into ACP automatically.
+    let (wake_status, wake_err) =
+        server.post("/api/sessions/s-closed/prompt", json!({"text": "continue"}));
+    assert_eq!(wake_status, 204, "{wake_err}");
+    let woken = server.wait_for(|g| {
+        g["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-closed" && s["controlMode"] == "acpHosted")
+    });
+    assert_eq!(session(&woken, "s-closed")["liveness"], "live");
+
+    // 4. Fork `s-closed` over ACP and close `acp-new-1`.
+    let (fork_status, _) = server.post(
+        "/api/actions",
+        json!({"type": "acpFork", "session": "s-closed", "prompt": "explore alternative"}),
+    );
+    assert_eq!(fork_status, 200);
+    let _ = server.wait_for(|g| {
+        g["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "acp-fork-1")
+    });
+
+    let (close_status, _) = server.post(
+        "/api/actions",
+        json!({"type": "acpClose", "session": "acp-new-1"}),
+    );
+    assert_eq!(close_status, 200);
+
+    let log = fs::read_to_string(&acp_log).unwrap();
+    assert!(log.contains("\"steering\":true"), "{log}");
+    assert!(log.contains("\"optionId\":\"allow_once\""), "{log}");
+}

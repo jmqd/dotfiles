@@ -10,22 +10,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::acp::{self, AcpHub};
 use crate::actions;
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
+use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
 use crate::store::{self, About, PinnedEdge, Store, StoredResolution, Used};
 use crate::think::{Ask, Inference, PasteFacts};
-use crate::transcript::{Context, Facts, Last, Sighting, Tail, clip};
+use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
 use crate::worktree::{self, Worktree, WorktreeView};
 
 pub struct Config {
     pub roots: Vec<Root>,
     pub state_dir: PathBuf,
     pub omp: PathBuf,
+    pub agy: PathBuf,
+    pub gemini: PathBuf,
     pub claude: PathBuf,
+    pub claude_acp: PathBuf,
     pub lsof: PathBuf,
     pub gh: PathBuf,
     pub git: PathBuf,
@@ -396,6 +401,8 @@ pub struct Graph {
     pub overlaps: Vec<OverlapView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub muted_overlaps: Vec<[String; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_permissions: Vec<acp::PermissionView>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -498,6 +505,8 @@ pub struct Engine {
     pinned: Vec<PinnedEdge>,
     muted_overlaps: BTreeSet<[String; 2]>,
     superseded: BTreeMap<String, String>,
+    links: Option<Arc<Links>>,
+    acp: Option<Arc<AcpHub>>,
     version: u64,
     fingerprint: String,
     marked: Marked,
@@ -553,6 +562,8 @@ impl Engine {
             pinned: Vec::new(),
             muted_overlaps: BTreeSet::new(),
             superseded: BTreeMap::new(),
+            links: None,
+            acp: None,
             version: 0,
             fingerprint: String::new(),
             marked: Marked::default(),
@@ -561,6 +572,11 @@ impl Engine {
         };
         engine.load().await?;
         Ok(engine)
+    }
+
+    pub fn attach_runtime(&mut self, links: Arc<Links>, acp: Arc<AcpHub>) {
+        self.links = Some(links);
+        self.acp = Some(acp);
     }
 
     /// Reads the stored lookups, branches and replies that builds work from.
@@ -1190,6 +1206,11 @@ impl Engine {
 
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
+        let pending_permissions = self
+            .acp
+            .as_ref()
+            .map(|a| a.snapshot().permissions.clone())
+            .unwrap_or_default();
         Ok(Snapshot {
             graph: Graph {
                 version: 0,
@@ -1201,6 +1222,7 @@ impl Engine {
                 workstreams,
                 overlaps,
                 muted_overlaps,
+                pending_permissions,
                 sessions: views,
                 objects,
             },
@@ -1322,31 +1344,46 @@ impl Engine {
             }
         }
 
-        let sessions = by_id
+        let acp_hosted: HashMap<String, acp::AcpSessionView> = self
+            .acp
+            .as_ref()
+            .map(|a| {
+                a.hosted_sessions()
+                    .into_iter()
+                    .map(|s| (s.session.clone(), s))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut sessions: Vec<Discovered> = by_id
             .into_iter()
             .map(|(id, (file, head))| {
                 let root = &self.cfg.roots[file.root];
-                let liveness = match root.harness {
-                    HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
-                        (Ok(held), true) if held.contains(&id) => Liveness::Live,
-                        (Ok(_), true) => Liveness::NotLive,
-                        (Err(_), true) | (_, false) => Liveness::Unknown,
-                    },
-                    HarnessKind::Claude => match &claude_live {
-                        Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                        Some(Ok(_)) => Liveness::NotLive,
-                        Some(Err(_)) | None => Liveness::Unknown,
-                    },
-                    HarnessKind::Antigravity => match &agy_live_ids {
-                        Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                        Some(Ok(_)) => Liveness::NotLive,
-                        Some(Err(_)) | None => Liveness::Unknown,
-                    },
-                    HarnessKind::Codex | HarnessKind::Gemini => {
-                        match open_transcript_paths.get(&file.root) {
-                            Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
+                let liveness = if acp_hosted.contains_key(&id) {
+                    Liveness::Live
+                } else {
+                    match root.harness {
+                        HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
+                            (Ok(held), true) if held.contains(&id) => Liveness::Live,
+                            (Ok(_), true) => Liveness::NotLive,
+                            (Err(_), true) | (_, false) => Liveness::Unknown,
+                        },
+                        HarnessKind::Claude => match &claude_live {
+                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
                             Some(Ok(_)) => Liveness::NotLive,
                             Some(Err(_)) | None => Liveness::Unknown,
+                        },
+                        HarnessKind::Antigravity => match &agy_live_ids {
+                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                            Some(Ok(_)) => Liveness::NotLive,
+                            Some(Err(_)) | None => Liveness::Unknown,
+                        },
+                        HarnessKind::Codex | HarnessKind::Gemini => {
+                            match open_transcript_paths.get(&file.root) {
+                                Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
+                                Some(Ok(_)) => Liveness::NotLive,
+                                Some(Err(_)) | None => Liveness::Unknown,
+                            }
                         }
                     }
                 };
@@ -1357,6 +1394,45 @@ impl Engine {
                 }
             })
             .collect();
+
+        // Include brand-new ACP sessions before their first transcript flush.
+        for (id, hosted) in acp_hosted {
+            if sessions.iter().any(|s| s.head.header.id == id) {
+                continue;
+            }
+            let Some(root_idx) = self
+                .cfg
+                .roots
+                .iter()
+                .position(|r| r.harness == hosted.harness)
+                .or((!self.cfg.roots.is_empty()).then_some(0))
+            else {
+                continue;
+            };
+            sessions.push(Discovered {
+                file: SessionFile {
+                    root: root_idx,
+                    path: self
+                        .cfg
+                        .state_dir
+                        .join(format!("acp-{}.virtual", id.replace(':', "_"))),
+                    modified: SystemTime::now(),
+                    size: 0,
+                },
+                head: Head {
+                    header: Header {
+                        id,
+                        version: 1,
+                        cwd: hosted.cwd,
+                        created: None,
+                        parent_session: None,
+                        continuation_of: None,
+                    },
+                    title: None,
+                },
+                liveness: Liveness::Live,
+            });
+        }
         (sessions, lease_error)
     }
 
@@ -1756,13 +1832,21 @@ impl Engine {
         let root = &self.cfg.roots[session.file.root];
         let harness = root.harness;
         let id = session.head.header.id.clone();
+        let acp_state = self.acp.as_ref().and_then(|a| a.session_state(&id));
+        let bridge_attached = self.links.as_ref().is_some_and(|l| l.is_connected(&id));
         let control_mode = ControlMode::classify(
             harness,
             session.liveness == Liveness::Live,
-            false,
-            false,
+            acp_state.is_some(),
+            bridge_attached,
             facts.unsupported,
         );
+        let derived_activity = match acp_state {
+            Some((_, true)) => Activity::WaitingOnUser,
+            Some((true, false)) => Activity::Working,
+            Some((false, false)) if facts.tail.last == Last::Nothing => Activity::Idle,
+            _ => activity(session.liveness, &facts.tail),
+        };
         SessionView {
             resume_command: harness.resume_command(&id),
             id,
@@ -1783,7 +1867,7 @@ impl Engine {
             summary,
             initiative,
             liveness: session.liveness,
-            activity: activity(session.liveness, &facts.tail),
+            activity: derived_activity,
             tty,
             subagents: parts.subagents,
             created: session.head.header.created.clone(),

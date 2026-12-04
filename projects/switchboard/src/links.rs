@@ -171,6 +171,10 @@ impl Links {
         self.changed.notified().await;
     }
 
+    pub fn is_connected(&self, session: &str) -> bool {
+        self.lock().sessions.contains_key(session)
+    }
+
     /// Has the session do `action`, and waits for it to say it did.
     pub async fn command(&self, session: &str, action: Action) -> Result<(), CommandError> {
         let (request, commands, answered) = {

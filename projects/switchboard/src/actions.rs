@@ -11,7 +11,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::acp::DeliveryMode;
 use crate::auth::Token;
+use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
 use crate::run::run;
@@ -63,16 +65,51 @@ pub enum DaemonAction {
     FocusTerminal {
         tty: String,
     },
-    /// Sends a prompt to an open session.
+    /// Sends a prompt or steering message to an open or ACP-resumable session.
     SessionPrompt {
         session: String,
         text: String,
         #[serde(default)]
         id: Option<String>,
+        #[serde(default, rename = "deliverAs", alias = "deliver_as")]
+        deliver_as: Option<DeliveryMode>,
     },
     /// Aborts the current turn of an open session.
     SessionAbort {
         session: String,
+    },
+    /// Spawns a fresh ACP-hosted session (`session/new`).
+    AcpSpawn {
+        harness: HarnessKind,
+        cwd: String,
+        #[serde(default)]
+        prompt: Option<String>,
+    },
+    /// Resumes an existing session over ACP (`session/resume` / `session/load`).
+    AcpResume {
+        session: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Forks an existing session over ACP (`session/fork`).
+    AcpFork {
+        session: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+    },
+    /// Closes an ACP-hosted session (`session/close`).
+    AcpClose {
+        session: String,
+    },
+    /// Answers an interactive ACP `session/request_permission` prompt.
+    ResolvePermission {
+        session: String,
+        #[serde(rename = "requestId", alias = "request_id")]
+        request_id: String,
+        #[serde(rename = "optionId", alias = "option_id")]
+        option_id: String,
     },
 }
 
@@ -80,6 +117,8 @@ pub enum DaemonAction {
 #[serde(rename_all = "camelCase")]
 pub struct ActionResponse {
     pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,7 +370,18 @@ pub fn error_message(reply: &LoopbackReply) -> String {
 pub fn ok_response(object_id: Option<String>, detail: Option<String>) -> Value {
     serde_json::to_value(ActionResponse {
         ok: true,
+        session_id: None,
         object_id,
+        detail,
+    })
+    .unwrap_or_else(|_| json!({ "ok": true }))
+}
+
+pub fn ok_session_response(session_id: String, detail: Option<String>) -> Value {
+    serde_json::to_value(ActionResponse {
+        ok: true,
+        session_id: Some(session_id),
+        object_id: None,
         detail,
     })
     .unwrap_or_else(|_| json!({ "ok": true }))
