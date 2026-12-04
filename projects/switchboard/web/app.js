@@ -539,15 +539,19 @@ function renderList(container, data, scope, empty) {
 function render() {
   const graph = state.graph;
   if (!graph) return;
-  const linked = new Set(
-    graph.sessions.flatMap((session) =>
-      session.objects.filter((edge) => ORDER.indexOf(edge.kind) >= minStrength()).map((edge) => edge.object),
-    ),
-  );
+  // The counts describe what the map shows under the two filters.
+  const listed = graph.sessions.filter((s) => !folderFilter() || groupKey(s) === folderFilter());
+  const strong = (edge) => ORDER.indexOf(edge.kind) >= minStrength();
+  const linked = new Set(listed.flatMap((s) => s.objects.filter(strong).map((edge) => edge.object)));
+  const all = new Set(listed.flatMap((s) => s.objects.map((edge) => edge.object)));
+  const weaker = all.size - linked.size;
   $("status").textContent = [
-    `${plural(graph.sessions.length, "open session")} in ${plural(groups(graph.sessions).length, "folder")}`,
-    `${plural(linked.size, "linked object")} shown of ${graph.objects.length}`,
-  ].join(" · ");
+    `${plural(listed.length, "open session")} in ${plural(groups(listed).length, "folder")}`,
+    plural(linked.size, "linked object"),
+    weaker > 0 && `${weaker} more with weaker links, hidden`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const notice = $("notice");
   notice.hidden = !graph.leaseError;
   notice.textContent = graph.leaseError

@@ -284,7 +284,7 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
     ));
     if objects.is_empty() {
         svg.push_str(&format!(
-            r#"<text class="empty" x="{}" y="{}" text-anchor="middle">Nothing linked at this strength</text>"#,
+            r#"<text class="empty" x="{}" y="{}" text-anchor="middle">No links this strong; widen “Links shown” to see weaker ones</text>"#,
             OBJECT_X + OBJECT_W / 2.0,
             top + sessions_height / 2.0
         ));

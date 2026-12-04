@@ -282,13 +282,29 @@ Rules:
 
 ### Web page
 
-Static assets are embedded in the binary. The server draws the graph as SVG:
-sessions on the left in initiative boxes, objects on the right ordered by the
-mean position of the sessions that link them, edges styled by kind, and arcs
-between related sessions. About 500 lines of plain JavaScript add selection,
-the strength and repository filters, the history fold-down, and live refresh
-over server-sent events. Below 820 px the graph is hidden and the list of
-session cards remains.
+Static assets are embedded in the binary. The page reads as a hierarchy: the
+repository or folder a session runs in, the session, and the objects it
+links.
+
+- **Map.** The server draws it as SVG. Each repository, or folder outside
+  one, is a box titled with the repository, the folder, and the branch. Its
+  sessions are rows that say what the session is doing and its terminal.
+  Objects are on the right, ordered by the mean position of the sessions that
+  link them. Link colour and dash show the kind; arcs on the left join related
+  sessions, including members of one initiative, which can sit in different
+  folders. A legend above the map names the dots and the lines.
+- **Detail panel.** Always shows the selection, or else the first open
+  session: its summary, where it runs, its linked objects under plain
+  headings, and its related sessions. Mentions stay folded.
+- **Words.** The page says "looked at", "changed" and "you pasted" for the
+  `viewed`, `acted` and `pasted` kinds, and the filter reads "Links shown".
+- **Narrow screens.** Below 900 px the map is hidden and the sessions are
+  cards under folder headings. The history fold-down always uses cards.
+
+About 600 lines of plain JavaScript add selection, the two filters, the
+history fold-down, and live refresh over server-sent events. The first
+version showed a bare diagram above a second list of the same sessions, with
+no headings, legend or grouping, and was hard to read.
 
 ### Interfaces
 

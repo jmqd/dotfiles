@@ -425,7 +425,9 @@ comment), `pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or
 merge that GitHub refused still counts. It looks up titles and states with
 `gh` for links graded `viewed` or stronger.
 
-The page draws open sessions on the left and their objects on the right. Two
+The page reads left to right: the repository or folder a session runs in, the
+session, and the objects it links. A legend names the dots and link colours,
+and the panel on the right shows the selected session or object in full. Two
 sessions are related when they link the same object, work on the same
 non-trunk branch, wrote at least three of the same files making up 30% of the
 smaller session's writes, or one continues the other. Housekeeping files such
