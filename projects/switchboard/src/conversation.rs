@@ -127,8 +127,24 @@ fn load(file: &File, start: u64, len: u64) -> io::Result<Vec<RawEntry>> {
         .collect())
 }
 
-/// Follows parents from the end of `entries`. `None` means the path leaves
-/// `entries` before `limit` turns are found.
+/// The entry the conversation ends at. omp appends each entry to that end
+/// and moves the end to it, with one exception: the record of a model call
+/// made on the side (a title, a task label) is appended to the entry that
+/// started the call, which may be several turns back by then, and the end
+/// stays where it was. So the last line of the file is not always the end.
+fn leaf(entries: &[RawEntry]) -> Option<&str> {
+    let mut leaf: Option<&RawEntry> = None;
+    for entry in entries {
+        let extends = leaf.is_none_or(|leaf| entry.parent_id == leaf.id);
+        if extends || entry.kind != "model_usage" {
+            leaf = Some(entry);
+        }
+    }
+    leaf.and_then(|entry| entry.id.as_deref())
+}
+
+/// Follows parents from the end of the conversation. `None` means the path
+/// leaves `entries` before `limit` turns are found.
 fn walk(entries: &[RawEntry], limit: usize, before: Option<&str>) -> Option<Conversation> {
     let by_id: HashMap<&str, &RawEntry> = entries
         .iter()
@@ -136,7 +152,7 @@ fn walk(entries: &[RawEntry], limit: usize, before: Option<&str>) -> Option<Conv
         .collect();
     let mut next = match before {
         Some(id) => by_id.get(id)?.parent_id.as_deref(),
-        None => entries.last().and_then(|entry| entry.id.as_deref()),
+        None => leaf(entries),
     };
     let mut turns = Vec::new();
     // Tool output is met before the call it answers when walking backwards.
@@ -384,6 +400,36 @@ mod tests {
             ["user: second try", "assistant: kept answer"]
         );
         assert_eq!(conversation.earlier, None);
+    }
+
+    #[test]
+    fn a_side_record_appended_to_an_older_entry_does_not_end_the_conversation() {
+        let usage = |id: &str, parent: &str| json!({"type": "model_usage", "id": id, "parentId": parent, "purpose": "title"});
+        let (_dir, path) = write(&[
+            user("u1", None, "name this"),
+            says("a1", Some("u1"), "first answer"),
+            user("u2", Some("a1"), "and then"),
+            says("a2", Some("u2"), "second answer"),
+            // The title call began at the first prompt and finished now.
+            usage("m1", "u1"),
+        ]);
+        let conversation = read(&path, 10, None).unwrap();
+        assert_eq!(
+            outline(&conversation).last().map(String::as_str),
+            Some("assistant: second answer")
+        );
+
+        // A record appended to the end is part of the path like any entry.
+        let (_dir, path) = write(&[
+            user("u1", None, "name this"),
+            usage("m1", "u1"),
+            says("a1", Some("m1"), "answer"),
+        ]);
+        let conversation = read(&path, 10, None).unwrap();
+        assert_eq!(
+            outline(&conversation),
+            ["user: name this", "assistant: answer"]
+        );
     }
 
     #[test]

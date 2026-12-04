@@ -317,8 +317,13 @@ same sessions, with no headings, legend or grouping, and was hard to read.
 ### Conversation and replies
 
 - **Reading.** `GET /api/sessions/{id}/conversation` reads the transcript
-  from its end and follows parent ids from the last entry, so abandoned
-  branches are left out and a long session costs only the turns asked for.
+  from its end and follows parent ids from the conversation's last entry, so
+  abandoned branches are left out and a long session costs only the turns
+  asked for. The last entry is not always the last line: omp appends the
+  record of a side model call (a title, a task label) to the entry that
+  started the call, which may be turns back. In 150 recent transcripts the
+  last line pointed at a stale end 141 times, in 59 files; the reader
+  therefore skips a `model_usage` record that does not extend the end.
   An assistant turn is everything up to the next user message; its latest
   60 steps are sent, tool calls with the start of their output. Thinking is
   left out. Works for every session, open or not.
