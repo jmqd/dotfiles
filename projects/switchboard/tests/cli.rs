@@ -1544,6 +1544,47 @@ fn session<'a>(graph: &'a Value, id: &str) -> &'a Value {
 }
 
 #[test]
+fn what_the_model_wrote_about_a_session_is_deleted_with_the_session() {
+    let world = World::new();
+    let path = world.session_path("bare");
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "bare", "cwd": world.path("proj")}),
+        user("u1", "why does the staging deploy fail?"),
+        says("a1", "Looking at the migration step."),
+    ];
+    write_lines(&path, &lines);
+    // A second session with nothing for the model to fill stays throughout.
+    world.session(
+        "fresh",
+        "Fresh",
+        &[
+            user("u1", "hi"),
+            says("a1", "done"),
+            recap("m1", "2026-01-01T00:05:00.000Z", "All done."),
+        ],
+    );
+    world.hold(&["bare", "fresh"]);
+    world.model(
+        "session-summary",
+        "```json\n{\"name\": \"Staging deploy failure\", \"summary\": \"Finding why the deploy fails.\"}\n```",
+    );
+
+    // The summary is written once and kept between runs.
+    world.dump();
+    world.dump();
+    assert_eq!(world.asked("session-summary"), 1);
+
+    // Deleting the session deletes the summary: a session that comes back
+    // with the same content is asked about again.
+    fs::remove_file(&path).unwrap();
+    world.dump();
+    write_lines(&path, &lines);
+    let graph = world.dump();
+    assert_eq!(world.asked("session-summary"), 2);
+    assert_eq!(session(&graph, "bare")["title"], "Staging deploy failure");
+}
+
+#[test]
 fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
     let world = World::new();
     // No omp title and no recap: the model writes both.

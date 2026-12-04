@@ -16,7 +16,7 @@ use crate::engine::{
 };
 use crate::model::{self, Initiative, Member, PastedThread, Runner, SessionDigest};
 use crate::object::{EdgeKind, ObjectKey};
-use crate::store;
+use crate::store::{self, About};
 use crate::transcript::{self, Sighting};
 
 /// Pause after a model call fails outright.
@@ -65,9 +65,9 @@ impl Engine {
         })
     }
 
-    fn want(&mut self, digest: String, ask: Ask, thinking: Thinking) {
+    fn want(&mut self, digest: String, about: About, ask: Ask, thinking: Thinking) {
         if thinking == Thinking::Ask {
-            self.wanted.insert(digest, ask);
+            self.wanted.insert(digest, (about, ask));
         }
     }
 
@@ -81,7 +81,7 @@ impl Engine {
             .wanted
             .keys()
             .filter(|digest| {
-                !self.in_flight.contains(*digest)
+                !self.in_flight.contains_key(*digest)
                     && !self.replies.contains_key(*digest)
                     && !self.unanswerable.contains(*digest)
             })
@@ -90,7 +90,8 @@ impl Engine {
             .collect();
         let mut asks = Vec::new();
         for digest in digests {
-            let prompt = match &self.wanted[&digest] {
+            let (about, ask) = &self.wanted[&digest];
+            let prompt = match ask {
                 Ask::Ready(prompt) => Some(prompt.clone()),
                 Ask::SlackThread { path, place } => transcript::read_entry(path, place)
                     .ok()
@@ -101,7 +102,7 @@ impl Engine {
             };
             match prompt {
                 Some(prompt) => {
-                    self.in_flight.insert(digest.clone());
+                    self.in_flight.insert(digest.clone(), about.clone());
                     asks.push((digest, prompt));
                 }
                 // The entry was rewritten away; the question cannot be put.
@@ -121,10 +122,14 @@ impl Engine {
         digest: String,
         reply: Result<String, String>,
     ) -> Result<(), store::Error> {
-        self.in_flight.remove(&digest);
+        // Only a question handed out by `next_asks` has an answer to record.
+        let Some(about) = self.in_flight.remove(&digest) else {
+            return Ok(());
+        };
         match reply {
             Ok(reply) => {
-                self.store.put_reply(&digest, &reply).await?;
+                let now = crate::engine::unix_seconds();
+                self.store.put_reply(&digest, &about, &reply, now).await?;
                 self.replies.insert(digest, reply);
             }
             Err(reason) => {
@@ -174,8 +179,13 @@ impl Engine {
         let Some((key, prompt)) = question else {
             return ((base_title, origin), recap);
         };
+        self.uses_reply(&key);
         if let Some(prompt) = prompt {
-            self.want(key.clone(), Ask::Ready(prompt), thinking);
+            let about = About {
+                task: "session-summary",
+                session_id: Some(session.head.header.id.clone()),
+            };
+            self.want(key.clone(), about, Ask::Ready(prompt), thinking);
         }
         match self
             .replies
@@ -248,6 +258,7 @@ impl Engine {
         }
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let key = model::digest(&model, "initiatives", &parts);
+        self.uses_reply(&key);
 
         let position = |id: &str| participants.iter().position(|s| s.head.header.id == id);
         let previous: Vec<Initiative> = self
@@ -276,7 +287,11 @@ impl Engine {
                     })
                     .collect();
                 let prompt = model::initiatives_prompt(&members, &previous);
-                self.want(key, Ask::Ready(prompt), Thinking::Ask);
+                let about = About {
+                    task: "initiatives",
+                    session_id: None,
+                };
+                self.want(key, about, Ask::Ready(prompt), Thinking::Ask);
                 previous
             }
         }
@@ -338,12 +353,18 @@ impl Engine {
             for candidate in candidates {
                 let entry = &candidate.place.entry_id;
                 let digest = model::digest(&model, "slack-thread", &[path_text, entry]);
+                self.uses_reply(&digest);
                 if !self.replies.contains_key(&digest) {
                     undecided.insert((index, entry.clone()));
                     if shown[index] {
                         let place = candidate.place.clone();
+                        let about = About {
+                            task: "slack-thread",
+                            session_id: Some(session.head.header.id.clone()),
+                        };
                         self.want(
                             digest,
+                            about,
                             Ask::SlackThread {
                                 path: path.clone(),
                                 place,
@@ -470,6 +491,7 @@ impl Engine {
                 }
                 let digest =
                     model::digest(&model, "slack-title", &[&key.canonical(), path_text, entry]);
+                self.uses_reply(&digest);
                 match self
                     .replies
                     .get(&digest)
@@ -494,7 +516,11 @@ impl Engine {
                             place: seen.sighting.clone(),
                             url,
                         };
-                        self.want(digest, ask, thinking);
+                        let about = About {
+                            task: "slack-title",
+                            session_id: Some(participants[index].head.header.id.clone()),
+                        };
+                        self.want(digest, about, ask, thinking);
                     }
                     None => {}
                 }

@@ -16,7 +16,7 @@ use crate::object::{EdgeKind, ObjectKey, hex, label};
 use crate::refs;
 use crate::relate::{self, Reason, Subject};
 use crate::run::run;
-use crate::store::{self, Store, StoredResolution};
+use crate::store::{self, About, Store, StoredResolution, Used};
 use crate::think::{Ask, Inference, PasteFacts};
 use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
 
@@ -47,6 +47,13 @@ const RESOLVE_BATCHES: usize = 3;
 /// How long a sampled git branch and its pull request are trusted.
 const BRANCH_TTL: Duration = Duration::from_secs(30);
 const BRANCH_PR_TTL: Duration = Duration::from_secs(600);
+/// Seconds between two marks of one stored row as used. Cleaning counts in
+/// days, so a row is not written on every build.
+const MARK_EVERY: i64 = 24 * 60 * 60;
+/// How often stored rows that nothing needs are removed, and how long past
+/// the history window an unused row is kept.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const TITLE_CHARS: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -405,8 +412,9 @@ pub struct Engine {
     /// Model replies by question digest.
     pub(crate) replies: HashMap<String, String>,
     /// Questions the latest build of open sessions wants answered.
-    pub(crate) wanted: BTreeMap<String, Ask>,
-    pub(crate) in_flight: HashSet<String>,
+    pub(crate) wanted: BTreeMap<String, (About, Ask)>,
+    /// Questions being asked, with what each is about.
+    pub(crate) in_flight: HashMap<String, About>,
     /// Questions whose transcript entry is gone.
     pub(crate) unanswerable: HashSet<String>,
     pub(crate) model_after: Option<Instant>,
@@ -417,9 +425,26 @@ pub struct Engine {
     pub(crate) last_initiatives: Vec<InitiativeView>,
     version: u64,
     fingerprint: String,
+    marked: Marked,
+    /// Replies the build under way needed and has yet to mark as used.
+    replies_used: Vec<String>,
+    pruned: Option<Instant>,
 }
 
-fn unix_seconds() -> i64 {
+/// When each stored row was last marked as used, in Unix seconds.
+#[derive(Default)]
+struct Marked {
+    transcripts: HashMap<PathBuf, i64>,
+    objects: HashMap<ObjectKey, i64>,
+    branches: HashMap<String, i64>,
+    replies: HashMap<String, i64>,
+}
+
+fn mark_due(marked: Option<&i64>, now: i64) -> bool {
+    marked.is_none_or(|at| now - at >= MARK_EVERY)
+}
+
+pub(crate) fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -432,37 +457,91 @@ fn unix_millis(time: SystemTime) -> u64 {
 
 impl Engine {
     pub async fn open(cfg: Config) -> Result<Engine, store::Error> {
-        let store = Store::open(&cfg.state_dir.join("switchboard.db")).await?;
-        store.forget_deleted_transcripts().await?;
-        let resolutions = store
-            .resolutions()
-            .await?
-            .into_iter()
-            .map(|stored| (stored.key, (stored.fetched_at, stored.resolution)))
-            .collect();
-        let branches = store.branches().await?.into_iter().collect();
-        let replies = store.replies().await?.into_iter().collect();
-        Ok(Engine {
+        let store = Store::open(&cfg.state_dir.join("switchboard.db"), unix_seconds()).await?;
+        let mut engine = Engine {
             cfg,
             store,
             heads: HashMap::new(),
             transcripts: HashMap::new(),
-            resolutions,
+            resolutions: HashMap::new(),
             repos: HashMap::new(),
             checkouts: HashMap::new(),
-            branches,
+            branches: HashMap::new(),
             branch_prs: HashMap::new(),
             resolve_after: None,
-            replies,
+            replies: HashMap::new(),
             wanted: BTreeMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             unanswerable: HashSet::new(),
             model_after: None,
             pastes: HashMap::new(),
             last_initiatives: Vec::new(),
             version: 0,
             fingerprint: String::new(),
-        })
+            marked: Marked::default(),
+            replies_used: Vec::new(),
+            pruned: None,
+        };
+        engine.load().await?;
+        Ok(engine)
+    }
+
+    /// Reads the stored lookups, branches and replies that builds work from.
+    async fn load(&mut self) -> Result<(), store::Error> {
+        self.resolutions = self
+            .store
+            .resolutions()
+            .await?
+            .into_iter()
+            .map(|stored| (stored.key, (stored.fetched_at, stored.resolution)))
+            .collect();
+        self.branches = self.store.branches().await?.into_iter().collect();
+        self.replies = self.store.replies().await?.into_iter().collect();
+        Ok(())
+    }
+
+    /// Notes that the build under way needed the reply to `digest`.
+    pub(crate) fn uses_reply(&mut self, digest: &str) {
+        if mark_due(self.marked.replies.get(digest), unix_seconds()) {
+            self.replies_used.push(digest.to_owned());
+        }
+    }
+
+    /// Marks the replies a build needed. Reading them happens in code that
+    /// cannot wait for the database, so they are marked after it.
+    async fn mark_replies(&mut self) -> Result<(), store::Error> {
+        let now = unix_seconds();
+        for digest in std::mem::take(&mut self.replies_used) {
+            self.store.mark_used(Used::Reply(&digest), now).await?;
+            self.marked.replies.insert(digest, now);
+        }
+        Ok(())
+    }
+
+    /// Once a day, removes stored rows that nothing needs any more: rows no
+    /// build has used for the retention, and rows of sessions that are gone.
+    async fn prune(&mut self, sessions: &[Discovered]) -> Result<(), store::Error> {
+        if self.pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
+            return Ok(());
+        }
+        self.pruned = Some(Instant::now());
+        // History shows a closed session for its whole window without
+        // marking anything until the list is opened.
+        let kept = (RETENTION + self.cfg.history).as_secs() as i64;
+        let existing: HashSet<&str> = sessions
+            .iter()
+            .map(|session| session.head.header.id.as_str())
+            .collect();
+        let pruned = self.store.prune(unix_seconds() - kept, &existing).await?;
+        if pruned.total() > 0 {
+            eprintln!(
+                "removed stale rows: {} transcripts, {} objects, {} branches, {} model replies",
+                pruned.transcripts, pruned.objects, pruned.branches, pruned.model_replies
+            );
+            // What was read at start may name rows that are now gone.
+            self.load().await?;
+        }
+        Ok(())
     }
 
     /// Brings the graph of open sessions up to date and returns it.
@@ -476,6 +555,8 @@ impl Engine {
         let shown = vec![true; live.len()];
         self.wanted.clear();
         let mut snapshot = self.build(&live, &shown, Thinking::Ask).await?;
+        self.mark_replies().await?;
+        self.prune(&sessions).await?;
         snapshot.graph.lease_error = lease_error;
         snapshot.graph.history_count = history_count;
 
@@ -506,6 +587,7 @@ impl Engine {
         let mut snapshot = self
             .build(&participants, &shown, Thinking::StoredOnly)
             .await?;
+        self.mark_replies().await?;
         snapshot.graph.sessions.sort_by(|a, b| {
             (std::cmp::Reverse(a.modified), &a.id).cmp(&(std::cmp::Reverse(b.modified), &b.id))
         });
@@ -804,10 +886,17 @@ impl Engine {
         let header = &session.head.header;
         let repository = self.repository(&header.cwd).await;
         let subagents = discover::subagent_transcripts(&session.file.path);
-        self.scan(&session.file.path, repository.as_deref(), &header.cwd, true)
-            .await?;
+        let id = &header.id;
+        self.scan(
+            &session.file.path,
+            id,
+            repository.as_deref(),
+            &header.cwd,
+            true,
+        )
+        .await?;
         for path in &subagents {
-            self.scan(path, repository.as_deref(), &header.cwd, false)
+            self.scan(path, id, repository.as_deref(), &header.cwd, false)
                 .await?;
         }
 
@@ -868,10 +957,12 @@ impl Engine {
         })
     }
 
-    /// Brings one transcript's facts up to date, reading only what was appended.
+    /// Brings one transcript's facts up to date, reading only what was
+    /// appended. `session_id` is the session the transcript belongs to.
     async fn scan(
         &mut self,
         path: &Path,
+        session_id: &str,
         default_repo: Option<&str>,
         cwd: &str,
         human: bool,
@@ -880,6 +971,18 @@ impl Engine {
             self.transcripts.remove(path);
             return Ok(());
         };
+        let stored_path = path.to_str();
+        let now = unix_seconds();
+        if let Some(stored_path) = stored_path
+            && mark_due(self.marked.transcripts.get(path), now)
+        {
+            let used = Used::Transcript {
+                path: stored_path,
+                session_id,
+            };
+            self.store.mark_used(used, now).await?;
+            self.marked.transcripts.insert(path.to_owned(), now);
+        }
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
         if self
             .transcripts
@@ -888,7 +991,6 @@ impl Engine {
         {
             return Ok(());
         }
-        let stored_path = path.to_str();
         let previous = match self.transcripts.remove(path) {
             Some(loaded) => Some(loaded.facts),
             None => match stored_path {
@@ -912,7 +1014,9 @@ impl Engine {
         if before.as_ref() != Some(&facts.cursor)
             && let Some(stored_path) = stored_path
         {
-            self.store.put_facts(stored_path, &facts).await?;
+            self.store
+                .put_facts(stored_path, session_id, &facts, now)
+                .await?;
         }
         self.transcripts.insert(
             path.to_owned(),
@@ -956,6 +1060,11 @@ impl Engine {
     /// open, remembered afterwards.
     async fn branch(&mut self, session: &Discovered) -> Result<Option<String>, store::Error> {
         let id = &session.head.header.id;
+        let now = unix_seconds();
+        if mark_due(self.marked.branches.get(id), now) {
+            self.store.mark_used(Used::Branch(id), now).await?;
+            self.marked.branches.insert(id.clone(), now);
+        }
         if session.liveness != Liveness::Live {
             return Ok(self.branches.get(id).cloned());
         }
@@ -972,7 +1081,7 @@ impl Engine {
         if let Some(branch) = &sampled
             && self.branches.get(id) != Some(branch)
         {
-            self.store.put_branch(id, branch).await?;
+            self.store.put_branch(id, branch, now).await?;
             self.branches.insert(id.clone(), branch.clone());
         }
         Ok(sampled.or_else(|| self.branches.get(id).cloned()))
@@ -1053,10 +1162,16 @@ impl Engine {
 
     /// Looks up objects that were never looked up or whose answer has aged.
     async fn resolve(&mut self, wanted: Vec<ObjectKey>) -> Result<(), store::Error> {
+        let now = unix_seconds();
+        for key in &wanted {
+            if mark_due(self.marked.objects.get(key), now) {
+                self.store.mark_used(Used::Object(key), now).await?;
+                self.marked.objects.insert(key.clone(), now);
+            }
+        }
         if !self.may_resolve() {
             return Ok(());
         }
-        let now = unix_seconds();
         let mut due: Vec<ObjectKey> = wanted
             .into_iter()
             .filter(|key| matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. }))

@@ -250,6 +250,36 @@ or the whole entry up to 256 KiB. An entry that a transcript rewrite removed
 answers `410` with `evidenceUnavailable`; the object and its edge remain. For
 an inferred Slack thread, the original data is the pasted message.
 
+### Stored state
+
+The database is a cache of four tables; every row can be made again.
+
+| Table | Key | Holds |
+|---|---|---|
+| `transcripts` | file path | facts extracted from one transcript, with the rules version |
+| `objects` | object identity | the GitHub record, or why there is none |
+| `branches` | session id | the branch a session was last seen on |
+| `model_replies` | question digest | the model's raw reply, and the task it answers |
+
+Each row carries what cleaning needs, in Unix seconds: `created_at`,
+`refreshed_at` (when its content was last written; `fetched_at` on objects)
+and `used_at` (when a build last needed it, written at most once a day).
+Transcripts and model replies also carry the `session_id` they belong to; a
+reply that concerns several sessions has none, and an object has none
+because many sessions link it. Rows from before these columns have no
+`created_at` and count as used at the upgrade.
+
+Once a day, and on the first refresh after a start, the daemon removes:
+
+- any row no build has used for 30 days plus the history window;
+- the facts of a transcript whose file is gone;
+- the branch and the model replies of a session that no longer exists on
+  disk, so what the model wrote about a session is deleted with it.
+
+The session files are the authority for which sessions exist. If none can be
+listed at all, that is read as unreadable directories and nothing is removed
+on that ground.
+
 ### Model use
 
 A build never waits for the model. It uses the replies already stored and

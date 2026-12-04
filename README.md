@@ -483,7 +483,9 @@ Home Manager runs `switchboard serve` at login when locally packaged CLIs are
 enabled (`services.switchboard.enable`). State lives in a
 [Turso](https://github.com/tursodatabase/turso) database under
 `~/.local/state/switchboard`; moving that directory away costs a rescan and a
-new sign-in.
+new sign-in. The database cleans itself once a day: it drops rows unused for
+30 days plus the history window, and everything stored about a session whose
+file was deleted.
 Turso lets one process open the file at a time, so `switchboard dump` needs
 its own `--state-dir` while the daemon runs. On macOS the log is
 `~/Library/Logs/switchboard.log`, which launchd does not rotate.
