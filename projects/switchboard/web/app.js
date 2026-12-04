@@ -35,7 +35,7 @@ const EAGER_EXCERPTS = 3;
  * `graph` holds the open sessions and `history` the recent closed ones, once
  * the fold-down has been opened. A selection names the list it came from.
  */
-const state = { graph: null, history: null, selection: null };
+const state = { graph: null, history: null, selection: null, tab: "chat", wide: false };
 
 const $ = (id) => document.getElementById(id);
 
@@ -199,7 +199,50 @@ function reasonNodes(reason, objects, scope) {
   }
 }
 
-function sessionPanel(session, scope) {
+/** What stays above a session's conversation and details. */
+function sessionHead(session, scope) {
+  const tab = (name, text) =>
+    el(
+      "button",
+      {
+        "aria-pressed": String(state.tab === name),
+        onclick: () => {
+          state.tab = name;
+          render();
+        },
+      },
+      text,
+    );
+  return [
+    el("p", { class: "eyebrow" }, scope === "history" ? "Session, not open" : "Open session"),
+    el(
+      "h2",
+      {},
+      el("span", { class: `dot is-${session.activity}` }),
+      session.title,
+    ),
+    el("div", { class: "meta" }, sessionMeta(session)),
+    el(
+      "div",
+      { class: "tabs" },
+      tab("chat", "Conversation"),
+      tab("details", "Details"),
+      el(
+        "button",
+        {
+          class: "wide",
+          onclick: () => {
+            state.wide = !state.wide;
+            render();
+          },
+        },
+        state.wide ? "Show the map" : "Hide the map",
+      ),
+    ),
+  ];
+}
+
+function sessionDetails(session, scope) {
   const objects = new Map(scopeData(scope).objects.map((o) => [o.id, o]));
   const byKind = [...ORDER].reverse().map((kind) => ({
     kind,
@@ -213,14 +256,6 @@ function sessionPanel(session, scope) {
       edges.map((edge) => chip(objects.get(edge.object), null, scope)),
     );
   return [
-    el("p", { class: "eyebrow" }, scope === "history" ? "Session, not open" : "Open session"),
-    el(
-      "h2",
-      {},
-      el("span", { class: `dot is-${session.activity}` }),
-      session.title,
-    ),
-    el("div", { class: "meta" }, sessionMeta(session)),
     session.summary &&
       el(
         "p",
@@ -431,42 +466,180 @@ function objectPanel(detail, scope) {
   ];
 }
 
-async function renderPanel() {
-  const panel = $("panel");
-  const selection = shownSelection();
-  if (!selection) {
-    delete panel.dataset.shown;
-    panel.replaceChildren(el("p", { class: "muted" }, "No open sessions."));
-    return;
-  }
-  const data = scopeData(selection.scope);
-  if (selection.type === "session") {
-    delete panel.dataset.shown;
-    const session = data?.sessions.find((s) => s.id === selection.id);
-    panel.replaceChildren(
-      ...(session
-        ? sessionPanel(session, selection.scope)
-        : [el("p", { class: "muted" }, data ? "This session is no longer listed." : "Loading…")]
-      )
-        .flat(3)
-        .filter(Boolean),
+/** Tool calls the reader unfolded, so that a refresh leaves them open. */
+const unfolded = new Set();
+
+/**
+ * The conversation in the panel: `key` names the session, `turns` is what
+ * has been read (null until the first answer), `earlier` reads the page
+ * before them, `seen` is the session's change time when last read, and
+ * `drawn` is what the panel shows.
+ */
+let chat = null;
+
+function toolStep(tool, key, running) {
+  return el(
+    "details",
+    { class: `tool${tool.failed ? " failed" : ""}`, open: unfolded.has(key), "data-key": key },
+    el(
+      "summary",
+      {},
+      el("span", { class: "tool-name" }, tool.name),
+      (tool.intent ?? tool.detail).split("\n", 1)[0],
+      tool.failed && el("span", { class: "tag bad" }, "failed"),
+      tool.result === null && running && el("span", { class: "tag" }, "running"),
+    ),
+    el("pre", {}, tool.detail),
+    tool.result !== null && el("pre", {}, tool.result || "(no output)"),
+  );
+}
+
+function turnNode(turn, running) {
+  const cut = el("p", { class: "muted" }, "Cut here; the terminal has the rest.");
+  if (turn.role === "user") {
+    return el(
+      "div",
+      { class: "turn user" },
+      el("div", { class: "who" }, "You", turn.at && ` · ${when(turn.at)}`),
+      el("div", { class: "text" }, turn.text),
+      turn.truncated && cut,
     );
-    return;
   }
-  // An open object stays as loaded while the graph refreshes underneath, so
-  // its excerpts and scroll position hold still.
-  const shown = `${selection.scope}:${selection.id}`;
-  if (panel.dataset.shown === shown || !data) return;
-  const response = await fetch(`/api/objects/${selection.id}?scope=${selection.scope}`);
-  if (state.selection !== selection) return;
-  if (!response.ok) {
-    panel.replaceChildren(el("p", { class: "muted" }, "This object is no longer linked to a listed session."));
-    return;
+  return el(
+    "div",
+    { class: "turn assistant" },
+    turn.earlierSteps > 0 &&
+      el("p", { class: "muted" }, `${plural(turn.earlierSteps, "earlier step")} of this turn not shown.`),
+    turn.steps.map((step, index) =>
+      step.kind === "text"
+        ? [el("div", { class: "text" }, step.text), step.truncated && cut.cloneNode(true)]
+        : toolStep(step, `${turn.id}:${turn.earlierSteps + index}`, running),
+    ),
+    turn.stopReason && el("p", { class: "muted" }, `This turn ended early: ${turn.stopReason}.`),
+  );
+}
+
+/** Draws the conversation; `grewAbove` says earlier turns were just added. */
+function drawChat(session, grewAbove) {
+  const body = $("panel-body");
+  const drawn = JSON.stringify([chat.turns, chat.earlier, chat.failed, session.activity]);
+  if (chat.drawn === drawn) return;
+  const first = chat.drawn === null;
+  chat.drawn = drawn;
+  const fromEnd = body.scrollHeight - body.scrollTop;
+  const atEnd = fromEnd - body.clientHeight < 40;
+  const last = chat.turns[chat.turns.length - 1];
+  body.replaceChildren(
+    ...[
+      chat.earlier &&
+        el("button", { class: "plain", onclick: () => loadEarlier(session) }, "Show earlier turns"),
+      chat.turns.length === 0 &&
+        !chat.failed &&
+        el("p", { class: "muted" }, "Nothing said in this session yet."),
+      chat.turns.map((turn) => turnNode(turn, turn === last && session.activity === "working")),
+      chat.failed && el("p", { class: "muted" }, `Could not read the conversation (${chat.failed}).`),
+    ]
+      .flat(3)
+      .filter(Boolean),
+  );
+  // Stay at the latest turn when the reader was there; else hold still.
+  if (first || atEnd) body.scrollTop = body.scrollHeight;
+  else if (grewAbove) body.scrollTop = body.scrollHeight - fromEnd;
+}
+
+const chatUrl = (selection) => `/api/sessions/${selection.id}/conversation?scope=${selection.scope}`;
+
+/** Reads the latest turns once the session has changed since the last read. */
+async function refreshChat(selection, session) {
+  const current = chat;
+  if (current.loading || current.seen === session.modified) return;
+  current.loading = true;
+  const response = await fetch(chatUrl(selection));
+  const page = response.ok ? await response.json() : null;
+  current.loading = false;
+  if (chat !== current) return;
+  current.seen = session.modified;
+  current.failed = page ? null : response.status;
+  // Pages read earlier stay above the turn where the latest page begins.
+  const at = current.turns?.findIndex((turn) => turn.id === page?.turns[0]?.id) ?? -1;
+  if (page && at > 0) {
+    current.turns = [...current.turns.slice(0, at), ...page.turns];
+  } else if (page) {
+    current.turns = page.turns;
+    current.earlier = page.earlier;
   }
-  const detail = await response.json();
-  if (state.selection !== selection) return;
-  panel.dataset.shown = shown;
-  panel.replaceChildren(...objectPanel(detail, selection.scope).flat(3).filter(Boolean));
+  current.turns ??= [];
+  drawChat(session, false);
+  // The session may have moved on while this read was under way.
+  renderPanel();
+}
+
+async function loadEarlier(session) {
+  const current = chat;
+  const selection = shownSelection();
+  if (!current?.earlier || current.loading) return;
+  current.loading = true;
+  const response = await fetch(`${chatUrl(selection)}&before=${current.earlier}`);
+  const page = response.ok ? await response.json() : null;
+  current.loading = false;
+  if (chat !== current) return;
+  if (page) {
+    current.turns = [...page.turns, ...current.turns];
+    current.earlier = page.earlier;
+  } else {
+    current.failed = response.status;
+  }
+  drawChat(session, true);
+}
+
+async function renderPanel() {
+  const head = $("panel-head");
+  const body = $("panel-body");
+  const selection = shownSelection();
+  const data = selection && scopeData(selection.scope);
+  const session =
+    selection?.type === "session" ? data?.sessions.find((s) => s.id === selection.id) : null;
+  // `mode` names what the body shows, so the same thing is not drawn twice.
+  const show = (mode, nodes) => {
+    body.dataset.mode = mode;
+    body.replaceChildren(...nodes.flat(3).filter(Boolean));
+  };
+  document.body.classList.toggle("wide", state.wide && Boolean(session));
+  head.replaceChildren(...(session ? sessionHead(session, selection.scope) : []).flat(3).filter(Boolean));
+  const key = selection ? `${selection.scope}:${selection.id}` : "";
+  if (!(session && state.tab === "chat")) chat = null;
+  if (!selection) {
+    show("none", [el("p", { class: "muted" }, "No open sessions.")]);
+  } else if (selection.type === "session" && !session) {
+    show("none", [
+      el("p", { class: "muted" }, data ? "This session is no longer listed." : "Loading…"),
+    ]);
+  } else if (session && state.tab === "details") {
+    show(`details:${key}`, sessionDetails(session, selection.scope));
+  } else if (session) {
+    if (chat?.key !== key) {
+      chat = { key, turns: null, earlier: null, seen: null, failed: null, drawn: null, loading: false };
+      show(`chat:${key}`, [el("p", { class: "muted" }, "Loading…")]);
+    } else if (chat.turns) {
+      drawChat(session, false);
+    }
+    refreshChat(selection, session);
+  } else {
+    // An open object stays as loaded while the graph refreshes underneath,
+    // so its excerpts and scroll position hold still.
+    if (body.dataset.mode === `object:${key}` || !data) return;
+    const response = await fetch(`/api/objects/${selection.id}?scope=${selection.scope}`);
+    if (state.selection !== selection) return;
+    if (!response.ok) {
+      show("none", [
+        el("p", { class: "muted" }, "This object is no longer linked to a listed session."),
+      ]);
+      return;
+    }
+    const detail = await response.json();
+    if (state.selection !== selection) return;
+    show(`object:${key}`, objectPanel(detail, selection.scope));
+  }
 }
 
 /** Marks the shown node and its links in the map. */
@@ -627,6 +800,17 @@ $("folder").addEventListener("change", () => {
 });
 $("graph").addEventListener("click", activateGraphNode);
 $("graph").addEventListener("keydown", activateGraphNode);
+// `toggle` does not bubble, so it is caught on the way down.
+$("panel-body").addEventListener(
+  "toggle",
+  (event) => {
+    const key = event.target.dataset?.key;
+    if (!key) return;
+    if (event.target.open) unfolded.add(key);
+    else unfolded.delete(key);
+  },
+  true,
+);
 $("history").addEventListener("toggle", () => {
   if ($("history").open) loadHistory();
 });

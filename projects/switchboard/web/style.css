@@ -16,7 +16,8 @@
   }
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); }
+/* The page fills the window: the map and the panel scroll on their own. */
+body { margin: 0; background: var(--bg); color: var(--fg); height: 100vh; display: flex; flex-direction: column; }
 a { color: var(--accent); }
 
 header { display: flex; gap: 8px 18px; align-items: baseline; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
@@ -26,16 +27,18 @@ header label { color: var(--muted); font-size: 12px; }
 header select { font: inherit; font-size: 12px; margin-left: 4px; }
 #notice { margin: 0; padding: 8px 16px; background: var(--warn); color: #000; }
 
-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 440px); gap: 16px; padding: 16px; align-items: start; }
-#content { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 440px); grid-template-rows: minmax(0, 1fr); gap: 16px; padding: 16px; }
+#content { display: flex; flex-direction: column; gap: 14px; min-width: 0; overflow: auto; }
+#content > * { flex: none; }
 #map, .card, #panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
 /* On a wide screen the map lists the open sessions; the cards repeat it. */
 #sessions { display: none; }
 @media (max-width: 900px) {
-  main { grid-template-columns: minmax(0, 1fr); }
+  body { height: auto; display: block; }
+  main { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  #content { overflow: visible; }
   #map { display: none; }
   #sessions { display: flex; }
-  #panel { position: static; max-height: none; }
 }
 
 /* Dots: what a session is doing, or the state of an object. */
@@ -115,7 +118,28 @@ h2.folder .count { margin-left: auto; font-size: 12px; font-weight: 400; color: 
 .tag.acted { color: var(--acted); }
 .tag.pasted { color: var(--pasted); }
 
-#panel { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; padding: 14px; }
+#panel { display: flex; flex-direction: column; min-height: 0; }
+#panel-head { padding: 14px 14px 0; }
+#panel-head:empty { display: none; }
+#panel-body { flex: 1; min-height: 0; overflow: auto; padding: 14px; }
+body.wide #content { display: none; }
+body.wide main { grid-template-columns: minmax(0, 900px); justify-content: center; }
+.tabs { display: flex; gap: 2px; margin-top: 10px; border-bottom: 1px solid var(--border); }
+.tabs button { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 6px 10px; cursor: pointer; }
+.tabs button:hover { color: var(--fg); }
+.tabs button[aria-pressed="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+.tabs .wide { margin-left: auto; }
+.turn { margin: 0 0 14px; }
+.turn .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 8px; }
+.turn.user { background: color-mix(in srgb, var(--accent) 10%, transparent); border-radius: 8px; padding: 8px 10px; }
+.turn.user .text { margin: 0; }
+.turn .who { color: var(--muted); font-size: 11px; font-weight: 600; margin-bottom: 2px; }
+.tool { font-size: 12px; }
+.tool > summary { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool > summary > * { margin-right: 6px; }
+.tool .tool-name { color: var(--fg); font-family: ui-monospace, monospace; }
+.tool.failed > summary, .tag.bad { color: var(--bad); }
+.tool pre { max-height: 240px; }
 #panel .eyebrow { margin: 0 0 4px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 #panel h2 { display: flex; gap: 8px; align-items: baseline; font-size: 16px; margin: 0 0 4px; }
 #panel h3 { font-size: 11px; margin: 18px 0 6px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }

@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
 
+use crate::conversation;
 use crate::engine::Snapshot;
 use crate::object::EdgeKind;
 use crate::svg;
@@ -103,6 +104,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/graph.svg", get(graph_svg))
         .route("/api/graph", get(graph))
         .route("/api/history", get(history))
+        .route("/api/sessions/{id}/conversation", get(conversation))
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
         .route("/api/events", get(events))
@@ -187,6 +189,45 @@ async fn history(State(shared): State<Arc<Shared>>) -> Response {
         }
         Ok(Err(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
         Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
+    }
+}
+
+/// Turns returned when the page does not say how many it wants, and the most
+/// it may ask for.
+const TURNS: usize = 30;
+const TURNS_MAX: usize = 100;
+
+#[derive(Deserialize)]
+struct ConversationQuery {
+    /// Which list the session was opened from.
+    #[serde(default)]
+    scope: Scope,
+    /// Read the turns that precede the turn with this id.
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// The end of a session's conversation, or an earlier page of it.
+async fn conversation(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<ConversationQuery>,
+) -> Response {
+    let Some(path) = shared
+        .scoped(query.scope)
+        .and_then(|snapshot| snapshot.transcripts.get(&id).cloned())
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let limit = query.limit.unwrap_or(TURNS).clamp(1, TURNS_MAX);
+    let read = tokio::task::spawn_blocking(move || {
+        conversation::read(&path, limit, query.before.as_deref())
+    })
+    .await;
+    match read {
+        Ok(Ok(conversation)) => Json(conversation).into_response(),
+        Ok(Err(err)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 

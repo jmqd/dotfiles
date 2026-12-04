@@ -1,6 +1,7 @@
 //! Maps live omp sessions to the pull requests, issues and threads they touch,
 //! and serves the result as a local web page.
 
+mod conversation;
 mod discover;
 mod engine;
 mod github;

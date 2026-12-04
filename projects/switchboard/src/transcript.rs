@@ -710,19 +710,21 @@ pub fn header(line: &[u8]) -> Option<Header> {
     facts.header
 }
 
+/// One transcript line, with the documented fields this tool reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawEntry {
+pub(crate) struct RawEntry {
     #[serde(rename = "type")]
-    kind: String,
-    id: Option<String>,
-    timestamp: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) id: Option<String>,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) timestamp: Option<String>,
     version: Option<u32>,
     cwd: Option<String>,
     parent_session: Option<String>,
     continuation_of: Option<String>,
     title: Option<String>,
-    message: Option<RawMessage>,
+    pub(crate) message: Option<RawMessage>,
     custom_type: Option<String>,
     data: Option<serde_json::Value>,
     purpose: Option<String>,
@@ -736,29 +738,29 @@ struct RawCompletion {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMessage {
-    role: String,
+pub(crate) struct RawMessage {
+    pub(crate) role: String,
     #[serde(default)]
-    content: RawContent,
-    tool_call_id: Option<String>,
+    pub(crate) content: RawContent,
+    pub(crate) tool_call_id: Option<String>,
     tool_name: Option<String>,
-    stop_reason: Option<String>,
+    pub(crate) stop_reason: Option<String>,
     #[serde(default)]
-    is_error: bool,
+    pub(crate) is_error: bool,
 }
 
 #[derive(Deserialize)]
-struct RawBlock {
+pub(crate) struct RawBlock {
     #[serde(rename = "type", default)]
-    kind: String,
-    text: Option<String>,
-    id: Option<String>,
-    name: Option<String>,
-    arguments: Option<serde_json::Value>,
+    pub(crate) kind: String,
+    pub(crate) text: Option<String>,
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) arguments: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
-enum RawContent {
+pub(crate) enum RawContent {
     #[default]
     Empty,
     Text(String),
@@ -766,7 +768,7 @@ enum RawContent {
 }
 
 impl RawContent {
-    fn texts(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
         let (whole, blocks) = match self {
             RawContent::Empty => (None, &[][..]),
             RawContent::Text(text) => (Some(text.as_str()), &[][..]),

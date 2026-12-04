@@ -327,6 +327,8 @@ pub struct Snapshot {
     pub graph: Graph,
     pub details: BTreeMap<String, ObjectDetail>,
     pub sightings: BTreeMap<String, Vec<SightingRef>>,
+    /// Each session's own transcript, by session id.
+    pub transcripts: BTreeMap<String, PathBuf>,
 }
 
 struct CachedHead {
@@ -616,6 +618,7 @@ impl Engine {
         let mut views = Vec::new();
         let mut details: BTreeMap<String, ObjectDetail> = BTreeMap::new();
         let mut sightings: BTreeMap<String, Vec<SightingRef>> = BTreeMap::new();
+        let mut transcripts = BTreeMap::new();
         for (index, (session, parts)) in participants.iter().zip(assembled).enumerate() {
             if !shown[index] {
                 continue;
@@ -682,6 +685,7 @@ impl Engine {
                 });
                 refs.extend(edge.sightings);
             }
+            transcripts.insert(view.id.clone(), session.file.path.clone());
             views.push(view);
         }
         let initiative_views: Vec<InitiativeView> = initiatives
@@ -721,6 +725,7 @@ impl Engine {
             },
             details,
             sightings,
+            transcripts,
         })
     }
 

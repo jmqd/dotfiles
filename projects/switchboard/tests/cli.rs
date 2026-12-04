@@ -1185,6 +1185,58 @@ fn history_objects_open_to_their_evidence_like_open_ones() {
     );
 }
 
+/// `entry` as the child of the entry with id `parent`.
+fn after(parent: &str, mut entry: Value) -> Value {
+    entry["parentId"] = json!(parent);
+    entry
+}
+
+#[test]
+fn a_session_opens_to_its_conversation_a_page_at_a_time() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Chatty",
+        &[
+            user("u1", "first question"),
+            after("u1", says("a1", "first answer")),
+            after("a1", user("u2", "run the tests")),
+            after(
+                "u2",
+                calls("a2", "c1", "bash", json!({"command": "cargo test"})),
+            ),
+            after("a2", result("r1", "c1", "bash", "ok")),
+            after("r1", says("a3", "They pass.")),
+        ],
+    );
+    world.hold(&["s1"]);
+    let server = world.serve();
+    server.wait_for(|graph| graph["sessions"].as_array().is_some_and(|s| s.len() == 1));
+
+    let latest = server.get("/api/sessions/s1/conversation?limit=2");
+    assert_eq!(latest["turns"][0]["text"], "run the tests");
+    assert_eq!(
+        latest["turns"][1]["steps"],
+        json!([
+            {"kind": "tool", "name": "bash", "intent": null, "detail": "cargo test",
+             "result": "ok", "failed": false},
+            {"kind": "text", "text": "They pass.", "truncated": false},
+        ])
+    );
+    let cursor = latest["earlier"].as_str().unwrap();
+    let earlier = server.get(&format!("/api/sessions/s1/conversation?before={cursor}"));
+    assert_eq!(earlier["turns"][0]["text"], "first question");
+    assert_eq!(earlier["turns"][1]["steps"][0]["text"], "first answer");
+    assert_eq!(earlier["earlier"], Value::Null);
+
+    assert_eq!(
+        server
+            .request("GET", "/api/sessions/nope/conversation", &[])
+            .0,
+        404
+    );
+}
+
 fn recap(id: &str, at: &str, text: &str) -> Value {
     json!({"type": "model_usage", "id": id, "purpose": "recap", "timestamp": at,
            "completion": {"reply": text}})
