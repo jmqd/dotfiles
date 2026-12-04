@@ -411,24 +411,40 @@ impl Store {
     /// Removes rows that nothing needs any more:
     ///
     /// - any row no build has used since `cutoff`;
-    /// - facts of a transcript whose file is gone;
-    /// - the branch and the model replies of a session that is not among
-    ///   `sessions`, the ids of the sessions that exist.
+    /// - facts of a transcript whose file is no longer there;
+    /// - the branch and the model replies of a deleted session.
     ///
-    /// An empty `sessions` more likely means the session directories could
-    /// not be read than that every session was deleted, so it removes
-    /// nothing on that ground.
+    /// A session counts as deleted on evidence only: a transcript scanned
+    /// for it is not found, and it is not among `sessions`, the ids of the
+    /// sessions that were listed. Not being listed is not enough, because a
+    /// directory that cannot be read lists nothing; and a file that cannot be
+    /// examined is not taken as gone.
     pub async fn prune(&self, cutoff: i64, sessions: &HashSet<&str>) -> Result<Pruned, Error> {
         let unused = |used_at: Option<i64>| used_at.is_some_and(|at| at < cutoff);
-        let deleted = |session: Option<&str>| {
-            !sessions.is_empty() && session.is_some_and(|id| !sessions.contains(id))
-        };
+        let mut deleted: HashSet<String> = HashSet::new();
+        let transcripts = self
+            .sweep(
+                "transcripts",
+                "path",
+                "session_id",
+                |path, session, used_at| {
+                    let gone = matches!(
+                        std::fs::metadata(path),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if gone
+                        && let Some(id) = session
+                        && !sessions.contains(id)
+                    {
+                        deleted.insert(id.to_owned());
+                    }
+                    gone || unused(used_at)
+                },
+            )
+            .await?;
+        let of_deleted = |session: Option<&str>| session.is_some_and(|id| deleted.contains(id));
         Ok(Pruned {
-            transcripts: self
-                .sweep("transcripts", "path", "NULL", |path, _, used_at| {
-                    unused(used_at) || !Path::new(path).exists()
-                })
-                .await?,
+            transcripts,
             objects: self
                 .sweep("objects", "key", "NULL", |_, _, used_at| unused(used_at))
                 .await?,
@@ -437,7 +453,7 @@ impl Store {
                     "branches",
                     "session_id",
                     "session_id",
-                    |_, session, used_at| unused(used_at) || deleted(session),
+                    |_, session, used_at| unused(used_at) || of_deleted(session),
                 )
                 .await?,
             model_replies: self
@@ -445,7 +461,7 @@ impl Store {
                     "model_replies",
                     "digest",
                     "session_id",
-                    |_, session, used_at| unused(used_at) || deleted(session),
+                    |_, session, used_at| unused(used_at) || of_deleted(session),
                 )
                 .await?,
         })
@@ -458,7 +474,7 @@ impl Store {
         table: &'static str,
         key: &'static str,
         session: &'static str,
-        stale: impl Fn(&str, Option<&str>, Option<i64>) -> bool,
+        mut stale: impl FnMut(&str, Option<&str>, Option<i64>) -> bool,
     ) -> Result<u64, Error> {
         let mut rows = self
             .conn
@@ -723,91 +739,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_removes_what_is_unused_or_belongs_to_a_deleted_session_and_nothing_else() {
+    async fn prune_removes_what_is_unused_or_belongs_to_a_session_shown_to_be_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("s.db"), 50).await.unwrap();
         let facts = Facts::default();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
         let file = |name: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, "").unwrap();
-            path.to_str().unwrap().to_owned()
+            std::fs::write(path(name), "").unwrap();
+            path(name)
         };
-        let (old, current, marked) = (1000, 3000, 1000);
+        let (old, current) = (1000, 3000);
 
-        // Transcripts: one unused, one in use, one marked after going
-        // unused, and one whose file is gone.
+        // Five sessions. `kept` and `idle` are listed and have their files.
+        // `deleted` is not listed and its transcript is gone. `moved` is
+        // listed, but a transcript scanned for it is gone. `unlisted` is not
+        // listed although its transcript is there, as when a directory
+        // cannot be read.
         let (unused, in_use, revived) = (file("unused"), file("in-use"), file("revived"));
-        store.put_facts(&unused, "kept", &facts, old).await.unwrap();
-        store
-            .put_facts(&in_use, "kept", &facts, current)
-            .await
-            .unwrap();
-        store
-            .put_facts(&revived, "kept", &facts, marked)
-            .await
-            .unwrap();
+        let unlisted = file("unlisted");
+        for (path, session, at) in [
+            (unused.as_str(), "kept", old),
+            (in_use.as_str(), "kept", current),
+            (revived.as_str(), "kept", old),
+            (path("gone").as_str(), "deleted", current),
+            (path("moved-from").as_str(), "moved", current),
+            (unlisted.as_str(), "unlisted", current),
+        ] {
+            store.put_facts(path, session, &facts, at).await.unwrap();
+        }
+        // Marking a row as used keeps it, however long ago it was written.
         let used = Used::Transcript {
             path: &revived,
             session_id: "kept",
         };
         store.mark_used(used, current).await.unwrap();
-        let missing = dir.path().join("missing");
-        store
-            .put_facts(missing.to_str().unwrap(), "kept", &facts, current)
-            .await
-            .unwrap();
 
         looked_up(&store, 1, old).await;
         looked_up(&store, 2, current).await;
-        store.put_branch("kept", "main", current).await.unwrap();
-        store.put_branch("deleted", "main", current).await.unwrap();
-        store.put_branch("idle", "main", old).await.unwrap();
-        let reply = |digest: &'static str, session: Option<&'static str>, at: i64| {
-            let store = &store;
-            async move {
-                let about = about("session-summary", session);
-                store
-                    .put_reply(digest, &about, "a reply", at)
-                    .await
-                    .unwrap();
-            }
-        };
-        reply("of-kept", Some("kept"), current).await;
-        reply("of-deleted", Some("deleted"), current).await;
-        reply("of-several", None, current).await;
-        reply("of-several-unused", None, old).await;
+        for (session, at) in [
+            ("kept", current),
+            ("idle", old),
+            ("deleted", current),
+            ("moved", current),
+            ("unlisted", current),
+        ] {
+            store.put_branch(session, "main", at).await.unwrap();
+        }
+        for (digest, session, at) in [
+            ("of-kept", Some("kept"), current),
+            ("of-deleted", Some("deleted"), current),
+            ("of-moved", Some("moved"), current),
+            ("of-unlisted", Some("unlisted"), current),
+            ("of-several", None, current),
+            ("of-several-unused", None, old),
+        ] {
+            let about = about("session-summary", session);
+            store
+                .put_reply(digest, &about, "a reply", at)
+                .await
+                .unwrap();
+        }
 
-        let sessions = HashSet::from(["kept", "idle"]);
+        let sessions = HashSet::from(["kept", "idle", "moved"]);
         assert_eq!(
             store.prune(2000, &sessions).await.unwrap(),
             Pruned {
-                transcripts: 2,
+                transcripts: 3,
                 objects: 1,
                 branches: 2,
                 model_replies: 2,
             }
         );
+        let keys = |rows: Vec<(String, Option<String>)>| -> Vec<String> {
+            rows.into_iter().map(|(key, _)| key).collect()
+        };
         assert_eq!(
-            texts(&store, "SELECT path, NULL FROM transcripts").await,
-            [(in_use, None), (revived, None)]
+            keys(texts(&store, "SELECT path, NULL FROM transcripts").await),
+            [in_use, revived, unlisted]
         );
         assert_eq!(
-            texts(&store, "SELECT session_id, NULL FROM branches").await,
-            [("kept".to_owned(), None)]
+            keys(texts(&store, "SELECT session_id, NULL FROM branches").await),
+            ["kept", "moved", "unlisted"]
         );
         assert_eq!(
-            texts(&store, "SELECT digest, NULL FROM model_replies").await,
-            [
-                ("of-kept".to_owned(), None),
-                ("of-several".to_owned(), None)
-            ]
+            keys(texts(&store, "SELECT digest, NULL FROM model_replies").await),
+            ["of-kept", "of-moved", "of-several", "of-unlisted"]
         );
         assert_eq!(store.resolutions().await.unwrap().len(), 1);
 
-        // No sessions at all reads as session directories that could not be
-        // listed, not as every session deleted.
+        // Nothing that was kept is stale on a second look.
         assert_eq!(
-            store.prune(2000, &HashSet::new()).await.unwrap(),
+            store.prune(2000, &sessions).await.unwrap(),
             Pruned::default()
         );
     }

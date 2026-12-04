@@ -272,13 +272,16 @@ because many sessions link it. Rows from before these columns have no
 Once a day, and on the first refresh after a start, the daemon removes:
 
 - any row no build has used for 30 days plus the history window;
-- the facts of a transcript whose file is gone;
-- the branch and the model replies of a session that no longer exists on
-  disk, so what the model wrote about a session is deleted with it.
+- the facts of a transcript whose file is no longer found;
+- the branch and the model replies of a deleted session, so what the model
+  wrote about a session is deleted with it.
 
-The session files are the authority for which sessions exist. If none can be
-listed at all, that is read as unreadable directories and nothing is removed
-on that ground.
+A session counts as deleted on evidence only: a transcript the daemon had
+scanned for it is not found, and the session is not among those listed. Not
+being listed is not enough, because a directory that cannot be read lists
+nothing, and a file that cannot be examined is not taken as gone. A deleted
+session with no such evidence, for example one whose rows predate the
+`session_id` column, ages out with the unused rows.
 
 ### Model use
 
