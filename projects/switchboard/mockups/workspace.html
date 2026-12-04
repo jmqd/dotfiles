@@ -1,0 +1,1518 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Switchboard workspace (mockup)</title>
+<style>
+/* A static mockup of the v0.2 workspace. Nothing here talks to a daemon. */
+* { box-sizing: border-box; }
+:root {
+  --bg: #0b0c0e; --rail: #0f1013; --card: #131519; --card2: #181b20; --hover: #15181d; --point: #1a2234;
+  --line: #1e2127; --line2: #2b3038;
+  --fg: #e6e8eb; --fg2: #a4aab4; --fg3: #6c737e; --fg4: #454b55;
+  --accent: #8fa4ff; --accent-weak: rgba(143, 164, 255, .13);
+  --needs: #f0a83a; --needs-weak: rgba(240, 168, 58, .11);
+  --work: #41cf8f; --work-weak: rgba(65, 207, 143, .12);
+  --bad: #f0626c; --merged: #b594f5; --info: #62b0f5;
+  --omp: #7fb0ff; --agy: #c79bff;
+  --on-accent: #0b0c0e;
+  --shadow: 0 18px 50px rgba(0, 0, 0, .5);
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
+}
+:root[data-theme="light"] {
+  --bg: #f6f6f7; --rail: #eeeef0; --card: #fff; --card2: #f6f6f8; --hover: #e6e7ea; --point: #dbe2fb;
+  --line: #e1e2e6; --line2: #cdd0d6;
+  --fg: #17191c; --fg2: #4a5059; --fg3: #767c86; --fg4: #a9aeb6;
+  --accent: #3f5bf0; --accent-weak: rgba(63, 91, 240, .09);
+  --needs: #b46b00; --needs-weak: rgba(180, 107, 0, .09);
+  --work: #0e8a54; --work-weak: rgba(14, 138, 84, .1);
+  --bad: #cc3240; --merged: #7648de; --info: #1a6fc0;
+  --omp: #2f6fdc; --agy: #8a4fd6;
+  --on-accent: #fff;
+  --shadow: 0 18px 50px rgba(20, 24, 40, .2);
+}
+html, body { height: 100%; }
+body { margin: 0; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+button, textarea, input { font: inherit; color: inherit; }
+code { font-family: var(--mono); font-size: .92em; }
+
+#app { display: grid; grid-template-columns: 344px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 28px; height: 100vh; }
+#rail { grid-row: 1; overflow: auto; padding-bottom: 18px; border-right: 1px solid var(--line); background: var(--rail); scroll-padding-top: 46px; scrollbar-width: thin; user-select: none; }
+#work { grid-row: 1; display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; min-height: 0; }
+@media (max-width: 1150px) { #app { grid-template-columns: 300px minmax(0, 1fr); } }
+
+/* Small parts */
+.grow { flex: 1; }
+.link { color: var(--accent); cursor: pointer; }
+.ic { display: inline-flex; flex: none; width: 14px; height: 14px; color: var(--fg3); }
+.ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.4; }
+.ic.good { color: var(--work); }
+.ic.bad, .ic.critical { color: var(--bad); }
+.ic.pending, .ic.needs, .ic.notice { color: var(--needs); }
+.ic.info { color: var(--info); }
+.dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
+.dot.needs { background: var(--needs); }
+.dot.working { background: var(--work); animation: pulse 1.8s ease-in-out infinite; }
+.dot.idle { box-shadow: inset 0 0 0 1.5px var(--fg4); }
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--work) 50%, transparent); } 55% { box-shadow: 0 0 0 4px transparent; } }
+@keyframes blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .dot.working, .caret { animation: none; } }
+kbd { display: inline-block; min-width: 18px; padding: 0 4px; border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px; background: var(--card2); color: var(--fg2); font: 600 10.5px/15px var(--mono); text-align: center; }
+.hx { flex: none; font: 600 10px/1 var(--mono); letter-spacing: .02em; }
+.hx.omp { color: var(--omp); }
+.hx.agy { color: var(--agy); }
+.tag { flex: none; padding: 0 5px; border: 1px solid var(--line2); border-radius: 4px; color: var(--fg3); font-size: 10.5px; line-height: 15px; white-space: nowrap; }
+.tag.acp { border-color: color-mix(in srgb, var(--agy) 40%, var(--line2)); color: var(--agy); }
+.tag.ro { border-style: dashed; }
+.tag.pv, .tag.notice { border-color: color-mix(in srgb, var(--needs) 45%, var(--line2)); color: var(--needs); }
+.tag.critical { border-color: color-mix(in srgb, var(--bad) 40%, var(--line2)); color: var(--bad); }
+.age { flex: none; min-width: 24px; color: var(--fg3); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: right; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid var(--line2); border-radius: 6px; background: var(--card2); font-size: 12px; white-space: nowrap; cursor: pointer; }
+.btn:hover { border-color: var(--fg4); }
+.btn.primary { border-color: transparent; background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.btn.primary kbd { border-color: rgba(0, 0, 0, .25); background: rgba(0, 0, 0, .13); color: inherit; }
+.btn.quiet { border-color: transparent; background: none; color: var(--fg2); }
+.btn.danger { color: var(--bad); }
+
+/* Rail */
+.brand { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--rail); }
+.brand .ic { width: 16px; height: 16px; color: var(--accent); }
+.brand .mock { color: var(--fg3); font-size: 11px; }
+.tal { display: inline-flex; align-items: center; gap: 5px; color: var(--fg2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.row { position: relative; display: flex; align-items: center; gap: 7px; height: 25px; padding: 0 10px 0 calc(12px + var(--d, 0) * 13px); color: var(--fg2); font-size: 12.5px; white-space: nowrap; cursor: default; }
+.row:hover { background: var(--hover); }
+.row.point { background: var(--hover); color: var(--fg); }
+.row.point::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--fg4); }
+#rail.focus .row.point { background: var(--point); }
+#rail.focus .row.point::before { background: var(--accent); }
+.row .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row .t.unread { color: var(--fg); font-weight: 600; }
+.row .n { flex: none; color: var(--fg3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.row.section { height: 26px; margin-top: 10px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+.row.project { margin-top: 3px; color: var(--fg); font-weight: 600; }
+.row.ws { color: var(--fg); }
+.row.closed { color: var(--fg3); }
+.row.marked::after { content: ""; position: absolute; top: 9px; left: 5px; width: 6px; height: 6px; border-radius: 2px; background: var(--accent); }
+.chev { display: inline-flex; flex: none; width: 12px; margin-left: -3px; }
+.chev .ic { width: 12px; height: 12px; transition: transform .12s; }
+.open > .chev .ic { transform: rotate(90deg); }
+.sq { flex: none; width: 8px; height: 8px; border-radius: 2px; }
+.prmini { flex: none; color: var(--fg3); font: 600 10.5px var(--mono); }
+.prmini.bad { color: var(--bad); }
+.prmini.warn, .prmini.pending { color: var(--needs); }
+.prmini.good { color: var(--work); }
+.prmini.merged { color: var(--merged); }
+.slotn { flex: none; width: 14px; height: 14px; border-radius: 3px; background: var(--accent-weak); color: var(--accent); font: 700 9.5px/14px var(--mono); text-align: center; }
+
+/* Slots */
+.slot { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--line); container-type: inline-size; }
+@container (max-width: 640px) { .strip .model { display: none; } }
+.slot:first-child { border-left: 0; }
+.slot-tab { display: flex; flex: none; align-items: center; gap: 8px; height: 30px; padding: 0 12px; overflow: hidden; border-bottom: 1px solid var(--line); color: var(--fg3); font-size: 11.5px; white-space: nowrap; }
+.slot-tab .num { flex: none; width: 16px; height: 16px; border-radius: 4px; background: var(--card2); font: 700 10px/16px var(--mono); text-align: center; }
+.slot-tab .uri { font: 11px var(--mono); }
+.slot-tab .back { display: none; }
+.slot.focus .slot-tab { box-shadow: inset 0 2px 0 var(--accent); color: var(--fg2); }
+.slot.focus .slot-tab .num { background: var(--accent); color: var(--on-accent); }
+.slot-body { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+
+/* Pages */
+.page { padding: 20px 24px 56px; }
+.page > * { max-width: 1240px; }
+.crumb { color: var(--fg3); font-size: 11.5px; }
+.crumb .link { color: var(--fg2); }
+.page-head { display: flex; align-items: center; gap: 10px; margin-top: 2px; }
+h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.012em; }
+.page-head .sub { color: var(--fg3); font-size: 12px; }
+h2 { display: flex; align-items: center; gap: 8px; margin: 26px 0 10px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+h2 .plain { font-weight: 500; letter-spacing: 0; text-transform: none; }
+h2 .sq { width: 9px; height: 9px; }
+h2 .name { color: var(--fg); font-size: 13px; letter-spacing: 0; text-transform: none; cursor: pointer; }
+h2 .repo { font: 500 11px var(--mono); letter-spacing: 0; text-transform: none; }
+.lede { max-width: 760px; margin: 8px 0 0; color: var(--fg2); font-size: 13.5px; line-height: 1.5; }
+.lede .by { color: var(--fg3); font-size: 11.5px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; align-items: start; }
+.card { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); cursor: default; }
+.card:hover { border-color: var(--line2); }
+.card-top { display: flex; align-items: center; gap: 8px; }
+.card-title { min-width: 0; overflow: hidden; font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.card .n { color: var(--fg3); font-size: 11.5px; }
+.sum { display: -webkit-box; margin: 0; overflow: hidden; color: var(--fg2); font-size: 12.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.pills { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.more { color: var(--fg3); font-size: 11.5px; }
+.minis { display: flex; flex-direction: column; margin: 2px -6px 0; padding-top: 6px; border-top: 1px solid var(--line); }
+.mini { display: flex; align-items: center; gap: 7px; height: 24px; padding: 0 6px; border-radius: 5px; color: var(--fg2); font-size: 12px; white-space: nowrap; }
+.mini:hover, .ov-line:hover { background: var(--hover); }
+.mini .t { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; color: var(--fg); text-overflow: ellipsis; }
+.mini .t.unread { font-weight: 600; }
+.mini .what { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--fg3); font-size: 11.5px; text-overflow: ellipsis; }
+.ov-line { display: flex; align-items: center; gap: 7px; margin: 0 -6px; padding: 4px 6px; border-radius: 5px; color: var(--fg2); font-size: 11.5px; }
+.ov-line span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 21px; padding: 0 7px; border: 1px solid var(--line2); border-radius: 5px; background: var(--card2); color: var(--fg2); font-size: 11.5px; white-space: nowrap; cursor: default; }
+.pill:hover { border-color: var(--fg4); color: var(--fg); }
+.pill .ic { width: 13px; height: 13px; }
+.pill .ref { color: var(--fg); font: 500 11px var(--mono); }
+.pill .lbl { overflow: hidden; text-overflow: ellipsis; }
+.pill.inferred { border-style: dashed; }
+.pill.pr.bad { border-color: color-mix(in srgb, var(--bad) 40%, var(--line2)); }
+.pill.pr.merged > .ic:first-child { color: var(--merged); }
+.pill.issue > .ic:first-child { color: var(--work); }
+.mk { color: var(--fg3); font-size: 10.5px; white-space: nowrap; }
+.mk.good { color: var(--work); }
+.mk.bad { color: var(--bad); }
+.mk.warn { color: var(--needs); }
+.mk.merged { color: var(--merged); }
+.wt { display: inline-flex; align-items: center; gap: 4px; color: var(--fg2); font: 500 11px var(--mono); white-space: nowrap; }
+.wt .dirty { color: var(--needs); }
+
+/* Asks */
+.asks { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.askcard { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 11px 14px 12px; border: 1px solid var(--line); border-left: 2px solid var(--needs); border-radius: 10px; background: var(--card); }
+.askcard.review { border-left-color: var(--info); }
+.ask-top { display: flex; align-items: center; gap: 7px; color: var(--fg3); font-size: 11px; }
+.kind { color: var(--needs); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.review .kind { color: var(--info); }
+.ask-title { font-size: 13.5px; font-weight: 600; }
+.ask-text { display: -webkit-box; margin: 0; overflow: hidden; color: var(--fg2); font-size: 12.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.cmd { margin: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: 11.5px/1.5 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+
+/* A session */
+.sess { display: flex; flex-direction: column; overflow: hidden; }
+.strip { display: flex; flex: none; flex-direction: column; gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
+.strip .l1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.strip .title { min-width: 0; overflow: hidden; font-size: 15px; font-weight: 650; letter-spacing: -.01em; text-overflow: ellipsis; white-space: nowrap; }
+.strip .model { color: var(--fg3); font: 11px var(--mono); white-space: nowrap; }
+.strip .l2 { overflow: hidden; color: var(--fg2); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+/* One line whatever the slot's width: what does not fit fades out, and the
+   card and the workstream page list every link. */
+.strip .l3 { display: flex; align-items: center; gap: 6px; overflow: hidden; mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
+.strip .l3 > * { flex: none; }
+.conv { flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 10px; scrollbar-width: thin; }
+.turn, .live, .askbar, .composer textarea, .cfoot { max-width: 820px; }
+.turn { margin: 0 0 14px; }
+.who { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; color: var(--fg3); font-size: 11px; font-weight: 600; }
+.who .how { font-weight: 500; }
+.turn .body { line-height: 1.52; overflow-wrap: anywhere; white-space: pre-wrap; }
+.turn.user .body { padding: 8px 11px; border-radius: 8px; background: var(--accent-weak); }
+.steps { display: inline-flex; align-items: center; gap: 7px; margin-bottom: 6px; padding: 3px 9px 3px 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--fg3); font-size: 11.5px; }
+.ref-link { color: var(--accent); font: 500 .92em var(--mono); cursor: pointer; }
+.ref-link:hover { text-decoration: underline; }
+.live { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--fg3); font-size: 11.5px; }
+.live code { color: var(--fg2); }
+.partial { flex-basis: 100%; padding-left: 10px; border-left: 2px solid var(--work); color: var(--fg); font-size: 13px; line-height: 1.52; }
+.caret { display: inline-block; width: 6px; height: 13px; margin-left: 2px; background: var(--work); vertical-align: -2px; animation: blink 1s steps(2) infinite; }
+.askbar { display: flex; flex: none; flex-direction: column; gap: 7px; margin: 0 18px 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--needs) 35%, var(--line2)); border-radius: 9px; background: var(--needs-weak); }
+.askbar.review { border-color: color-mix(in srgb, var(--info) 35%, var(--line2)); background: color-mix(in srgb, var(--info) 9%, transparent); }
+.askbar .head { display: flex; align-items: center; gap: 7px; }
+.askbar p { margin: 0; }
+.composer { flex: none; padding: 10px 18px 12px; border-top: 1px solid var(--line); }
+.composer textarea { display: block; width: 100%; min-height: 56px; padding: 8px 10px; border: 1px solid var(--line2); border-radius: 8px; background: var(--card); line-height: 1.45; outline: none; resize: none; }
+.composer textarea:focus { border-color: var(--work); box-shadow: 0 0 0 3px var(--work-weak); }
+.cfoot { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--fg3); font-size: 11.5px; }
+.cfoot .hint { overflow: hidden; white-space: nowrap; }
+.seg { display: inline-flex; flex: none; overflow: hidden; border: 1px solid var(--line2); border-radius: 6px; }
+.seg button { height: 22px; padding: 0 8px; border: 0; border-left: 1px solid var(--line2); background: none; color: var(--fg3); font-size: 11.5px; cursor: pointer; }
+.seg button:first-child { border-left: 0; }
+.seg button.on { background: var(--work-weak); color: var(--work); }
+.composer.ro p { margin: 0 0 8px; color: var(--fg2); font-size: 12.5px; }
+
+/* Tables, timeline, consolidation */
+.table { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.tr { display: flex; align-items: center; gap: 9px; min-height: 32px; padding: 4px 12px; border-top: 1px solid var(--line); font-size: 12.5px; white-space: nowrap; }
+.tr:first-child { border-top: 0; }
+.tr:hover { background: var(--hover); }
+.tr .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tr .dim { color: var(--fg3); font-size: 11.5px; }
+.tr .ref { font: 500 11.5px var(--mono); }
+.tr.child { padding-left: 30px; }
+.tl { display: grid; grid-template-columns: 44px 1fr; gap: 4px 10px; color: var(--fg2); font-size: 12.5px; }
+.tl .at { color: var(--fg3); font-variant-numeric: tabular-nums; text-align: right; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 16px; }
+.opt { display: flex; align-items: flex-start; gap: 12px; max-width: 760px; margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); cursor: pointer; }
+.opt:hover { border-color: var(--line2); }
+.opt.on { border-color: var(--accent); background: var(--accent-weak); }
+.opt p { margin: 2px 0 0; color: var(--fg2); font-size: 12.5px; }
+.brief { max-width: 760px; margin: 12px 0 0; padding: 12px 14px; border: 1px dashed var(--line2); border-radius: 9px; color: var(--fg2); font: 12px/1.55 var(--mono); white-space: pre-wrap; }
+
+/* Bottom line, which-key, picker, card, help */
+#line { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; overflow: hidden; padding-right: 12px; border-top: 1px solid var(--line); background: var(--rail); color: var(--fg3); font-size: 11.5px; white-space: nowrap; }
+.mode { display: flex; align-items: center; align-self: stretch; padding: 0 10px; background: var(--accent); color: var(--on-accent); font: 700 10.5px var(--mono); letter-spacing: .06em; }
+.mode.INSERT { background: var(--work); }
+.mode.LEADER { background: var(--merged); }
+.mode.PICKER { background: var(--needs); }
+.km { font: 600 10.5px var(--mono); }
+.echo, .where { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.echo { color: var(--fg); }
+.echo .name { color: var(--work); font-weight: 600; }
+.echo code, .where .uri { color: var(--fg2); font: 11px var(--mono); }
+.echo .not { color: var(--fg3); }
+.hints { display: flex; flex: none; gap: 10px; }
+.hints span { display: inline-flex; align-items: center; gap: 4px; }
+#whichkey[hidden], #picker[hidden], #card[hidden], #help[hidden] { display: none; }
+#whichkey, #picker { position: fixed; inset: auto 0 28px; border-top: 1px solid var(--line2); background: var(--card); box-shadow: 0 -14px 34px rgba(0, 0, 0, .35); }
+#whichkey { z-index: 30; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 5px 20px; padding: 10px 16px 12px; }
+.wk-path { grid-column: 1 / -1; margin-bottom: 2px; color: var(--fg3); font: 11px var(--mono); }
+.wk { display: flex; align-items: center; gap: 9px; color: var(--fg2); font-size: 12.5px; }
+.wk.prefix .lbl { color: var(--accent); }
+#picker { z-index: 40; display: flex; flex-direction: column; max-height: 44vh; }
+.pk-in { display: flex; flex: none; align-items: center; gap: 9px; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.pk-in .prompt { color: var(--needs); font-weight: 600; }
+.pk-in input { flex: 1; min-width: 0; border: 0; background: none; font-size: 13px; outline: none; }
+.pk-in .n { color: var(--fg3); font-size: 11.5px; }
+.pk-list { overflow: auto; padding: 4px 0 6px; scrollbar-width: thin; }
+.pk { display: flex; align-items: center; gap: 9px; height: 26px; padding: 0 16px; color: var(--fg2); font-size: 12.5px; white-space: nowrap; }
+.pk.on { background: var(--point); color: var(--fg); }
+.pk .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pk mark { background: none; color: var(--needs); font-weight: 600; }
+.pk .ann { display: flex; gap: 16px; margin-left: auto; padding-left: 16px; color: var(--fg3); font-size: 11.5px; }
+.pk .ann span { width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.pk .ann span:nth-child(2) { width: 110px; }
+.pk-empty { padding: 10px 16px; color: var(--fg3); }
+#card { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: 392px; max-width: calc(100vw - 24px); padding: 12px 14px; border: 1px solid var(--line2); border-radius: 10px; background: var(--card); box-shadow: var(--shadow); font-size: 12.5px; pointer-events: none; }
+#card .ct { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; }
+#card .cm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--fg3); font-size: 11.5px; }
+#card p { margin: 0; color: var(--fg2); line-height: 1.45; }
+#card .q { padding: 6px 9px; border-left: 2px solid var(--needs); border-radius: 0 6px 6px 0; background: var(--needs-weak); color: var(--fg); }
+#card .ck { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--fg2); }
+#card .ck .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#card .foot { display: flex; gap: 10px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--fg3); font-size: 11px; }
+#help { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: rgba(0, 0, 0, .45); }
+.help { width: min(780px, calc(100vw - 32px)); max-height: calc(100vh - 60px); overflow: auto; padding: 18px 22px 20px; border: 1px solid var(--line2); border-radius: 12px; background: var(--card); box-shadow: var(--shadow); }
+.help h3 { margin: 14px 0 6px; color: var(--fg3); font-size: 10.5px; letter-spacing: .07em; text-transform: uppercase; }
+.help .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 5px 18px; }
+.help .k { display: flex; align-items: center; gap: 8px; color: var(--fg2); font-size: 12.5px; }
+.help .k > span:first-child { display: inline-flex; gap: 3px; min-width: 70px; }
+
+/* A strip beside the terminal: the rail alone, and one slot when asked for.
+   Last, so that it wins over the rules above. */
+@media (max-width: 700px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  #work, body.in-slot #rail, .slot + .slot, .hints, .strip .model { display: none; }
+  body.in-slot #work { display: grid; }
+  .slot-tab .back { display: inline-flex; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="rail" aria-label="Triage and work"></aside>
+  <main id="work"></main>
+  <footer id="line"></footer>
+</div>
+<div id="whichkey" hidden></div>
+<div id="picker" hidden></div>
+<div id="card" hidden></div>
+<div id="help" hidden></div>
+<script>
+'use strict';
+// A static mockup of the Switchboard v0.2 workspace: made-up data, no daemon.
+// Each action the real page would send to the daemon is named in the bottom
+// line instead of being carried out.
+
+// The daemon serves the keymap; these are its two presets.
+const KEYMAPS = {
+  hjkl: { up: 'k', down: 'j', left: 'h', right: 'l', insert: 'i' },
+  ijkl: { up: 'i', down: 'k', left: 'j', right: 'l', insert: 'I' },
+};
+
+const PROJECTS = [
+  { id: 'sb', name: 'Switchboard', hue: '#8fa4ff', repos: ['jmqd/dotfiles'] },
+  { id: 'tu', name: 'Turso', hue: '#41cf8f', repos: ['tursodatabase/turso'] },
+  { id: 'ab', name: 'Agent box', hue: '#f0a83a', repos: ['jmqd/dotfiles'] },
+  { id: 'ns', name: 'Notes and site', hue: '#e58fb1', repos: ['notes', 'site'] },
+];
+
+const WORKSTREAMS = [
+  { id: 'w1', project: 'sb', name: 'Reply from the page', status: 'active', summary: 'The page can answer a live omp session: reply box, Stop and live text. One commit still mixes two changes, and nothing is pushed.' },
+  { id: 'w2', project: 'sb', name: 'Multi-harness adapters', status: 'active', summary: 'Antigravity sessions can be listed and read from disk. The capability matrix is written and waits for a look.' },
+  { id: 'w3', project: 'sb', name: 'Workspace UI', status: 'active', summary: 'A clickable mockup of the modal workspace is under way.' },
+  { id: 'w4', project: 'sb', name: 'Stored state cleanup', status: 'done', summary: 'Rows carry dates and a session id, and the daemon removes stale rows daily. Committed, not pushed.' },
+  { id: 'w5', project: 'tu', name: 'Multi-process WAL flag', status: 'active', summary: 'The bug in #9362 reproduces on every run. Draft #9373 rejects an opener without the flag but fails clippy. The handshake fix, #9374, waits on a force-push.' },
+  { id: 'w6', project: 'tu', name: 'Merge queue tooling', status: 'parked', summary: 'Dry-run mode merged in #9310. Nothing is open.' },
+  { id: 'w7', project: 'tu', name: 'Review queue', status: 'active', summary: 'Reviewing #9388. One comment is drafted.' },
+  { id: 'w8', project: 'ab', name: 'First-run VM setup', status: 'active', summary: 'The VM image builds from the flake. First-run setup is being fixed.' },
+  { id: 'w9', project: 'ns', name: 'Org PDF export', status: 'active', summary: 'TeX Live is enabled for Org export. Committed.' },
+];
+
+// `pr.checks` are [name, passed], with null for a check still running.
+// `pr.threads` are unresolved review threads as [path, line, text].
+const OBJECTS = [
+  { id: 'o1', kind: 'pr', ref: '#41', title: 'Reply to a session from the page', state: 'open', repo: 'jmqd/dotfiles', pr: { ci: 'pass', review: 'required', base: 'master', head: 'reply-from-page', checks: [['test', true], ['clippy', true], ['nix build', true]], threads: [] } },
+  { id: 'o2', kind: 'commit', ref: 'c45fcaa', title: 'end a conversation at its real end', repo: 'jmqd/dotfiles' },
+  { id: 'o3', kind: 'slack', ref: '#switchboard', title: 'can we answer agents from the page?', inferred: true },
+  { id: 'o4', kind: 'file', ref: 'plans/switchboard.md', title: '', repo: 'jmqd/dotfiles' },
+  { id: 'o5', kind: 'evidence', ref: 'reply-live.webp', title: 'Screenshot: the answer streaming into the page' },
+  { id: 'o6', kind: 'issue', ref: '#57', title: 'Adapter interface for harnesses', state: 'open', repo: 'jmqd/dotfiles' },
+  { id: 'o7', kind: 'doc', ref: 'ACP', title: 'session/request_permission' },
+  { id: 'o8', kind: 'evidence', ref: 'transcript-shape.md', title: 'Antigravity artifact: the shape of a transcript' },
+  { id: 'o9', kind: 'issue', ref: '#9362', title: 'multiprocess_wal: a process opening without the flag is not rejected', state: 'open', repo: 'tursodatabase/turso' },
+  { id: 'o10', kind: 'pr', ref: '#9373', title: 'Reject openers that lack the multiprocess flag', state: 'draft', repo: 'tursodatabase/turso', pr: { ci: 'fail', review: 'required', base: 'main', head: 'wal-flag', checks: [['clippy', false], ['fmt', false], ['test (linux)', true], ['test (macos)', true]], threads: [['core/storage/wal.rs', 412, 'Should this check the flag before it takes the lock?'], ['core/storage/wal.rs', 455, 'This error needs its own code.']] } },
+  { id: 'o21', kind: 'pr', ref: '#9374', title: 'Handshake on first open', state: 'draft', repo: 'tursodatabase/turso', pr: { ci: 'pending', review: 'required', base: 'wal-flag', head: 'wal-handshake', on: 'o10', checks: [['clippy', null], ['test (linux)', null]], threads: [] } },
+  { id: 'o11', kind: 'slack', ref: '#core', title: 'WAL flag handshake on first open', inferred: true },
+  { id: 'o12', kind: 'data', ref: 'wal-repro-2026-12-04.csv', title: 'Repro timings, 200 runs' },
+  { id: 'o13', kind: 'pr', ref: '#9310', title: 'merge tool: dry-run mode', state: 'merged', repo: 'tursodatabase/turso', pr: { ci: 'pass', review: 'approved', base: 'main', head: 'merge-dry-run', checks: [['test', true]], threads: [] } },
+  { id: 'o14', kind: 'pr', ref: '#9388', title: 'checkpoint: fsync before truncate', state: 'open', repo: 'tursodatabase/turso', pr: { ci: 'pass', review: 'changes', base: 'main', head: 'ckpt-fsync', checks: [['clippy', true], ['test (linux)', true]], threads: [['core/storage/checkpoint.rs', 88, 'Truncating first can lose frames on a crash.']] } },
+  { id: 'o15', kind: 'comment', ref: 'review comment', title: 'on #9388: truncating first can lose frames', repo: 'tursodatabase/turso' },
+  { id: 'o16', kind: 'commit', ref: '0bf0225', title: 'agent-box: fix first-run VM and flake setup', repo: 'jmqd/dotfiles' },
+  { id: 'o17', kind: 'commit', ref: 'b707f78', title: 'home: enable TeX Live for Org PDF export', repo: 'jmqd/dotfiles' },
+  { id: 'o18', kind: 'commit', ref: 'eba509d', title: 'date stored rows and clean stale ones', repo: 'jmqd/dotfiles' },
+  { id: 'o19', kind: 'file', ref: 'mockups/workspace.html', title: '', repo: 'jmqd/dotfiles' },
+  { id: 'o20', kind: 'commit', ref: 'e218216', title: "delete a session's rows on evidence", repo: 'jmqd/dotfiles' },
+  { id: 'o22', kind: 'evidence', ref: 'handshake-options.md', title: 'Antigravity artifact: three handshake designs' },
+];
+
+// `control` says how the session can be driven: `tui` is a terminal session
+// reached through the omp bridge, `acp` one started here over ACP, and `ro`
+// a terminal session of a harness with no bridge. Times are in minutes.
+const SESSIONS = [
+  { id: 's1', uri: 'omp:01a2f39c', ws: 'w1', title: 'Reply box and live text', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 4, unread: true,
+    ask: { kind: 'question', text: 'Commit c45fcaa holds two changes under one subject. Split it into two before pushing?', choices: ['Split, then push', 'Push as is'] },
+    wt: { root: '~/src/dotfiles', branch: 'reply-from-page', ahead: 2, dirty: 3 }, term: { pane: 41, tty: 'ttys003' },
+    summary: 'Reply box, Stop and live text work against a real omp session. One commit mixes two changes and is not pushed.',
+    links: [['o1', 'created'], ['o2', 'created'], ['o3', 'pasted'], ['o4', 'acted'], ['o5', 'created']],
+    turns: [
+      { role: 'user', text: 'let me click into a session on the page and answer it there' },
+      { role: 'assistant', steps: 46, text: 'The reply box, Stop and live text are in. I checked them against a real omp session: a message typed on the page arrived, and the answer streamed in. The design is updated in plans/switchboard.md.' },
+      { role: 'user', text: 'commit and push' },
+      { role: 'assistant', steps: 9, text: 'Commit c45fcaa holds two changes under one subject: the fix in src/conversation.rs and the safe resend. Split it into two before pushing?' },
+    ] },
+  { id: 's2', uri: 'omp:01a2f7d1', ws: 'w1', title: 'Extension socket tests', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'cargo test --locked', elapsed: 2,
+    wt: { root: '~/src/dotfiles', branch: 'reply-from-page', ahead: 2, dirty: 3 }, term: { pane: 44, tty: 'ttys007' },
+    summary: 'Adds tests for the extension socket: hello, partial, changed, and a dropped connection.',
+    first: 'cover the extension socket with tests through the real socket', partial: 'The stand-in extension connects, and the first three cases pass. The dropped connection',
+    links: [['o1', 'branch'], ['o4', 'viewed']] },
+  { id: 's3', uri: 'agy:7c41d0aa', ws: 'w2', title: 'Antigravity adapter spike', harness: 'agy', model: 'gemini-3-pro', control: 'acp', state: 'working', step: 'read transcript.jsonl', elapsed: 6,
+    wt: { root: '~/src/dotfiles-harness', branch: 'harness-adapters', ahead: 4, dirty: 1 }, term: null,
+    summary: 'Lists and reads Antigravity sessions from disk. Driving them goes through ACP.',
+    first: 'find where Antigravity keeps its sessions on disk and read one', partial: 'Sessions live under the brain directory, one folder each. The transcript is JSON lines, and each line carries',
+    links: [['o6', 'viewed'], ['o8', 'created'], ['o7', 'pasted']] },
+  { id: 's4', uri: 'omp:01a30b22', ws: 'w2', title: 'Harness capability matrix', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 38, unread: true,
+    ask: { kind: 'review', text: 'Finished: the matrix covers omp, agy, claude, gemini and codex. Two files changed, not committed.' },
+    wt: { root: '~/src/dotfiles-matrix', branch: 'capability-matrix', ahead: 0, dirty: 2 }, term: { pane: 47, tty: 'ttys010' },
+    summary: 'Wrote which harness can be listed, read, driven, forked and resumed, and how.',
+    first: 'write down what each harness lets us do', links: [['o6', 'acted'], ['o7', 'viewed']] },
+  { id: 's5', uri: 'omp:01a31c05', ws: 'w3', title: 'Modal workspace mockup', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'edit mockups/workspace.html', elapsed: 1,
+    wt: { root: '~/src/dotfiles-ui', branch: 'workspace-ui', ahead: 1, dirty: 1 }, term: { pane: 52, tty: 'ttys012' },
+    summary: 'A clickable mockup of the rail, the slots, the leader keys and the picker.',
+    first: 'mock up the modal workspace', links: [['o19', 'created'], ['o4', 'viewed']] },
+  { id: 's6', uri: 'omp:01a2e810', ws: 'w4', title: 'Date stored rows and clean stale ones', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 190,
+    wt: { root: '~/src/dotfiles-store', branch: 'store-metadata', ahead: 2, dirty: 0 }, term: { pane: 28, tty: 'ttys002' },
+    summary: 'Every stored row carries dates and a session id; stale rows are removed daily.',
+    first: 'give the tables created_at, refreshed_at and session_id', links: [['o18', 'created'], ['o20', 'created']] },
+  { id: 's7', uri: 'omp:01a2c4e9', ws: 'w5', title: 'Reproduce #9362 with two writers', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 40,
+    wt: { root: '~/src/turso-repro', branch: 'wal-repro', ahead: 1, dirty: 0 }, term: { pane: 31, tty: 'ttys004' },
+    summary: 'The repro fails 200 of 200 runs when one of two writers opens without the flag.',
+    first: 'reproduce #9362 with two writers', links: [['o9', 'pasted'], ['o10', 'acted'], ['o12', 'created']] },
+  { id: 's8', uri: 'omp:01a2d6f0', ws: 'w5', title: 'Reject openers without the flag', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 11, unread: true,
+    ask: { kind: 'approval', text: 'Wants to run a command', command: 'git push --force-with-lease origin wal-flag', cwd: '~/src/turso-wal' },
+    wt: { root: '~/src/turso-wal', branch: 'wal-flag', ahead: 3, dirty: 2 }, term: { pane: 33, tty: 'ttys005' },
+    summary: 'Draft #9373 rejects an opener without the flag. CI fails on clippy and fmt; the fix and the handshake are ready to push.',
+    links: [['o10', 'created'], ['o21', 'created'], ['o9', 'viewed'], ['o11', 'pasted']],
+    turns: [
+      { role: 'user', text: 'reject an opener that lacks the multiprocess flag, and open a draft PR' },
+      { role: 'assistant', steps: 21, text: 'Draft #9373 is open. An opener without the flag now gets an error instead of becoming a silent second writer. CI fails on clippy and fmt in core/storage/wal.rs; I have the fix locally.' },
+      { role: 'user', text: 'fix those, and do the handshake on first open as a second PR on top' },
+      { role: 'assistant', steps: 34, text: 'Both are ready. The handshake is #9374, stacked on wal-flag. Rebasing rewrote wal-flag, so the push needs --force-with-lease.' },
+    ] },
+  { id: 's9', uri: 'agy:5e09b3c2', ws: 'w5', title: 'WAL handshake design options', harness: 'agy', model: 'gemini-3-pro', control: 'ro', state: 'idle', age: 125,
+    wt: { root: '~/src/turso', branch: 'main', ahead: 0, dirty: 0 }, term: { pane: 36, tty: 'ttys008' },
+    summary: 'Compares three handshakes for the first open, and recommends a version byte in the WAL header.',
+    first: 'compare ways to do the handshake on first open', links: [['o9', 'viewed'], ['o11', 'viewed'], ['o22', 'created']] },
+  { id: 's10', uri: 'omp:01a29a77', ws: 'w6', title: 'turso_merge_pr dry run', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 300,
+    wt: { root: '~/src/dotfiles-merge', branch: 'merge-pr-dry-run', ahead: 0, dirty: 0 }, term: { pane: 25, tty: 'ttys006' },
+    summary: 'Dry-run mode for the merge tool is merged.', first: 'add a dry-run mode to turso_merge_pr', links: [['o13', 'created']] },
+  { id: 's11', uri: 'omp:01a3220e', ws: 'w7', title: 'Review #9388: fsync before truncate', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'gh pr diff 9388', elapsed: 3,
+    wt: { root: '~/src/turso-review', branch: 'pr-9388', ahead: 0, dirty: 0 }, term: { pane: 38, tty: 'ttys009' },
+    summary: 'Reviewing the checkpoint change. One comment is drafted about frames lost on truncate.',
+    first: 'review #9388', links: [['o14', 'viewed'], ['o15', 'created']] },
+  { id: 's12', uri: 'omp:01a2b1c3', ws: 'w8', title: 'Fix first-run VM and flake setup', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'nix build .#agent-box-vm', elapsed: 9,
+    wt: { root: '~/src/dotfiles-agent-box', branch: 'agent-box', ahead: 1, dirty: 0 }, term: { pane: 22, tty: 'ttys001' },
+    summary: 'The VM image builds; first-run setup still fails on a missing key.', first: 'fix the first-run setup of the agent box VM', links: [['o16', 'created']] },
+  { id: 's13', uri: 'agy:91be44d7', ws: 'w8', title: 'VM smoke test checklist', harness: 'agy', model: 'gemini-3-pro', control: 'ro', state: 'idle', age: 1560,
+    wt: { root: '~/src/dotfiles-agent-box-test', branch: 'agent-box-smoke', ahead: 0, dirty: 0 }, term: { pane: 19, tty: 'ttys011' },
+    summary: 'A checklist for the first boot: network, keys, the flake, one agent run.', first: 'write a smoke test checklist for the VM', links: [] },
+  { id: 's14', uri: 'omp:01a33a40', ws: 'w9', title: 'Org export to PDF through TeX Live', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 20,
+    wt: { root: '~/notes', branch: 'main', ahead: 0, dirty: 0 }, term: { pane: 54, tty: 'ttys013' },
+    summary: 'TeX Live is enabled, and one note exports cleanly.', first: 'make org export to PDF work', links: [['o17', 'created']] },
+  { id: 's15', uri: 'omp:01a340f1', ws: null, title: 'launchd KeepAlive question', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 130,
+    wt: { root: '~', branch: null, ahead: 0, dirty: 0 }, term: { pane: 55, tty: 'ttys014' },
+    summary: 'A one-off question about how launchd restarts a job.', first: 'how does launchd KeepAlive decide to restart', links: [] },
+  { id: 's16', uri: 'omp:01a34b92', ws: null, suggest: 'w3', title: 'Pin the input box while scrolling', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 64,
+    wt: { root: '~/src/dotfiles-input', branch: 'pin-input', ahead: 1, dirty: 0 }, term: { pane: 57, tty: 'ttys015' },
+    summary: 'The reply box stays in place while the conversation scrolls.', first: 'pin the input box while scrolling', links: [['o4', 'viewed']] },
+];
+
+const OVERLAPS = [
+  { id: 'ov1', kind: 'Same worktree', level: 'critical', sessions: ['s1', 's2'], where: '~/src/dotfiles on reply-from-page', note: '3 uncommitted paths, one session working' },
+  { id: 'ov2', kind: 'Shared pull request', level: 'notice', sessions: ['s8', 's7'], object: 'o10', where: '#9373', note: 'both changed it' },
+];
+
+const CLOSED = [
+  { id: 'c1', uri: 'omp:019f31aa', title: 'Graph viewer, stage 1', harness: 'omp', age: 2880 },
+  { id: 'c2', uri: 'omp:019f77c0', title: 'Slack thread inference', harness: 'omp', age: 4320 },
+  { id: 'c3', uri: 'agy:44d0e1f2', title: 'Nix derivation and Home Manager module', harness: 'agy', age: 5760 },
+];
+const CLOSED_TOTAL = 25;
+
+const TIMELINE = {
+  w1: [['2m', 'Extension socket tests started cargo test --locked'], ['4m', 'Reply box and live text asked whether to split the commit'], ['31m', 'Reply box and live text committed c45fcaa'], ['1h', 'Reply box and live text opened #41']],
+  w5: [['11m', 'Reject openers without the flag asked to force-push wal-flag'], ['25m', 'CI failed on #9373: clippy, fmt'], ['40m', 'Reproduce #9362 with two writers wrote wal-repro-2026-12-04.csv'], ['2h', 'WAL handshake design options wrote handshake-options.md']],
+};
+
+const REL = ['mentioned', 'viewed', 'pasted', 'acted', 'branch', 'created'];
+const REL_WORD = { mentioned: 'mentioned', viewed: 'looked at', pasted: 'you pasted', acted: 'changed', branch: "its branch's PR", created: 'created' };
+const KIND_WORD = { pr: 'Pull request', issue: 'Issue', commit: 'Commit', slack: 'Slack thread', file: 'File', doc: 'Document', evidence: 'Evidence', data: 'Data', comment: 'Comment' };
+const HARNESS = { omp: 'Oh My Pi', agy: 'Antigravity' };
+const CONTROL = {
+  tui: ['TUI', 'Lives in a terminal; driven through the omp bridge'],
+  acp: ['ACP', 'Started here; driven over ACP, with no terminal'],
+  ro: ['read-only', 'Lives in a terminal of a harness with no bridge: readable, not driven'],
+};
+const ASK_ICON = { approval: 'bang', question: 'q', review: 'eye' };
+const ASK_WORD = { approval: 'Approval', question: 'Question', review: 'Finished' };
+const ASK_RANK = { approval: 0, question: 1, review: 2 };
+const KEYCAP = { Enter: '⏎', ' ': 'SPC', Tab: 'TAB', ArrowUp: '↑', ArrowDown: '↓' };
+
+const ICONS = {
+  logo: '<circle cx="4" cy="4.6" r="2"/><circle cx="12" cy="11.4" r="2"/><path d="M6 4.6h2.6a2.6 2.6 0 0 1 2.6 2.6v2.2"/>',
+  chev: '<path d="M6 3.5 10.5 8 6 12.5"/>',
+  pr: '<circle cx="4.5" cy="3.8" r="1.6"/><circle cx="4.5" cy="12.2" r="1.6"/><circle cx="11.5" cy="12.2" r="1.6"/><path d="M4.5 5.4v5.2M11.5 10.6V7.2a2 2 0 0 0-2-2H7.6M9 3.6 7.4 5.2 9 6.8"/>',
+  issue: '<circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="1.3" fill="currentColor" stroke="none"/>',
+  commit: '<circle cx="8" cy="8" r="2.6"/><path d="M1.8 8h3.6M10.6 8h3.6"/>',
+  slack: '<path d="M6.2 2.5 5 13.5M11 2.5 9.8 13.5M2.6 5.8h11M2.2 10.2h11"/>',
+  file: '<path d="M4 2.2h5l3 3v8.6H4z"/><path d="M9 2.2v3h3"/>',
+  doc: '<path d="M4 2.2h8v11.6H4z"/><path d="M6.2 5.4h3.6M6.2 8h3.6M6.2 10.6h2.2"/>',
+  evidence: '<rect x="2.4" y="3" width="11.2" height="10" rx="1.4"/><path d="m2.8 11 3.1-3.2 2.4 2.4 1.9-1.9 3.2 3.1"/><circle cx="6" cy="6.2" r=".9" fill="currentColor" stroke="none"/>',
+  data: '<rect x="2.4" y="3" width="11.2" height="10" rx="1.2"/><path d="M2.4 6.4h11.2M2.4 9.7h11.2M6.6 3v10"/>',
+  comment: '<path d="M2.6 3.4h10.8v7.2H8.4l-2.8 2.6v-2.6h-3z"/>',
+  overlap: '<rect x="2.4" y="2.4" width="7.6" height="7.6" rx="1.4"/><rect x="6" y="6" width="7.6" height="7.6" rx="1.4"/>',
+  branch: '<circle cx="4.6" cy="3.8" r="1.5"/><circle cx="4.6" cy="12.2" r="1.5"/><circle cx="11.4" cy="5.4" r="1.5"/><path d="M4.6 5.3v5.4M11.4 6.9c0 2.6-6.8 1.8-6.8 3.8"/>',
+  check: '<path d="m3.4 8.4 3 3 6.2-6.6"/>',
+  cross: '<path d="m4 4 8 8M12 4l-8 8"/>',
+  clock: '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.2 1.4"/>',
+  q: '<circle cx="8" cy="8" r="5.8"/><path d="M6.3 6.4a1.8 1.8 0 1 1 2.6 1.6c-.6.3-.9.7-.9 1.3"/><circle cx="8" cy="11.3" r=".5" fill="currentColor" stroke="none"/>',
+  bang: '<path d="M8 2.2 14.2 13H1.8z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.2" r=".5" fill="currentColor" stroke="none"/>',
+  eye: '<path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8 11.9 12.2 8 12.2 1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/>',
+  folder: '<path d="M2.2 4.4h4l1.4 1.6h6.2v6.8H2.2z"/>',
+  steps: '<path d="M3 4.4h10M3 8h10M3 11.6h6"/>',
+};
+
+const byId = (list) => Object.fromEntries(list.map((item) => [item.id, item]));
+const P = byId(PROJECTS), W = byId(WORKSTREAMS), O = byId(OBJECTS), S = byId(SESSIONS);
+
+// What the page holds itself: where point is, what is folded, what each slot
+// shows. Everything else would come from the daemon.
+const st = {
+  keymap: 'ijkl', mode: 'NORMAL', focus: 'rail', active: 0, point: 'need/s8',
+  folded: new Set(['sec:history', 'ws:w4', 'ws:w6']), marked: new Set(),
+  slots: [{ buf: { t: 'board' }, prev: null, preview: null, scroll: null }],
+  nodes: [], leader: null, picker: null, card: null, pending: null,
+  echo: null, drafts: {}, delivery: {}, chosen: {}, markedOverlap: null,
+};
+
+// ---------- building blocks ----------
+const $ = (selector) => document.querySelector(selector);
+function h(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props ?? {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name === 'class') node.className = value;
+    else if (name === 'style') node.style.cssText = value;
+    else if (name.startsWith('on')) node.addEventListener(name.slice(2), value);
+    else node.setAttribute(name, value === true ? '' : value);
+  }
+  node.append(...kids.flat(5).filter((kid) => kid !== null && kid !== undefined && kid !== false && kid !== ''));
+  return node;
+}
+function ic(name, cls = '') {
+  const span = h('span', { class: `ic ${cls}` });
+  span.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[name]}</svg>`;
+  return span;
+}
+const kbd = (key) => h('kbd', {}, KEYCAP[key] ?? key);
+const dot = (state) => h('i', { class: `dot ${state}` });
+const hx = (s) => h('span', { class: `hx ${s.harness}`, title: HARNESS[s.harness] }, s.harness);
+const controlTag = (s) => h('span', { class: `tag ${s.control}`, title: CONTROL[s.control][1] }, CONTROL[s.control][0]);
+const btn = (label, run, cls = '') => h('button', { class: `btn ${cls}`, onclick: (event) => { event.stopPropagation(); run(); } }, label);
+const age = (minutes) => (minutes < 1 ? 'now' : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`);
+const short = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+const wsOf = (p) => WORKSTREAMS.filter((w) => w.project === p.id);
+const sessionsOf = (w) => SESSIONS.filter((s) => s.ws === w.id);
+const ungrouped = () => SESSIONS.filter((s) => !s.ws);
+const needs = () => SESSIONS.filter((s) => s.state === 'needs').sort((a, b) => ASK_RANK[a.ask.kind] - ASK_RANK[b.ask.kind] || b.waited - a.waited);
+const rollup = (ss) => (ss.some((s) => s.state === 'needs') ? 'needs' : ss.some((s) => s.state === 'working') ? 'working' : 'idle');
+const overlapsOf = (sid) => OVERLAPS.filter((o) => !o.muted && o.sessions.includes(sid));
+const overlapsIn = (w) => OVERLAPS.filter((o) => !o.muted && o.sessions.some((sid) => S[sid].ws === w.id));
+const ovText = (o) => `${o.kind}: ${o.where}${o.note ? `, ${o.note}` : ''}`;
+const ageOf = (s) => age(s.state === 'needs' ? s.waited : s.state === 'working' ? s.elapsed : s.age);
+const tally = () => ({ needs: needs().length, working: SESSIONS.filter((s) => s.state === 'working').length, idle: SESSIONS.filter((s) => s.state === 'idle').length });
+
+/** The objects a set of sessions link, each with its strongest link, strongest first. */
+function objectsOf(ss) {
+  const best = new Map();
+  for (const s of ss) {
+    for (const [id, rel] of s.links) {
+      const held = best.get(id);
+      if (!held || REL.indexOf(rel) > REL.indexOf(held.rel)) best.set(id, { o: O[id], rel, by: s });
+    }
+  }
+  return [...best.values()].sort((a, b) => REL.indexOf(b.rel) - REL.indexOf(a.rel));
+}
+function what(s) {
+  if (s.state === 'working') return s.step;
+  if (s.state === 'idle') return 'idle';
+  if (s.ask.kind === 'approval') return 'wants to run a command';
+  if (s.ask.kind === 'question') return `asks: ${s.ask.text}`;
+  return 'finished, not looked at';
+}
+function prHealth(o) {
+  const pr = o.pr;
+  if (o.state === 'merged') return 'merged';
+  if (pr.ci === 'fail') return 'bad';
+  if (pr.review === 'changes' || pr.threads.length) return 'warn';
+  if (pr.ci === 'pending') return 'pending';
+  return pr.review === 'approved' ? 'good' : 'plain';
+}
+function prMarks(o) {
+  const pr = o.pr;
+  if (o.state === 'merged') return h('span', { class: 'mk merged' }, 'merged');
+  return [
+    o.state === 'draft' && h('span', { class: 'mk' }, 'draft'),
+    pr.ci === 'pass' ? ic('check', 'good') : pr.ci === 'fail' ? ic('cross', 'bad') : ic('clock', 'pending'),
+    pr.review === 'approved' && h('span', { class: 'mk good' }, 'approved'),
+    pr.review === 'changes' && h('span', { class: 'mk bad' }, 'changes asked'),
+    pr.threads.length > 0 && h('span', { class: 'mk warn' }, `${pr.threads.length} open`),
+  ];
+}
+function pill(o, inert = false) {
+  const cls = ['pill', o.kind, o.inferred && 'inferred', o.kind === 'pr' && prHealth(o)].filter(Boolean).join(' ');
+  const ent = { t: 'object', id: o.id };
+  return h('span', {
+    class: cls,
+    onclick: inert ? null : (event) => { event.stopPropagation(); visit(ent); },
+    onmouseenter: inert ? null : (event) => hoverCard(ent, event.currentTarget),
+    onmouseleave: inert ? null : hideHover,
+  }, ic(o.kind), h('span', { class: 'ref' }, o.ref), o.kind === 'pr' ? prMarks(o) : o.title && h('span', { class: 'lbl' }, short(o.title, 30)), o.inferred && h('span', { class: 'mk' }, 'inferred'));
+}
+const wt = (s) => h('span', { class: 'wt', title: s.wt.root }, ic('branch'), s.wt.branch ?? 'no repository', s.wt.ahead > 0 && ` ↑${s.wt.ahead}`, s.wt.dirty > 0 && h('span', { class: 'dirty' }, ` ±${s.wt.dirty}`));
+
+/** The conversation of a session; most are stood in for by their first prompt and summary. */
+function turnsOf(s) {
+  s.turns ??= [{ role: 'user', text: s.first ?? s.title }, ...(s.state === 'working' ? [] : [{ role: 'assistant', steps: 12, text: s.summary }])];
+  return s.turns;
+}
+const REF = /(#\d{2,5}\b|\b[0-9a-f]{7}\b|[\w./-]+\.(?:rs|md|ts|nix|html|csv)\b)/g;
+/** Text with pull requests, commits and paths turned into links the daemon would open. */
+function linkify(text) {
+  const out = [];
+  let last = 0;
+  for (const match of text.matchAll(REF)) {
+    const ref = match[0];
+    const o = OBJECTS.find((object) => object.ref === ref);
+    const ent = o && { t: 'object', id: o.id };
+    out.push(text.slice(last, match.index), h('span', {
+      class: 'ref-link',
+      onclick: () => (o ? visit(ent) : ref.includes('.') ? act('OpenEditor', `emacsclient -n ${ref}`) : act('OpenUrl', `/usr/bin/open https://github.com/… ${ref}`)),
+      onmouseenter: o ? (event) => hoverCard(ent, event.currentTarget) : null,
+      onmouseleave: o ? hideHover : null,
+    }, ref));
+    last = match.index + ref.length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+
+// ---------- the rail ----------
+function railNodes() {
+  const out = [];
+  const add = (node) => { out.push(node); return !st.folded.has(node.id); };
+  const section = (id, label, count) => add({ id, kind: 'section', label, count, depth: 0, foldable: true });
+  if (section('sec:needs', 'Needs you', needs().length)) for (const s of needs()) add({ id: `need/${s.id}`, kind: 'ask', s, depth: 1 });
+  const overlaps = OVERLAPS.filter((o) => !o.muted);
+  if (section('sec:overlaps', 'Overlaps', overlaps.length)) for (const o of overlaps) add({ id: `ovl:${o.id}`, kind: 'overlap', o, depth: 1 });
+  if (section('sec:work', 'Work', SESSIONS.length)) {
+    for (const p of PROJECTS) {
+      if (!add({ id: `proj:${p.id}`, kind: 'project', p, depth: 1, foldable: true })) continue;
+      for (const w of wsOf(p)) {
+        if (!add({ id: `ws:${w.id}`, kind: 'ws', w, depth: 2, foldable: true })) continue;
+        for (const s of sessionsOf(w)) add({ id: s.id, kind: 'session', s, depth: 3 });
+      }
+    }
+    if (ungrouped().length && add({ id: 'ws:none', kind: 'ungrouped', depth: 1, foldable: true })) {
+      for (const s of ungrouped()) add({ id: s.id, kind: 'session', s, depth: 2 });
+    }
+  }
+  if (section('sec:history', 'History', CLOSED_TOTAL)) for (const c of CLOSED) add({ id: `hist:${c.id}`, kind: 'closed', c, depth: 1 });
+  return out;
+}
+const pointNode = () => st.nodes.find((node) => node.id === st.point);
+const slotBadge = (s) => {
+  const at = st.slots.findIndex((slot) => slot.buf.t === 'session' && slot.buf.id === s.id);
+  return at >= 0 && h('span', { class: 'slotn', title: `Shown in slot ${at + 1}` }, at + 1);
+};
+function entityOf(node) {
+  if (node.kind === 'ask' || node.kind === 'session') return { t: 'session', id: node.s.id };
+  if (node.kind === 'ws') return { t: 'ws', id: node.w.id };
+  if (node.kind === 'project') return { t: 'project', id: node.p.id };
+  if (node.kind === 'overlap') return { t: 'overlap', id: node.o.id };
+  return null;
+}
+function rowFor(node) {
+  const open = node.foldable && !st.folded.has(node.id);
+  const marked = node.s && st.marked.has(node.s.id);
+  const props = {
+    class: ['row', node.kind, node.id === st.point && 'point', open && 'open', marked && 'marked'].filter(Boolean).join(' '),
+    style: `--d:${node.depth}`, 'data-id': node.id,
+    onmouseenter: (event) => { const ent = entityOf(node); if (ent) hoverCard(ent, event.currentTarget); },
+    onmouseleave: hideHover,
+  };
+  const chev = node.foldable && h('span', { class: 'chev' }, ic('chev'));
+  if (node.kind === 'section') return h('div', props, chev, h('span', { class: 't' }, node.label), h('span', { class: 'n' }, node.count));
+  if (node.kind === 'ask') {
+    const s = node.s;
+    return h('div', props, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 't' }, s.title), slotBadge(s), hx(s), h('span', { class: 'age' }, age(s.waited)));
+  }
+  if (node.kind === 'overlap') {
+    const o = node.o;
+    return h('div', props, ic('overlap', o.level), h('span', { class: 't' }, o.kind), h('span', { class: 'n' }, `${o.sessions.length} sessions`));
+  }
+  if (node.kind === 'project') {
+    const ss = wsOf(node.p).flatMap(sessionsOf);
+    const asking = ss.filter((s) => s.state === 'needs').length, working = ss.filter((s) => s.state === 'working').length;
+    return h('div', props, chev, h('i', { class: 'sq', style: `background:${node.p.hue}` }), h('span', { class: 't' }, node.p.name),
+      asking > 0 && h('span', { class: 'tal' }, dot('needs'), asking), working > 0 && h('span', { class: 'tal' }, dot('working'), working), h('span', { class: 'n' }, ss.length));
+  }
+  if (node.kind === 'ws') {
+    const w = node.w, ss = sessionsOf(w);
+    const prs = objectsOf(ss).filter((link) => link.o.kind === 'pr');
+    const overlaps = overlapsIn(w);
+    return h('div', props, chev, dot(rollup(ss)), h('span', { class: 't' }, w.name),
+      w.status !== 'active' && h('span', { class: 'tag' }, w.status),
+      prs.slice(0, 2).map((link) => h('span', { class: `prmini ${prHealth(link.o)}` }, link.o.ref)),
+      overlaps.length > 0 && ic('overlap', overlaps.some((o) => o.level === 'critical') ? 'critical' : 'notice'),
+      h('span', { class: 'n' }, ss.length));
+  }
+  if (node.kind === 'ungrouped') return h('div', props, chev, h('span', { class: 't' }, 'Ungrouped'), h('span', { class: 'n' }, ungrouped().length));
+  if (node.kind === 'closed') return h('div', props, h('span', { class: 't' }, node.c.title), hx(node.c), h('span', { class: 'age' }, age(node.c.age)));
+  const s = node.s, overlaps = overlapsOf(s.id);
+  return h('div', props, dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title),
+    overlaps.length > 0 && ic('overlap', overlaps.some((o) => o.level === 'critical') ? 'critical' : 'notice'),
+    s.control !== 'tui' && controlTag(s), slotBadge(s), hx(s), h('span', { class: 'age' }, ageOf(s)));
+}
+function renderRail() {
+  const before = st.nodes.findIndex((node) => node.id === st.point);
+  st.nodes = railNodes();
+  // A row that went away, such as an answered ask, hands point to the row
+  // that took its place, so the next ask is already under point.
+  if (!pointNode()) st.point = st.nodes[Math.min(Math.max(before, 0), st.nodes.length - 1)].id;
+  const rail = $('#rail'), top = rail.scrollTop, count = tally();
+  rail.classList.toggle('focus', st.focus === 'rail');
+  rail.replaceChildren(
+    h('div', { class: 'brand' }, ic('logo'), h('b', {}, 'Switchboard'), h('span', { class: 'mock' }, 'mockup'), h('span', { class: 'grow' }),
+      h('span', { class: 'tal', title: 'Need you' }, dot('needs'), count.needs), h('span', { class: 'tal', title: 'Working' }, dot('working'), count.working), h('span', { class: 'tal', title: 'Idle' }, dot('idle'), count.idle)),
+    ...st.nodes.map(rowFor));
+  rail.scrollTop = top;
+  rail.querySelector('.row.point')?.scrollIntoView({ block: 'nearest' });
+}
+
+// ---------- slots and what they show ----------
+const same = (a, b) => a.t === b.t && a.id === b.id;
+function bufTitle(buf) {
+  if (buf.t === 'board') return 'Work board';
+  if (buf.t === 'project') return `Project · ${P[buf.id].name}`;
+  if (buf.t === 'ws') return `Workstream · ${W[buf.id].name}`;
+  if (buf.t === 'session') return [h('span', { class: 'uri' }, S[buf.id].uri), ` · ${S[buf.id].title}`];
+  if (buf.t === 'object') return `${KIND_WORD[O[buf.id].kind]} · ${O[buf.id].ref}`;
+  return 'Consolidate';
+}
+function slotEl(slot, index) {
+  const buf = slot.preview ?? slot.buf;
+  const key = `${buf.t}:${buf.id ?? ''}`;
+  const body = VIEWS[buf.t](buf);
+  const scroller = body.querySelector('.conv') ?? body;
+  scroller.addEventListener('scroll', () => {
+    slot.scroll = { key, top: scroller.scrollTop, end: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40 };
+  });
+  // A conversation opens at its end and stays there unless it was scrolled up.
+  queueMicrotask(() => {
+    const held = slot.scroll?.key === key ? slot.scroll : null;
+    scroller.scrollTop = held && !(buf.t === 'session' && held.end) ? held.top : buf.t === 'session' ? scroller.scrollHeight : 0;
+  });
+  return h('section', { class: `slot${st.focus === index ? ' focus' : ''}`, 'data-slot': index, onmousedown: () => { if (st.focus !== index) setFocus(index); } },
+    h('div', { class: 'slot-tab' },
+      h('span', { class: 'btn quiet back', onclick: () => setFocus('rail') }, '‹ Rail'),
+      h('span', { class: 'num' }, index + 1), bufTitle(buf), slot.preview && h('span', { class: 'tag pv' }, 'preview'), h('span', { class: 'grow' }),
+      st.slots.length > 1 && h('span', { class: 'link', onclick: (event) => { event.stopPropagation(); st.active = index; closeSlot(); } }, 'close')),
+    body);
+}
+function renderWork() {
+  // Redrawing must not cost the reader a half-typed reply.
+  const typing = document.activeElement?.matches?.('textarea[data-sid]') ? document.activeElement : null;
+  const held = typing && { sid: typing.dataset.sid, from: typing.selectionStart, to: typing.selectionEnd };
+  $('#work').replaceChildren(...st.slots.map(slotEl));
+  if (held) {
+    const again = document.querySelector(`textarea[data-sid="${held.sid}"]`);
+    again?.focus();
+    again?.setSelectionRange(held.from, held.to);
+  }
+}
+function visit(buf, { focus = true } = {}) {
+  const slot = st.slots[st.active];
+  if (!same(slot.buf, buf)) { slot.prev = slot.buf; slot.buf = buf; }
+  slot.preview = null;
+  if (buf.t === 'session') S[buf.id].unread = false;
+  if (focus) st.focus = st.active;
+  closeCard();
+  render();
+}
+function pointTo(id) {
+  const s = S[id.replace('need/', '')];
+  if (id.startsWith('need/')) st.folded.delete('sec:needs');
+  else if (s) for (const fold of ['sec:work', s.ws ? `ws:${s.ws}` : 'ws:none', s.ws && `proj:${W[s.ws].project}`]) st.folded.delete(fold);
+  st.point = id;
+}
+
+const crumb = (...parts) => h('div', { class: 'crumb' }, parts.flatMap((part, index) => [index > 0 && ' › ', typeof part === 'string' ? part : h('span', { class: 'link', onclick: () => visit(part[1]) }, part[0])]));
+const openSession = (s, row) => { pointTo(row ?? s.id); visit({ t: 'session', id: s.id }, { focus: false }); };
+
+function askButtons(s) {
+  const k = KEYMAPS[st.keymap], ask = s.ask;
+  if (ask.kind === 'approval') return [btn(['Allow once ', kbd('a')], () => permit(s, 'allow_once'), 'primary'), btn(['Always ', kbd('A')], () => permit(s, 'allow_always')), btn(['Deny ', kbd('d')], () => permit(s, 'reject_once'), 'danger')];
+  if (ask.kind === 'question') return [ask.choices.map((choice, index) => btn([`${choice} `, kbd(String(index + 1))], () => send(s, choice), index === 0 ? 'primary' : '')), btn(['Reply ', kbd(k.insert)], () => insert(s), 'quiet')];
+  return [btn(['Mark as seen ', kbd('x')], () => seen(s)), btn(['Reply ', kbd(k.insert)], () => insert(s), 'quiet')];
+}
+function askCard(s) {
+  const w = W[s.ws];
+  return h('article', { class: `askcard ${s.ask.kind}`, onclick: () => openSession(s, `need/${s.id}`) },
+    h('div', { class: 'ask-top' }, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'kind' }, ASK_WORD[s.ask.kind]), h('span', {}, w ? `${P[w.project].name} › ${w.name}` : 'Ungrouped'), h('span', { class: 'grow' }), hx(s), h('span', { class: 'age' }, age(s.waited))),
+    h('div', { class: 'ask-title' }, s.title),
+    s.ask.command ? h('pre', { class: 'cmd' }, s.ask.command) : h('p', { class: 'ask-text' }, s.ask.text),
+    h('div', { class: 'acts' }, askButtons(s)));
+}
+const mini = (s) => h('div', { class: 'mini', onclick: (event) => { event.stopPropagation(); openSession(s); }, onmouseenter: (event) => hoverCard({ t: 'session', id: s.id }, event.currentTarget), onmouseleave: hideHover },
+  dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title), h('span', { class: 'what' }, what(s)), s.control !== 'tui' && controlTag(s), hx(s), h('span', { class: 'age' }, ageOf(s)));
+const ovLine = (o) => h('div', { class: 'ov-line', onclick: (event) => { event.stopPropagation(); visit({ t: 'overlap', id: o.id }); } }, ic('overlap', o.level), h('span', {}, ovText(o)), h('span', { class: 'grow' }), h('span', { class: 'link' }, 'Consolidate'));
+function wsCard(w) {
+  const ss = sessionsOf(w), links = objectsOf(ss);
+  const prs = links.filter((link) => link.o.kind === 'pr'), rest = links.filter((link) => link.o.kind !== 'pr');
+  return h('article', { class: 'card', onclick: () => visit({ t: 'ws', id: w.id }) },
+    h('div', { class: 'card-top' }, dot(rollup(ss)), h('span', { class: 'card-title' }, w.name), w.status !== 'active' && h('span', { class: 'tag' }, w.status), h('span', { class: 'grow' }), h('span', { class: 'n' }, ss.length === 1 ? '1 session' : `${ss.length} sessions`)),
+    h('p', { class: 'sum' }, w.summary),
+    links.length > 0 && h('div', { class: 'pills' }, prs.map((link) => pill(link.o)), rest.slice(0, 2).map((link) => pill(link.o)), rest.length > 2 && h('span', { class: 'more' }, `+${rest.length - 2}`)),
+    h('div', { class: 'minis' }, ss.map(mini)),
+    overlapsIn(w).map(ovLine));
+}
+
+const VIEWS = {
+  board() {
+    const count = tally(), loose = ungrouped();
+    return h('div', { class: 'slot-body page' },
+      h('div', { class: 'page-head' }, h('h1', {}, 'Work'), h('span', { class: 'sub' }, `${SESSIONS.length} open sessions in ${PROJECTS.length} projects · ${count.needs} need you · ${count.working} working · ${OVERLAPS.filter((o) => !o.muted).length} overlaps`)),
+      count.needs > 0 && [h('h2', {}, 'Needs you', h('span', { class: 'plain' }, count.needs)), h('div', { class: 'asks' }, needs().map(askCard))],
+      PROJECTS.map((p) => [
+        h('h2', {}, h('i', { class: 'sq', style: `background:${p.hue}` }), h('span', { class: 'name', onclick: () => visit({ t: 'project', id: p.id }) }, p.name), h('span', { class: 'repo' }, p.repos.join(' · '))),
+        h('div', { class: 'cards' }, wsOf(p).map(wsCard)),
+      ]),
+      loose.length > 0 && [
+        h('h2', {}, 'Ungrouped', h('span', { class: 'plain' }, 'sessions that belong to no workstream yet')),
+        h('div', { class: 'cards' }, h('article', { class: 'card' }, h('div', { class: 'minis', style: 'border:0;padding:0;margin-top:0' }, loose.map((s) => [mini(s),
+          s.suggest && h('div', { class: 'ov-line' }, ic('folder'), h('span', {}, `Looks like part of ${W[s.suggest].name}`), h('span', { class: 'grow' }), h('span', { class: 'link', onclick: (event) => { event.stopPropagation(); move([s], W[s.suggest]); } }, 'Move it there'))])))),
+      ]);
+  },
+  project({ id }) {
+    const p = P[id], ss = wsOf(p).flatMap(sessionsOf);
+    return h('div', { class: 'slot-body page' },
+      crumb(['Work', { t: 'board' }]),
+      h('div', { class: 'page-head' }, h('i', { class: 'sq', style: `background:${p.hue};width:11px;height:11px` }), h('h1', {}, p.name), h('span', { class: 'sub' }, `${p.repos.join(' · ')} · ${wsOf(p).length} workstreams · ${ss.length} sessions`)),
+      h('h2', {}, 'Workstreams'), h('div', { class: 'cards' }, wsOf(p).map(wsCard)));
+  },
+  ws({ id }) {
+    const w = W[id], p = P[w.project], ss = sessionsOf(w), links = objectsOf(ss);
+    const prs = links.filter((link) => link.o.kind === 'pr'), rest = links.filter((link) => link.o.kind !== 'pr');
+    const overlaps = overlapsIn(w), events = TIMELINE[id];
+    return h('div', { class: 'slot-body page' },
+      crumb(['Work', { t: 'board' }], [p.name, { t: 'project', id: p.id }]),
+      h('div', { class: 'page-head' }, dot(rollup(ss)), h('h1', {}, w.name), h('span', { class: 'tag' }, w.status), h('span', { class: 'grow' }),
+        btn('New session here', () => act('NewSession', `acp session/new in ${w.name}`))),
+      h('p', { class: 'lede' }, w.summary, h('span', { class: 'by' }, ` Written by the model from ${ss.length === 1 ? 'its session' : `its ${ss.length} sessions`}.`)),
+      prs.length > 0 && [h('h2', {}, 'Pull requests'), h('div', { class: 'table' }, prs.map(({ o }) => h('div', { class: `tr${o.pr.on ? ' child' : ''}`, onclick: () => visit({ t: 'object', id: o.id }) },
+        ic('pr', prHealth(o) === 'bad' ? 'bad' : ''), h('span', { class: 'ref' }, o.ref), h('span', { class: 't' }, o.title), prMarks(o),
+        o.pr.ci === 'fail' && h('span', { class: 'mk bad' }, o.pr.checks.filter((check) => check[1] === false).map((check) => check[0]).join(', ')),
+        h('span', { class: 'dim' }, o.pr.on ? `on ${O[o.pr.on].ref}` : `${o.pr.base} ← ${o.pr.head}`))))],
+      h('h2', {}, 'Sessions'), h('div', { class: 'table' }, ss.map((s) => h('div', { class: 'tr', onclick: () => openSession(s) },
+        dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title), h('span', { class: 'dim' }, short(what(s), 44)), wt(s), s.control !== 'tui' && controlTag(s), hx(s), h('span', { class: 'age' }, ageOf(s))))),
+      overlaps.length > 0 && [h('h2', {}, 'Overlaps'), h('div', { class: 'table' }, overlaps.map((o) => h('div', { class: 'tr', onclick: () => visit({ t: 'overlap', id: o.id }) }, ic('overlap', o.level), h('span', { class: 't' }, ovText(o)), h('span', { class: 'link' }, 'Consolidate'))))],
+      rest.length > 0 && [h('h2', {}, 'Linked objects'), h('div', { class: 'table' }, rest.map(({ o, rel, by }) => h('div', { class: 'tr', onclick: () => visit({ t: 'object', id: o.id }) },
+        ic(o.kind), h('span', { class: 'ref' }, o.ref), h('span', { class: 't' }, o.title), o.inferred && h('span', { class: 'tag' }, 'inferred'), h('span', { class: 'dim' }, `${REL_WORD[rel]} · ${short(by.title, 28)}`))))],
+      events && [h('h2', {}, 'Lately'), h('div', { class: 'tl' }, events.map(([at, text]) => [h('span', { class: 'at' }, at), h('span', {}, linkify(text))]))]);
+  },
+  session({ id }) {
+    const s = S[id], w = W[s.ws], overlaps = overlapsOf(s.id);
+    return h('div', { class: 'slot-body sess' },
+      h('header', { class: 'strip' },
+        w ? crumb(['Work', { t: 'board' }], [P[w.project].name, { t: 'project', id: w.project }], [w.name, { t: 'ws', id: w.id }]) : crumb(['Work', { t: 'board' }], 'Ungrouped'),
+        h('div', { class: 'l1' }, dot(s.state), h('span', { class: 'title' }, s.title), hx(s), h('span', { class: 'model' }, s.model), controlTag(s), h('span', { class: 'grow' }),
+          s.state === 'working' && s.control !== 'ro' && btn('Stop', () => stop(s), 'danger'),
+          s.term && btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))),
+        h('div', { class: 'l2' }, s.summary),
+        h('div', { class: 'l3' }, wt(s),
+          overlaps.map((o) => h('span', { class: `tag ${o.level}`, onclick: () => visit({ t: 'overlap', id: o.id }) }, `${o.kind.toLowerCase()} · ${o.sessions.length}`)),
+          s.links.map(([oid]) => pill(O[oid])))),
+      h('div', { class: 'conv' },
+        turnsOf(s).map((turn) => h('div', { class: `turn ${turn.role}` },
+          h('div', { class: 'who' }, turn.role === 'user' ? 'You' : HARNESS[s.harness], turn.how && h('span', { class: 'how' }, `· sent as ${turn.how}`)),
+          turn.steps && h('div', { class: 'steps' }, ic('steps'), `${turn.steps} steps`),
+          h('div', { class: 'body' }, linkify(turn.text)))),
+        s.state === 'working' && h('div', { class: 'live' }, dot('working'), h('code', {}, s.step), h('span', {}, age(s.elapsed)), s.partial && h('div', { class: 'partial' }, s.partial, h('i', { class: 'caret' })))),
+      s.ask && h('div', { class: `askbar ${s.ask.kind}` },
+        h('div', { class: 'head' }, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'kind' }, ASK_WORD[s.ask.kind]), h('span', { class: 'grow' }), h('span', { class: 'age' }, `waiting ${age(s.waited)}`)),
+        s.ask.command ? [h('pre', { class: 'cmd' }, s.ask.command), h('span', { class: 'wt' }, `in ${s.ask.cwd}`)] : h('p', {}, linkify(s.ask.text)),
+        h('div', { class: 'acts' }, askButtons(s))),
+      composer(s));
+  },
+  object({ id }) {
+    const o = O[id];
+    const from = SESSIONS.flatMap((s) => s.links.filter(([oid]) => oid === id).map(([, rel]) => ({ s, rel })));
+    const stacked = OBJECTS.filter((other) => other.pr?.on === id);
+    return h('div', { class: 'slot-body page' },
+      h('div', { class: 'crumb' }, KIND_WORD[o.kind], o.repo && ` · ${o.repo}`, o.inferred && ' · inferred by the model from pasted text'),
+      h('div', { class: 'page-head' }, ic(o.kind), h('h1', {}, o.ref, o.title && ` ${o.title}`), o.state && h('span', { class: 'tag' }, o.state), h('span', { class: 'grow' }),
+        btn(['Open ', kbd('o')], () => openObject(o), 'primary')),
+      o.pr && [
+        h('h2', {}, 'Checks'), h('div', { class: 'table' }, o.pr.checks.map(([name, ok]) => h('div', { class: 'tr' }, ok === null ? ic('clock', 'pending') : ok ? ic('check', 'good') : ic('cross', 'bad'), h('span', { class: 't' }, name), ok === false && h('span', { class: 'link', onclick: () => act('OpenUrl', `/usr/bin/open the details of ${name}`) }, 'details')))),
+        h('h2', {}, 'Review', h('span', { class: 'plain' }, o.pr.review === 'approved' ? 'approved' : o.pr.review === 'changes' ? 'changes asked for' : 'review required')),
+        o.pr.threads.length > 0 ? h('div', { class: 'table' }, o.pr.threads.map(([path, line, text]) => h('div', { class: 'tr', onclick: () => act('OpenUrl', `/usr/bin/open the thread at ${path}:${line}`) }, ic('comment', 'needs'), h('span', { class: 'ref' }, `${path}:${line}`), h('span', { class: 't' }, text), h('span', { class: 'link' }, 'open'))))
+          : h('p', { class: 'lede' }, 'No unresolved threads.'),
+        h('h2', {}, 'Branches'), h('div', { class: 'table' },
+          h('div', { class: 'tr' }, ic('branch'), h('span', { class: 't' }, `${o.pr.base} ← ${o.pr.head}`), o.pr.on && h('span', { class: 'dim' }, `stacked on ${O[o.pr.on].ref}`)),
+          stacked.map((other) => h('div', { class: 'tr child', onclick: () => visit({ t: 'object', id: other.id }) }, ic('pr'), h('span', { class: 'ref' }, other.ref), h('span', { class: 't' }, other.title), h('span', { class: 'dim' }, 'stacked on this')))),
+      ],
+      h('h2', {}, 'Linked from'),
+      from.length > 0 ? h('div', { class: 'table' }, from.map(({ s, rel }) => h('div', { class: 'tr', onclick: () => openSession(s) }, dot(s.state), h('span', { class: 't' }, s.title), h('span', { class: 'tag' }, REL_WORD[rel]), h('span', { class: 'dim' }, W[s.ws]?.name ?? 'ungrouped'), hx(s))))
+        : h('p', { class: 'lede' }, 'No open session links this.'));
+  },
+  overlap({ id }) {
+    const o = id === 'marked' ? st.markedOverlap : OVERLAPS.find((overlap) => overlap.id === id);
+    const ss = o.sessions.map((sid) => S[sid]), chosen = st.chosen[o.id];
+    const options = [
+      ['Fold into the survivor', "Drafts a handoff brief from the donor into the survivor's reply box. You can then close the donor."],
+      ['Distill into a fresh session', 'Starts a clean session over ACP from a brief of both sessions and the pull request. Both are retired.'],
+      ['Mute this overlap', 'Records the pair as meant, such as an author and a reviewer on one pull request.'],
+    ];
+    return h('div', { class: 'slot-body page' },
+      h('div', { class: 'crumb' }, 'Overlap'),
+      h('div', { class: 'page-head' }, ic('overlap', o.level), h('h1', {}, `Consolidate ${ss.length} sessions`), h('span', { class: `tag ${o.level}` }, o.kind), o.muted && h('span', { class: 'tag' }, 'muted')),
+      h('p', { class: 'lede' }, `${ovText(o)}. Nothing changes unless you choose.`),
+      h('div', { class: 'pair' }, ss.map((s, index) => h('article', { class: 'card', onclick: () => openSession(s) },
+        h('div', { class: 'card-top' }, dot(s.state), h('span', { class: 'card-title' }, s.title), h('span', { class: 'grow' }), h('span', { class: 'tag' }, index === 0 ? 'survivor' : 'donor'), hx(s)),
+        h('p', { class: 'sum' }, s.summary), h('div', { class: 'pills' }, wt(s), s.links.slice(0, 3).map(([oid]) => pill(O[oid]))), h('div', { class: 'mini', style: 'padding:0' }, h('span', { class: 'what' }, what(s)), h('span', { class: 'age' }, ageOf(s)))))),
+      h('h2', {}, 'Choose'),
+      options.map(([name, text], index) => h('div', { class: `opt${chosen === index ? ' on' : ''}`, onclick: () => choose(o, index) }, kbd(String(index + 1)), h('div', {}, h('b', {}, name), h('p', {}, text)))),
+      chosen === 0 && h('pre', { class: 'brief' }, `Handoff brief, drafted for "${ss[0].title}"\n\nSummary\n  ${ss[1].summary}\n\nPrompts so far\n  ${turnsOf(ss[1]).filter((turn) => turn.role === 'user').map((turn) => turn.text).join('\n  ')}\n\nEdited and uncommitted\n  ${ss[1].wt.root} on ${ss[1].wt.branch ?? 'no branch'}, ${ss[1].wt.dirty} uncommitted paths\n\nLeft to do\n  ${what(ss[1])}`));
+  },
+};
+function composer(s) {
+  if (s.control === 'ro') {
+    return h('div', { class: 'composer ro' },
+      h('p', {}, `This session lives in a terminal, and ${HARNESS[s.harness]} has no bridge into it. You can read it here; to drive it, fork it over ACP or go to its terminal.`),
+      h('div', { class: 'acts' }, btn('Fork over ACP', () => act('ForkSession', `${s.harness} acp · session/fork ${s.uri}`)), btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))));
+  }
+  const working = s.state === 'working', how = st.delivery[s.id] ?? 'steer';
+  const sendIt = () => { const text = area.value.trim(); if (text) send(s, text); };
+  const area = h('textarea', {
+    'data-sid': s.id, rows: 2, placeholder: working ? 'Steer the turn under way…' : s.ask ? 'Answer in your own words…' : 'Message this session…',
+    oninput: (event) => { st.drafts[s.id] = event.target.value; },
+    onkeydown: (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendIt(); } },
+  });
+  area.value = st.drafts[s.id] ?? '';
+  const ways = { steer: 'Redirect the turn now', 'follow-up': 'Wait until the turn ends', aside: 'Add context without redirecting' };
+  return h('div', { class: 'composer' }, area,
+    h('div', { class: 'cfoot' },
+      working && h('div', { class: 'seg' }, Object.entries(ways).map(([name, title]) => h('button', { class: name === how ? 'on' : '', title, onclick: () => { st.delivery[s.id] = name; renderWork(); } }, name))),
+      h('span', { class: 'hint' }, kbd('Enter'), ' send  ', kbd('⇧'), kbd('Enter'), ' new line  ', kbd('Esc'), ' normal, draft kept'),
+      h('span', { class: 'grow' }), btn('Send', sendIt, 'primary')));
+}
+
+// ---------- what the daemon would be asked to do ----------
+let echoTimer = null;
+function echo(entry) {
+  st.echo = entry;
+  clearTimeout(echoTimer);
+  echoTimer = setTimeout(() => { st.echo = null; renderLine(); }, 8000);
+  renderLine();
+}
+/** Names an action the page would post to the daemon; the mockup runs nothing. */
+const act = (name, effect) => echo({ name, effect });
+const say = (text) => echo({ say: text });
+function focusTerminal(s) {
+  if (s.term) return act('FocusTerminal', `wezterm cli activate-pane --pane-id ${s.term.pane}  (${s.term.tty}, ${s.uri})`);
+  visit({ t: 'session', id: s.id });
+  say(`${s.uri} has no terminal: it was started here and is driven over ACP.`);
+}
+function openObject(o) {
+  if (o.kind === 'file' || o.kind === 'evidence' || o.kind === 'data') return act('OpenEditor', `emacsclient -n ${o.ref}`);
+  if (o.kind === 'slack') return act('OpenUrl', `/usr/bin/open slack://… the thread in ${o.ref}`);
+  const path = o.kind === 'pr' ? `pull/${o.ref.slice(1)}` : o.kind === 'issue' ? `issues/${o.ref.slice(1)}` : o.kind === 'commit' ? `commit/${o.ref}` : '';
+  act('OpenUrl', `/usr/bin/open https://${o.repo ? `github.com/${o.repo}/${path}` : 'agentclientprotocol.com'}`);
+}
+/** The mockup's stand-in for a session doing its turn. */
+function finishLater(s, text) {
+  setTimeout(() => {
+    turnsOf(s).push({ role: 'assistant', steps: 3, text });
+    Object.assign(s, { state: 'idle', age: 0, partial: null, unread: !st.slots.some((slot) => same(slot.buf, { t: 'session', id: s.id })) });
+    render();
+  }, 2800);
+}
+function send(s, text) {
+  const how = s.state === 'working' ? st.delivery[s.id] ?? 'steer' : null;
+  turnsOf(s).push({ role: 'user', text, how });
+  st.drafts[s.id] = '';
+  // Sent means done here: back to normal, so the next key moves on.
+  document.activeElement?.blur?.();
+  Object.assign(s, { ask: null, state: 'working', step: 'thinking', elapsed: 0, partial: null });
+  act('Prompt', s.control === 'acp' ? `acp session/prompt → ${s.uri}` : `bridge → ${s.uri}, deliverAs ${how ?? 'prompt'}`);
+  render();
+  finishLater(s, 'Done. A real session would answer here; the mockup only shows the round trip.');
+}
+function permit(s, choice) {
+  const command = s.ask.command;
+  Object.assign(s, { ask: null, state: 'working', step: command, elapsed: 0 });
+  act('AnswerPermission', `session/request_permission → ${choice}  (${s.uri})`);
+  render();
+  if (choice.startsWith('allow')) finishLater(s, 'Pushed. #9373 and #9374 are up to date with the branch.');
+  else finishLater(s, 'Understood. I did not push.');
+}
+function seen(s) {
+  Object.assign(s, { ask: null, state: 'idle', age: s.waited, unread: false });
+  act('MarkSeen', s.uri);
+  render();
+}
+function stop(s) {
+  act('CancelTurn', s.control === 'acp' ? `acp session/cancel → ${s.uri}` : `bridge → ${s.uri}, abort`);
+  Object.assign(s, { state: 'idle', age: 0, partial: null });
+  render();
+}
+function move(ss, w) {
+  for (const s of ss) { s.ws = w.id; s.suggest = null; }
+  st.marked.clear();
+  act('MoveSession', `${ss.map((s) => s.uri).join(', ')} → ${w.name}`);
+  pointTo(ss[0].id);
+  render();
+}
+function choose(o, index) {
+  st.chosen[o.id] = index;
+  if (index === 2) { o.muted = true; act('MuteOverlap', `${o.sessions.map((sid) => S[sid].uri).join(' + ')}`); }
+  else act(index === 0 ? 'DraftHandoff' : 'DistillSession', o.sessions.map((sid) => S[sid].uri).join(' + '));
+  render();
+}
+
+// ---------- the bottom line ----------
+function hints() {
+  const k = KEYMAPS[st.keymap], node = pointNode(), s = targetSession();
+  if (st.mode === 'INSERT') return [['Enter', 'send'], ['Esc', 'normal']];
+  if (st.mode === 'PICKER') return [['↑', ''], ['↓', 'move'], ['Enter', 'open'], ['Esc', 'cancel']];
+  if (st.mode === 'LEADER') return [['Esc', 'cancel']];
+  const answer = s?.ask?.kind === 'approval' ? [['a', 'allow'], ['d', 'deny']] : s?.ask?.kind === 'question' ? [['1', ''], ['2', 'answer']] : s?.ask ? [['x', 'seen']] : [];
+  if (st.focus !== 'rail') return [...answer, s && [k.insert, 'reply'], s?.term && ['Enter', 'terminal'], [k.left, 'rail'], [' ', 'leader']].filter(Boolean);
+  if (node?.s) return [...answer, ['Enter', node.s.term ? 'terminal' : 'open'], [k.right, 'open here'], [k.insert, 'reply'], ['K', 'card'], ['m', 'mark'], [' ', 'leader']];
+  if (node?.foldable) return [['Enter', node.kind === 'project' || node.kind === 'ws' ? 'open' : 'fold'], ['Tab', 'fold'], ['K', 'card'], ['n', 'next ask'], [' ', 'leader']];
+  return [['Enter', 'open'], ['K', 'card'], ['n', 'next ask'], [' ', 'leader']];
+}
+function renderLine() {
+  const node = pointNode(), count = tally(), s = targetSession();
+  const where = st.leader ? ['SPC', ...st.leader.map((key) => KEYCAP[key] ?? key)].join(' ') + ' …'
+    : st.pending ? `${st.pending} …`
+      : s ? [h('span', { class: 'uri' }, s.uri), ` · ${s.title}`]
+        : node?.kind === 'ws' ? `workstream · ${node.w.name}` : node?.kind === 'project' ? `project · ${node.p.name}` : node?.kind === 'overlap' ? `overlap · ${node.o.kind}` : '';
+  $('#line').replaceChildren(
+    h('span', { class: `mode ${st.mode}` }, st.mode),
+    h('span', { class: 'km', title: 'The keymap the daemon serves' }, st.keymap),
+    st.echo
+      ? h('span', { class: 'echo' }, st.echo.say ?? [h('span', { class: 'name' }, `→ daemon  ${st.echo.name}`), '  ', h('code', {}, st.echo.effect), h('span', { class: 'not' }, '  · not run, this is a mockup')])
+      : h('span', { class: 'where' }, where, st.marked.size > 0 && ` · ${st.marked.size} marked`),
+    h('span', { class: 'grow' }),
+    h('span', { class: 'hints' }, hints().map(([key, label]) => h('span', {}, kbd(key), label))),
+    h('span', { class: 'tal' }, dot('needs'), count.needs), h('span', { class: 'tal' }, dot('working'), count.working), h('span', { class: 'tal' }, dot('idle'), count.idle));
+}
+function render() {
+  renderRail();
+  renderWork();
+  renderLine();
+  document.body.classList.toggle('in-slot', st.focus !== 'rail');
+  document.title = `(${tally().needs}) Switchboard`;
+  if (st.card?.why === 'point') pointCard();
+}
+function setFocus(target) {
+  st.focus = target;
+  if (target !== 'rail') st.active = target;
+  $('#rail').classList.toggle('focus', target === 'rail');
+  document.querySelectorAll('.slot').forEach((el, index) => el.classList.toggle('focus', index === target));
+  document.body.classList.toggle('in-slot', target !== 'rail');
+  renderLine();
+}
+
+// ---------- detail cards ----------
+/** A line of facts. Each is an item of its own, so the gaps between them hold. */
+const meta = (...parts) => h('div', { class: 'cm' }, parts.filter(Boolean).map((part) => (typeof part === 'string' ? h('span', {}, part) : part)));
+function cardFor(ent) {
+  if (ent.t === 'session') {
+    const s = S[ent.id], w = W[s.ws];
+    return [
+      h('div', { class: 'ct' }, dot(s.state), s.title),
+      meta(hx(s), s.model, controlTag(s), s.term ? `${s.term.tty} · pane ${s.term.pane}` : 'no terminal', wt(s)),
+      h('p', {}, s.summary),
+      s.ask ? h('p', { class: 'q' }, s.ask.command ? ['Wants to run ', h('code', {}, s.ask.command)] : s.ask.text)
+        : s.state === 'working' && h('div', { class: 'ck' }, dot('working'), h('code', {}, s.step), age(s.elapsed)),
+      s.links.length > 0 && h('div', { class: 'pills' }, s.links.slice(0, 4).map(([oid]) => pill(O[oid], true))),
+      overlapsOf(s.id).map((o) => h('div', { class: 'ck' }, ic('overlap', o.level), h('span', { class: 't' }, ovText(o)))),
+      h('div', { class: 'foot' }, w ? `${P[w.project].name} › ${w.name}` : 'Ungrouped', h('span', { class: 'grow' }), s.uri),
+    ];
+  }
+  if (ent.t === 'ws') {
+    const w = W[ent.id], ss = sessionsOf(w);
+    return [
+      h('div', { class: 'ct' }, dot(rollup(ss)), w.name),
+      meta(P[w.project].name, w.status, ss.length === 1 ? '1 session' : `${ss.length} sessions`),
+      h('p', {}, w.summary),
+      objectsOf(ss).filter((link) => link.o.kind === 'pr').map(({ o }) => h('div', { class: 'ck' }, ic('pr'), h('code', {}, o.ref), prMarks(o), h('span', { class: 't' }, o.title))),
+      ss.map((s) => h('div', { class: 'ck' }, dot(s.state), h('span', { class: 't' }, s.title), h('span', { class: 'grow' }), hx(s))),
+      overlapsIn(w).map((o) => h('div', { class: 'ck' }, ic('overlap', o.level), h('span', { class: 't' }, ovText(o)))),
+    ];
+  }
+  if (ent.t === 'project') {
+    const p = P[ent.id];
+    return [
+      h('div', { class: 'ct' }, h('i', { class: 'sq', style: `background:${p.hue}` }), p.name),
+      meta(p.repos.join(' · ')),
+      wsOf(p).map((w) => h('div', { class: 'ck' }, dot(rollup(sessionsOf(w))), h('span', { class: 't' }, w.name), h('span', { class: 'grow' }), w.status !== 'active' && h('span', { class: 'mk' }, w.status), h('span', { class: 'mk' }, sessionsOf(w).length))),
+    ];
+  }
+  if (ent.t === 'overlap') {
+    const o = OVERLAPS.find((overlap) => overlap.id === ent.id);
+    return [
+      h('div', { class: 'ct' }, ic('overlap', o.level), o.kind),
+      h('p', {}, `${o.where}. ${o.note}.`),
+      o.sessions.map((sid) => h('div', { class: 'ck' }, dot(S[sid].state), h('span', { class: 't' }, S[sid].title), h('span', { class: 'grow' }), hx(S[sid]))),
+      h('div', { class: 'foot' }, 'Enter opens the choices. Nothing is merged for you.'),
+    ];
+  }
+  const o = O[ent.id];
+  const from = SESSIONS.flatMap((s) => s.links.filter(([oid]) => oid === o.id).map(([, rel]) => ({ s, rel })));
+  return [
+    h('div', { class: 'ct' }, ic(o.kind), o.ref, o.state && h('span', { class: 'tag' }, o.state)),
+    o.title && h('p', {}, o.title),
+    meta(KIND_WORD[o.kind], o.repo, o.inferred && 'inferred from pasted text'),
+    o.pr && [
+      h('div', { class: 'ck' }, prMarks(o), o.pr.ci === 'fail' && h('span', { class: 'mk bad' }, o.pr.checks.filter((check) => check[1] === false).map((check) => check[0]).join(', ')), h('span', { class: 'grow' }), h('code', {}, o.pr.on ? `on ${O[o.pr.on].ref}` : `${o.pr.base} ← ${o.pr.head}`)),
+      o.pr.threads.slice(0, 2).map(([path, line, text]) => h('div', { class: 'ck' }, ic('comment', 'needs'), h('span', { class: 't' }, `${path.split('/').pop()}:${line}  ${text}`))),
+    ],
+    from.map(({ s, rel }) => h('div', { class: 'ck' }, dot(s.state), h('span', { class: 't' }, s.title), h('span', { class: 'grow' }), h('span', { class: 'mk' }, REL_WORD[rel]))),
+  ];
+}
+let hoverTimer = null, lastMove = 0;
+document.addEventListener('mousemove', (event) => { if (event.movementX || event.movementY) lastMove = performance.now(); });
+function showCard(ent, rect, why) {
+  const card = $('#card');
+  st.card = { ent, why };
+  card.replaceChildren(...cardFor(ent).flat(4).filter(Boolean));
+  card.hidden = false;
+  // Beside a rail row; below anything in a slot.
+  const beside = rect.right <= $('#rail').getBoundingClientRect().right + 2;
+  const left = beside ? rect.right + 10 : Math.min(rect.left, innerWidth - card.offsetWidth - 12);
+  const top = beside ? rect.top - 8 : rect.bottom + 8;
+  card.style.left = `${Math.max(12, left)}px`;
+  card.style.top = `${Math.max(12, Math.min(top, innerHeight - card.offsetHeight - 40))}px`;
+}
+function closeCard() {
+  clearTimeout(hoverTimer);
+  st.card = null;
+  $('#card').hidden = true;
+}
+function hoverCard(ent, anchor) {
+  clearTimeout(hoverTimer);
+  // Only a pointer that was really moved here: a redraw under a resting
+  // pointer must not pop a card.
+  hoverTimer = setTimeout(() => {
+    if (performance.now() - lastMove < 600 && st.mode === 'NORMAL' && st.card?.why !== 'point' && anchor.isConnected) showCard(ent, anchor.getBoundingClientRect(), 'hover');
+  }, 380);
+}
+function hideHover() {
+  clearTimeout(hoverTimer);
+  if (st.card?.why === 'hover') closeCard();
+}
+function pointCard() {
+  const node = pointNode(), ent = node && entityOf(node), row = $('#rail .row.point');
+  if (ent && row && st.focus === 'rail') showCard(ent, row.getBoundingClientRect(), 'point');
+  else closeCard();
+}
+
+// ---------- leader keys ----------
+function targetSession() {
+  if (st.focus === 'rail') return pointNode()?.s ?? null;
+  const buf = st.slots[st.focus].buf;
+  return buf.t === 'session' ? S[buf.id] : null;
+}
+const withSession = (run) => { const s = targetSession(); if (s) run(s); else say('No session at point.'); };
+function lastBuffer() {
+  const slot = st.slots[st.active];
+  if (slot.prev) visit(slot.prev); else say('This slot has shown nothing else yet.');
+}
+function split() {
+  if (st.slots.length > 1) return say('Two slots are open already.');
+  const node = pointNode(), wanted = st.focus === 'rail' && node ? entityOf(node) : null;
+  st.slots.push({ buf: wanted ?? { ...st.slots[0].buf }, prev: null, preview: null, scroll: null });
+  st.active = 1;
+  st.focus = 1;
+  render();
+}
+function closeSlot() {
+  if (st.slots.length === 1) return say('The last slot stays.');
+  st.slots.splice(st.active, 1);
+  st.active = 0;
+  st.focus = 0;
+  render();
+}
+function only() {
+  st.slots = [st.slots[st.active]];
+  st.active = 0;
+  if (st.focus !== 'rail') st.focus = 0;
+  render();
+}
+function focusDir(step) {
+  const order = ['rail', ...st.slots.map((_, index) => index)];
+  setFocus(order[Math.min(Math.max(order.indexOf(st.focus) + step, 0), order.length - 1)]);
+}
+function consolidate() {
+  const node = pointNode();
+  if (st.marked.size >= 2) {
+    st.markedOverlap = { id: 'marked', kind: 'Marked by you', level: 'notice', sessions: [...st.marked], where: `${st.marked.size} sessions`, note: '' };
+    return visit({ t: 'overlap', id: 'marked' });
+  }
+  const o = node?.kind === 'overlap' ? node.o : targetSession() && overlapsOf(targetSession().id)[0];
+  if (o) visit({ t: 'overlap', id: o.id }); else say('Mark two sessions with m, or put point on an overlap.');
+}
+function moveSessions() {
+  const ss = st.marked.size ? [...st.marked].map((sid) => S[sid]) : [targetSession()].filter(Boolean);
+  if (!ss.length) return say('No session at point, and none marked.');
+  openPicker('workstreams', (item) => move(ss, W[item.buf.id]));
+}
+function muteAtPoint() {
+  const node = pointNode();
+  if (node?.kind !== 'overlap') return say('Put point on an overlap first.');
+  node.o.muted = true;
+  act('MuteOverlap', node.o.sessions.map((sid) => S[sid].uri).join(' + '));
+  render();
+}
+function openAtPoint() {
+  const buf = st.focus === 'rail' ? null : st.slots[st.focus].buf;
+  const s = targetSession();
+  const o = buf?.t === 'object' ? O[buf.id] : s ? objectsOf([s])[0]?.o : pointNode()?.w ? objectsOf(sessionsOf(pointNode().w))[0]?.o : null;
+  if (o) openObject(o); else say('Nothing to open at point.');
+}
+function toggleTheme() {
+  const root = document.documentElement;
+  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+}
+function toggleKeymap() {
+  st.keymap = st.keymap === 'ijkl' ? 'hjkl' : 'ijkl';
+  render();
+  say(`Keymap ${st.keymap}: ${Object.entries(KEYMAPS[st.keymap]).map(([name, key]) => `${key} ${name}`).join(', ')}.`);
+}
+function leaderMap() {
+  const k = KEYMAPS[st.keymap];
+  return {
+    ' ': ['Jump to anything', () => openPicker('all')],
+    Tab: ['Last buffer', lastBuffer],
+    s: ['+sessions', {
+      s: ['Switch session', () => openPicker('sessions')], t: ['Go to its terminal', () => withSession(focusTerminal)], x: ['Stop the turn', () => withSession(stop)],
+      f: ['Fork over ACP', () => withSession((s) => act('ForkSession', `${s.harness} acp · session/fork ${s.uri}`))],
+      n: ['New session here', () => act('NewSession', 'acp session/new in the workstream at point')], r: ['Resume a closed one', () => act('ResumeSession', 'acp session/resume, chosen from History')],
+    }],
+    p: ['+objects', { p: ['Find an object', () => openPicker('objects')], o: ['Open at point', openAtPoint], y: ['Copy its link', () => say('Copied. (Not really: this is a mockup.)')] }],
+    g: ['+group', {
+      c: ['Consolidate', consolidate], m: ['Move to a workstream', moveSessions], u: ['Mute this overlap', muteAtPoint],
+      l: ['Pin a link here', () => act('PinObject', 'the URL on the clipboard, to the session at point')], n: ['New workstream from marked', () => act('NewWorkstream', `${st.marked.size || 1} session(s)`)],
+    }],
+    w: ['+window', { v: ['Split', split], d: ['Close this slot', closeSlot], o: ['Only this slot', only], [k.left]: ['Focus left', () => focusDir(-1)], [k.right]: ['Focus right', () => focusDir(1)], b: ['Work board', () => visit({ t: 'board' })] }],
+    t: ['+toggle', { t: ['Light or dark', toggleTheme], k: [`Keymap ${st.keymap === 'ijkl' ? 'hjkl' : 'ijkl'}`, toggleKeymap] }],
+    '?': ['All keys', toggleHelp],
+  };
+}
+function leaderLevel() {
+  let level = leaderMap();
+  for (const key of st.leader) level = level[key][1];
+  return level;
+}
+function renderWhichKey() {
+  const el = $('#whichkey');
+  el.hidden = !st.leader;
+  if (!st.leader) return;
+  el.replaceChildren(
+    h('div', { class: 'wk-path' }, ['SPC', ...st.leader.map((key) => KEYCAP[key] ?? key)].join(' ')),
+    ...Object.entries(leaderLevel()).map(([key, [label, target]]) => h('div', { class: `wk${typeof target === 'function' ? '' : ' prefix'}` }, kbd(key), h('span', { class: 'lbl' }, label))));
+}
+function endLeader() {
+  st.leader = null;
+  st.mode = 'NORMAL';
+  renderWhichKey();
+  renderLine();
+}
+function leaderKey(event) {
+  if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return;
+  event.preventDefault();
+  const hit = leaderLevel()[event.key];
+  if (!hit) {
+    const path = ['SPC', ...st.leader, event.key].map((key) => KEYCAP[key] ?? key).join(' ');
+    endLeader();
+    return say(`${path} is not bound.`);
+  }
+  if (typeof hit[1] === 'function') { endLeader(); hit[1](); } else { st.leader.push(event.key); renderWhichKey(); renderLine(); }
+}
+
+// ---------- the picker ----------
+const PICKER_TITLE = { all: 'Jump to', sessions: 'Session', objects: 'Object', workstreams: 'Move to workstream' };
+function pickerItems(kind) {
+  const sessions = SESSIONS.map((s) => {
+    const w = W[s.ws];
+    return { lead: () => dot(s.state), label: s.title, ann: [w ? w.name : 'ungrouped', s.harness, short(what(s), 28)], buf: { t: 'session', id: s.id },
+      hay: [s.title, s.uri, HARNESS[s.harness], w?.name, w && P[w.project].name, s.state === 'needs' ? 'needs you' : s.state, s.wt.branch].join(' ') };
+  });
+  const streams = WORKSTREAMS.map((w) => ({ lead: () => ic('folder'), label: w.name, ann: [P[w.project].name, `${sessionsOf(w).length} sessions`, w.status], buf: { t: 'ws', id: w.id }, hay: `${w.name} ${P[w.project].name} workstream ${w.status}` }));
+  const projects = PROJECTS.map((p) => ({ lead: () => h('i', { class: 'sq', style: `background:${p.hue}` }), label: p.name, ann: [p.repos.join(', '), 'project', ''], buf: { t: 'project', id: p.id }, hay: `${p.name} project ${p.repos.join(' ')}` }));
+  const objects = OBJECTS.map((o) => ({ lead: () => ic(o.kind), label: o.title ? `${o.ref}  ${o.title}` : o.ref, ann: [o.repo ?? '', KIND_WORD[o.kind], o.state ?? (o.inferred ? 'inferred' : '')], buf: { t: 'object', id: o.id }, hay: `${o.ref} ${o.title} ${KIND_WORD[o.kind]} ${o.kind} ${o.repo ?? ''} ${o.state ?? ''}` }));
+  return { all: [...sessions, ...streams, ...projects, ...objects], sessions, objects, workstreams: streams }[kind];
+}
+/** `text` with the first match of each token emphasised. */
+function emphasise(text, tokens) {
+  if (!text || !tokens.length) return text;
+  const lower = text.toLowerCase();
+  const hits = tokens.map((token) => [lower.indexOf(token), token.length]).filter(([at]) => at >= 0).sort((a, b) => a[0] - b[0]);
+  const out = [];
+  let from = 0;
+  for (const [at, length] of hits) {
+    if (at < from) continue;
+    out.push(text.slice(from, at), h('mark', {}, text.slice(at, at + length)));
+    from = at + length;
+  }
+  out.push(text.slice(from));
+  return out;
+}
+function renderPickerList() {
+  const picker = st.picker;
+  // Words in any order: an item stays while it holds every one of them.
+  const tokens = picker.query.toLowerCase().split(/\s+/).filter(Boolean);
+  picker.shown = picker.items.filter((item) => tokens.every((token) => item.hay.toLowerCase().includes(token)));
+  picker.index = Math.min(picker.index, Math.max(picker.shown.length - 1, 0));
+  const list = $('#picker .pk-list');
+  list.replaceChildren(...(picker.shown.length
+    ? picker.shown.map((item, index) => h('div', { class: `pk${index === picker.index ? ' on' : ''}`, onmousedown: (event) => { event.preventDefault(); picker.index = index; pick(); } },
+      item.lead(), h('span', { class: 't' }, emphasise(item.label, tokens)), h('span', { class: 'ann' }, item.ann.map((text) => h('span', {}, emphasise(text, tokens))))))
+    : [h('div', { class: 'pk-empty' }, 'Nothing matches.')]));
+  $('#picker .pk-in .n').textContent = `${picker.shown.length} of ${picker.items.length}`;
+  list.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+  // The slot shows what the highlighted item would open, until Esc.
+  const slot = st.slots[st.active], item = picker.shown[picker.index];
+  const preview = !picker.onPick && item && !same(item.buf, slot.buf) ? item.buf : null;
+  if ((preview && !slot.preview) || (!preview && slot.preview) || (preview && !same(preview, slot.preview))) {
+    slot.preview = preview;
+    renderWork();
+  }
+}
+function openPicker(kind, onPick = null) {
+  closeCard();
+  st.picker = { kind, onPick, query: '', index: 0, items: pickerItems(kind), shown: [] };
+  st.mode = 'PICKER';
+  const input = h('input', { type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: 'words in any order, such as “turso needs”', oninput: (event) => { st.picker.query = event.target.value; st.picker.index = 0; renderPickerList(); } });
+  const el = $('#picker');
+  el.replaceChildren(h('div', { class: 'pk-in' }, h('span', { class: 'prompt' }, PICKER_TITLE[kind]), input, h('span', { class: 'n' })), h('div', { class: 'pk-list' }));
+  el.hidden = false;
+  input.focus();
+  renderPickerList();
+  renderLine();
+}
+function closePicker() {
+  st.slots[st.active].preview = null;
+  st.picker = null;
+  st.mode = 'NORMAL';
+  $('#picker').hidden = true;
+}
+function pick() {
+  const picker = st.picker, item = picker.shown[picker.index];
+  if (!item) return;
+  closePicker();
+  if (picker.onPick) picker.onPick(item); else visit(item.buf);
+}
+function pickerKey(event) {
+  const picker = st.picker;
+  const down = event.key === 'ArrowDown' || (event.ctrlKey && (event.key === 'n' || event.key === 'j'));
+  const up = event.key === 'ArrowUp' || (event.ctrlKey && (event.key === 'p' || event.key === 'k'));
+  if (event.key === 'Escape') { event.preventDefault(); closePicker(); render(); }
+  else if (event.key === 'Enter') { event.preventDefault(); pick(); }
+  else if ((down || up) && picker.shown.length) {
+    event.preventDefault();
+    picker.index = (picker.index + (down ? 1 : picker.shown.length - 1)) % picker.shown.length;
+    renderPickerList();
+  }
+}
+
+// ---------- help ----------
+function toggleHelp() {
+  const el = $('#help'), k = KEYMAPS[st.keymap];
+  el.hidden = !el.hidden;
+  if (el.hidden) return;
+  const group = (title, keys) => [h('h3', {}, title), h('div', { class: 'keys' }, keys.map(([caps, label]) => h('div', { class: 'k' }, h('span', {}, caps.map(kbd)), label)))];
+  el.replaceChildren(h('div', { class: 'help' },
+    h('div', { class: 'page-head' }, h('h1', {}, 'Keys'), h('span', { class: 'sub' }, `keymap ${st.keymap}, served by the daemon · SPC t k switches`)),
+    group('Move', [[[k.up, k.down], 'up and down'], [[k.left], 'fold, or go to the parent'], [[k.right], 'unfold, or open here'], [['g', 'g'], 'top'], [['G'], 'bottom'], [['n'], 'next session that needs you'], [['N'], 'the one before']]),
+    group('At point', [[['Enter'], "the real thing: a session's terminal, an object's link"], [[k.insert], 'reply: open here and type'], [['K'], 'detail card'], [['m'], 'mark'], [['Tab'], 'fold'], [['o'], 'open its link through the daemon'], [['/'], 'jump to anything']]),
+    group('Answer without opening', [[['a'], 'allow once'], [['A'], 'always allow'], [['d'], 'deny'], [['1'], 'first choice of a question'], [['x'], 'mark a finished turn as seen']]),
+    group('Leader', [[[' '], 'then a key; the choices are shown'], [[' ', ' '], 'jump to anything'], [[' ', 'Tab'], 'last buffer'], [[' ', 'w', 'v'], 'split into two slots'], [[' ', 'g', 'c'], 'consolidate'], [[' ', 'g', 'm'], 'move to a workstream']]),
+    group('Modes', [[['Esc'], 'normal, from anywhere; a draft is kept'], [['Enter'], 'in a reply: send'], [['⇧', 'Enter'], 'in a reply: new line']])));
+}
+
+// ---------- keys ----------
+function toggleFold(node) {
+  if (!node.foldable) return;
+  if (st.folded.has(node.id)) st.folded.delete(node.id); else st.folded.add(node.id);
+  render();
+}
+function movePoint(to) {
+  const at = st.nodes.findIndex((node) => node.id === st.point);
+  const next = to === 'top' ? 0 : to === 'bottom' ? st.nodes.length - 1 : Math.min(Math.max(at + to, 0), st.nodes.length - 1);
+  st.point = st.nodes[next].id;
+  renderRail();
+  renderLine();
+  if (st.card?.why === 'point') pointCard(); else closeCard();
+}
+function left(node) {
+  if (node.foldable && !st.folded.has(node.id)) return toggleFold(node);
+  const at = st.nodes.indexOf(node);
+  const parent = st.nodes.slice(0, at).reverse().find((other) => other.depth < node.depth);
+  if (parent) { st.point = parent.id; renderRail(); renderLine(); }
+}
+function right(node) {
+  if (node.foldable && st.folded.has(node.id)) return toggleFold(node);
+  if (node.foldable) return movePoint(1);
+  const buf = entityOf(node);
+  if (buf) visit(buf); else say('Closed. Enter resumes it over ACP.');
+}
+/** Enter: the real thing at point. */
+function primary(node) {
+  if (node.kind === 'ask' || node.kind === 'session') return focusTerminal(node.s);
+  if (node.kind === 'closed') return act('ResumeSession', `acp session/resume ${node.c.uri}`);
+  const buf = entityOf(node);
+  if (buf) visit(buf); else toggleFold(node);
+}
+function insert(session) {
+  const s = session ?? targetSession();
+  if (!s) return say('No session at point.');
+  if (s.control === 'ro') return say(`${s.uri} is read-only here. SPC s f forks it over ACP; Enter goes to its terminal.`);
+  if (st.focus === 'rail' || !same(st.slots[st.active].buf, { t: 'session', id: s.id })) visit({ t: 'session', id: s.id });
+  requestAnimationFrame(() => document.querySelector(`.slot[data-slot="${st.active}"] textarea`)?.focus());
+}
+function nextNeed(step) {
+  const asks = needs();
+  if (!asks.length) return say('Nothing needs you.');
+  // From the ask already open; otherwise from before the first one.
+  const open = st.slots[st.active].buf;
+  const at = asks.findIndex((s) => open.t === 'session' && open.id === s.id);
+  const s = asks[(at + step + asks.length) % asks.length];
+  st.focus = 'rail';
+  openSession(s, `need/${s.id}`);
+}
+function toggleMark(node) {
+  if (!node.s) return;
+  if (st.marked.has(node.s.id)) st.marked.delete(node.s.id); else st.marked.add(node.s.id);
+  movePoint(1);
+}
+function scrollSlot(step) {
+  const el = document.querySelector(`.slot[data-slot="${st.focus}"]`);
+  (el.querySelector('.conv') ?? el.querySelector('.slot-body')).scrollBy({ top: step * 90 });
+}
+function toNormal() {
+  if (st.picker) closePicker();
+  st.leader = null;
+  st.pending = null;
+  st.mode = 'NORMAL';
+  $('#help').hidden = true;
+  closeCard();
+  renderWhichKey();
+  document.activeElement?.blur?.();
+  render();
+}
+function normalKey(event) {
+  const k = KEYMAPS[st.keymap], key = event.key, inRail = st.focus === 'rail';
+  const node = pointNode(), s = targetSession();
+  if (st.pending === 'g') {
+    st.pending = null;
+    if (key === 'g' && inRail) return movePoint('top');
+    if (key === 'x') return openAtPoint();
+    return renderLine();
+  }
+  const overlap = !inRail && st.slots[st.focus].buf.t === 'overlap';
+  if (overlap && '123'.includes(key)) {
+    const buf = st.slots[st.focus].buf;
+    return choose(buf.id === 'marked' ? st.markedOverlap : OVERLAPS.find((o) => o.id === buf.id), Number(key) - 1);
+  }
+  if (s?.ask?.kind === 'approval' && ['a', 'A', 'd'].includes(key)) return permit(s, { a: 'allow_once', A: 'allow_always', d: 'reject_once' }[key]);
+  if (s?.ask?.kind === 'question' && s.ask.choices[Number(key) - 1]) return send(s, s.ask.choices[Number(key) - 1]);
+  if (s?.ask?.kind === 'review' && key === 'x') return seen(s);
+  const run = {
+    [k.up]: () => (inRail ? movePoint(-1) : scrollSlot(-1)), ArrowUp: () => (inRail ? movePoint(-1) : scrollSlot(-1)),
+    [k.down]: () => (inRail ? movePoint(1) : scrollSlot(1)), ArrowDown: () => (inRail ? movePoint(1) : scrollSlot(1)),
+    [k.left]: () => (inRail ? left(node) : focusDir(-1)), ArrowLeft: () => (inRail ? left(node) : focusDir(-1)),
+    [k.right]: () => (inRail ? right(node) : focusDir(1)), ArrowRight: () => (inRail ? right(node) : focusDir(1)),
+    Tab: () => inRail && toggleFold(node),
+    Enter: () => (inRail ? primary(node) : s ? focusTerminal(s) : null),
+    [k.insert]: () => insert(),
+    K: () => (st.card?.why === 'point' ? closeCard() : pointCard()),
+    m: () => inRail && toggleMark(node),
+    n: () => nextNeed(1), N: () => nextNeed(-1),
+    o: openAtPoint,
+    g: () => { st.pending = 'g'; renderLine(); },
+    G: () => inRail && movePoint('bottom'),
+    '/': () => openPicker('all'),
+    ' ': () => { st.mode = 'LEADER'; st.leader = []; closeCard(); renderWhichKey(); renderLine(); },
+    '?': toggleHelp,
+  }[key];
+  if (run) { event.preventDefault(); run(); }
+}
+document.addEventListener('keydown', (event) => {
+  if (event.metaKey || event.altKey) return;
+  if (st.picker) return pickerKey(event);
+  if (event.key === 'Escape') { event.preventDefault(); return toNormal(); }
+  if (event.target.matches?.('textarea, input')) return;
+  if (!$('#help').hidden) return toNormal();
+  if (st.mode === 'LEADER') return leaderKey(event);
+  if (!event.ctrlKey) normalKey(event);
+}, true);
+document.addEventListener('focusin', (event) => { if (event.target.matches?.('textarea[data-sid]')) { st.mode = 'INSERT'; renderLine(); } });
+document.addEventListener('focusout', (event) => { if (event.target.matches?.('textarea[data-sid]') && st.mode === 'INSERT') { st.mode = 'NORMAL'; renderLine(); } });
+
+// ---------- the pointer ----------
+function nodeAt(target) {
+  const row = target?.closest?.('.row');
+  return row && st.nodes.find((node) => node.id === row.dataset.id);
+}
+$('#rail').addEventListener('click', (event) => {
+  const node = nodeAt(event.target);
+  if (!node) return;
+  // The first click redraws the row, so no `dblclick` reaches it; the
+  // click count says this is the second of two.
+  if (event.detail === 2 && node.s) return focusTerminal(node.s);
+  st.focus = 'rail';
+  st.point = node.id;
+  closeCard();
+  const buf = !event.target.closest('.chev') && entityOf(node);
+  if (buf) visit(buf, { focus: false }); else if (node.foldable) toggleFold(node); else render();
+});
+$('#help').addEventListener('click', toNormal);
+
+render();
+</script>
+</body>
+</html>
