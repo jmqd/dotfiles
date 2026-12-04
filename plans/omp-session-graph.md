@@ -24,7 +24,7 @@ Reasons, in order of weight:
    slot, idle recaps in `history.db`, the ownership lease, and terminal
    breadcrumbs are specified in omp's `session.md`. A reader needs no
    cooperation from running sessions, so it covers sessions that started before
-   it was installed, sessions in other profiles, and pi sessions.
+   it was installed and sessions in other profiles.
 2. **A web page needs one owning process.** An extension runs once per session,
    so no session can own the port. `omp-phone` already solved this with a
    companion daemon; this follows the same layout (`src/`, `web/`,
@@ -70,9 +70,14 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
   objects, branches, and files.
 - **Subagents do real work.** 2,012 nested subagent transcripts sit under 270
   top-level sessions. Their references belong to the root session.
-- **pi sessions use the same v3 entry model** without a title slot, lease, or
-  recaps. 85 exist; the newest was written in June. One reader serves both;
-  pi falls back to modification time for liveness and to the model for a name.
+- **`pi` on this machine is omp.** The `pi` binary is a symlink to `omp`
+  19.1.0 and `pi config path` prints `~/.omp/agent`, so a session started as
+  `pi` is an omp session with a lease.
+  `~/.pi/agent/sessions` is a legacy archive: 85 files, none written since
+  June. Its files share the v3 header and the `user`/`assistant`/`toolResult`
+  message and `toolCall` block shapes, so one parser reads both. They carry no
+  title slot, recaps, lease, terminal breadcrumb, or `custom` lifecycle
+  entries.
 - **Headless model calls work and leave no trace.** `omp -p --no-session
   --no-tools --no-extensions --no-skills --no-rules --no-context-files
   --no-title --model smol` with the prompt on stdin returned JSON in 2.2 s and
@@ -82,7 +87,7 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
 
 ```text
 ~/.omp/agent/sessions/**.jsonl   history.db   omp session lease   git, gh
-~/.pi/agent/sessions/**.jsonl        |               |               |
+(optional extra roots)               |               |               |
             |                        |               |               |
             v                        v               v               v
    +------------------------------- omp-graph serve ----------------------+
@@ -123,8 +128,9 @@ only writer. Nothing under `~/.omp` or `~/.pi` is ever written.
 
 Nodes:
 
-- **Session**: id, source (`Omp` or `Pi`), profile, cwd, repository, title,
-  summary, liveness, activity, tty, subagent count, created, modified.
+- **Session**: id, root (the session store it came from), profile, cwd,
+  repository, title, summary, liveness, activity, tty, subagent count, created,
+  modified.
 - **Object**: kind (`PullRequest`, `Issue`, `Commit`, `SlackThread`), canonical
   key, URL, resolution.
 - **Initiative**: a named group of sessions. Rendered as a container.
@@ -162,9 +168,15 @@ Session-to-session edge kinds:
 The branch is sampled with `git -C <cwd> rev-parse --abbrev-ref HEAD` while a
 session is live. A session never observed live has an unknown branch.
 
-### Activity state
+### Liveness and activity
 
-Derived from the transcript tail of a live session; no model involved.
+Liveness is `Live` (lease held), `NotLive` (lease queried and not held), or
+`Unknown`. A session from a root with no lease mechanism, such as the legacy
+`~/.pi` archive, is always `Unknown`: the daemon never infers an open session
+from a modification time. "Open" on the page means `Live`.
+
+Activity is derived from the transcript tail of a `Live` session; no model is
+involved.
 
 - `WaitingOnUser`: an unresolved `tool_approval_requested`, or an `ask` tool
   call with no result. omp writes the approval record for exactly this purpose.
@@ -173,8 +185,9 @@ Derived from the transcript tail of a live session; no model involved.
 - `Idle`: the tail is an assistant message with `stopReason: "stop"`.
 - `Unknown`: anything else.
 
-A session without a lease is `Closed`, or `Interrupted` when its last
-`session_exit` is abnormal or missing after a non-terminal tail.
+A `NotLive` session is `Closed`, or `Interrupted` when its last `session_exit`
+is abnormal or missing after a non-terminal tail. A session with `Unknown`
+liveness has `Unknown` activity.
 
 ### Model use
 
@@ -295,5 +308,6 @@ Each stage is one or more verified commits and is usable on its own.
 2. **Scope.** Live sessions plus a 7-day window (default), or live only?
 3. **Model.** Which model for summaries and clustering, given that `smol` is
    Opus 5.5?
-4. **pi.** Include pi sessions (default: yes, same reader), given none has been
-   written since June?
+4. **Legacy pi archive.** Leave `~/.pi/agent/sessions` out (default), or index
+   it as an extra root? It can never show as open, and the model would have to
+   name every session in it.
