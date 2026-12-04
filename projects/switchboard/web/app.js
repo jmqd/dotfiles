@@ -754,8 +754,30 @@ async function loadHistory() {
   render();
 }
 
+/**
+ * Trades a token in the address for the sign-in cookie. The token is taken
+ * out of the address first, so it stays out of the history and of bookmarks.
+ */
+async function signIn() {
+  const match = /^#token=([0-9a-f]+)$/.exec(location.hash);
+  if (!match) return;
+  history.replaceState(null, "", location.pathname);
+  await fetch("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: match[1] }),
+  });
+}
+
 async function load() {
   const response = await fetch("/api/graph");
+  if (response.status === 401) {
+    $("status").textContent = "Not signed in.";
+    $("notice").hidden = false;
+    $("notice").textContent =
+      "This browser is not signed in. Run `switchboard login-url` in a terminal and open the address it prints.";
+    return;
+  }
   if (!response.ok) {
     $("status").textContent = `Could not load the graph (${response.status}).`;
     return;
@@ -814,14 +836,22 @@ $("panel-body").addEventListener(
 $("history").addEventListener("toggle", () => {
   if ($("history").open) loadHistory();
 });
-window.addEventListener("hashchange", adoptHash);
-
-const events = new EventSource("/api/events");
-events.addEventListener("version", (event) => {
-  if (!state.graph || Number(event.data) !== state.graph.version) load();
-  else render();
+window.addEventListener("hashchange", async () => {
+  if (!location.hash.startsWith("#token=")) return adoptHash();
+  // The sign-in address was opened in a tab that already shows the page.
+  await signIn();
+  location.reload();
 });
-events.onerror = () => {
-  $("status").textContent = "Disconnected from switchboard; retrying…";
-};
-load().then(adoptHash);
+
+signIn().then(() => {
+  const events = new EventSource("/api/events");
+  events.addEventListener("version", (event) => {
+    if (!state.graph || Number(event.data) !== state.graph.version) load();
+    else render();
+  });
+  events.onerror = () => {
+    // A browser that is not signed in is told so when the graph loads.
+    if (state.graph) $("status").textContent = "Disconnected from switchboard; retrying…";
+  };
+  load().then(adoptHash);
+});

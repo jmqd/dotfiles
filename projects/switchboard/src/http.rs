@@ -1,21 +1,22 @@
 //! The local web page and its JSON API.
 //!
 //! The API serves transcript excerpts, so it answers only requests addressed
-//! to the loopback origin and made by the page itself.
+//! to the loopback origin, made by the page itself, and signed in with the
+//! token from the state directory.
 
 use std::convert::Infallible;
 use std::sync::{Arc, RwLock};
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN,
+    REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +24,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
 
+use crate::auth::Token;
 use crate::conversation;
 use crate::engine::Snapshot;
 use crate::object::EdgeKind;
@@ -49,6 +51,10 @@ pub struct Shared {
     pub jobs: mpsc::Sender<Job>,
     /// `Host` header values that name this server.
     pub hosts: Vec<String>,
+    pub token: Token,
+    /// Name of the sign-in cookie. Cookies ignore the port, so the name
+    /// carries it: two daemons on one machine keep separate sign-ins.
+    pub cookie: String,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -101,6 +107,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/style.css",
             get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))),
         )
+        .route("/api/login", post(login))
         .route("/graph.svg", get(graph_svg))
         .route("/api/graph", get(graph))
         .route("/api/history", get(history))
@@ -116,22 +123,55 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
     ([(CONTENT_TYPE, content_type)], body)
 }
 
-/// Refuses requests that a foreign page or a rebound DNS name could make.
+/// Paths served without signing in: the page itself, which explains how to
+/// sign in, and the request that does it.
+const PUBLIC: [&str; 4] = ["/", "/app.js", "/style.css", "/api/login"];
+
+/// Refuses requests that a foreign page or a rebound DNS name could make, and
+/// requests for anything private that do not carry the token.
 async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
     // Scoped so the borrow of the request ends before the handler runs.
-    let allowed = {
+    let refusal = {
         let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
-        let host_ok =
-            header(HOST.as_str()).is_some_and(|host| shared.hosts.iter().any(|h| h == host));
-        // Browsers send Sec-Fetch-Site; `none` is a typed address or a bookmark.
-        let site_ok =
-            header("sec-fetch-site").is_none_or(|site| site == "same-origin" || site == "none");
-        host_ok && site_ok
+        let ours = |host: &str| shared.hosts.iter().any(|h| h == host);
+        let reads = request.method() == Method::GET || request.method() == Method::HEAD;
+        let host_ok = header(HOST.as_str()).is_some_and(ours);
+        // Browsers send Sec-Fetch-Site; `none` is a typed address or a
+        // bookmark, which can open the page but not change anything.
+        let site_ok = match header("sec-fetch-site") {
+            None | Some("same-origin") => true,
+            Some("none") => reads,
+            Some(_) => false,
+        };
+        let origin_ok = reads
+            || header(ORIGIN.as_str())
+                .is_none_or(|origin| origin.strip_prefix("http://").is_some_and(ours));
+        let signed_in = || {
+            let bearer = header(AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer "));
+            let cookie = header(COOKIE.as_str()).and_then(|cookies| {
+                cookies.split(';').find_map(|cookie| {
+                    cookie
+                        .trim()
+                        .strip_prefix(shared.cookie.as_str())?
+                        .strip_prefix('=')
+                })
+            });
+            bearer
+                .or(cookie)
+                .is_some_and(|shown| shared.token.matches(shown))
+        };
+        if !(host_ok && site_ok && origin_ok) {
+            Some((StatusCode::FORBIDDEN, "forbidden"))
+        } else if PUBLIC.contains(&request.uri().path()) || signed_in() {
+            None
+        } else {
+            Some((StatusCode::UNAUTHORIZED, "not signed in"))
+        }
     };
-    if !allowed {
-        return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
-    }
-    let mut response = next.run(request).await;
+    let mut response = match refusal {
+        Some((status, why)) => failure(status, why),
+        None => next.run(request).await,
+    };
     let headers = response.headers_mut();
     headers.insert(
         CONTENT_SECURITY_POLICY,
@@ -141,6 +181,25 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[derive(Deserialize)]
+struct Login {
+    token: String,
+}
+
+/// Trades the token for a cookie, which the browser then sends by itself.
+async fn login(State(shared): State<Arc<Shared>>, Json(body): Json<Login>) -> Response {
+    if !shared.token.matches(&body.token) {
+        return failure(StatusCode::UNAUTHORIZED, "wrong token");
+    }
+    // Scripts cannot read it, other sites cannot send it, and it lasts a year.
+    let cookie = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
+        shared.cookie,
+        shared.token.as_str()
+    );
+    (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
 }
 
 fn failure(status: StatusCode, what: &str) -> Response {

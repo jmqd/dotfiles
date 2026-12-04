@@ -1,6 +1,7 @@
 //! Maps live omp sessions to the pull requests, issues and threads they touch,
 //! and serves the result as a local web page.
 
+mod auth;
 mod conversation;
 mod discover;
 mod engine;
@@ -99,6 +100,12 @@ enum Command {
         #[arg(long)]
         history: bool,
     },
+    /// Print the address that signs a browser in to the page.
+    LoginUrl {
+        /// Port the daemon serves on
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+    },
 }
 
 fn config(common: Common) -> Result<Config, String> {
@@ -153,6 +160,7 @@ async fn main() -> ExitCode {
                 serve(cfg, port, Duration::from_secs(poll_seconds)).await
             }
             Command::Dump { session, history } => dump(cfg, session.as_deref(), history).await,
+            Command::LoginUrl { port } => login_url(&cfg, port),
         },
         Err(err) => Err(err),
     };
@@ -212,7 +220,18 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
     Ok(())
 }
 
+/// The token travels in the fragment, which browsers do not send to servers
+/// or keep in the address after the page has read it.
+fn login_url(cfg: &Config, port: u16) -> Result<(), String> {
+    let token = auth::Token::load_or_create(&cfg.state_dir)
+        .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
+    println!("http://{HOST_NAME}:{port}/#token={}", token.as_str());
+    Ok(())
+}
+
 async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
+    let token = auth::Token::load_or_create(&cfg.state_dir)
+        .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
@@ -234,6 +253,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             .iter()
             .map(|host| format!("{host}:{port}"))
             .collect(),
+        token,
+        cookie: format!("switchboard-{port}"),
     });
 
     let app = http::router(Arc::clone(&shared));

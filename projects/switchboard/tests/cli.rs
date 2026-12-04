@@ -222,18 +222,36 @@ impl World {
             .next()
             .and_then(|port| port.parse().ok())
             .unwrap_or_else(|| panic!("no port in {line:?}"));
-        Server { child, port }
+        // The address a user would open carries the token.
+        let printed = self.run(&["login-url", "--port", &format!("{port}")]);
+        let address = String::from_utf8(printed.stdout).unwrap();
+        let (page, token) = address.trim().split_once("/#token=").unwrap();
+        assert_eq!(page, format!("http://switchboard.localhost:{port}"));
+        Server {
+            child,
+            port,
+            token: token.to_owned(),
+        }
     }
 }
 
 struct Server {
     child: Child,
     port: u16,
+    token: String,
+}
+
+/// What the server answered.
+struct Reply {
+    status: u16,
+    /// The status line and headers.
+    head: String,
+    body: String,
 }
 
 impl Server {
-    /// Sends one request and returns the status and body.
-    fn request(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    /// Sends one request as given, without signing in. A body is sent as JSON.
+    fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let mut request = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
         if !headers
@@ -245,7 +263,14 @@ impl Server {
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
+        if !body.is_empty() {
+            request.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
         request.push_str("\r\n");
+        request.push_str(body);
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -254,11 +279,20 @@ impl Server {
             .nth(1)
             .and_then(|code| code.parse().ok())
             .unwrap();
-        let body = response
+        let (head, body) = response
             .split_once("\r\n\r\n")
-            .map(|(_, body)| body.to_owned())
+            .map(|(head, body)| (head.to_owned(), body.to_owned()))
             .unwrap_or_default();
-        (status, body)
+        Reply { status, head, body }
+    }
+
+    /// Sends one signed-in request and returns the status and body.
+    fn request(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+        let bearer = format!("Bearer {}", self.token);
+        let mut signed = vec![("Authorization", bearer.as_str())];
+        signed.extend_from_slice(headers);
+        let reply = self.send(method, path, &signed, "");
+        (reply.status, reply.body)
     }
 
     fn get(&self, path: &str) -> Value {
@@ -735,6 +769,62 @@ fn the_api_answers_only_the_loopback_origin_and_same_site_requests() {
         );
     }
     assert_eq!(server.request("POST", "/api/graph", &[]).0, 405);
+}
+
+#[test]
+fn nothing_private_is_served_until_the_token_is_shown() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    let server = world.serve();
+
+    // The page loads, so that it can say how to sign in; its data does not.
+    for path in ["/", "/app.js", "/style.css"] {
+        assert_eq!(server.send("GET", path, &[], "").status, 200, "{path}");
+    }
+    for path in [
+        "/api/graph",
+        "/graph.svg",
+        "/api/events",
+        "/api/history",
+        "/api/sessions/s1/conversation",
+    ] {
+        assert_eq!(server.send("GET", path, &[], "").status, 401, "{path}");
+    }
+    let wrong = [("Authorization", "Bearer 0000")];
+    assert_eq!(server.send("GET", "/api/graph", &wrong, "").status, 401);
+
+    // A wrong token signs nobody in; the right one is traded for a cookie
+    // that scripts cannot read and other sites cannot send.
+    let refused = server.send("POST", "/api/login", &[], r#"{"token":"0000"}"#);
+    assert_eq!(refused.status, 401);
+    assert!(!refused.head.to_lowercase().contains("set-cookie"));
+    let body = json!({"token": server.token}).to_string();
+    let accepted = server.send("POST", "/api/login", &[], &body);
+    assert_eq!(accepted.status, 204);
+    let cookie = accepted
+        .head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    let pair = cookie.split(';').next().unwrap();
+    assert_eq!(
+        server
+            .send("GET", "/api/graph", &[("Cookie", pair)], "")
+            .status,
+        200
+    );
+
+    // Another site's page cannot sign in on the user's behalf, even with
+    // the token, nor can a link or a form that only opens the address.
+    let origin = [("Origin", "https://evil.example")];
+    assert_eq!(
+        server.send("POST", "/api/login", &origin, &body).status,
+        403
+    );
+    let typed = [("Sec-Fetch-Site", "none")];
+    assert_eq!(server.send("POST", "/api/login", &typed, &body).status, 403);
 }
 
 #[test]
