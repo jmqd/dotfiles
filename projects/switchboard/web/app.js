@@ -606,12 +606,25 @@ function adoptHash() {
   render();
 }
 
-for (const menu of [$("strength"), $("folder")]) {
-  menu.addEventListener("change", () => {
+$("strength").addEventListener("change", () => {
+  render();
+  loadGraphDrawing();
+});
+$("folder").addEventListener("change", () => {
+  // A chosen session the filter takes off the map gives way to the first
+  // session that is on it.
+  const chosen = state.selection;
+  const session =
+    chosen?.type === "session" && chosen.scope === "live"
+      ? state.graph?.sessions.find((s) => s.id === chosen.id)
+      : null;
+  if (session && folderFilter() && groupKey(session) !== folderFilter()) {
+    select(null);
+  } else {
     render();
-    loadGraphDrawing();
-  });
-}
+  }
+  loadGraphDrawing();
+});
 $("graph").addEventListener("click", activateGraphNode);
 $("graph").addEventListener("keydown", activateGraphNode);
 $("history").addEventListener("toggle", () => {
