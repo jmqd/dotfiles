@@ -7,64 +7,89 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
-  <h1>switchboard</h1>
+<header id="topbar">
+  <div class="brand-group">
+    <h1>switchboard</h1>
+    <span id="mode-pill" class="mode-pill mode-normal" title="Modal input state (Esc returns to NORMAL)">NORMAL</span>
+    <span id="keymap-pill" class="keymap-pill" title="Active directional keymap">hjkl</span>
+    <span id="mark-pill" class="mark-pill" hidden></span>
+  </div>
   <p id="status" role="status">Loading…</p>
-  <label>Links shown
-    <select id="strength">
-      <option value="created">only what a session created</option>
-      <option value="branch">+ its branch's pull request</option>
-      <option value="acted">+ what it changed</option>
-      <option value="pasted">+ what you pasted</option>
-      <option value="viewed" selected>+ what it looked at</option>
-      <option value="mentioned">everything, even mentions</option>
-    </select>
-  </label>
-  <label>Folder
-    <select id="folder">
-      <option value="">all</option>
-    </select>
-  </label>
+  <div class="toolbar" role="toolbar" aria-label="Workspace controls">
+    <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Session workspace (SPC w o)">Workspace</button>
+    <button type="button" id="btn-view-board" class="tool-btn" aria-pressed="false" title="Workstream summarization board (SPC w b)">Board</button>
+    <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Link topology SVG (SPC w g)">Topology</button>
+    <button type="button" id="btn-split" class="tool-btn" aria-pressed="false" title="Side-by-side 2-slot split (SPC w v)">Split</button>
+    <button type="button" id="btn-picker" class="tool-btn" title="Jump to session or PR (SPC s)">Jump</button>
+    <button type="button" id="btn-spawn" class="tool-btn" title="Start ACP session (SPC a n)">+ ACP</button>
+    <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
+  </div>
 </header>
 <p id="notice" hidden></p>
-<main>
-  <div id="content">
-    <section id="map" aria-label="Open sessions by folder, and what they link">
-      <ul id="legend" aria-label="Legend">
-        <li><span class="dot is-working"></span>working</li>
-        <li><span class="dot is-waitingOnUser"></span>waiting on you</li>
-        <li><span class="dot is-idle"></span>idle</li>
-        <li class="gap"><span class="line created"></span>created</li>
-        <li><span class="line branch"></span>branch's PR</li>
-        <li><span class="line acted"></span>changed</li>
-        <li><span class="line pasted"></span>you pasted</li>
-        <li><span class="line viewed"></span>looked at</li>
-        <li><span class="line mentioned"></span>mentioned</li>
-        <li class="gap"><span class="line rel"></span>related sessions</li>
-        <li><span class="swatch inferred"></span>inferred by the model</li>
-      </ul>
-      <div id="graph"></div>
-    </section>
-    <section id="sessions" aria-label="Open sessions"></section>
-    <details id="history" hidden>
-      <summary id="history-summary"></summary>
-      <section id="history-sessions" aria-label="Recent sessions that are not open"></section>
-    </details>
-  </div>
-  <aside id="panel">
-    <div id="panel-head"></div>
-    <div id="panel-body"></div>
-    <form id="composer" hidden>
-      <p id="composer-note" class="muted" hidden></p>
-      <textarea id="composer-text" rows="3" maxlength="32000" placeholder="Message this session. Enter sends, Shift+Enter starts a line." aria-label="Message this session"></textarea>
-      <div class="row">
-        <span id="composer-status" class="muted" role="status"></span>
-        <button type="button" id="composer-stop" hidden>Stop</button>
-        <button type="submit" id="composer-send">Send</button>
+<main id="layout">
+  <nav id="rail" aria-label="Triage and workstreams">
+    <div id="rail-filter-bar">
+      <input id="rail-filter" type="search" placeholder="Filter sessions, PRs, branches… (/)" aria-label="Filter rail">
+    </div>
+    <div id="rail-list" tabindex="0" role="listbox" aria-label="Sessions and workstreams"></div>
+  </nav>
+  <section id="stage" aria-label="Main workspace">
+    <div id="slots">
+      <article id="slot-0" class="slot is-focused" data-slot="0"></article>
+      <article id="slot-1" class="slot" data-slot="1" hidden></article>
+    </div>
+    <div id="board-view" hidden></div>
+    <div id="topology-view" hidden>
+      <div class="topology-bar">
+        <label>Cluster
+          <select id="cluster-mode">
+            <option value="workstream" selected>workstreams</option>
+            <option value="folder">repositories &amp; folders</option>
+          </select>
+        </label>
+        <label>Links shown
+          <select id="strength">
+            <option value="pinned">only pinned</option>
+            <option value="created">+ created</option>
+            <option value="branch">+ branch's PR</option>
+            <option value="acted">+ changed</option>
+            <option value="pasted">+ pasted</option>
+            <option value="viewed" selected>+ looked at</option>
+            <option value="mentioned">everything, even mentions</option>
+          </select>
+        </label>
+        <label>Folder
+          <select id="folder">
+            <option value="">all</option>
+          </select>
+        </label>
+        <ul id="legend" aria-label="Legend">
+          <li><span class="dot is-working"></span>working</li>
+          <li><span class="dot is-waitingOnUser"></span>waiting</li>
+          <li><span class="dot is-idle"></span>idle</li>
+          <li class="gap"><span class="line created"></span>pinned / created</li>
+          <li><span class="line branch"></span>branch PR</li>
+          <li><span class="line acted"></span>changed</li>
+          <li><span class="line pasted"></span>pasted</li>
+          <li><span class="line viewed"></span>viewed</li>
+          <li><span class="swatch inferred"></span>inferred</li>
+        </ul>
       </div>
-    </form>
-  </aside>
+      <div id="graph"></div>
+    </div>
+  </section>
 </main>
+<aside id="hover-card" role="dialog" aria-label="Entity details" hidden></aside>
+<aside id="which-key" aria-live="polite" hidden></aside>
+<div id="picker-backdrop" class="modal-backdrop" hidden>
+  <div id="picker-modal" role="dialog" aria-modal="true" aria-label="Jump picker">
+    <input id="picker-input" type="text" autocomplete="off" spellcheck="false" placeholder="Type space-separated tokens to narrow…">
+    <ul id="picker-results" role="listbox"></ul>
+  </div>
+</div>
+<div id="sheet-backdrop" class="modal-backdrop" hidden>
+  <div id="sheet-modal" role="dialog" aria-modal="true"></div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

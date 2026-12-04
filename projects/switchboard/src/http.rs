@@ -268,6 +268,8 @@ struct DrawQuery {
     min: EdgeKind,
     /// Only sessions in this repository, or in this folder outside one.
     group: Option<String>,
+    /// Cluster boxes by `workstream` or `folder` (default).
+    cluster: Option<String>,
 }
 
 async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQuery>) -> Response {
@@ -276,6 +278,7 @@ async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQu
         &svg::Filter {
             min: query.min,
             group: query.group.as_deref().filter(|group| !group.is_empty()),
+            by_workstream: query.cluster.as_deref() == Some("workstream"),
         },
     );
     ([(CONTENT_TYPE, "image/svg+xml; charset=utf-8")], drawing).into_response()

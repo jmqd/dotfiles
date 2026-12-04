@@ -42,6 +42,8 @@ pub struct Filter<'a> {
     pub min: EdgeKind,
     /// Only sessions in this folder group; see [`group_key`].
     pub group: Option<&'a str>,
+    /// Group boxes by workstream instead of repository/folder.
+    pub by_workstream: bool,
 }
 
 /// What sessions are grouped by: the repository, or the folder outside one.
@@ -181,17 +183,37 @@ impl Group<'_> {
 
 /// The graph as one `<svg>` element.
 pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
-    // Folder groups in order of their most pressing session.
+    let mut ws_name_of: BTreeMap<&str, &str> = BTreeMap::new();
+    if filter.by_workstream {
+        for ws in &graph.workstreams {
+            for sid in &ws.sessions {
+                ws_name_of.insert(sid.as_str(), ws.name.as_str());
+            }
+        }
+    }
+    // Folder or workstream groups in order of their most pressing session.
     let mut groups: Vec<Group<'_>> = Vec::new();
     let mut group_of: BTreeMap<&str, usize> = BTreeMap::new();
     for session in &graph.sessions {
-        let key = group_key(session);
-        if filter.group.is_some_and(|wanted| wanted != key) {
+        let folder_key = group_key(session);
+        if filter.group.is_some_and(|wanted| wanted != folder_key) {
             continue;
         }
+        let key = if filter.by_workstream {
+            ws_name_of
+                .get(session.id.as_str())
+                .copied()
+                .unwrap_or(folder_key)
+        } else {
+            folder_key
+        };
+        let label_override = filter
+            .by_workstream
+            .then(|| ws_name_of.get(session.id.as_str()).copied())
+            .flatten();
         let index = *group_of.entry(key).or_insert_with(|| {
             groups.push(Group {
-                repository: session.repository.as_deref(),
+                repository: label_override.or(session.repository.as_deref()),
                 folders: Vec::new(),
                 sessions: Vec::new(),
             });
