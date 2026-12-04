@@ -100,7 +100,8 @@ kbd { display: inline-block; min-width: 17px; padding: 0 4px; border: 1px solid 
 .lens.some kbd { border-color: var(--needs-line); color: var(--needs); }
 
 /* One thing in focus. Beside a list, a preview of the row at point. */
-#main { display: grid; justify-content: center; min-height: 0; }
+/* Clipped, so that a pane sliding in cannot widen the page and let it scroll sideways. */
+#main { display: grid; justify-content: center; min-height: 0; overflow: clip; }
 #main.split { grid-template-columns: clamp(380px, 44%, 620px) minmax(0, 1fr); justify-content: stretch; }
 #main.solo { grid-template-columns: minmax(0, 760px); }
 #main.leaf { grid-template-columns: minmax(0, 920px); }
@@ -247,12 +248,13 @@ kbd { display: inline-block; min-width: 17px; padding: 0 4px; border: 1px solid 
 .wk.prefix span { color: var(--merged); }
 
 #help { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(24, 25, 28, .28); }
-.help-box { width: min(840px, calc(100vw - 32px)); max-height: calc(100vh - 60px); overflow: auto; padding: 20px 24px; border: 1px solid var(--line2); border-radius: 12px; background: var(--pane); box-shadow: var(--shadow); }
+.help-box { width: min(1060px, calc(100vw - 32px)); max-height: calc(100vh - 60px); overflow: auto; padding: 20px 24px; border: 1px solid var(--line2); border-radius: 12px; background: var(--pane); box-shadow: var(--shadow); }
 .help-box h2 { margin: 0 0 4px; font-size: 16px; }
 .help-box h3 { margin: 16px 0 6px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
-.keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px 18px; }
+.keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 6px 18px; }
 .keys div { display: flex; align-items: center; gap: 8px; }
-.keys .caps { display: inline-flex; flex: none; gap: 3px; min-width: 66px; }
+.keys .caps { display: inline-flex; flex: none; flex-wrap: wrap; gap: 3px 8px; width: 92px; }
+.keys .bind { display: inline-flex; gap: 2px; }
 
 @media (max-width: 860px) {
   .line-hints, .brand .mock { display: none; }
@@ -283,11 +285,36 @@ kbd { display: inline-block; min-width: 17px; padding: 0 4px; border: 1px solid 
 // data, no daemon. Each action the real page would send to the daemon is
 // named in the bottom line instead of being carried out.
 
-// The daemon serves the keymap; these are its two presets.
-const KEYMAPS = {
-  hjkl: { up: 'k', down: 'j', left: 'h', right: 'l', insert: 'i', steer: 'I' },
-  ijkl: { up: 'i', down: 'k', left: 'j', right: 'l', insert: 'I', steer: 'S' },
-};
+// The daemon serves the keymap as `{ normal, leader }`, each from keys to a
+// command id (`src/keymap.rs`). These are its two presets as this design would
+// have them; an id the built page already has keeps its name.
+function keymapOf(preset) {
+  const moves = preset === 'hjkl'
+    ? { h: 'nav.left', j: 'nav.down', k: 'nav.up', l: 'nav.right', i: 'mode.insert', I: 'mode.steer' }
+    : { i: 'nav.up', j: 'nav.left', k: 'nav.down', l: 'nav.right', I: 'mode.insert', S: 'mode.steer' };
+  return {
+    normal: {
+      ...moves,
+      ArrowUp: 'nav.up', ArrowDown: 'nav.down', ArrowLeft: 'nav.left', ArrowRight: 'nav.right',
+      gg: 'nav.top', G: 'nav.bottom', '[': 'nav.previous', ']': 'nav.next', '/': 'list.filter', K: 'preview.toggle',
+      Enter: 'entity.activate', o: 'entity.openExternal', gx: 'entity.openExternal',
+      a: 'ask.allowOnce', A: 'ask.allowAlways', d: 'ask.reject', 1: 'ask.choose1', 2: 'ask.choose2', 3: 'ask.choose3', x: 'ask.seen',
+      m: 'mark.toggle', u: 'mark.clear', '?': 'help.toggle', ' ': 'mode.leader',
+    },
+    leader: {
+      p: 'lens.projects', s: 'lens.sessions', r: 'lens.repos', w: 'lens.workstreams', o: 'lens.objects', n: 'lens.needs',
+      ' ': 'picker.all', Tab: 'view.alternate',
+      'a n': 'acp.spawn', 'a f': 'acp.fork', 'a r': 'acp.resume', 'a x': 'acp.abort', 'a t': 'entity.focusTerminal',
+      'g c': 'group.consolidate', 'g w': 'group.move', 'g l': 'group.pin', 'g m': 'group.muteOverlap',
+      't k': 'mock.keymap', 't v': 'preview.toggle',
+      '?': 'help.toggle',
+    },
+  };
+}
+const KEYMAPS = { hjkl: keymapOf('hjkl'), ijkl: keymapOf('ijkl') };
+// Keys that are one stroke though their name is long. Any other long binding is a chord, such as gg.
+const NAMED = ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+const MODIFIERS = ['Shift', 'Control', 'Alt', 'Meta'];
 
 const PROJECTS = [
   { id: 'sb', name: 'Switchboard', hue: '#5468e0' },
@@ -476,14 +503,18 @@ const CONTROL = {
 const ASK_ICON = { approval: 'bang', question: 'q', review: 'eye' };
 const ASK_WORD = { approval: 'Approval', question: 'Question', review: 'Finished' };
 const ASK_RANK = { approval: 0, question: 1, review: 2 };
-const KEYCAP = { Enter: 'RET', Esc: 'ESC', ' ': 'SPC', Tab: 'TAB', ArrowUp: '↑', ArrowDown: '↓' };
+const KEYCAP = { Enter: 'RET', Esc: 'ESC', ' ': 'SPC', Tab: 'TAB', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→' };
 const cap = (key) => KEYCAP[key] ?? key;
-// How a message reaches a turn under way: [what it does, the reply box's prompt].
+// How a message reaches a turn under way, by the daemon's name for it:
+// [label, what it does, the reply box's prompt].
 const WAYS = {
-  'follow-up': ['Wait until the turn ends', 'Queue a message for when the turn ends…'],
-  steer: ['Redirect the turn now', 'Steer the turn under way…'],
-  aside: ['Add context without redirecting', 'Add context to the turn under way…'],
+  followUp: ['follow-up', 'Wait until the turn ends', 'Queue a message for when the turn ends…'],
+  steer: ['steer', 'Redirect the turn now', 'Steer the turn under way…'],
+  aside: ['aside', 'Add context without redirecting', 'Add context to the turn under way…'],
 };
+// The bottom line names actions as the daemon does (`src/actions.rs`). The
+// design needs these two as well, and the daemon has no such action.
+const MISSING_ACTIONS = ['moveSession', 'markSeen'];
 
 const ICONS = {
   logo: '<circle cx="4" cy="4.6" r="2"/><circle cx="12" cy="11.4" r="2"/><path d="M6 4.6h2.6a2.6 2.6 0 0 1 2.6 2.6v2.2"/>',
@@ -568,7 +599,12 @@ const overlapsAmong = (ss) => OVERLAPS.filter((o) => !o.muted && o.sessions.some
 const overlapOf = (id) => (id === 'marked' ? st.markedOverlap : OVERLAPS.find((o) => o.id === id));
 const worst = (overlaps) => (overlaps.some((o) => o.level === 'critical') ? 'critical' : 'notice');
 const ageOf = (s) => age(s.state === 'needs' ? s.waited : s.state === 'working' ? s.elapsed : s.age);
-const deliveryOf = (s) => st.delivery[s.id] ?? 'follow-up';
+const deliveryOf = (s) => st.delivery[s.id] ?? 'followUp';
+const keymap = () => KEYMAPS[st.keymap];
+/** The first key bound to a command in normal mode: its letter, ahead of an arrow. */
+const keyOf = (id) => Object.keys(keymap().normal).find((keys) => keymap().normal[keys] === id);
+const leaderKeyOf = (id) => Object.keys(keymap().leader).find((keys) => keymap().leader[keys] === id);
+const keycap = (id) => { const keys = keyOf(id); return keys ? kbd(keys) : null; };
 const tally = (ss = SESSIONS) => ({ needs: ss.filter((s) => s.state === 'needs').length, working: ss.filter((s) => s.state === 'working').length, idle: ss.filter((s) => s.state === 'idle').length });
 const tallyEl = (ss) => Object.entries(tally(ss)).filter(([, n]) => n > 0).map(([state, n]) => h('span', { class: 'tal' }, dot(state), n));
 
@@ -636,8 +672,8 @@ function linkify(text) {
       onclick: (event) => {
         event.stopPropagation();
         if (o) zoomIn({ t: 'object', id: o.id });
-        else if (ref.includes('.')) act('OpenEditor', `emacsclient -n ${ref}`);
-        else act('OpenUrl', `/usr/bin/open https://github.com/… ${ref}`);
+        else if (ref.includes('.')) act('openEditor', `emacsclient -n ${ref}`);
+        else act('openUrl', `/usr/bin/open https://github.com/… ${ref}`);
       },
     }, ref));
     last = match.index + ref.length;
@@ -674,7 +710,7 @@ function rowClosed(c) {
   return {
     id: `closed:${c.id}`, ent: null, hay: `${c.title} ${c.uri} ${HARNESS[c.harness]} closed`,
     hint: 'Closed. Enter resumes it over ACP.',
-    enter: () => act('ResumeSession', `${c.harness} acp · session/load ${c.uri}`),
+    enter: () => act('acpResume', `${c.harness} acp · session/load ${c.uri}`),
     cells: () => [h('div', { class: 'l1' }, dot('closed'), h('span', { class: 't plain' }, c.title), h('span', { class: 'grow' }), hx(c), h('span', { class: 'age' }, age(c.age)))],
   };
 }
@@ -744,17 +780,17 @@ const rowOverlap = (o) => ({
 });
 const rowPath = (tree, path) => ({
   id: `path:${path}`, ent: null, hay: path, hint: 'An uncommitted path. Enter opens it in the editor.',
-  enter: () => act('OpenEditor', `emacsclient -n ${tree.root}/${path}`),
+  enter: () => act('openEditor', `emacsclient -n ${tree.root}/${path}`),
   cells: () => [h('div', { class: 'l1' }, ic('file'), h('span', { class: 't path' }, path))],
 });
 const rowCheck = (o, [name, ok]) => ({
   id: `check:${name}`, ent: null, hay: `${name} check`, hint: ok === false ? 'A failed check. Enter opens its details.' : 'A check of this pull request.',
-  enter: ok === false ? () => act('OpenUrl', `/usr/bin/open the details of ${name} on ${o.ref}`) : null,
+  enter: ok === false ? () => act('openUrl', `/usr/bin/open the details of ${name} on ${o.ref}`) : null,
   cells: () => [h('div', { class: 'l1' }, ok === null ? ic('clock') : ok ? ic('check', 'good') : ic('cross', 'bad'), h('span', { class: 't plain' }, name), h('span', { class: 'grow' }), h('span', { class: `mk${ok === false ? ' bad' : ''}` }, ok === null ? 'running' : ok ? 'passed' : 'failed'))],
 });
 const rowThread = (o, [path, line, text]) => ({
   id: `thread:${path}:${line}`, ent: null, hay: `${path} ${text} thread`, hint: 'An unresolved review thread. Enter opens it on GitHub.',
-  enter: () => act('OpenUrl', `/usr/bin/open the thread at ${path}:${line} on ${o.ref}`),
+  enter: () => act('openUrl', `/usr/bin/open the thread at ${path}:${line} on ${o.ref}`),
   cells: () => [h('div', { class: 'l1' }, ic('comment', 'needs'), h('span', { class: 'ref' }, `${path}:${line}`), h('span', { class: 't plain' }, text))],
 });
 
@@ -768,11 +804,11 @@ const lensHead = (name, ...facts) => () => [titleRow(h('h1', {}, name)), facts.l
 // The lenses: each is the workspace seen as a list of one kind of thing.
 const BAR = ['projects', 'sessions', 'repos', 'workstreams', 'objects'];
 const LENS = {
-  projects: { key: 'p', name: 'Projects', page: () => ({
+  projects: { name: 'Projects', page: () => ({
     head: lensHead('Projects', count(PROJECTS.length, 'project'), count(WORKSTREAMS.length, 'workstream'), count(SESSIONS.length, 'open session')),
     sections: [{ rows: [...PROJECTS.map(rowProject), ...(ungrouped().length ? [rowUngrouped()] : [])] }],
   }) },
-  sessions: { key: 's', name: 'Sessions', page: () => {
+  sessions: { name: 'Sessions', page: () => {
     const n = tally(), by = (state, order) => SESSIONS.filter((s) => s.state === state).sort(order).map((s) => rowSession(s));
     return {
       head: lensHead('Sessions', `${SESSIONS.length} open`, `${n.needs} need you`, `${n.working} working`, `${n.idle} idle`),
@@ -784,25 +820,25 @@ const LENS = {
       ],
     };
   } },
-  repos: { key: 'r', name: 'Repositories', short: 'Repos', page: () => ({
+  repos: { name: 'Repositories', short: 'Repos', page: () => ({
     head: lensHead('Repositories', count(REPOS.length - 1, 'repository', 'repositories'), count(WORKTREES.length, 'worktree'), count(OBJECTS.filter((o) => o.kind === 'pr' && o.state !== 'merged').length, 'open pull request'), count(OVERLAPS.filter((o) => !o.muted).length, 'overlap')),
     sections: [{ rows: REPOS.map(rowRepo) }],
   }) },
-  workstreams: { key: 'w', name: 'Workstreams', page: () => {
+  workstreams: { name: 'Workstreams', page: () => {
     const of = (status) => WORKSTREAMS.filter((w) => w.status === status).sort((a, b) => STATE_ORDER[rollup(sessionsOf(a))] - STATE_ORDER[rollup(sessionsOf(b))]).map((w) => rowWs(w, true));
     return {
       head: lensHead('Workstreams', count(WORKSTREAMS.length, 'workstream'), `in ${count(PROJECTS.length, 'project')}`),
       sections: [{ label: 'Active', rows: of('active') }, { label: 'Parked', rows: of('parked') }, { label: 'Done', rows: of('done') }],
     };
   } },
-  objects: { key: 'o', name: 'Objects', page: () => ({
+  objects: { name: 'Objects', page: () => ({
     head: lensHead('Objects', 'everything a session made, changed or was shown'),
     sections: OBJECT_GROUPS.map(([label, kinds]) => ({
       label,
       rows: OBJECTS.filter((o) => kinds.includes(o.kind)).sort((a, b) => (a.pr && b.pr ? PR_ORDER.indexOf(prHealth(a)) - PR_ORDER.indexOf(prHealth(b)) : 0)).map((o) => rowObject(o)),
     })),
   }) },
-  needs: { key: 'n', name: 'Needs you', page: () => {
+  needs: { name: 'Needs you', page: () => {
     const asks = needs();
     return {
       head: lensHead('Needs you', asks.length ? `${asks.length} waiting` : null, asks.length ? `the longest for ${age(Math.max(...asks.map((s) => s.waited)))}` : null),
@@ -916,7 +952,7 @@ function page(ent) {
       const stack = pr ? [pr.on && O[pr.on], ...OBJECTS.filter((other) => other.pr?.on === o.id)].filter(Boolean) : [];
       return {
         head: () => [
-          titleRow(ic(o.kind, pr ? PR_TINT[prHealth(o)] : ''), h('h1', {}, o.ref, o.title && h('span', { class: 'rest' }, ` ${o.title}`)), o.state && h('span', { class: 'tag' }, o.state), h('span', { class: 'grow' }), btn(['Open ', kbd('o')], () => openObject(o))),
+          titleRow(ic(o.kind, pr ? PR_TINT[prHealth(o)] : ''), h('h1', {}, o.ref, o.title && h('span', { class: 'rest' }, ` ${o.title}`)), o.state && h('span', { class: 'tag' }, o.state), h('span', { class: 'grow' }), btn(['Open ', keycap('entity.openExternal')], () => openObject(o))),
           vitals(KIND_WORD[o.kind], o.repo, o.inferred && 'inferred by the model from pasted text', pr && h('code', {}, `${pr.base} ← ${pr.head}`), pr && (pr.review === 'approved' ? 'approved' : pr.review === 'changes' ? 'changes asked for' : 'review required')),
         ],
         sections: [
@@ -963,15 +999,15 @@ function focusPane(v, { pg, sections, rows }) {
 }
 
 const turnEl = (s) => (turn) => h('div', { class: `turn ${turn.role}` },
-  h('div', { class: 'who' }, turn.role === 'user' ? 'You' : HARNESS[s.harness], turn.how && h('span', { class: 'how' }, `· sent as ${turn.how}`)),
+  h('div', { class: 'who' }, turn.role === 'user' ? 'You' : HARNESS[s.harness], turn.how && h('span', { class: 'how' }, `· sent as ${WAYS[turn.how][0]}`)),
   turn.steps && h('div', { class: 'steps' }, ic('steps'), `${turn.steps} steps`),
   h('div', { class: 'body' }, linkify(turn.text)));
 const liveEl = (s) => h('div', { class: 'live' }, dot('working'), h('code', {}, s.step), h('span', {}, age(s.elapsed)), s.partial && h('div', { class: 'partial' }, s.partial, h('i', { class: 'caret' })));
 function askButtons(s) {
-  const k = KEYMAPS[st.keymap], ask = s.ask;
-  if (ask.kind === 'approval') return [btn(['Allow once ', kbd('a')], () => permit(s, 'allow_once'), 'primary'), btn(['Always ', kbd('A')], () => permit(s, 'allow_always')), btn(['Deny ', kbd('d')], () => permit(s, 'reject_once'), 'danger')];
-  if (ask.kind === 'question') return [ask.choices.map((choice, index) => btn([`${choice} `, kbd(String(index + 1))], () => send(s, choice), index === 0 ? 'primary' : '')), btn(['Reply ', kbd(k.insert)], () => insert(s), 'quiet')];
-  return [btn(['Mark as seen ', kbd('x')], () => seen(s)), btn(['Reply ', kbd(k.insert)], () => insert(s), 'quiet')];
+  const ask = s.ask, reply = btn(['Reply ', keycap('mode.insert')], () => insert(s), 'quiet');
+  if (ask.kind === 'approval') return [btn(['Allow once ', keycap('ask.allowOnce')], () => permit(s, 'allow_once'), 'primary'), btn(['Always ', keycap('ask.allowAlways')], () => permit(s, 'allow_always')), btn(['Deny ', keycap('ask.reject')], () => permit(s, 'reject_once'), 'danger')];
+  if (ask.kind === 'question') return [ask.choices.map((choice, index) => btn([`${choice} `, keycap(`ask.choose${index + 1}`)], () => send(s, choice), index === 0 ? 'primary' : '')), reply];
+  return [btn(['Mark as seen ', keycap('ask.seen')], () => seen(s)), reply];
 }
 const askBar = (s) => h('div', { class: `askbar ${s.ask.kind}` },
   h('div', { class: 'ask-top' }, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'kind' }, ASK_WORD[s.ask.kind]), h('span', { class: 'grow' }), h('span', { class: 'age' }, `waiting ${age(s.waited)}`)),
@@ -982,12 +1018,12 @@ function composer(s) {
   if (s.control === 'ro') {
     return h('div', { class: 'composer ro' },
       h('p', {}, `This session lives in a terminal, and ${HARNESS[s.harness]} has no bridge into it. You can read it here; to drive it, fork it over ACP or go to its terminal.`),
-      h('div', { class: 'acts' }, btn('Fork over ACP', () => forkSession(s)), btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))));
+      h('div', { class: 'acts' }, btn('Fork over ACP', () => forkSession(s)), btn(['Terminal ', keycap('entity.activate')], () => focusTerminal(s))));
   }
   const working = s.state === 'working', how = deliveryOf(s);
   const sendIt = () => { const text = area.value.trim(); if (text) send(s, text); };
   const area = h('textarea', {
-    'data-keep': `reply:${s.id}`, rows: 2, placeholder: working ? WAYS[how][1] : s.ask ? 'Answer in your own words…' : 'Message this session…',
+    'data-keep': `reply:${s.id}`, rows: 2, placeholder: working ? WAYS[how][2] : s.ask ? 'Answer in your own words…' : 'Message this session…',
     oninput: (event) => { st.drafts[s.id] = event.target.value; },
     onkeydown: (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendIt(); } },
   });
@@ -995,7 +1031,7 @@ function composer(s) {
   return h('div', { class: `composer${working && how === 'steer' ? ' steer' : ''}` }, area,
     h('div', { class: 'cfoot' },
       // Pressing a way must not take the caret out of the reply box.
-      working && h('div', { class: 'seg' }, Object.entries(WAYS).map(([name, [title]]) => h('button', { class: name === how ? 'on' : '', title, onmousedown: (event) => event.preventDefault(), onclick: () => { st.delivery[s.id] = name; render(); } }, name))),
+      working && h('div', { class: 'seg' }, Object.entries(WAYS).map(([name, [label, title]]) => h('button', { class: name === how ? 'on' : '', title, onmousedown: (event) => event.preventDefault(), onclick: () => { st.delivery[s.id] = name; render(); } }, label))),
       h('span', { class: 'hint' }, kbd('Enter'), ' send  ', kbd('⇧'), kbd('Enter'), ' new line  ', kbd('Esc'), ' normal, draft kept'),
       h('span', { class: 'grow' }), btn('Send', sendIt, 'primary')));
 }
@@ -1005,7 +1041,7 @@ function viewSession(s) {
     h('header', { class: 'strip' }, crumbs(),
       h('div', { class: 'l1' }, dot(s.state), h('h1', {}, s.title), hx(s), h('span', { class: 'model' }, s.model), controlTag(s), h('span', { class: 'grow' }),
         s.state === 'working' && s.control !== 'ro' && btn('Stop', () => stopTurn(s), 'danger'),
-        s.term && btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))),
+        s.term && btn(['Terminal ', keycap('entity.activate')], () => focusTerminal(s))),
       h('div', { class: 'sum' }, s.summary),
       h('div', { class: 'links' }, wtChip(T[s.wt]),
         overlaps.map((o) => h('span', { class: `tag ${o.level}`, onclick: () => zoomIn({ t: 'overlap', id: o.id }) }, `${o.kind.toLowerCase()} · ${o.sessions.length}`)),
@@ -1017,10 +1053,10 @@ function viewSession(s) {
 function viewOverlap(o) {
   const ss = o.sessions.map((id) => S[id]), chosen = st.chosen[o.id], donor = T[ss[1].wt];
   const options = [
-    ['Fold into the survivor', "Drafts a handoff brief from the donor into the survivor's reply box. You can then close the donor."],
-    ['Distill into a fresh session', 'Starts a clean session over ACP from a brief of both sessions and the pull request. Both are retired.'],
-    ['Mute this overlap', 'Records the pair as meant, such as an author and a reviewer on one pull request.'],
-  ];
+    ['Fold into the survivor', "Drafts a handoff brief from the donor into the survivor's reply box, and records the donor as superseded."],
+    ['Distill into a fresh session', 'Starts a clean session over ACP from a brief of both sessions and the pull request. Both are recorded as superseded.'],
+    ss.length === 2 && ['Mute this overlap', 'Records the pair as meant, such as an author and a reviewer on one pull request.'],
+  ].filter(Boolean);
   return h('section', { class: 'focus' }, h('div', { class: 'page', 'data-scroll': `page:${o.id}` },
     crumbs(),
     titleRow(ic('overlap', o.level), h('h1', {}, `Consolidate ${ss.length} sessions`), h('span', { class: `tag ${o.level}` }, o.kind), o.muted && h('span', { class: 'tag' }, 'muted')),
@@ -1029,7 +1065,7 @@ function viewOverlap(o) {
       h('div', { class: 'l1' }, dot(s.state), h('b', {}, s.title), h('span', { class: 'grow' }), h('span', { class: 'tag' }, index === 0 ? 'survivor' : 'donor'), hx(s)),
       h('p', { class: 'sum' }, s.summary), h('div', { class: 'pills' }, wtChip(T[s.wt]), s.links.slice(0, 3).map(([oid]) => pill(O[oid])))))),
     h('h2', {}, 'Choose'),
-    options.map(([name, text], index) => h('div', { class: `opt${chosen === index ? ' on' : ''}`, onclick: () => chooseOverlap(o, index) }, kbd(String(index + 1)), h('div', {}, h('b', {}, name), h('p', {}, text)))),
+    options.map(([name, text], index) => h('div', { class: `opt${chosen === index ? ' on' : ''}`, onclick: () => chooseOverlap(o, index) }, keycap(`ask.choose${index + 1}`), h('div', {}, h('b', {}, name), h('p', {}, text)))),
     chosen === 0 && h('pre', { class: 'brief' }, `Handoff brief, drafted for "${ss[0].title}"\n\nSummary\n  ${ss[1].summary}\n\nPrompts so far\n  ${turnsOf(ss[1]).filter((turn) => turn.role === 'user').map((turn) => turn.text).join('\n  ')}\n\nEdited and uncommitted\n  ${donor.root} on ${donor.branch ?? 'no branch'}, ${count(donor.dirty.length, 'uncommitted path')}\n\nLeft to do\n  ${what(ss[1])}`)));
 }
 
@@ -1061,15 +1097,15 @@ function peekPane(row) {
   const ent = row?.ent;
   if (!ent) return h('aside', { class: 'peek' }, h('p', { class: 'none' }, row?.hint ?? 'Nothing to preview.'));
   const body = ent.t === 'session' ? peekSession(S[ent.id]) : ent.t === 'overlap' ? peekOverlap(overlapOf(ent.id)) : peekPage(ent);
-  return h('aside', { class: 'peek', 'data-peek': '' }, h('div', { class: 'peek-tag' }, 'Preview', h('span', { class: 'grow' }), kbd(KEYMAPS[st.keymap].right), 'zooms in'), body);
+  return h('aside', { class: 'peek', 'data-peek': '' }, h('div', { class: 'peek-tag' }, 'Preview', h('span', { class: 'grow' }), keycap('nav.right'), 'zooms in'), body);
 }
 
 function renderBar() {
   const root = st.path[0].ent.id, asks = needs().length;
-  const tab = (id, label, cls = '') => h('button', { class: `lens${root === id ? ' on' : ''}${cls}`, 'data-lens': id, title: `SPC ${LENS[id].key}` }, kbd(LENS[id].key), h('span', {}, label));
+  const tab = (id, label, cls = '') => { const key = leaderKeyOf(`lens.${id}`); return h('button', { class: `lens${root === id ? ' on' : ''}${cls}`, 'data-lens': id, title: `SPC ${key}` }, kbd(key), h('span', {}, label)); };
   $('#bar').replaceChildren(
     h('span', { class: 'brand' }, ic('logo'), h('span', { class: 'name' }, 'Switchboard'), h('span', { class: 'mock' }, 'mockup')),
-    kbd(' '), ...BAR.map((id) => tab(id, LENS[id].short ?? LENS[id].name)),
+    keycap('mode.leader'), ...BAR.map((id) => tab(id, LENS[id].short ?? LENS[id].name)),
     h('span', { class: 'grow' }), tab('needs', asks ? [String(asks), h('span', { class: 'words' }, ' need you')] : 'Nothing needs you', asks ? ' some' : ''));
 }
 function renderMain(dir) {
@@ -1120,17 +1156,17 @@ function echo(entry) {
 const act = (name, effect) => echo({ name, effect });
 const say = (text) => echo({ say: text });
 function focusTerminal(s) {
-  if (s.term) return act('FocusTerminal', `wezterm cli activate-pane --pane-id ${s.term.pane}  (${s.term.tty}, ${s.uri})`);
+  if (s.term) return act('focusTerminal', `tty ${s.term.tty} → wezterm cli activate-pane --pane-id ${s.term.pane}  (${s.uri})`);
   if (!same(cur().ent, { t: 'session', id: s.id })) zoomIn({ t: 'session', id: s.id });
   say(`${s.uri} has no terminal: it was started here and is driven over ACP.`);
 }
 function openObject(o) {
-  if (o.kind === 'file' || o.kind === 'evidence' || o.kind === 'data') return act('OpenEditor', `emacsclient -n ${o.ref}`);
-  if (o.kind === 'slack') return act('OpenUrl', `/usr/bin/open slack://… the thread in ${o.ref}`);
+  if (o.kind === 'file' || o.kind === 'evidence' || o.kind === 'data') return act('openEditor', `emacsclient -n ${o.ref}`);
+  if (o.kind === 'slack') return act('openUrl', `/usr/bin/open slack://… the thread in ${o.ref}`);
   const path = o.kind === 'pr' ? `pull/${o.ref.slice(1)}` : o.kind === 'issue' ? `issues/${o.ref.slice(1)}` : o.kind === 'commit' ? `commit/${o.ref}` : '';
-  act('OpenUrl', `/usr/bin/open https://${o.repo ? `github.com/${o.repo}/${path}` : 'agentclientprotocol.com'}`);
+  act('openUrl', `/usr/bin/open https://${o.repo ? `github.com/${o.repo}/${path}` : 'agentclientprotocol.com'}`);
 }
-const forkSession = (s) => act('ForkSession', `${s.harness} acp · session/fork ${s.uri}`);
+const forkSession = (s) => act('acpFork', `${s.harness} acp · session/fork ${s.uri}`);
 /** The mockup's stand-in for a session doing its turn. */
 function finishLater(s, text) {
   setTimeout(() => {
@@ -1152,35 +1188,39 @@ function send(s, text) {
   // Sent means done here: back to normal, so the next key moves on.
   document.activeElement?.blur?.();
   Object.assign(s, { ask: null, state: 'working', step: 'thinking', elapsed: 0, partial: null });
-  answered('Prompt', s.control === 'acp' ? `acp session/prompt → ${s.uri}` : `bridge → ${s.uri}, deliverAs ${how ?? 'prompt'}`);
+  answered('sessionPrompt', s.control === 'acp' ? `acp session/prompt → ${s.uri}` : `bridge → ${s.uri}${how ? `, deliverAs ${how}` : ''}`);
   finishLater(s, 'Done. A real session would answer here; the mockup only shows the round trip.');
 }
 function permit(s, choice) {
   const command = s.ask.command;
   Object.assign(s, { ask: null, state: 'working', step: command, elapsed: 0 });
-  answered('AnswerPermission', `session/request_permission → ${choice}  (${s.uri})`);
+  answered('resolvePermission', `optionId ${choice}  (${s.uri})`);
   if (choice.startsWith('allow')) finishLater(s, 'Pushed. #9373 and #9374 are up to date with the branch.');
   else finishLater(s, 'Understood. I did not push.');
 }
 function seen(s) {
   Object.assign(s, { ask: null, state: 'idle', age: s.waited, unread: false });
-  answered('MarkSeen', s.uri);
+  answered('markSeen', s.uri);
 }
 function stopTurn(s) {
-  act('CancelTurn', s.control === 'acp' ? `acp session/cancel → ${s.uri}` : `bridge → ${s.uri}, abort`);
+  act('sessionAbort', s.control === 'acp' ? `acp session/cancel → ${s.uri}` : `bridge → ${s.uri}, abort`);
   Object.assign(s, { state: 'idle', age: 0, partial: null });
   render();
 }
 function move(ss, w) {
   for (const s of ss) { s.ws = w.id; s.suggest = null; }
   st.marked.clear();
-  act('MoveSession', `${ss.map((s) => s.uri).join(', ')} → ${w.name}`);
+  act('moveSession', `${ss.map((s) => s.uri).join(', ')} → ${w.name}`);
   render();
 }
 function chooseOverlap(o, index) {
+  const [survivor, ...donors] = o.sessions.map((id) => S[id].uri);
+  // The daemon mutes a pair, not a set.
+  if (index === 2 && donors.length !== 1) return say('Only a pair of sessions can be muted.');
   st.chosen[o.id] = index;
-  if (index === 2) { o.muted = true; act('MuteOverlap', o.sessions.map((id) => S[id].uri).join(' + ')); }
-  else act(index === 0 ? 'DraftHandoff' : 'DistillSession', o.sessions.map((id) => S[id].uri).join(' + '));
+  if (index === 0) act('markSuperseded', `${donors.join(', ')} → ${survivor}, with the brief in its reply box`);
+  else if (index === 1) act('acpSpawn', `session/new from a brief of ${[survivor, ...donors].join(' + ')}, then markSuperseded for each`);
+  else { o.muted = true; act('muteOverlap', `${survivor} + ${donors[0]}`); }
   render();
 }
 
@@ -1309,7 +1349,7 @@ function startFilter() {
   $('[data-keep="filter"]').focus();
 }
 /** Opens the reply box. A turn under way is not interrupted unless steering was asked for. */
-function insert(s, how = 'follow-up') {
+function insert(s, how = 'followUp') {
   if (!s) return say('No session at point.');
   if (s.control === 'ro') return say(`${s.uri} is read-only here: ${HARNESS[s.harness]} has no bridge. Fork it over ACP, or press Enter for its terminal.`);
   if (s.state === 'working') st.delivery[s.id] = how;
@@ -1340,7 +1380,7 @@ function muteOverlap() {
   const o = cur().ent.t === 'overlap' ? overlapOf(cur().ent.id) : row?.ent?.t === 'overlap' ? overlapOf(row.ent.id) : s ? overlapsOf(s.id)[0] : null;
   if (!o) return say('No overlap at point.');
   o.muted = true;
-  act('MuteOverlap', o.sessions.map((id) => S[id].uri).join(' + '));
+  act('muteOverlap', o.sessions.map((id) => S[id].uri).join(' + '));
   render();
 }
 function openAtPoint() {
@@ -1351,52 +1391,106 @@ function openAtPoint() {
 function newSession() {
   const ent = pointRow()?.ent ?? cur().ent, s = subjectSession();
   const tree = s ? T[s.wt] : ent.t === 'worktree' ? T[ent.id] : null;
-  act('NewSession', `omp acp · session/new in ${tree?.root ?? 'a directory you choose'}${ent.t === 'ws' ? `, in ${W[ent.id].name}` : ''}`);
+  act('acpSpawn', `omp acp · session/new in ${tree?.root ?? 'a directory you choose'}${ent.t === 'ws' ? `, in ${W[ent.id].name}` : ''}`);
 }
 const withSession = (run) => () => { const s = subjectSession(); if (s) run(s); else say('No session at point.'); };
 function toggleKeymap() {
   st.keymap = st.keymap === 'ijkl' ? 'hjkl' : 'ijkl';
   render();
-  say(`Keymap ${st.keymap}: ${Object.values(KEYMAPS[st.keymap]).slice(0, 4).join(' ')} move, ${KEYMAPS[st.keymap].insert} replies.`);
+  say(`Keymap ${st.keymap}: ${['nav.up', 'nav.down', 'nav.left', 'nav.right'].map(keyOf).join(' ')} move, ${keyOf('mode.insert')} replies.`);
 }
 function togglePreview() {
   if (innerWidth < 560) return say('This window is too narrow for a preview.');
   st.preview = !previewOn();
   render();
 }
-/** Under SPC: first where to go, then what to do to the thing at point. */
-function leaderMap() {
-  const go = (id) => [LENS[id].name, () => lens(id), 'go'];
-  return {
-    p: go('projects'), s: go('sessions'), r: go('repos'), w: go('workstreams'), o: go('objects'), n: go('needs'),
-    ' ': ['Jump to anything', jump, 'go'],
-    Tab: ['Last view', lastView, 'go'],
-    a: ['+session', {
-      n: ['New session here', newSession],
-      f: ['Fork over ACP', withSession(forkSession)],
-      x: ['Stop the turn', withSession((s) => (s.state === 'working' ? stopTurn(s) : say(`${s.uri} is not in a turn.`)))],
-      r: ['Resume a closed session', () => { const row = pointRow(); if (row?.id.startsWith('closed:')) row.enter(); else say('Point is not on a closed session.'); }],
-      t: ['Go to its terminal', withSession(focusTerminal)],
-    }],
-    g: ['+group', {
-      c: ['Consolidate', consolidate],
-      w: ['Move to a workstream', moveSessions],
-      l: ['Pin a link', withSession((s) => act('PinObject', `a pull request, issue, thread or URL → ${s.uri}`))],
-      m: ['Mute this overlap', muteOverlap],
-    }],
-    t: ['+toggle', {
-      k: [`Keymap ${st.keymap === 'ijkl' ? 'hjkl' : 'ijkl'}`, toggleKeymap],
-      v: ['Preview pane', togglePreview],
-    }],
-    '?': ['All keys', toggleHelp],
-  };
+
+// ---------- commands ----------
+// Every key runs a command by id, as in the built page. A command acts on the
+// thing under attention: the session in focus, or else the row at point.
+const atLeaf = () => isLeaf(cur().ent);
+const NO_ASK = { approval: 'No approval at point.', question: 'No question at point.', review: 'No finished session at point.' };
+const withAsk = (kind, run) => () => { const s = subjectSession(); if (s?.ask?.kind === kind) run(s); else say(NO_ASK[kind]); };
+/** A digit picks an offered answer, or a way to consolidate. */
+const choose = (index) => () => {
+  const s = subjectSession();
+  if (cur().ent.t === 'overlap') chooseOverlap(overlapOf(cur().ent.id), index);
+  else if (s?.ask?.kind === 'question' && s.ask.choices[index]) send(s, s.ask.choices[index]);
+  else say(NO_ASK.question);
+};
+function zoomInAtPoint() {
+  if (cur().ent.t === 'session') return zoomIn({ t: 'links', id: cur().ent.id });
+  if (atLeaf()) return say('Nothing further in.');
+  into(pointRow());
 }
-const leaderLevel = () => st.leader.reduce((map, key) => map[key][1], leaderMap());
+function activate() {
+  if (cur().ent.t === 'session') return focusTerminal(S[cur().ent.id]);
+  primary(pointRow());
+}
+function resumeAtPoint() {
+  const row = pointRow();
+  if (row?.id.startsWith('closed:')) row.enter(); else say('Point is not on a closed session.');
+}
+const COMMANDS = {
+  ...Object.fromEntries([...BAR, 'needs'].map((id) => [`lens.${id}`, [LENS[id].name, () => lens(id)]])),
+  'picker.all': ['Jump to anything', jump],
+  'view.alternate': ['Last view', lastView],
+  'nav.up': ['Move point up, or scroll', () => (atLeaf() ? leafScroll(-1) : movePoint(-1))],
+  'nav.down': ['Move point down, or scroll', () => (atLeaf() ? leafScroll(1) : movePoint(1))],
+  'nav.right': ['Zoom into the thing at point', zoomInAtPoint],
+  'nav.left': ['Zoom back out', zoomOut],
+  'nav.previous': ['Previous in the list above', () => sibling(-1)],
+  'nav.next': ['Next in the list above', () => sibling(1)],
+  'nav.top': ['Top', () => (atLeaf() ? leafScroll('top') : movePoint('top'))],
+  'nav.bottom': ['Bottom', () => (atLeaf() ? leafScroll('end') : movePoint('bottom'))],
+  'list.filter': ['Filter this list', () => (atLeaf() ? say('A session has no list to filter. SPC SPC jumps to anything.') : startFilter())],
+  'preview.toggle': ['Show or hide the preview', togglePreview],
+  'entity.activate': ['The real thing: its terminal, link or file', activate],
+  'entity.focusTerminal': ['Go to its terminal', withSession(focusTerminal)],
+  'entity.openExternal': ['Open its strongest link', openAtPoint],
+  'mode.insert': ['Reply; queued until a turn under way ends', () => insert(subjectSession())],
+  'mode.steer': ['Steer the turn under way now', () => insert(subjectSession(), 'steer')],
+  'ask.allowOnce': ['Allow once', withAsk('approval', (s) => permit(s, 'allow_once'))],
+  'ask.allowAlways': ['Allow always', withAsk('approval', (s) => permit(s, 'allow_always'))],
+  'ask.reject': ['Deny', withAsk('approval', (s) => permit(s, 'reject_once'))],
+  'ask.choose1': ['Pick the first offered answer', choose(0)],
+  'ask.choose2': ['Pick the second', choose(1)],
+  'ask.choose3': ['Pick the third', choose(2)],
+  'ask.seen': ['Mark a finished session as seen', withAsk('review', seen)],
+  'mark.toggle': ['Mark a session', () => { const row = pointRow(); if (row?.s) toggleMark(row); else say('Only sessions can be marked.'); }],
+  'mark.clear': ['Clear the marks', () => { st.marked.clear(); render(); }],
+  'acp.spawn': ['New session here', newSession],
+  'acp.fork': ['Fork over ACP', withSession(forkSession)],
+  'acp.resume': ['Resume a closed session', resumeAtPoint],
+  'acp.abort': ['Stop the turn', withSession((s) => (s.state === 'working' ? stopTurn(s) : say(`${s.uri} is not in a turn.`)))],
+  'group.consolidate': ['Consolidate', consolidate],
+  'group.move': ['Move to a workstream', moveSessions],
+  'group.pin': ['Pin a link', withSession((s) => act('pinObject', `a pull request, issue, thread or URL → ${s.uri}`))],
+  'group.muteOverlap': ['Mute this overlap', muteOverlap],
+  'mock.keymap': ['Switch between ijkl and hjkl', toggleKeymap],
+  'mode.leader': ['Commands by name', startLeader],
+  'help.toggle': ['All keys', toggleHelp],
+};
+
+// ---------- leader keys ----------
+const GO = /^(lens|picker|view)\./;
+const LEADER_GROUPS = { a: '+agent', g: '+group', t: '+toggle' };
 const leaderPath = (keys) => ['SPC', ...keys.map(cap)].join(' ');
+/** What the next key can be after the ones typed: a command, or the head of a group of them. */
+function leaderChoices() {
+  const { leader } = keymap(), typed = st.leader.join(' '), choices = new Map();
+  for (const [keys, id] of Object.entries(leader)) {
+    if (typed && !keys.startsWith(`${typed} `)) continue;
+    const rest = typed ? keys.slice(typed.length + 1) : keys, key = rest === ' ' ? rest : rest.split(' ')[0];
+    if (choices.has(key)) continue;
+    choices.set(key, rest === key ? { key, label: COMMANDS[id][0], go: GO.test(id) } : { key, label: LEADER_GROUPS[key] ?? `+${key}`, prefix: true });
+  }
+  return [...choices.values()];
+}
 function renderWhichKey() {
-  const entries = Object.entries(leaderLevel());
-  const entry = ([key, [label, next]]) => h('div', { class: `wk${typeof next === 'function' ? '' : ' prefix'}`, onclick: () => leaderKey({ key, preventDefault() {} }) }, kbd(key), h('span', {}, label));
-  const groups = st.leader.length ? [[null, entries]] : [['Go to', entries.filter(([, [, , group]]) => group === 'go')], ['Do', entries.filter(([, [, , group]]) => group !== 'go')]];
+  const choices = leaderChoices();
+  const entry = ({ key, label, prefix }) => h('div', { class: `wk${prefix ? ' prefix' : ''}`, onclick: () => leaderKey({ key, preventDefault() {} }) }, kbd(key), h('span', {}, label));
+  const groups = st.leader.length ? [[null, choices]] : [['Go to', choices.filter((choice) => choice.go)], ['Do', choices.filter((choice) => !choice.go)]];
   const el = $('#whichkey');
   el.replaceChildren(h('div', { class: 'wk-path' }, `${leaderPath(st.leader)} …`),
     ...groups.map(([label, list]) => h('div', { class: `wk-group${label ? '' : ' bare'}` }, label && h('div', { class: 'wk-label' }, label), h('div', { class: 'wk-keys' }, list.map(entry)))));
@@ -1413,16 +1507,14 @@ function endLeader() {
   renderLine();
 }
 function leaderKey(event) {
-  if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return;
+  if (MODIFIERS.includes(event.key)) return;
   event.preventDefault();
-  const hit = leaderLevel()[event.key];
-  if (!hit) {
-    const path = leaderPath([...st.leader, event.key]);
-    endLeader();
-    return say(`${path} is not bound.`);
-  }
-  if (typeof hit[1] === 'function') { endLeader(); hit[1](); }
-  else { st.leader.push(event.key); renderWhichKey(); renderLine(); }
+  const { leader } = keymap(), keys = [...st.leader, event.key].join(' ');
+  if (leader[keys]) { endLeader(); return COMMANDS[leader[keys]][1](); }
+  if (Object.keys(leader).some((bound) => bound.startsWith(`${keys} `))) { st.leader.push(event.key); renderWhichKey(); return renderLine(); }
+  const path = leaderPath([...st.leader, event.key]);
+  endLeader();
+  say(`${path} is not bound.`);
 }
 
 // ---------- the bottom line ----------
@@ -1435,41 +1527,52 @@ function modeNow() {
   return s.state === 'working' && deliveryOf(s) === 'steer' ? 'STEER' : 'INSERT';
 }
 function hints(mode) {
-  const k = KEYMAPS[st.keymap], v = cur(), s = subjectSession(), row = pointRow();
+  const v = cur(), s = subjectSession(), row = pointRow(), key = keyOf;
   if (mode === 'LEADER') return [['Esc', 'cancel']];
   if (mode === 'INSERT' || mode === 'STEER') return [['Enter', mode === 'STEER' ? 'steer now' : 'send'], ['Esc', 'normal, draft kept']];
   if (mode === 'FILTER') return [['↓', 'next'], ['Enter', isLens('jump') ? 'go' : isLens('choose') ? 'choose' : 'keep'], ['Esc', 'clear']];
-  const answer = s?.ask?.kind === 'approval' ? [['a', 'allow'], ['d', 'deny']] : s?.ask?.kind === 'question' ? [['1', s.ask.choices[0].toLowerCase()]] : s?.ask?.kind === 'review' ? [['x', 'seen']] : [];
-  if (v.ent.t === 'overlap') return [['1', 'fold'], ['2', 'distill'], ['3', 'mute'], [k.left, 'out'], [' ', 'go']];
-  if (v.ent.t === 'session') return [...answer, [k.insert, 'reply'], ['Enter', 'terminal'], [k.right, 'links'], [k.left, 'out'], [']', 'next'], [' ', 'go']];
-  return [...answer, row?.ent && [k.right, row.s ? 'open' : 'in'], st.path.length > 1 && [k.left, 'out'], row?.s && ['Enter', 'terminal'], row?.s && [k.insert, 'reply'], ['/', 'filter'], [' ', 'go']].filter(Boolean);
+  const answer = s?.ask?.kind === 'approval' ? [[key('ask.allowOnce'), 'allow'], [key('ask.reject'), 'deny']] : s?.ask?.kind === 'question' ? [[key('ask.choose1'), s.ask.choices[0].toLowerCase()]] : s?.ask?.kind === 'review' ? [[key('ask.seen'), 'seen']] : [];
+  const go = [key('mode.leader'), 'go'], out = [key('nav.left'), 'out'], terminal = [key('entity.activate'), 'terminal'], reply = [key('mode.insert'), 'reply'];
+  if (v.ent.t === 'overlap') return [[key('ask.choose1'), 'fold'], [key('ask.choose2'), 'distill'], overlapOf(v.ent.id).sessions.length === 2 && [key('ask.choose3'), 'mute'], out, go].filter(Boolean);
+  if (v.ent.t === 'session') return [...answer, reply, terminal, [key('nav.right'), 'links'], out, [key('nav.next'), 'next'], go];
+  return [...answer, row?.ent && [key('nav.right'), row.s ? 'open' : 'in'], st.path.length > 1 && out, row?.s && terminal, row?.s && reply, [key('list.filter'), 'filter'], go].filter(Boolean);
 }
 function renderLine() {
   const mode = modeNow(), n = tally();
   const where = st.leader ? `${leaderPath(st.leader)} …`
     : st.pending ? `${st.pending} …`
     : st.echo?.say ? st.echo.say
-    : st.echo ? [h('span', { class: 'act' }, st.echo.name), ` ${st.echo.effect}`, h('span', { class: 'dim' }, '  · not run, this is a mockup')]
+    : st.echo ? [h('span', { class: 'act' }, st.echo.name), ` ${st.echo.effect}`, h('span', { class: 'dim' }, MISSING_ACTIONS.includes(st.echo.name) ? '  · not run; the daemon has no such action yet' : '  · not run, this is a mockup')]
     : [st.path.map((v) => nameOf(v.ent)).join(' › '), st.marked.size > 0 && h('span', { class: 'dim' }, `  · ${st.marked.size} marked`)];
   $('#line').replaceChildren(
     h('span', { class: `mode ${mode}` }, mode), h('span', { class: 'line-km' }, st.keymap),
     h('span', { class: 'line-where' }, where), h('span', { class: 'grow' }),
-    h('span', { class: 'line-hints' }, hints(mode).map(([key, label]) => h('span', {}, kbd(key), label))),
+    h('span', { class: 'line-hints' }, hints(mode).filter(([bound]) => bound).map(([bound, label]) => h('span', {}, kbd(bound), label))),
     h('span', { class: 'line-tally' }, Object.entries(n).map(([state, value]) => h('span', { class: 'tal' }, dot(state), value))));
 }
 
 // ---------- help ----------
+// The help is read off the keymap in use, so it cannot disagree with the keys.
+const HELP_GROUPS = [['Go to', GO], ['Zoom', /^(nav|list|preview)\./], ['Act on the thing at point', /^(entity|ask|mark|mode\.insert|mode\.steer)/], ['Do more', /./]];
+/** Every binding of a command, each as its strokes. */
+function bindingsOf(id) {
+  const { normal, leader } = keymap();
+  return [
+    ...Object.keys(normal).filter((keys) => normal[keys] === id).map((keys) => (keys.length === 1 || NAMED.includes(keys) ? [keys] : [...keys])),
+    ...Object.keys(leader).filter((keys) => leader[keys] === id).map((keys) => [' ', ...(keys === ' ' ? [keys] : keys.split(' '))]),
+  ];
+}
 function toggleHelp() {
-  const el = $('#help'), k = KEYMAPS[st.keymap];
+  const el = $('#help');
   if (!el.hidden) { el.hidden = true; return; }
-  const group = (name, keys) => [h('h3', {}, name), h('div', { class: 'keys' }, keys.map(([caps, label]) => h('div', {}, h('span', { class: 'caps' }, caps.map(kbd)), label)))];
+  const line = (bindings, label) => h('div', {}, h('span', { class: 'caps' }, bindings.map((strokes) => h('span', { class: 'bind' }, strokes.map(kbd)))), label);
+  const group = (name, lines) => [h('h3', {}, name), h('div', { class: 'keys' }, lines)];
+  const bound = Object.keys(COMMANDS).filter((id) => bindingsOf(id).length > 0);
+  const groupOf = (id) => HELP_GROUPS.find(([, pattern]) => pattern.test(id))[0];
   el.replaceChildren(h('div', { class: 'help-box' },
     h('h2', {}, 'Keys'), h('p', { class: 'dim' }, `Keymap ${st.keymap}. One thing is in focus at a time: a list of things, or a session.`),
-    group('Go to a lens', [[[' ', 'p'], 'Projects'], [[' ', 's'], 'Sessions'], [[' ', 'r'], 'Repositories'], [[' ', 'w'], 'Workstreams'], [[' ', 'o'], 'Objects'], [[' ', 'n'], 'Needs you'], [[' ', ' '], 'Jump to anything'], [[' ', 'Tab'], 'The view before this one']]),
-    group('Zoom', [[[k.up, k.down], 'Move point, or scroll a session'], [[k.right], 'Zoom into the thing at point'], [[k.left], 'Zoom back out'], [['[', ']'], 'Previous or next in the list above'], [['g', 'g'], 'Top'], [['G'], 'Bottom'], [['/'], 'Filter this list'], [['K'], 'Show or hide the preview']]),
-    group('Act on the thing at point', [[['Enter'], 'The real thing: its terminal, or its link'], [[k.insert], 'Reply; a turn under way ends first'], [[k.steer], 'Steer the turn under way now'], [['a', 'A', 'd'], 'Allow once, always, deny'], [['1', '2'], 'Pick an offered answer'], [['x'], 'Mark a finished session as seen'], [['o'], 'Open its strongest link'], [['m'], 'Mark a session'], [['u'], 'Clear the marks']]),
-    group('Do more', [[[' ', 'a'], 'Session: new, fork, stop, terminal'], [[' ', 'g'], 'Group: consolidate, move, pin, mute'], [[' ', 't'], 'Toggle the keymap or the preview']]),
-    group('Modes', [[['Esc'], 'Back to normal; a draft is kept'], [['Enter'], 'Send, in the reply box'], [['⇧', 'Enter'], 'A new line, in the reply box']])));
+    HELP_GROUPS.map(([name]) => group(name, bound.filter((id) => groupOf(id) === name).map((id) => line(bindingsOf(id), COMMANDS[id][0])))),
+    group('Modes', [line([['Esc']], 'Back to normal; a draft is kept'), line([['Enter']], 'Send, in the reply box'), line([['⇧', 'Enter']], 'A new line, in the reply box')])));
   el.hidden = false;
 }
 
@@ -1502,37 +1605,13 @@ function filterKey(event) {
   render();
 }
 function normalKey(event) {
-  const k = KEYMAPS[st.keymap], key = event.key, v = cur(), leaf = isLeaf(v.ent);
-  const row = pointRow(), s = subjectSession();
-  if (st.pending === 'g') {
-    st.pending = null;
-    if (key === 'g') { event.preventDefault(); if (leaf) leafScroll('top'); else movePoint('top'); }
-    return renderLine();
-  }
-  if (v.ent.t === 'overlap' && ['1', '2', '3'].includes(key)) return chooseOverlap(overlapOf(v.ent.id), Number(key) - 1);
-  if (s?.ask?.kind === 'approval' && ['a', 'A', 'd'].includes(key)) return permit(s, key === 'a' ? 'allow_once' : key === 'A' ? 'allow_always' : 'reject_once');
-  if (s?.ask?.kind === 'question' && s.ask.choices[Number(key) - 1]) return send(s, s.ask.choices[Number(key) - 1]);
-  if (s?.ask?.kind === 'review' && key === 'x') return seen(s);
-  const up = () => (leaf ? leafScroll(-1) : movePoint(-1)), down = () => (leaf ? leafScroll(1) : movePoint(1));
-  const right = () => (v.ent.t === 'session' ? zoomIn({ t: 'links', id: v.ent.id }) : leaf ? say('Nothing further in.') : into(row));
-  const run = {
-    [k.up]: up, ArrowUp: up, [k.down]: down, ArrowDown: down,
-    [k.left]: zoomOut, ArrowLeft: zoomOut, [k.right]: right, ArrowRight: right,
-    Enter: () => (v.ent.t === 'session' ? focusTerminal(s) : primary(row)),
-    [k.insert]: () => insert(s),
-    [k.steer]: () => insert(s, 'steer'),
-    K: togglePreview,
-    m: () => (row?.s ? toggleMark(row) : say('Only sessions can be marked.')),
-    u: () => { st.marked.clear(); render(); },
-    o: openAtPoint,
-    ']': () => sibling(1), '[': () => sibling(-1),
-    g: () => { st.pending = 'g'; renderLine(); },
-    G: () => (leaf ? leafScroll('end') : movePoint('bottom')),
-    '/': () => (leaf ? say('A session has no list to filter. SPC SPC jumps to anything.') : startFilter()),
-    ' ': startLeader,
-    '?': toggleHelp,
-  }[key];
-  if (run) { event.preventDefault(); run(); }
+  if (MODIFIERS.includes(event.key)) return;
+  const { normal } = keymap(), keys = `${st.pending ?? ''}${event.key}`;
+  st.pending = null;
+  if (normal[keys]) { event.preventDefault(); COMMANDS[normal[keys]][1](); }
+  // The first key of a chord, such as the g of gg, waits for the next.
+  else if (Object.keys(normal).some((bound) => !NAMED.includes(bound) && bound.length > keys.length && bound.startsWith(keys))) { event.preventDefault(); st.pending = keys; }
+  renderLine();
 }
 // Captured, so that the Enter that sends a reply is not also a normal-mode
 // Enter once the reply box has let go of the caret.
