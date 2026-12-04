@@ -6,6 +6,7 @@
 - Prefer direct answers over long explanations.
 - When deeper background or documentation would help, include references at the end using markers like [1], [2], etc.
 - When the user asks for writing to use elsewhere, put it in one fenced code block holding only that text, so it can be copied as raw text, and make it the last code block in the reply. Never use a block quote for it. For document text, PR or issue descriptions, READMEs, and other coding-related text, write Markdown and tag the block `markdown`. For anything else, such as a chat message or email, write plain text with no Markdown syntax and tag the block `text`. If the text contains a code fence, make the outer fence longer (four backticks).
+- When you give the user a command to copy, put it in a fenced `sh` block with one complete command per line. Keep each line under 80 characters so the terminal does not wrap it, and do not use backslash continuations or multi-line loops, because copying from a terminal can add newlines and trailing spaces that break them. If a command would not fit, write a script as described under Implementation and give its one-line invocation.
 - For non-trivial work, explain the plan briefly before editing.
 
 ## Decisions
@@ -78,3 +79,4 @@
 - Keep each commit to one reviewable concern.
 - Keep each commit subject to 50 characters or fewer. Wrap body lines at 72 characters.
 - Do not amend or rewrite commits unless the user explicitly asks. Do not push unless the user explicitly asks.
+- Do not post, reply to, resolve, or react to PR or issue comments unless the user explicitly asks for that action. Permission to push or to address feedback does not include replying.

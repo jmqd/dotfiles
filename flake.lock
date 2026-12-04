@@ -114,6 +114,7 @@
         "notion-cli": "notion-cli",
         "rust-overlay": "rust-overlay",
         "trueflow": "trueflow",
+        "turso": "turso",
         "voxtype": "voxtype"
       }
     },
@@ -175,6 +176,22 @@
       "original": {
         "owner": "trueflow-dev",
         "repo": "trueflow",
+        "type": "github"
+      }
+    },
+    "turso": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796357859,
+        "narHash": "sha256-fhR4Y8ZVoIThzAi+0GEJDB6SZHesSg4gpX4LzibauDE=",
+        "owner": "tursodatabase",
+        "repo": "turso",
+        "rev": "c9cada7dcbfa9fd39e8010cdfb2f82d3846681df",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tursodatabase",
+        "repo": "turso",
         "type": "github"
       }
     },
