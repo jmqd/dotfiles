@@ -62,6 +62,7 @@ in
     ./npm.nix
     ./rust.nix
     ./ssh.nix
+    ./switchboard.nix
     ./tmux.nix
     ./tls.nix
     ./trueflow.nix

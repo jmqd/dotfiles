@@ -407,6 +407,43 @@ After a switch that changes the extension, press its reload button. Tabs open
 before the extension loaded need a reload. For `file://` pages, enable
 **Allow access to file URLs** on the extension's details page.
 
+## Switchboard
+
+[`projects/switchboard`](projects/switchboard) serves a local page at
+<http://switchboard.localhost:8788> that lists every open omp session with
+the pull requests, issues, commits, and Slack threads it touches. Chrome and
+Firefox resolve `*.localhost` to loopback without setup. The design is in
+[`plans/omp-session-graph.md`](plans/omp-session-graph.md).
+
+A session is open when a running omp holds its ownership lease
+(`omp session lease`). The daemon reads session transcripts under
+`~/.omp/agent/sessions` and never writes there. It grades each link by its
+evidence: `created` (`gh pr create`), `acted` (`gh pr merge`, a comment),
+`pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or `mentioned`
+(the URL only appears in output). It looks up titles and states with `gh`
+for links graded `viewed` or stronger.
+
+Click an object for its metadata, the GitHub record, and the transcript text
+that named it. The page therefore serves transcript text: the server listens
+on loopback only, answers GET only, and refuses requests with a foreign
+`Host` or a cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
+
+```sh
+switchboard dump --state-dir "$(mktemp -d)"   # print the graph as JSON once
+curl -s http://switchboard.localhost:8788/api/graph   # ask the running daemon
+```
+
+Home Manager runs `switchboard serve` at login when locally packaged CLIs are
+enabled (`services.switchboard.enable`). State lives in a
+[Turso](https://github.com/tursodatabase/turso) database under
+`~/.local/state/switchboard`; deleting that directory only costs a rescan.
+Turso lets one process open the file at a time, so `switchboard dump` needs
+its own `--state-dir` while the daemon runs. On macOS the log is
+`~/Library/Logs/switchboard.log`, which launchd does not rotate.
+
+Run the tests with
+`cargo test --manifest-path projects/switchboard/Cargo.toml --locked`.
+
 ## Thermal logging
 
 `flow thermal` reads temperatures from the BMC (`ipmitool sdr`, where the board

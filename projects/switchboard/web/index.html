@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>switchboard</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>switchboard</h1>
+  <p id="status" role="status">Loading…</p>
+  <label>Show links from
+    <select id="strength">
+      <option value="created">created only</option>
+      <option value="acted">acted and up</option>
+      <option value="pasted">pasted and up</option>
+      <option value="viewed" selected>viewed and up</option>
+      <option value="mentioned">every mention</option>
+    </select>
+  </label>
+</header>
+<p id="notice" hidden></p>
+<main>
+  <section id="sessions" aria-label="Open sessions"></section>
+  <aside id="panel" aria-live="polite"></aside>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

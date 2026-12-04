@@ -195,6 +195,8 @@
 
           spotify-export = pkgs.callPackage ./projects/spotify-export { inherit rustPlatform; };
 
+          switchboard = pkgs.callPackage ./projects/switchboard { inherit rustPlatform; };
+
           voxtype =
             let
               upstream = voxtype.packages.${system};
@@ -299,6 +301,7 @@
               ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ local.codex-desktop ];
               programs.agent-feedback.package = local.agent-feedback;
               services.omp-phone.package = local.omp-phone;
+              services.switchboard.package = local.switchboard;
               programs.voxtype = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
                 enable = true;
                 package = local.voxtype;
@@ -718,6 +721,7 @@
             pi = piPkg;
             secrets-lint = secretsLint;
             spotify-export = local.spotify-export;
+            switchboard = local.switchboard;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             voxtype = voxtypePkg;
@@ -752,6 +756,7 @@
             secrets-lint = secretsLintCheck;
             shellcheck-bin-scripts = shellcheckCheck;
             shfmt-bin-scripts = shfmtCheck;
+            switchboard = local.switchboard;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             voxtype = voxtypePkg;

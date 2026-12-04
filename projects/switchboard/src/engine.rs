@@ -1,0 +1,801 @@
+//! Builds the graph: finds sessions, scans the open ones, and looks up the
+//! objects they touch.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::discover::{self, Head, Root, SessionFile};
+use crate::github::{self, Resolution, SourceKind, State};
+use crate::object::{EdgeKind, ObjectKey, hex, label};
+use crate::refs;
+use crate::run::run;
+use crate::store::{self, Store, StoredResolution};
+use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
+
+pub struct Config {
+    pub roots: Vec<Root>,
+    pub state_dir: PathBuf,
+    pub omp: PathBuf,
+    pub gh: PathBuf,
+    pub git: PathBuf,
+    /// Look objects up on GitHub.
+    pub network: bool,
+}
+
+/// Seconds before a looked-up object is looked up again.
+const OPEN_TTL: i64 = 10 * 60;
+const SETTLED_TTL: i64 = 24 * 60 * 60;
+const UNRESOLVED_TTL: i64 = 30 * 60;
+/// Pause after a lookup request fails outright.
+const RESOLVE_BACKOFF: Duration = Duration::from_secs(120);
+/// Lookup requests per refresh, so one refresh stays short.
+const RESOLVE_BATCHES: usize = 3;
+const TITLE_CHARS: usize = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Liveness {
+    /// A running omp holds the session's lease.
+    Live,
+    /// The lease was queried and nobody holds it.
+    NotLive,
+    /// The session's root has no lease, or the query failed.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Activity {
+    WaitingOnUser,
+    Working,
+    Idle,
+    Unknown,
+    Interrupted,
+    Closed,
+}
+
+fn activity(liveness: Liveness, tail: &Tail) -> Activity {
+    let mid_turn =
+        !tail.pending_tools.is_empty() || matches!(tail.last, Last::User | Last::ToolResult);
+    match liveness {
+        Liveness::Live => {
+            if !tail.approvals.is_empty() || tail.pending_tools.values().any(|tool| tool == "ask") {
+                Activity::WaitingOnUser
+            } else if mid_turn {
+                Activity::Working
+            } else {
+                match &tail.last {
+                    // An aborted turn hands control back to the user.
+                    Last::Assistant { stop_reason }
+                        if stop_reason == "stop" || stop_reason == "aborted" =>
+                    {
+                        Activity::Idle
+                    }
+                    _ => Activity::Unknown,
+                }
+            }
+        }
+        Liveness::NotLive => match tail.exit.as_deref() {
+            Some("normal") => Activity::Closed,
+            Some(_) => Activity::Interrupted,
+            None if mid_turn => Activity::Interrupted,
+            None => Activity::Closed,
+        },
+        Liveness::Unknown => Activity::Unknown,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TitleOrigin {
+    /// omp's own session title.
+    Omp,
+    /// First line of the first prompt.
+    Prompt,
+    /// Nothing to name the session by.
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    pub text: String,
+    /// The recap was written before the latest user message.
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEdge {
+    /// Object id.
+    pub object: String,
+    pub kind: EdgeKind,
+    pub count: u32,
+    pub anchors: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: String,
+    pub root: String,
+    pub cwd: String,
+    pub repository: Option<String>,
+    pub title: String,
+    pub title_origin: TitleOrigin,
+    pub summary: Option<Summary>,
+    pub liveness: Liveness,
+    pub activity: Activity,
+    pub tty: Option<String>,
+    pub subagents: usize,
+    pub created: Option<String>,
+    /// Unix milliseconds of the transcript's last write.
+    pub modified: u64,
+    /// The session's format is newer than this reader; only the title is known.
+    pub unsupported: bool,
+    pub objects: Vec<SessionEdge>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ObjectKind {
+    PullRequest,
+    Issue,
+    /// A GitHub number not yet looked up; it is one of the two.
+    IssueOrPullRequest,
+    Commit,
+    SlackThread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StateView {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TitleSource {
+    /// Read from the system that owns the object.
+    Source,
+    /// Built from the object's key.
+    Fallback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectView {
+    pub id: String,
+    pub kind: ObjectKind,
+    /// At most 50 characters.
+    pub label: String,
+    pub url: String,
+    pub state: StateView,
+    /// A model produced the object's identity or title.
+    pub inferred: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SightingView {
+    /// Position in the object's sighting list, for the evidence endpoint.
+    pub index: usize,
+    pub kind: EdgeKind,
+    /// The session's own transcript, or a subagent's file name.
+    pub transcript: String,
+    pub entry_id: String,
+    pub at: Option<String>,
+    pub needle: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectSession {
+    pub session: String,
+    pub title: String,
+    pub kind: EdgeKind,
+    pub count: u32,
+    pub anchors: Vec<String>,
+    pub sightings: Vec<SightingView>,
+}
+
+/// Everything known about one object.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectDetail {
+    #[serde(flatten)]
+    pub view: ObjectView,
+    pub key: String,
+    pub title: String,
+    pub title_source: TitleSource,
+    /// Unix seconds of the last lookup; absent when never looked up.
+    pub fetched_at: Option<i64>,
+    pub resolution: Option<Resolution>,
+    pub sessions: Vec<ObjectSession>,
+}
+
+/// Where the text behind a sighting lives.
+#[derive(Clone, Debug)]
+pub struct SightingRef {
+    pub transcript: PathBuf,
+    pub kind: EdgeKind,
+    pub sighting: Sighting,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Graph {
+    /// Grows by one whenever the graph changes.
+    pub version: u64,
+    /// Unix milliseconds.
+    pub generated_at: u64,
+    /// Why liveness is unknown, when the lease query failed.
+    pub lease_error: Option<String>,
+    pub sessions: Vec<SessionView>,
+    pub objects: Vec<ObjectView>,
+}
+
+pub struct Snapshot {
+    pub graph: Graph,
+    pub details: BTreeMap<String, ObjectDetail>,
+    pub sightings: BTreeMap<String, Vec<SightingRef>>,
+}
+
+struct CachedHead {
+    modified: SystemTime,
+    size: u64,
+    head: Option<Head>,
+}
+
+struct Loaded {
+    modified: SystemTime,
+    size: u64,
+    facts: Facts,
+}
+
+struct Discovered {
+    file: SessionFile,
+    head: Head,
+    liveness: Liveness,
+}
+
+pub struct Engine {
+    cfg: Config,
+    store: Store,
+    heads: HashMap<PathBuf, CachedHead>,
+    transcripts: HashMap<PathBuf, Loaded>,
+    resolutions: HashMap<ObjectKey, (i64, Resolution)>,
+    /// GitHub repository of each working directory seen.
+    repos: HashMap<String, Option<String>>,
+    resolve_after: Option<Instant>,
+    version: u64,
+    fingerprint: String,
+}
+
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn unix_millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Engine {
+    pub async fn open(cfg: Config) -> Result<Engine, store::Error> {
+        let store = Store::open(&cfg.state_dir.join("switchboard.db")).await?;
+        store.forget_deleted_transcripts().await?;
+        let resolutions = store
+            .resolutions()
+            .await?
+            .into_iter()
+            .map(|stored| (stored.key, (stored.fetched_at, stored.resolution)))
+            .collect();
+        Ok(Engine {
+            cfg,
+            store,
+            heads: HashMap::new(),
+            transcripts: HashMap::new(),
+            resolutions,
+            repos: HashMap::new(),
+            resolve_after: None,
+            version: 0,
+            fingerprint: String::new(),
+        })
+    }
+
+    /// Brings the graph up to date with the session files and returns it.
+    pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        let (sessions, lease_error) = self.discover().await;
+        let terminals: Vec<HashMap<PathBuf, String>> =
+            self.cfg.roots.iter().map(discover::terminals).collect();
+
+        let live: Vec<&Discovered> = sessions
+            .iter()
+            .filter(|s| s.liveness == Liveness::Live)
+            .collect();
+        let mut assembled = Vec::new();
+        for session in &live {
+            assembled.push(self.assemble(session).await?);
+        }
+        let wanted: Vec<ObjectKey> = assembled
+            .iter()
+            .flat_map(|a| &a.edges)
+            .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.resolve(wanted).await?;
+
+        let mut views = Vec::new();
+        let mut details: BTreeMap<String, ObjectDetail> = BTreeMap::new();
+        let mut sightings: BTreeMap<String, Vec<SightingRef>> = BTreeMap::new();
+        for (session, parts) in live.iter().zip(assembled) {
+            let tty = terminals[session.file.root]
+                .get(&session.file.path)
+                .cloned();
+            let view = self.session_view(session, &parts, tty);
+            for (key, edge) in parts.edges {
+                let id = key.id();
+                let detail = details
+                    .entry(id.clone())
+                    .or_insert_with(|| self.object_detail(&key));
+                let refs = sightings.entry(id).or_default();
+                detail.sessions.push(ObjectSession {
+                    session: view.id.clone(),
+                    title: view.title.clone(),
+                    kind: edge.kind,
+                    count: edge.count,
+                    anchors: edge.anchors,
+                    sightings: edge
+                        .sightings
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, r)| SightingView {
+                            index: refs.len() + offset,
+                            kind: r.kind,
+                            transcript: if r.transcript == session.file.path {
+                                "session".to_owned()
+                            } else {
+                                r.transcript
+                                    .file_stem()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            },
+                            entry_id: r.sighting.entry_id.clone(),
+                            at: r.sighting.at.clone(),
+                            needle: r.sighting.needle.clone(),
+                        })
+                        .collect(),
+                });
+                refs.extend(edge.sightings);
+            }
+            views.push(view);
+        }
+        views.sort_by(|a, b| {
+            (a.activity, std::cmp::Reverse(a.modified), &a.id).cmp(&(
+                b.activity,
+                std::cmp::Reverse(b.modified),
+                &b.id,
+            ))
+        });
+        let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
+        objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
+
+        let mut graph = Graph {
+            version: 0,
+            generated_at: 0,
+            lease_error,
+            sessions: views,
+            objects,
+        };
+        // A serializable struct of strings, numbers and enums cannot fail to encode.
+        let encoded = serde_json::to_vec(&graph).unwrap_or_default();
+        let fingerprint = hex(&Sha256::digest(&encoded));
+        if fingerprint != self.fingerprint {
+            self.fingerprint = fingerprint;
+            self.version += 1;
+        }
+        graph.version = self.version;
+        graph.generated_at = unix_millis(SystemTime::now());
+        Ok(Arc::new(Snapshot {
+            graph,
+            details,
+            sightings,
+        }))
+    }
+
+    /// Lists sessions and asks omp which are open. A failed lease query
+    /// leaves leased sessions with unknown liveness and returns the reason.
+    async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
+        let files = discover::session_files(&self.cfg.roots);
+        let present: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
+        self.heads.retain(|path, _| present.contains(path));
+        self.transcripts
+            .retain(|path, _| path.exists() || present.contains(path));
+
+        // One file per session id; a copied file keeps its id, so the newest wins.
+        let mut by_id: BTreeMap<String, (SessionFile, Head)> = BTreeMap::new();
+        for file in files {
+            let cached = self.heads.get(&file.path);
+            if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size) {
+                let head = match discover::read_head(&file.path) {
+                    Ok(head) => head,
+                    Err(err) => {
+                        eprintln!("cannot read {}: {err}", file.path.display());
+                        None
+                    }
+                };
+                self.heads.insert(
+                    file.path.clone(),
+                    CachedHead {
+                        modified: file.modified,
+                        size: file.size,
+                        head,
+                    },
+                );
+            }
+            let Some(head) = self.heads.get(&file.path).and_then(|c| c.head.clone()) else {
+                continue;
+            };
+            match by_id.get(&head.header.id) {
+                Some((held, _)) if held.modified >= file.modified => {}
+                _ => {
+                    by_id.insert(head.header.id.clone(), (file, head));
+                }
+            }
+        }
+
+        let leased: Vec<&str> = by_id
+            .iter()
+            .filter(|(_, (file, _))| self.cfg.roots[file.root].leased)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let held = if leased.is_empty() {
+            Ok(HashSet::new())
+        } else {
+            discover::held_leases(&self.cfg.omp, &leased).await
+        };
+        let lease_error = held.as_ref().err().cloned();
+        let sessions = by_id
+            .into_iter()
+            .map(|(id, (file, head))| {
+                let liveness = match (&held, self.cfg.roots[file.root].leased) {
+                    (Ok(held), true) if held.contains(&id) => Liveness::Live,
+                    (Ok(_), true) => Liveness::NotLive,
+                    (Err(_), true) | (_, false) => Liveness::Unknown,
+                };
+                Discovered {
+                    file,
+                    head,
+                    liveness,
+                }
+            })
+            .collect();
+        (sessions, lease_error)
+    }
+
+    /// Scans a session's transcripts and merges their edges per object.
+    async fn assemble(&mut self, session: &Discovered) -> Result<Assembled, store::Error> {
+        let repository = self.repository(&session.head.header.cwd).await;
+        let subagents = discover::subagent_transcripts(&session.file.path);
+        self.scan(&session.file.path, repository.as_deref(), true)
+            .await?;
+        for path in &subagents {
+            self.scan(path, repository.as_deref(), false).await?;
+        }
+
+        let mut edges: BTreeMap<ObjectKey, MergedEdge> = BTreeMap::new();
+        for path in std::iter::once(&session.file.path).chain(&subagents) {
+            let Some(loaded) = self.transcripts.get(path) else {
+                continue;
+            };
+            for facts in &loaded.facts.edges {
+                let merged = edges.entry(facts.key.clone()).or_insert(MergedEdge {
+                    kind: facts.kind,
+                    count: 0,
+                    anchors: Vec::new(),
+                    sightings: Vec::new(),
+                });
+                merged.kind = merged.kind.max(facts.kind);
+                merged.count += facts.count;
+                for anchor in &facts.anchors {
+                    if !merged.anchors.contains(anchor) {
+                        merged.anchors.push(anchor.clone());
+                    }
+                }
+                merged
+                    .sightings
+                    .extend(facts.sightings.iter().map(|sighting| SightingRef {
+                        transcript: path.clone(),
+                        kind: facts.kind,
+                        sighting: sighting.clone(),
+                    }));
+            }
+        }
+        for edge in edges.values_mut() {
+            // Strongest evidence first, then oldest.
+            edge.sightings.sort_by(|a, b| {
+                (std::cmp::Reverse(a.kind), &a.sighting.at)
+                    .cmp(&(std::cmp::Reverse(b.kind), &b.sighting.at))
+            });
+        }
+        Ok(Assembled {
+            repository,
+            subagents: subagents.len(),
+            edges,
+        })
+    }
+
+    /// Brings one transcript's facts up to date, reading only what was appended.
+    async fn scan(
+        &mut self,
+        path: &Path,
+        default_repo: Option<&str>,
+        human: bool,
+    ) -> Result<(), store::Error> {
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.transcripts.remove(path);
+            return Ok(());
+        };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if self
+            .transcripts
+            .get(path)
+            .is_some_and(|l| l.modified == modified && l.size == meta.len())
+        {
+            return Ok(());
+        }
+        let stored_path = path.to_str();
+        let previous = match self.transcripts.remove(path) {
+            Some(loaded) => Some(loaded.facts),
+            None => match stored_path {
+                Some(stored_path) => self.store.facts(stored_path).await?,
+                None => None,
+            },
+        };
+        let before = previous.as_ref().map(|facts| facts.cursor.clone());
+        let facts = match transcript::scan(
+            path,
+            previous,
+            &Context {
+                default_repo,
+                human,
+            },
+        ) {
+            Ok(facts) => facts,
+            Err(err) => {
+                eprintln!("cannot scan {}: {err}", path.display());
+                return Ok(());
+            }
+        };
+        if before.as_ref() != Some(&facts.cursor)
+            && let Some(stored_path) = stored_path
+        {
+            self.store.put_facts(stored_path, &facts).await?;
+        }
+        self.transcripts.insert(
+            path.to_owned(),
+            Loaded {
+                modified,
+                size: meta.len(),
+                facts,
+            },
+        );
+        Ok(())
+    }
+
+    /// The GitHub repository behind a working directory's `origin` remote.
+    async fn repository(&mut self, cwd: &str) -> Option<String> {
+        if let Some(known) = self.repos.get(cwd) {
+            return known.clone();
+        }
+        let repository = if Path::new(cwd).is_dir() {
+            run(
+                &self.cfg.git,
+                &["-C", cwd, "remote", "get-url", "origin"],
+                None,
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| refs::repo_of_remote(&output.stdout))
+        } else {
+            None
+        };
+        self.repos.insert(cwd.to_owned(), repository.clone());
+        repository
+    }
+
+    /// Looks up objects that were never looked up or whose answer has aged.
+    async fn resolve(&mut self, wanted: Vec<ObjectKey>) -> Result<(), store::Error> {
+        if !self.cfg.network
+            || self
+                .resolve_after
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return Ok(());
+        }
+        let now = unix_seconds();
+        let mut due: Vec<ObjectKey> = wanted
+            .into_iter()
+            .filter(|key| !matches!(key, ObjectKey::Slack { .. }))
+            .filter(|key| match self.resolutions.get(key) {
+                None => true,
+                Some((fetched_at, resolution)) => {
+                    let ttl = match resolution {
+                        Resolution::Unresolved { .. } => UNRESOLVED_TTL,
+                        Resolution::Resolved(source) => match source.state {
+                            Some(State::Open | State::Draft) => OPEN_TTL,
+                            Some(State::Merged | State::Closed) | None => SETTLED_TTL,
+                        },
+                    };
+                    now - fetched_at >= ttl
+                }
+            })
+            .collect();
+        due.sort();
+        due.dedup();
+        for batch in due.chunks(github::BATCH).take(RESOLVE_BATCHES) {
+            match github::resolve(&self.cfg.gh, batch).await {
+                Ok(resolved) => {
+                    for (key, resolution) in resolved {
+                        let stored = StoredResolution {
+                            key,
+                            fetched_at: now,
+                            resolution,
+                        };
+                        self.store.put_resolution(&stored).await?;
+                        self.resolutions
+                            .insert(stored.key, (stored.fetched_at, stored.resolution));
+                    }
+                }
+                Err(err) => {
+                    eprintln!("object lookup failed, pausing lookups: {err}");
+                    self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn session_view(
+        &self,
+        session: &Discovered,
+        parts: &Assembled,
+        tty: Option<String>,
+    ) -> SessionView {
+        let empty = Facts::default();
+        let facts = self
+            .transcripts
+            .get(&session.file.path)
+            .map_or(&empty, |loaded| &loaded.facts);
+        let prompt_title = facts
+            .first_prompt
+            .as_deref()
+            .and_then(|prompt| prompt.lines().find(|line| !line.trim().is_empty()))
+            .map(|line| clip(line.trim(), TITLE_CHARS));
+        let (title, title_origin) = match (&session.head.title, prompt_title) {
+            (Some(title), _) => (title.clone(), TitleOrigin::Omp),
+            (None, Some(prompt)) => (prompt, TitleOrigin::Prompt),
+            (None, None) => ("Untitled".to_owned(), TitleOrigin::None),
+        };
+        let mut objects: Vec<(&ObjectKey, SessionEdge)> = parts
+            .edges
+            .iter()
+            .map(|(key, edge)| {
+                (
+                    key,
+                    SessionEdge {
+                        object: key.id(),
+                        kind: edge.kind,
+                        count: edge.count,
+                        anchors: edge.anchors.clone(),
+                    },
+                )
+            })
+            .collect();
+        objects.sort_by(|(a_key, a), (b_key, b)| {
+            (std::cmp::Reverse(a.kind), std::cmp::Reverse(a.count), a_key).cmp(&(
+                std::cmp::Reverse(b.kind),
+                std::cmp::Reverse(b.count),
+                b_key,
+            ))
+        });
+        SessionView {
+            id: session.head.header.id.clone(),
+            root: self.cfg.roots[session.file.root].name.clone(),
+            cwd: session.head.header.cwd.clone(),
+            repository: parts.repository.clone(),
+            title,
+            title_origin,
+            summary: facts.recap.as_ref().map(|recap| Summary {
+                text: recap.text.clone(),
+                // ISO-8601 UTC timestamps of one format order as text.
+                stale: recap.at < facts.last_user_at,
+            }),
+            liveness: session.liveness,
+            activity: activity(session.liveness, &facts.tail),
+            tty,
+            subagents: parts.subagents,
+            created: session.head.header.created.clone(),
+            modified: unix_millis(session.file.modified),
+            unsupported: facts.unsupported,
+            objects: objects.into_iter().map(|(_, edge)| edge).collect(),
+        }
+    }
+
+    fn object_detail(&self, key: &ObjectKey) -> ObjectDetail {
+        let cached = self.resolutions.get(key);
+        let source = match cached {
+            Some((_, Resolution::Resolved(source))) => Some(source),
+            _ => None,
+        };
+        let kind = match (key, source.map(|s| s.kind)) {
+            (_, Some(SourceKind::PullRequest)) => ObjectKind::PullRequest,
+            (_, Some(SourceKind::Issue)) => ObjectKind::Issue,
+            (ObjectKey::Commit { .. }, _) | (_, Some(SourceKind::Commit)) => ObjectKind::Commit,
+            (ObjectKey::GitHub { .. }, None) => ObjectKind::IssueOrPullRequest,
+            (ObjectKey::Slack { .. }, None) => ObjectKind::SlackThread,
+        };
+        let (title, title_source) = match (key, source) {
+            (ObjectKey::GitHub { number, .. }, Some(source)) => {
+                (format!("#{number} {}", source.title), TitleSource::Source)
+            }
+            (ObjectKey::Commit { sha, .. }, Some(source)) => (
+                format!("{} {}", &sha[..sha.len().min(7)], source.title),
+                TitleSource::Source,
+            ),
+            _ => (key.fallback_title(), TitleSource::Fallback),
+        };
+        let state = match source.and_then(|s| s.state) {
+            Some(State::Open) => StateView::Open,
+            Some(State::Draft) => StateView::Draft,
+            Some(State::Merged) => StateView::Merged,
+            Some(State::Closed) => StateView::Closed,
+            None => StateView::Unknown,
+        };
+        ObjectDetail {
+            view: ObjectView {
+                id: key.id(),
+                kind,
+                label: label(&title),
+                url: source.map_or_else(|| key.url(), |s| s.url.clone()),
+                state,
+                inferred: false,
+            },
+            key: key.canonical(),
+            title,
+            title_source,
+            fetched_at: cached.map(|(fetched_at, _)| *fetched_at),
+            resolution: cached.map(|(_, resolution)| resolution.clone()),
+            sessions: Vec::new(),
+        }
+    }
+}
+
+struct MergedEdge {
+    kind: EdgeKind,
+    count: u32,
+    anchors: Vec<String>,
+    sightings: Vec<SightingRef>,
+}
+
+struct Assembled {
+    repository: Option<String>,
+    subagents: usize,
+    edges: BTreeMap<ObjectKey, MergedEdge>,
+}

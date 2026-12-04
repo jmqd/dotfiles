@@ -1,0 +1,261 @@
+//! Maps live omp sessions to the pull requests, issues and threads they touch,
+//! and serves the result as a local web page.
+
+mod discover;
+mod engine;
+mod github;
+mod http;
+mod object;
+mod refs;
+mod run;
+mod store;
+mod transcript;
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use crate::discover::Root;
+use crate::engine::{Config, Engine};
+
+/// Name the page is served under; browsers resolve `*.localhost` to loopback.
+const HOST_NAME: &str = "switchboard.localhost";
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(flatten)]
+    common: Common,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Common {
+    /// Directory for the database [default: $XDG_STATE_HOME/switchboard]
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+    /// omp agent directory holding `sessions/`; repeatable
+    /// [default: ~/.omp/agent and every ~/.omp/profiles/*/agent]
+    #[arg(long, global = true)]
+    agent_dir: Vec<PathBuf>,
+    /// Agent directory whose sessions have no ownership lease; repeatable
+    /// [default: ~/.pi/agent]
+    #[arg(long, global = true)]
+    archive_dir: Vec<PathBuf>,
+    /// The omp executable, asked which sessions are open
+    #[arg(long, global = true, default_value = "omp")]
+    omp_bin: PathBuf,
+    /// The GitHub CLI, asked for titles and states
+    #[arg(long, global = true, default_value = "gh")]
+    gh_bin: PathBuf,
+    #[arg(long, global = true, default_value = "git")]
+    git_bin: PathBuf,
+    /// Do not look objects up on GitHub
+    #[arg(long, global = true)]
+    no_network: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the page on loopback until stopped.
+    Serve {
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+        /// Seconds between looks at the session files
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+        poll_seconds: u64,
+    },
+    /// Print the graph as JSON once.
+    Dump {
+        /// Only this session (id or unique prefix) and its objects.
+        #[arg(long)]
+        session: Option<String>,
+    },
+}
+
+fn config(common: Common) -> Result<Config, String> {
+    let home = std::env::home_dir().ok_or("cannot locate the home directory")?;
+    let roots = if common.agent_dir.is_empty() && common.archive_dir.is_empty() {
+        discover::default_roots(&home)
+    } else {
+        let named = |dir: &PathBuf, leased| {
+            // `~/.omp/agent` is shown as `omp`.
+            let name = dir
+                .parent()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().trim_start_matches('.').to_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "sessions".to_owned());
+            Root::of_agent_dir(name, dir, leased)
+        };
+        common
+            .agent_dir
+            .iter()
+            .map(|dir| named(dir, true))
+            .chain(common.archive_dir.iter().map(|dir| named(dir, false)))
+            .collect()
+    };
+    let state_dir = match common.state_dir {
+        Some(dir) => dir,
+        None => std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| home.join(".local/state"))
+            .join("switchboard"),
+    };
+    Ok(Config {
+        roots,
+        state_dir,
+        omp: common.omp_bin,
+        gh: common.gh_bin,
+        git: common.git_bin,
+        network: !common.no_network,
+    })
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let outcome = match config(cli.common) {
+        Ok(cfg) => match cli.command {
+            Command::Serve { port, poll_seconds } => {
+                serve(cfg, port, Duration::from_secs(poll_seconds)).await
+            }
+            Command::Dump { session } => dump(cfg, session.as_deref()).await,
+        },
+        Err(err) => Err(err),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("switchboard: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dump(cfg: Config, session: Option<&str>) -> Result<(), String> {
+    let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+    let snapshot = engine.refresh().await.map_err(|e| e.to_string())?;
+    let mut graph = snapshot.graph.clone();
+    if let Some(wanted) = session {
+        graph.sessions.retain(|s| s.id.starts_with(wanted));
+        match graph.sessions.len() {
+            1 => {}
+            0 => return Err(format!("no open session matches {wanted}")),
+            many => return Err(format!("{many} open sessions match {wanted}")),
+        }
+        graph.objects.retain(|object| {
+            graph.sessions[0]
+                .objects
+                .iter()
+                .any(|edge| edge.object == object.id)
+        });
+    }
+    let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
+    let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+    let first = engine.refresh().await.map_err(|e| e.to_string())?;
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .await
+        .map_err(|err| format!("cannot listen on 127.0.0.1:{port}: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("cannot read the listening address: {err}"))?
+        .port();
+    let (version, _) = watch::channel(first.graph.version);
+    let shared = Arc::new(http::Shared {
+        snapshot: RwLock::new(first),
+        version,
+        hosts: [HOST_NAME, "localhost", "127.0.0.1", "[::1]"]
+            .iter()
+            .map(|host| format!("{host}:{port}"))
+            .collect(),
+    });
+
+    let app = http::router(Arc::clone(&shared));
+    let (stop, stopped) = watch::channel(false);
+    let mut servers = Vec::new();
+    servers.push(tokio::spawn(serve_on(
+        listener,
+        app.clone(),
+        stopped.clone(),
+    )));
+    // Best effort: some browsers try ::1 first for `*.localhost`.
+    match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
+        Ok(listener) => servers.push(tokio::spawn(serve_on(listener, app, stopped))),
+        Err(err) => eprintln!("not listening on [::1]:{port}: {err}"),
+    }
+    println!("listening on http://{HOST_NAME}:{port}");
+
+    let mut ticks = tokio::time::interval(poll);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks.tick().await;
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => match engine.refresh().await {
+                Ok(snapshot) => {
+                    let version = snapshot.graph.version;
+                    *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                    shared.version.send_if_modified(|held| {
+                        let changed = *held != version;
+                        *held = version;
+                        changed
+                    });
+                }
+                Err(err) => eprintln!("refresh failed: {err}"),
+            },
+            () = shutdown_signal() => break,
+        }
+    }
+    stop.send_replace(true);
+    for server in servers {
+        if let Err(err) = server.await {
+            eprintln!("server task failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+async fn serve_on(listener: TcpListener, app: axum::Router, mut stopped: watch::Receiver<bool>) {
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            // A closed channel means the daemon is gone, which also means stop.
+            while !*stopped.borrow_and_update() && stopped.changed().await.is_ok() {}
+        })
+        .await;
+    if let Err(err) = served {
+        eprintln!("server stopped: {err}");
+    }
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        Err(err) => {
+            eprintln!("cannot watch SIGTERM: {err}");
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                eprintln!("cannot watch SIGINT: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}

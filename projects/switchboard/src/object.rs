@@ -1,0 +1,209 @@
+//! External objects a session can relate to, and how strongly.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Longest label the page shows for an object, in grapheme clusters.
+pub const LABEL_MAX: usize = 50;
+
+/// Identity of an object, taken from a URL or a command. GitHub redirects
+/// between `/pull/N` and `/issues/N`, so one key covers both until the object
+/// is resolved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ObjectKey {
+    /// `repo` is `owner/name`, lowercased.
+    GitHub { repo: String, number: u64 },
+    /// `sha` is the hex prefix as written, lowercased.
+    Commit { repo: String, sha: String },
+    /// `ts` is the thread's `seconds.micros` timestamp.
+    Slack {
+        workspace: String,
+        channel: String,
+        ts: String,
+    },
+}
+
+impl ObjectKey {
+    pub fn canonical(&self) -> String {
+        match self {
+            ObjectKey::GitHub { repo, number } => format!("{repo}#{number}"),
+            ObjectKey::Commit { repo, sha } => format!("{repo}@{sha}"),
+            ObjectKey::Slack {
+                workspace,
+                channel,
+                ts,
+            } => format!("slack:{workspace}/{channel}/{ts}"),
+        }
+    }
+
+    /// Opaque, URL-safe id used by the API.
+    pub fn id(&self) -> String {
+        hex(&Sha256::digest(self.canonical().as_bytes())[..8])
+    }
+
+    pub fn url(&self) -> String {
+        match self {
+            // GitHub redirects `/issues/N` to the pull request when it is one.
+            ObjectKey::GitHub { repo, number } => {
+                format!("https://github.com/{repo}/issues/{number}")
+            }
+            ObjectKey::Commit { repo, sha } => format!("https://github.com/{repo}/commit/{sha}"),
+            ObjectKey::Slack {
+                workspace,
+                channel,
+                ts,
+            } => format!(
+                "https://{workspace}.slack.com/archives/{channel}/p{}",
+                ts.replace('.', "")
+            ),
+        }
+    }
+
+    /// Title built from the key alone, for objects nothing has described.
+    pub fn fallback_title(&self) -> String {
+        match self {
+            ObjectKey::GitHub { .. } => self.canonical(),
+            ObjectKey::Commit { repo, sha } => {
+                format!("{repo}@{}", &sha[..sha.len().min(7)])
+            }
+            ObjectKey::Slack { channel, ts, .. } => {
+                let seconds = ts.split('.').next().and_then(|s| s.parse::<i64>().ok());
+                match seconds {
+                    Some(seconds) => format!("Slack {channel} · {}", utc_day_minute(seconds)),
+                    None => format!("Slack {channel}"),
+                }
+            }
+        }
+    }
+}
+
+/// How a session relates to an object. Ordered weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EdgeKind {
+    /// The reference appears in tool output or assistant text.
+    Mentioned,
+    /// The agent looked the object up.
+    Viewed,
+    /// The user pasted the reference.
+    Pasted,
+    /// The agent changed the object.
+    Acted,
+    /// The agent created the object.
+    Created,
+}
+
+/// Cuts `text` to [`LABEL_MAX`] grapheme clusters, ending in an ellipsis when cut.
+pub fn label(text: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut clusters = flat.graphemes(true);
+    let head: Vec<&str> = clusters.by_ref().take(LABEL_MAX).collect();
+    if clusters.next().is_none() {
+        return head.concat();
+    }
+    let mut cut = head[..LABEL_MAX - 1].concat();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// `12 Mar 10:42` in UTC.
+fn utc_day_minute(unix_seconds: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = unix_seconds.div_euclid(86_400);
+    let second_of_day = unix_seconds.rem_euclid(86_400);
+    // Civil-from-days, after Howard Hinnant's `civil_from_days`.
+    let day_of_era = (days + 719_468).rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    format!(
+        "{day} {} {:02}:{:02}",
+        MONTHS[(month - 1) as usize],
+        second_of_day / 3_600,
+        second_of_day % 3_600 / 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_never_exceeds_the_limit_for_any_text() {
+        // Seeded xorshift; mixes ASCII, combining marks, emoji sequences and CJK.
+        let alphabet = [
+            "a",
+            "B",
+            " ",
+            "  ",
+            "\n",
+            "é",
+            "e\u{301}",
+            "👩‍👩‍👧‍👦",
+            "🇯🇵",
+            "漢",
+            "#",
+            "…",
+            "\t",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2_000 {
+            let mut text = String::new();
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = state % 120;
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(alphabet[(state % alphabet.len() as u64) as usize]);
+            }
+            let out = label(&text);
+            assert!(out.graphemes(true).count() <= LABEL_MAX, "{out:?}");
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if flat.graphemes(true).count() <= LABEL_MAX {
+                assert_eq!(out, flat);
+            } else {
+                assert!(out.ends_with('…'));
+                assert!(flat.starts_with(out.trim_end_matches('…')));
+            }
+        }
+    }
+
+    #[test]
+    fn slack_fallback_title_shows_the_thread_time() {
+        let key = ObjectKey::Slack {
+            workspace: "acme".into(),
+            channel: "C0123ABCD".into(),
+            ts: "1773312120.000200".into(),
+        };
+        assert_eq!(key.fallback_title(), "Slack C0123ABCD · 12 Mar 10:42");
+        assert_eq!(
+            key.url(),
+            "https://acme.slack.com/archives/C0123ABCD/p1773312120000200"
+        );
+    }
+}

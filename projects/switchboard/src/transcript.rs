@@ -1,0 +1,805 @@
+//! Incremental reader of one session transcript (JSONL).
+//!
+//! The format is omp's session entry model, version 3. Only documented
+//! fields are read; unknown entry types are skipped.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
+
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::object::{EdgeKind, ObjectKey, hex};
+use crate::refs::{self, Intent};
+
+/// Bump when [`Facts`] or the extraction rules change; stored facts from
+/// another version are discarded and the transcript is rescanned.
+pub const FACTS_VERSION: i64 = 1;
+
+/// Newest session header version this reader understands.
+const SUPPORTED_SESSION_VERSION: u32 = 3;
+/// Sightings and anchors kept per edge; the count keeps the true total.
+const MAX_SIGHTINGS: usize = 20;
+const MAX_ANCHORS: usize = 20;
+/// Bytes before the cursor hashed to detect a rewritten file.
+const TAIL_WINDOW: u64 = 4096;
+const PROMPT_CHARS: usize = 300;
+/// Largest entry returned as evidence.
+pub const ENTRY_TEXT_MAX: usize = 256 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    dev: u64,
+    ino: u64,
+    pub offset: u64,
+    tail_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Header {
+    pub id: String,
+    pub version: u32,
+    pub cwd: String,
+    pub created: Option<String>,
+    pub parent_session: Option<String>,
+    pub continuation_of: Option<String>,
+}
+
+/// Where a reference was seen. The text itself stays in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sighting {
+    pub entry_id: String,
+    /// Byte offset of the entry's line.
+    pub offset: u64,
+    pub at: Option<String>,
+    pub needle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeFacts {
+    pub key: ObjectKey,
+    pub kind: EdgeKind,
+    pub count: u32,
+    pub sightings: Vec<Sighting>,
+    pub anchors: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamped {
+    pub text: String,
+    pub at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Last {
+    #[default]
+    Nothing,
+    User,
+    ToolResult,
+    Assistant {
+        stop_reason: String,
+    },
+}
+
+/// The end of the conversation, enough to tell what the session is doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tail {
+    /// Tool calls without a result: call id to tool name.
+    pub pending_tools: BTreeMap<String, String>,
+    /// Tool calls waiting for the user's approval.
+    pub approvals: BTreeSet<String>,
+    pub last: Last,
+    /// Kind of the `session_exit` record, when nothing followed it.
+    pub exit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingGh {
+    intent: Intent,
+}
+
+/// Everything extracted from one transcript so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts {
+    pub cursor: Cursor,
+    pub header: Option<Header>,
+    /// The header names a session version newer than this reader supports.
+    pub unsupported: bool,
+    pub edges: Vec<EdgeFacts>,
+    pub recap: Option<Stamped>,
+    pub first_prompt: Option<String>,
+    pub last_user_at: Option<String>,
+    pub tail: Tail,
+    /// `gh` calls whose result will name their target: call id to intent.
+    pending_gh: BTreeMap<String, PendingGh>,
+    pub skipped_lines: u32,
+}
+
+pub struct Context<'a> {
+    /// Repository that bare numbers (`gh pr view 12`, `pr://12`) refer to.
+    pub default_repo: Option<&'a str>,
+    /// User messages come from the person, not from a parent agent.
+    pub human: bool,
+}
+
+/// Reads `path` from the previous cursor when the file only grew, or from the
+/// start when it is new or was rewritten.
+pub fn scan(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::Result<Facts> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+
+    let mut facts = match previous {
+        Some(previous)
+            if previous.cursor.dev == dev
+                && previous.cursor.ino == ino
+                && previous.cursor.offset <= size
+                && tail_hash(&file, previous.cursor.offset)? == previous.cursor.tail_hash =>
+        {
+            previous
+        }
+        _ => Facts::default(),
+    };
+    facts.cursor.dev = dev;
+    facts.cursor.ino = ino;
+
+    let mut reader = BufReader::with_capacity(1 << 16, &file);
+    reader.seek(SeekFrom::Start(facts.cursor.offset))?;
+    let mut offset = facts.cursor.offset;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        // A line without its newline is still being written.
+        if read == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        facts.take_line(&line, offset, ctx);
+        offset += read as u64;
+    }
+    facts.cursor.offset = offset;
+    facts.cursor.tail_hash = tail_hash(&file, offset)?;
+    Ok(facts)
+}
+
+fn tail_hash(file: &File, offset: u64) -> io::Result<String> {
+    let start = offset.saturating_sub(TAIL_WINDOW);
+    let mut window = vec![0_u8; (offset - start) as usize];
+    file.read_exact_at(&mut window, start)?;
+    Ok(hex(&Sha256::digest(&window)))
+}
+
+impl Facts {
+    fn take_line(&mut self, line: &[u8], offset: u64, ctx: &Context<'_>) {
+        let Ok(entry) = serde_json::from_slice::<RawEntry>(line) else {
+            self.skipped_lines += 1;
+            return;
+        };
+        if entry.kind == "session" {
+            let version = entry.version.unwrap_or(1);
+            self.unsupported = version > SUPPORTED_SESSION_VERSION;
+            if let Some(id) = entry.id {
+                self.header = Some(Header {
+                    id,
+                    version,
+                    cwd: entry.cwd.unwrap_or_default(),
+                    created: entry.timestamp,
+                    parent_session: entry.parent_session,
+                    continuation_of: entry.continuation_of,
+                });
+            }
+            return;
+        }
+        if self.unsupported {
+            return;
+        }
+        let at = Place {
+            entry_id: entry.id.as_deref().unwrap_or_default(),
+            offset,
+            at: entry.timestamp.as_deref(),
+        };
+        match entry.kind.as_str() {
+            "message" => {
+                if let Some(message) = &entry.message {
+                    self.take_message(message, &at, ctx);
+                }
+            }
+            "custom" => self.take_custom(entry.custom_type.as_deref(), entry.data.as_ref()),
+            "model_usage" if entry.purpose.as_deref() == Some("recap") => {
+                let reply = entry.completion.and_then(|c| c.reply).unwrap_or_default();
+                if !reply.trim().is_empty() {
+                    self.recap = Some(Stamped {
+                        text: reply.trim().to_owned(),
+                        at: entry.timestamp,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn take_message(&mut self, message: &RawMessage, at: &Place<'_>, ctx: &Context<'_>) {
+        match message.role.as_str() {
+            "user" => {
+                let kind = if ctx.human {
+                    EdgeKind::Pasted
+                } else {
+                    EdgeKind::Mentioned
+                };
+                let mut first_text = None;
+                for text in message.content.texts() {
+                    first_text.get_or_insert(text);
+                    self.take_text(text, kind, at);
+                }
+                if self.first_prompt.is_none() {
+                    self.first_prompt = first_text.map(|text| clip(text.trim(), PROMPT_CHARS));
+                }
+                self.last_user_at = at.at.map(str::to_owned);
+                self.tail.last = Last::User;
+                self.tail.exit = None;
+            }
+            "assistant" => {
+                let stop_reason = message.stop_reason.clone().unwrap_or_default();
+                if let RawContent::Blocks(blocks) = &message.content {
+                    for block in blocks {
+                        match block.kind.as_str() {
+                            "text" => {
+                                self.take_text(
+                                    block.text.as_deref().unwrap_or_default(),
+                                    EdgeKind::Mentioned,
+                                    at,
+                                );
+                            }
+                            "toolCall" => {
+                                let id = block.id.as_deref().unwrap_or_default();
+                                let name = block.name.as_deref().unwrap_or_default();
+                                // Calls in a turn that stopped for another
+                                // reason never run.
+                                if stop_reason == "toolUse" {
+                                    self.tail
+                                        .pending_tools
+                                        .insert(id.to_owned(), name.to_owned());
+                                }
+                                if let Some(arguments) = &block.arguments {
+                                    self.take_tool_call(id, name, arguments, at, ctx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    for text in message.content.texts() {
+                        self.take_text(text, EdgeKind::Mentioned, at);
+                    }
+                }
+                self.tail.last = Last::Assistant { stop_reason };
+                self.tail.exit = None;
+            }
+            "toolResult" => {
+                let call_id = message.tool_call_id.as_deref().unwrap_or_default();
+                self.tail.pending_tools.remove(call_id);
+                self.tail.approvals.remove(call_id);
+                let mut awaited = self.pending_gh.remove(call_id);
+                for text in message.content.texts() {
+                    for found in refs::find(text) {
+                        let is_thread = matches!(found.key, ObjectKey::GitHub { .. });
+                        let kind = match awaited.take_if(|_| is_thread) {
+                            Some(PendingGh {
+                                intent: Intent::Create,
+                            }) if !message.is_error => EdgeKind::Created,
+                            Some(PendingGh {
+                                intent: Intent::Act,
+                            }) if !message.is_error => EdgeKind::Acted,
+                            Some(_) => EdgeKind::Viewed,
+                            None => EdgeKind::Mentioned,
+                        };
+                        self.add_edge(found.key, kind, found.needle, found.anchor, at);
+                    }
+                }
+                self.tail.last = Last::ToolResult;
+                self.tail.exit = None;
+            }
+            _ => {
+                for text in message.content.texts() {
+                    self.take_text(text, EdgeKind::Mentioned, at);
+                }
+            }
+        }
+    }
+
+    fn take_tool_call(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: &serde_json::Value,
+        at: &Place<'_>,
+        ctx: &Context<'_>,
+    ) {
+        match name {
+            "bash" => {
+                let command = arguments
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_default();
+                let mut awaited: Option<Intent> = None;
+                for call in refs::gh_calls(command, ctx.default_repo) {
+                    match call.target {
+                        Some(key) => {
+                            let kind = match call.intent {
+                                Intent::Act => EdgeKind::Acted,
+                                Intent::View | Intent::Create => EdgeKind::Viewed,
+                            };
+                            self.add_edge(key, kind, call.needle, None, at);
+                        }
+                        None => {
+                            let rank = |intent| match intent {
+                                Intent::View => 0,
+                                Intent::Act => 1,
+                                Intent::Create => 2,
+                            };
+                            if awaited.is_none_or(|held| rank(call.intent) > rank(held)) {
+                                awaited = Some(call.intent);
+                            }
+                        }
+                    }
+                }
+                if let Some(intent) = awaited {
+                    self.pending_gh
+                        .insert(call_id.to_owned(), PendingGh { intent });
+                }
+                self.take_text(command, EdgeKind::Mentioned, at);
+            }
+            "read" => {
+                let path = arguments
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or_default();
+                if let Some(key) = refs::internal_uri(path, ctx.default_repo) {
+                    self.add_edge(key, EdgeKind::Viewed, path.to_owned(), None, at);
+                }
+                self.take_text(path, EdgeKind::Viewed, at);
+            }
+            _ => self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at),
+        }
+    }
+
+    fn take_custom(&mut self, custom_type: Option<&str>, data: Option<&serde_json::Value>) {
+        let field = |name: &str| data.and_then(|d| d.get(name)).and_then(|v| v.as_str());
+        match custom_type {
+            Some("tool_approval_requested") => {
+                if let Some(id) = field("toolCallId") {
+                    self.tail.approvals.insert(id.to_owned());
+                }
+            }
+            Some("tool_approval_resolved") => {
+                if let Some(id) = field("toolCallId") {
+                    self.tail.approvals.remove(id);
+                }
+            }
+            Some("session_exit") => {
+                self.tail.exit = Some(field("kind").unwrap_or("unknown").to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    fn take_text(&mut self, text: &str, kind: EdgeKind, at: &Place<'_>) {
+        for found in refs::find(text) {
+            self.add_edge(found.key, kind, found.needle, found.anchor, at);
+        }
+    }
+
+    fn add_edge(
+        &mut self,
+        key: ObjectKey,
+        kind: EdgeKind,
+        needle: String,
+        anchor: Option<String>,
+        at: &Place<'_>,
+    ) {
+        let index = match self
+            .edges
+            .iter()
+            .position(|e| e.kind == kind && e.key == key)
+        {
+            Some(index) => index,
+            None => {
+                self.edges.push(EdgeFacts {
+                    key,
+                    kind,
+                    count: 0,
+                    sightings: Vec::new(),
+                    anchors: Vec::new(),
+                });
+                self.edges.len() - 1
+            }
+        };
+        let edge = &mut self.edges[index];
+        edge.count += 1;
+        if edge.sightings.len() < MAX_SIGHTINGS {
+            edge.sightings.push(Sighting {
+                entry_id: at.entry_id.to_owned(),
+                offset: at.offset,
+                at: at.at.map(str::to_owned),
+                needle,
+            });
+        }
+        if let Some(anchor) = anchor
+            && edge.anchors.len() < MAX_ANCHORS
+            && !edge.anchors.contains(&anchor)
+        {
+            edge.anchors.push(anchor);
+        }
+    }
+}
+
+struct Place<'a> {
+    entry_id: &'a str,
+    offset: u64,
+    at: Option<&'a str>,
+}
+
+/// Cuts `text` to at most `max` characters.
+pub fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+/// One entry rendered as text, for the evidence view.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryText {
+    pub role: String,
+    pub at: Option<String>,
+    pub text: String,
+    /// The entry was longer than [`ENTRY_TEXT_MAX`] bytes.
+    pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub enum EvidenceError {
+    /// The entry is no longer in the transcript, which was rewritten.
+    Unavailable,
+    Io(io::Error),
+}
+
+impl fmt::Display for EvidenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EvidenceError::Unavailable => write!(f, "the entry is no longer in the transcript"),
+            EvidenceError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Reads the entry a sighting points at. The recorded offset is tried first;
+/// a transcript rewritten since the scan is searched for the entry id.
+pub fn read_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, EvidenceError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(EvidenceError::Unavailable);
+        }
+        Err(err) => return Err(EvidenceError::Io(err)),
+    };
+    let mut reader = BufReader::with_capacity(1 << 16, &file);
+    let mut line = Vec::new();
+    let parse_at = |reader: &mut BufReader<&File>, line: &mut Vec<u8>| {
+        line.clear();
+        let read = reader.read_until(b'\n', line).map_err(EvidenceError::Io)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let entry = serde_json::from_slice::<RawEntry>(line).ok();
+        Ok::<_, EvidenceError>(Some(
+            entry.filter(|e| e.id.as_deref() == Some(sighting.entry_id.as_str())),
+        ))
+    };
+    reader
+        .seek(SeekFrom::Start(sighting.offset))
+        .map_err(EvidenceError::Io)?;
+    if let Some(Some(entry)) = parse_at(&mut reader, &mut line)? {
+        return Ok(render(entry));
+    }
+    reader.seek(SeekFrom::Start(0)).map_err(EvidenceError::Io)?;
+    while let Some(candidate) = parse_at(&mut reader, &mut line)? {
+        if let Some(entry) = candidate {
+            return Ok(render(entry));
+        }
+    }
+    Err(EvidenceError::Unavailable)
+}
+
+fn render(entry: RawEntry) -> EntryText {
+    let mut text = String::new();
+    let mut role = entry.kind.clone();
+    if let Some(message) = &entry.message {
+        role.clone_from(&message.role);
+        if let Some(tool) = &message.tool_name {
+            text.push_str(&format!("[{tool} result]\n"));
+        }
+        match &message.content {
+            RawContent::Empty => {}
+            RawContent::Text(body) => text.push_str(body),
+            RawContent::Blocks(blocks) => {
+                for block in blocks {
+                    match block.kind.as_str() {
+                        "text" => text.push_str(block.text.as_deref().unwrap_or_default()),
+                        "toolCall" => {
+                            let arguments = block
+                                .arguments
+                                .as_ref()
+                                .and_then(|a| serde_json::to_string_pretty(a).ok())
+                                .unwrap_or_default();
+                            text.push_str(&format!(
+                                "[{} call]\n{arguments}",
+                                block.name.as_deref().unwrap_or_default()
+                            ));
+                        }
+                        _ => continue,
+                    }
+                    text.push('\n');
+                }
+            }
+        }
+    }
+    let truncated = text.len() > ENTRY_TEXT_MAX;
+    if truncated {
+        let mut end = ENTRY_TEXT_MAX;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    EntryText {
+        role,
+        at: entry.timestamp,
+        text,
+        truncated,
+    }
+}
+
+/// The title omp keeps in the fixed-width slot that starts current files.
+pub fn slot_title(first_line: &[u8]) -> Option<String> {
+    let entry = serde_json::from_slice::<RawEntry>(first_line).ok()?;
+    (entry.kind == "title").then_some(entry.title).flatten()
+}
+
+/// The session header, when `line` is one.
+pub fn header(line: &[u8]) -> Option<Header> {
+    let mut facts = Facts::default();
+    facts.take_line(
+        line,
+        0,
+        &Context {
+            default_repo: None,
+            human: true,
+        },
+    );
+    facts.header
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+    timestamp: Option<String>,
+    version: Option<u32>,
+    cwd: Option<String>,
+    parent_session: Option<String>,
+    continuation_of: Option<String>,
+    title: Option<String>,
+    message: Option<RawMessage>,
+    custom_type: Option<String>,
+    data: Option<serde_json::Value>,
+    purpose: Option<String>,
+    completion: Option<RawCompletion>,
+}
+
+#[derive(Deserialize)]
+struct RawCompletion {
+    reply: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMessage {
+    role: String,
+    #[serde(default)]
+    content: RawContent,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    stop_reason: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+#[derive(Deserialize)]
+struct RawBlock {
+    #[serde(rename = "type", default)]
+    kind: String,
+    text: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Default)]
+enum RawContent {
+    #[default]
+    Empty,
+    Text(String),
+    Blocks(Vec<RawBlock>),
+}
+
+impl RawContent {
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        let (whole, blocks) = match self {
+            RawContent::Empty => (None, &[][..]),
+            RawContent::Text(text) => (Some(text.as_str()), &[][..]),
+            RawContent::Blocks(blocks) => (None, blocks.as_slice()),
+        };
+        whole.into_iter().chain(
+            blocks
+                .iter()
+                .filter(|b| b.kind == "text")
+                .filter_map(|b| b.text.as_deref()),
+        )
+    }
+}
+
+// Message content is a string or a block list. An untagged enum would buffer
+// megabyte tool results before choosing; this visitor reads either directly.
+impl<'de> Deserialize<'de> for RawContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = RawContent;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string or a list of content blocks")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<RawContent, E> {
+                Ok(RawContent::Text(v.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<RawContent, E> {
+                Ok(RawContent::Text(v))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<RawContent, E> {
+                Ok(RawContent::Empty)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RawContent, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element::<RawBlock>()? {
+                    blocks.push(block);
+                }
+                Ok(RawContent::Blocks(blocks))
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use serde_json::json;
+
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+    }
+
+    fn random_line(rng: &mut Rng, n: usize) -> String {
+        let url = format!("https://github.com/acme/widgets/pull/{}", rng.next(6));
+        let entry = match rng.next(8) {
+            0 => {
+                json!({"type": "message", "id": format!("u{n}"), "timestamp": format!("2026-01-01T00:00:{:02}.000Z", n % 60),
+                "message": {"role": "user", "content": format!("look at {url} please")}})
+            }
+            1 => json!({"type": "message", "id": format!("a{n}"),
+                "message": {"role": "assistant", "stopReason": "toolUse", "content": [
+                    {"type": "text", "text": "on it"},
+                    {"type": "toolCall", "id": format!("c{}", rng.next(4)), "name": "bash",
+                     "arguments": {"command": if rng.next(2) == 0 { "gh pr create --fill".to_owned() } else { format!("gh pr merge {}", rng.next(6)) }}}]}}),
+            2 => json!({"type": "message", "id": format!("r{n}"),
+                "message": {"role": "toolResult", "toolCallId": format!("c{}", rng.next(4)), "toolName": "bash",
+                    "isError": rng.next(5) == 0, "content": [{"type": "text", "text": format!("{url}\nsee also https://acme.slack.com/archives/C01/p1700000000123456")}]}}),
+            3 => json!({"type": "message", "id": format!("s{n}"),
+                "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "done é漢"}]}}),
+            4 => {
+                json!({"type": "custom", "id": format!("x{n}"), "customType": "tool_approval_requested",
+                "data": {"toolCallId": format!("c{}", rng.next(4))}})
+            }
+            5 => json!({"type": "model_usage", "id": format!("m{n}"), "purpose": "recap",
+                "timestamp": "2026-01-01T00:00:30.000Z", "completion": {"reply": format!("recap {n}")}}),
+            6 => {
+                json!({"type": "custom", "id": format!("e{n}"), "customType": "session_exit", "data": {"kind": "signal"}})
+            }
+            _ => return "{not json".to_owned(),
+        };
+        entry.to_string()
+    }
+
+    #[test]
+    fn incremental_scans_equal_one_full_scan_for_any_split_of_appends() {
+        let ctx = Context {
+            default_repo: Some("acme/widgets"),
+            human: true,
+        };
+        let mut rng = Rng(0x5eed_1234_abcd_ef01);
+        for _ in 0..40 {
+            let mut content = json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w"})
+                .to_string()
+                + "\n";
+            for n in 0..rng.next(60) {
+                content.push_str(&random_line(&mut rng, n));
+                content.push('\n');
+            }
+            let bytes = content.as_bytes();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.jsonl");
+            let mut file = File::create(&path).unwrap();
+            let mut written = 0;
+            let mut facts = None;
+            while written < bytes.len() {
+                // Cuts fall anywhere, including inside a line.
+                let chunk = 1 + rng.next(700).min(bytes.len() - written - 1);
+                file.write_all(&bytes[written..written + chunk]).unwrap();
+                file.flush().unwrap();
+                written += chunk;
+                facts = Some(scan(&path, facts, &ctx).unwrap());
+            }
+            let full = scan(&path, None, &ctx).unwrap();
+            assert_eq!(facts.unwrap(), full);
+            assert_eq!(full.cursor.offset, bytes.len() as u64);
+        }
+    }
+
+    #[test]
+    fn a_rewritten_file_is_read_from_the_start() {
+        let ctx = Context {
+            default_repo: None,
+            human: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let line = |text: &str| {
+            json!({"type": "message", "id": "u1", "message": {"role": "user", "content": text}})
+                .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &path,
+            line("https://github.com/a/b/pull/1 and some padding"),
+        )
+        .unwrap();
+        let first = scan(&path, None, &ctx).unwrap();
+        assert_eq!(first.edges.len(), 1);
+        // Same inode, longer content, but the bytes before the cursor changed.
+        std::fs::write(
+            &path,
+            line("https://github.com/a/b/pull/2 and other padding") + &line("more"),
+        )
+        .unwrap();
+        let second = scan(&path, Some(first), &ctx).unwrap();
+        let keys: Vec<String> = second.edges.iter().map(|e| e.key.canonical()).collect();
+        assert_eq!(keys, ["a/b#2"]);
+    }
+}
