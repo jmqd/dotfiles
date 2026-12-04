@@ -5,12 +5,14 @@ mod discover;
 mod engine;
 mod github;
 mod http;
+mod model;
 mod object;
 mod refs;
 mod relate;
 mod run;
 mod store;
 mod svg;
+mod think;
 mod transcript;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -28,6 +30,10 @@ use crate::engine::{Config, Engine};
 
 /// Name the page is served under; browsers resolve `*.localhost` to loopback.
 const HOST_NAME: &str = "switchboard.localhost";
+/// Model calls running at once.
+const MODEL_CALLS: usize = 2;
+/// Rounds of questions `dump` asks before printing; one answer can raise the next.
+const DUMP_ROUNDS: usize = 8;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -65,6 +71,12 @@ struct Common {
     /// Days the history list reaches back
     #[arg(long, global = true, default_value_t = 7)]
     history_days: u64,
+    /// Model that writes summaries, groups sessions and infers Slack threads
+    #[arg(long, global = true, default_value = "anthropic/claude-opus-5-5:low")]
+    model: String,
+    /// Do not call the model
+    #[arg(long, global = true)]
+    no_llm: bool,
 }
 
 #[derive(Subcommand)]
@@ -126,6 +138,7 @@ fn config(common: Common) -> Result<Config, String> {
         git: common.git_bin,
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
+        model: (!common.no_llm).then_some(common.model),
     })
 }
 
@@ -152,12 +165,30 @@ async fn main() -> ExitCode {
 
 async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), String> {
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-    let snapshot = if history {
+    let mut snapshot = if history {
         engine.history().await
     } else {
         engine.refresh().await
     }
     .map_err(|e| e.to_string())?;
+    // The daemon asks the model in the background; one run asks here and
+    // rebuilds until nothing is left to ask. History never asks.
+    if let (false, Some(runner)) = (history, engine.runner()) {
+        for _ in 0..DUMP_ROUNDS {
+            let asks = engine.next_asks(usize::MAX);
+            if asks.is_empty() {
+                break;
+            }
+            for (digest, prompt) in asks {
+                let reply = model::ask(&runner, &prompt).await;
+                engine
+                    .answered(digest, reply)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            snapshot = engine.refresh().await.map_err(|e| e.to_string())?;
+        }
+    }
     let mut graph = snapshot.graph.clone();
     if let Some(wanted) = session {
         let scope = if history { "recent" } else { "open" };
@@ -218,6 +249,11 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     }
     println!("listening on http://{HOST_NAME}:{port}");
 
+    let runner = engine.runner().map(Arc::new);
+    let (answers, mut answered) = mpsc::channel(MODEL_CALLS);
+    let mut calls = 0;
+    start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+
     let mut ticks = tokio::time::interval(poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
@@ -225,18 +261,18 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
         tokio::select! {
-            _ = ticks.tick() => match engine.refresh().await {
-                Ok(snapshot) => {
-                    let version = snapshot.graph.version;
-                    *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-                    shared.version.send_if_modified(|held| {
-                        let changed = *held != version;
-                        *held = version;
-                        changed
-                    });
+            _ = ticks.tick() => {
+                publish(&mut engine, &shared).await;
+                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+            }
+            Some((digest, reply)) = answered.recv() => {
+                calls -= 1;
+                if let Err(err) = engine.answered(digest, reply).await {
+                    eprintln!("cannot store a model reply: {err}");
                 }
-                Err(err) => eprintln!("refresh failed: {err}"),
-            },
+                publish(&mut engine, &shared).await;
+                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+            }
             Some(job) = pending_jobs.recv() => match job {
                 http::Job::History { reply } => {
                     let built = engine.history().await.map_err(|e| e.to_string());
@@ -254,6 +290,41 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Rebuilds the graph and hands it to the page.
+async fn publish(engine: &mut Engine, shared: &http::Shared) {
+    match engine.refresh().await {
+        Ok(snapshot) => {
+            let version = snapshot.graph.version;
+            *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+            shared.version.send_if_modified(|held| {
+                let changed = *held != version;
+                *held = version;
+                changed
+            });
+        }
+        Err(err) => eprintln!("refresh failed: {err}"),
+    }
+}
+
+/// Starts the questions the latest build wants answered, up to the limit.
+fn start_asks(
+    engine: &mut Engine,
+    runner: Option<&Arc<model::Runner>>,
+    answers: &mpsc::Sender<(String, Result<String, String>)>,
+    calls: &mut usize,
+) {
+    let Some(runner) = runner else { return };
+    for (digest, prompt) in engine.next_asks(MODEL_CALLS - *calls) {
+        *calls += 1;
+        let (runner, answers) = (Arc::clone(runner), answers.clone());
+        tokio::spawn(async move {
+            let reply = model::ask(&runner, &prompt).await;
+            // The daemon may be shutting down; the reply is then not needed.
+            drop(answers.send((digest, reply)).await);
+        });
+    }
 }
 
 async fn serve_on(listener: TcpListener, app: axum::Router, mut stopped: watch::Receiver<bool>) {

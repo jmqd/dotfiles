@@ -39,6 +39,10 @@ static SLACK: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static pattern")
 });
 
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?:\s?[AaPp][Mm])?").expect("static pattern")
+});
+
 static THREAD_TS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"thread_ts=([0-9]+\.[0-9]+)").expect("static pattern"));
 
@@ -125,6 +129,21 @@ pub fn find(text: &str) -> Vec<Found> {
     }
     found.sort_by_key(|(start, _)| *start);
     found.into_iter().map(|(_, f)| f).collect()
+}
+
+/// Lines that carry a time of day, as a copied chat thread does. A time that
+/// is part of a longer run of digits and colons (`12:30:05`, `main.rs:12:30`)
+/// does not count.
+pub fn clock_lines(text: &str) -> usize {
+    let joined = |c: Option<char>| c.is_some_and(|c| c == ':' || c.is_ascii_alphanumeric());
+    text.lines()
+        .filter(|line| {
+            CLOCK.find_iter(line).any(|m| {
+                !joined(line[..m.start()].chars().next_back())
+                    && !joined(line[m.end()..].chars().next())
+            })
+        })
+        .count()
 }
 
 /// `owner/name` of a GitHub remote URL, lowercased.

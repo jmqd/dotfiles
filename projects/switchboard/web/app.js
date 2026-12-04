@@ -142,6 +142,8 @@ function reasonNodes(reason, objects, scope) {
       return `same branch ${reason.branch}`;
     case "fileOverlap":
       return el("span", { title: reason.files.join("\n") }, `${reason.shared} files in common`);
+    case "initiative":
+      return `same initiative: ${reason.name} (inferred)`;
     default:
       return reason.kind;
   }
@@ -162,11 +164,14 @@ function sessionPanel(session, scope) {
         "p",
         {},
         session.summary.text,
+        session.summary.origin === "model" && el("span", { class: "muted" }, " (written by the model)"),
         session.summary.stale && el("span", { class: "muted" }, " (written before the latest prompt)"),
       ),
     el(
       "dl",
       {},
+      session.titleOrigin === "model" && [el("dt", {}, "Name"), el("dd", {}, "written by the model")],
+      session.initiative && [el("dt", {}, "Initiative"), el("dd", {}, `${session.initiative} (inferred)`)],
       el("dt", {}, "Directory"),
       el("dd", {}, session.cwd),
       session.branch && [el("dt", {}, "Branch"), el("dd", {}, session.branch)],
@@ -288,7 +293,11 @@ function objectPanel(detail, scope) {
   let eager = EAGER_EXCERPTS;
   return [
     el("h2", {}, detail.label),
-    el("div", { class: "meta" }, link(detail.url, detail.url)),
+    el(
+      "div",
+      { class: "meta" },
+      detail.url ? link(detail.url, detail.url) : "No address: known only from pasted text.",
+    ),
     el(
       "dl",
       {},
@@ -299,8 +308,15 @@ function objectPanel(detail, scope) {
       field("Author", source?.author),
       field("Created", source?.createdAt && when(source.createdAt)),
       field("Updated", source?.updatedAt && when(source.updatedAt)),
-      field("Title from", detail.titleSource === "source" ? "the source system" : "the object's key"),
-      field("Inferred", detail.inferred ? "yes" : "no"),
+      field(
+        "Title from",
+        { source: "the source system", inferred: "the model", fallback: "the object's key" }[detail.titleSource],
+      ),
+      field("Inferred", detail.inference ? detail.inference.fields.join(" and ") : "nothing"),
+      field("Inferred from", detail.inference?.basis),
+      field("Participants", detail.inference?.participants.join(", ")),
+      field("Channel", detail.inference?.channel),
+      field("Model", detail.inference?.model),
       field("Looked up", detail.fetchedAt ? when(detail.fetchedAt * 1000) : "never"),
       field("Lookup result", resolution?.unresolved?.reason),
     ),

@@ -413,7 +413,7 @@ before the extension loaded need a reload. For `file://` pages, enable
 <http://switchboard.localhost:8788> that lists every open omp session with
 the pull requests, issues, commits, and Slack threads it touches. Chrome and
 Firefox resolve `*.localhost` to loopback without setup. The design is in
-[`plans/omp-session-graph.md`](plans/omp-session-graph.md).
+[`plans/switchboard.md`](plans/switchboard.md).
 
 A session is open when a running omp holds its ownership lease
 (`omp session lease`). The daemon reads session transcripts under
@@ -429,6 +429,17 @@ sessions are related when they link the same object, work on the same
 non-trunk branch, wrote at least three of the same files making up 30% of the
 smaller session's writes, or one continues the other. Sessions closed within
 the last 7 days load in a fold-down below the open ones.
+
+A model, reached through `omp -p` with no tools, fills three gaps. It names
+sessions omp has not titled and summarizes those whose recap predates the
+latest prompt. It groups open sessions into named initiatives. It infers
+Slack threads: a title for a pasted link from the message around it, and a
+thread with no link from chat text pasted into a prompt. Anything it produced
+is marked `inferred` on the page, and a reply of the wrong shape is dropped
+rather than guessed at. Replies are stored, so a question is asked again only
+when its inputs change. The default is Opus 5.5 at low reasoning
+(`services.switchboard.model`; `null` or `--no-llm` turns model use off).
+The Slack rules are untested against real threads.
 
 Click an object for its metadata, the GitHub record, and the transcript text
 that named it. The page therefore serves transcript text: the server listens

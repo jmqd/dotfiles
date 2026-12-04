@@ -14,7 +14,7 @@ use crate::object::ObjectKey;
 use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -31,6 +31,12 @@ CREATE TABLE objects (
 CREATE TABLE branches (
     session_id TEXT PRIMARY KEY,
     branch     TEXT NOT NULL
+);
+",
+    "
+CREATE TABLE model_replies (
+    digest TEXT PRIMARY KEY,
+    reply  TEXT NOT NULL
 );
 ",
 ];
@@ -228,6 +234,30 @@ impl Store {
                 "INSERT INTO branches (session_id, branch) VALUES (?1, ?2)
                  ON CONFLICT (session_id) DO UPDATE SET branch = excluded.branch",
                 (session_id, branch),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Model replies by the digest of the question that produced them.
+    pub async fn replies(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT digest, reply FROM model_replies", ())
+            .await?;
+        let mut replies = Vec::new();
+        while let Some(row) = rows.next().await? {
+            replies.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(replies)
+    }
+
+    pub async fn put_reply(&self, digest: &str, reply: &str) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO model_replies (digest, reply) VALUES (?1, ?2)
+                 ON CONFLICT (digest) DO UPDATE SET reply = excluded.reply",
+                (digest, reply),
             )
             .await?;
         Ok(())

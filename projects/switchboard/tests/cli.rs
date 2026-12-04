@@ -19,12 +19,23 @@ use tempfile::TempDir;
 /// A home directory with one omp agent directory and stand-in programs.
 struct World {
     dir: TempDir,
+    /// Whether commands may call the model stand-in.
+    llm: std::cell::Cell<bool>,
 }
+
+/// The model's tasks, as named on the first line of each prompt.
+const MODEL_TASKS: [&str; 4] = [
+    "session-summary",
+    "initiatives",
+    "slack-thread",
+    "slack-title",
+];
 
 impl World {
     fn new() -> World {
         let world = World {
             dir: TempDir::new().unwrap(),
+            llm: std::cell::Cell::new(false),
         };
         fs::create_dir_all(world.path("agent/sessions/-proj")).unwrap();
         fs::create_dir_all(world.path("archive/sessions/--proj--")).unwrap();
@@ -36,23 +47,60 @@ impl World {
         fs::write(world.path("remote"), "git@github.com:Acme/Widgets.git\n").unwrap();
         // Each stand-in prints a fixture file, chosen by one word of its arguments.
         for (program, word, matched, otherwise) in [
-            ("omp", "lease", "lease.json", "lease.json"),
             ("gh", "headRefName", "gh-branch.json", "gh.json"),
             ("git", "rev-parse", "branch", "remote"),
         ] {
-            let script = world.path(&format!("bin/{program}"));
-            fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\ncase \"$*\" in\n*{word}*) exec cat '{}' ;;\n*) exec cat '{}' ;;\nesac\n",
-                    world.path(matched).display(),
-                    world.path(otherwise).display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n*{word}*) exec cat '{}' ;;\n*) exec cat '{}' ;;\nesac\n",
+                world.path(matched).display(),
+                world.path(otherwise).display()
+            );
+            world.program(program, &script);
         }
+        // omp answers the lease query from a file. Asked as a model, it logs
+        // the prompt and prints the reply file of the task the prompt names.
+        let mut omp = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*lease*) exec cat '{}' ;;\nesac\nprompt=$(cat)\n\
+             printf '%s\\n=====\\n' \"$prompt\" >>'{}'\ncase \"$prompt\" in\n",
+            world.path("lease.json").display(),
+            world.path("model.log").display()
+        );
+        for task in MODEL_TASKS {
+            omp.push_str(&format!(
+                "*'Task: {task}'*) exec cat '{}' ;;\n",
+                world.path(&format!("model-{task}")).display()
+            ));
+        }
+        omp.push_str("esac\nexit 3\n");
+        world.program("omp", &omp);
+        // Replies that decide nothing, so a test states only the one it is about.
+        world.model("session-summary", "{}");
+        world.model("initiatives", r#"{"initiatives": []}"#);
+        world.model("slack-thread", r#"{"slackThread": false}"#);
+        world.model("slack-title", r#"{"title": null}"#);
+        world.llm.set(false);
         world
+    }
+
+    fn program(&self, name: &str, script: &str) {
+        let path = self.path(&format!("bin/{name}"));
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Lets commands call the model and sets its reply for one task.
+    fn model(&self, task: &str, reply: &str) {
+        assert!(MODEL_TASKS.contains(&task));
+        fs::write(self.path(&format!("model-{task}")), reply).unwrap();
+        self.llm.set(true);
+    }
+
+    /// How many times the model was asked to do `task`.
+    fn asked(&self, task: &str) -> usize {
+        fs::read_to_string(self.path("model.log"))
+            .unwrap_or_default()
+            .matches(&format!("Task: {task}"))
+            .count()
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -131,6 +179,9 @@ impl World {
             .arg(self.path("bin/gh"))
             .arg("--git-bin")
             .arg(self.path("bin/git"));
+        if !self.llm.get() {
+            command.arg("--no-llm");
+        }
         command
     }
 
@@ -214,6 +265,22 @@ impl Server {
         let (status, body) = self.request("GET", path, &[]);
         assert_eq!(status, 200, "{path}: {body}");
         serde_json::from_str(&body).unwrap()
+    }
+
+    /// The graph once `ready` holds; the daemon asks the model in the background.
+    fn wait_for(&self, ready: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let graph = self.get("/api/graph");
+            if ready(&graph) {
+                return graph;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the graph never became ready: {graph}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -1005,4 +1072,358 @@ fn history_objects_open_to_their_evidence_like_open_ones() {
         excerpt["text"],
         "see https://github.com/acme/widgets/issues/5"
     );
+}
+
+fn recap(id: &str, at: &str, text: &str) -> Value {
+    json!({"type": "model_usage", "id": id, "purpose": "recap", "timestamp": at,
+           "completion": {"reply": text}})
+}
+
+fn session<'a>(graph: &'a Value, id: &str) -> &'a Value {
+    graph["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("session {id} is not in the graph"))
+}
+
+#[test]
+fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
+    let world = World::new();
+    // No omp title and no recap: the model writes both.
+    write_lines(
+        &world.session_path("bare"),
+        &[
+            json!({"type": "session", "version": 3, "id": "bare", "cwd": world.path("proj")}),
+            user("u1", "why does the staging deploy fail?"),
+            says("a1", "Looking at the migration step."),
+        ],
+    );
+    // An omp title and a recap written after the latest prompt: nothing to fill.
+    world.session(
+        "fresh",
+        "Fresh",
+        &[
+            user("u1", "hi"),
+            says("a1", "done"),
+            recap("m1", "2026-01-01T00:05:00.000Z", "All done."),
+        ],
+    );
+    // An omp title, but the recap predates the latest prompt.
+    world.session(
+        "stale",
+        "Stale",
+        &[
+            recap("m1", "2026-01-01T00:00:30.000Z", "Old news."),
+            user("u1", "now do the next part"),
+        ],
+    );
+    world.hold(&["bare", "fresh", "stale"]);
+    world.model(
+        "session-summary",
+        "```json\n{\"name\": \"Staging deploy failure\", \"summary\": \"Finding why the deploy fails.\"}\n```",
+    );
+
+    let graph = world.dump();
+    let bare = session(&graph, "bare");
+    assert_eq!(
+        (&bare["title"], &bare["titleOrigin"]),
+        (&json!("Staging deploy failure"), &json!("model"))
+    );
+    assert_eq!(
+        bare["summary"],
+        json!({"text": "Finding why the deploy fails.", "origin": "model", "stale": false})
+    );
+    let fresh = session(&graph, "fresh");
+    assert_eq!(
+        (&fresh["title"], &fresh["titleOrigin"]),
+        (&json!("Fresh"), &json!("omp"))
+    );
+    assert_eq!(
+        fresh["summary"],
+        json!({"text": "All done.", "origin": "recap", "stale": false})
+    );
+    let stale = session(&graph, "stale");
+    assert_eq!(
+        (&stale["title"], &stale["titleOrigin"]),
+        (&json!("Stale"), &json!("omp"))
+    );
+    assert_eq!(stale["summary"]["origin"], "model");
+    assert_eq!(world.asked("session-summary"), 2);
+
+    // The same questions are not asked twice, and history asks none at all.
+    world.dump();
+    world.hold(&[]);
+    let history = world.dump_with(&["--history"]);
+    assert_eq!(session(&history, "bare")["title"], "Staging deploy failure");
+    assert_eq!(world.asked("session-summary"), 2);
+
+    // A new prompt changes the question.
+    world.hold(&["bare", "fresh", "stale"]);
+    append_lines(
+        &world.session_path("bare"),
+        &[user("u2", "and the rollback?")],
+    );
+    world.dump();
+    assert_eq!(world.asked("session-summary"), 3);
+}
+
+#[test]
+fn a_reply_of_the_wrong_shape_changes_nothing_and_is_not_asked_for_again() {
+    let world = World::new();
+    write_lines(
+        &world.session_path("bare"),
+        &[
+            json!({"type": "session", "version": 3, "id": "bare", "cwd": world.path("proj")}),
+            user("u1", "why does the staging deploy fail?"),
+        ],
+    );
+    world.hold(&["bare"]);
+    world.model("session-summary", "I'm sorry, I can't help with that.");
+
+    for _ in 0..2 {
+        let graph = world.dump();
+        let bare = session(&graph, "bare");
+        assert_eq!(bare["title"], "why does the staging deploy fail?");
+        assert_eq!(bare["titleOrigin"], "prompt");
+        assert_eq!(bare["summary"], Value::Null);
+    }
+    assert_eq!(world.asked("session-summary"), 1);
+}
+
+#[test]
+fn a_model_that_cannot_be_reached_does_not_stop_the_graph() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "One",
+        &[user("u1", "https://github.com/acme/widgets/issues/1")],
+    );
+    world.hold(&["s1"]);
+    world.model("session-summary", "{}");
+    fs::remove_file(world.path("model-session-summary")).unwrap();
+
+    let graph = world.dump();
+    assert_eq!(session(&graph, "s1")["title"], "One");
+    assert_eq!(edges(&graph, "s1"), [pair("acme/widgets#1", "pasted")]);
+}
+
+#[test]
+fn the_model_groups_sessions_into_named_initiatives() {
+    let world = World::new();
+    for id in ["a1", "b1", "c1"] {
+        world.session(
+            id,
+            &format!("Session {id}"),
+            &[user("u1", "hi"), says("a1", "ok")],
+        );
+    }
+    world.hold(&["a1", "b1", "c1"]);
+    world.model(
+        "initiatives",
+        r#"{"initiatives": [{"name": "Lease work", "sessions": ["s1", "s3"]}, {"name": "Alone", "sessions": ["s2"]}]}"#,
+    );
+
+    let graph = world.dump();
+    assert_eq!(
+        graph["initiatives"],
+        json!([{"name": "Lease work", "sessions": ["a1", "c1"]}])
+    );
+    assert_eq!(session(&graph, "a1")["initiative"], "Lease work");
+    assert_eq!(session(&graph, "b1")["initiative"], Value::Null);
+    assert_eq!(
+        related(&graph, "a1"),
+        [("c1".to_owned(), vec!["initiative".to_owned()])]
+    );
+    assert_eq!(related(&graph, "b1"), []);
+    // The question names the sessions and is asked once.
+    let log = fs::read_to_string(world.path("model.log")).unwrap();
+    assert!(log.contains("s1 | Session a1 | repository acme/widgets"));
+    world.dump();
+    assert_eq!(world.asked("initiatives"), 1);
+
+    // The drawing boxes the group and keeps its members together.
+    let server = world.serve();
+    let (_, drawing) = server.request("GET", "/graph.svg", &[]);
+    assert!(drawing.contains(r#"class="initiative""#));
+    assert!(drawing.contains("Lease work · inferred"));
+    let row = |id: &str| {
+        drawing
+            .find(&format!(r#"class="node session" data-session="{id}""#))
+            .unwrap()
+    };
+    // The outsider is drawn above both members or below both, never between.
+    assert_eq!(row("b1") < row("a1"), row("b1") < row("c1"));
+}
+
+#[test]
+fn a_grouping_that_names_an_unknown_session_or_one_session_twice_groups_nothing() {
+    for reply in [
+        r#"{"initiatives": [{"name": "X", "sessions": ["s1", "s7"]}]}"#,
+        r#"{"initiatives": [{"name": "X", "sessions": ["s1", "s2"]}, {"name": "Y", "sessions": ["s2", "s1"]}]}"#,
+    ] {
+        let world = World::new();
+        world.session("a1", "A", &[user("u1", "hi")]);
+        world.session("b1", "B", &[user("u1", "hi")]);
+        world.hold(&["a1", "b1"]);
+        world.model("initiatives", reply);
+
+        let graph = world.dump();
+        assert_eq!(graph["initiatives"], json!([]));
+        assert_eq!(session(&graph, "a1")["initiative"], Value::Null);
+    }
+}
+
+const THREAD: &str = "Ana  10:42 AM\n\
+    the deploy to staging is failing on the migration step\n\
+    Ben  10:43 AM\n\
+    which migration? the one that adds the index?";
+
+const THREAD_REPLY: &str = r#"{"slackThread": true, "title": "Staging deploy fails on migration", "participants": ["Ana", "Ben"], "channel": "deploys", "firstLine": 2, "lastLine": 5}"#;
+
+#[test]
+fn a_pasted_slack_thread_is_one_inferred_object_for_every_session_that_pasted_it() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "One",
+        &[user(
+            "u1",
+            &format!("can you look at this?\n{THREAD}\nthanks"),
+        )],
+    );
+    world.session(
+        "s2",
+        "Two",
+        &[user("u1", &format!("same problem here:\n{THREAD}"))],
+    );
+    // Times in a log line or a file position are not a chat thread.
+    world.session(
+        "s3",
+        "Three",
+        &[user(
+            "u1",
+            "12:30:05 INFO started\n12:30:06 INFO ready\nsrc/main.rs:12:30",
+        )],
+    );
+    world.hold(&["s1", "s2", "s3"]);
+    world.model("slack-thread", THREAD_REPLY);
+    let server = world.serve();
+
+    // The two paste questions are answered one after the other.
+    let graph = server.wait_for(|graph| {
+        ["s1", "s2"]
+            .iter()
+            .all(|id| session(graph, id)["objects"].as_array().unwrap().len() == 1)
+    });
+    assert_eq!(
+        graph["objects"],
+        json!([{"id": graph["objects"][0]["id"], "kind": "slackThread", "label": "Staging deploy fails on migration",
+                "url": null, "state": "unknown", "inferred": true}])
+    );
+    assert_eq!(
+        edges(&graph, "s1"),
+        [pair("Staging deploy fails on migration", "pasted")]
+    );
+    assert_eq!(
+        related(&graph, "s1"),
+        [("s2".to_owned(), vec!["sharedObject".to_owned()])]
+    );
+    assert_eq!(session(&graph, "s3")["objects"], json!([]));
+    assert_eq!(world.asked("slack-thread"), 2);
+
+    let id = graph["objects"][0]["id"].as_str().unwrap();
+    let detail = server.get(&format!("/api/objects/{id}"));
+    assert_eq!(detail["titleSource"], "inferred");
+    assert_eq!(detail["inference"]["fields"], json!(["identity", "title"]));
+    assert_eq!(detail["inference"]["participants"], json!(["Ana", "Ben"]));
+    assert_eq!(detail["inference"]["channel"], "deploys");
+    assert_eq!(detail["sessions"].as_array().unwrap().len(), 2);
+    // The original data is the pasted message itself.
+    let original = server.get(&format!("/api/objects/{id}/sightings/0"));
+    assert_eq!(
+        original["text"],
+        json!(format!("can you look at this?\n{THREAD}\nthanks"))
+    );
+
+    let (_, drawing) = server.request("GET", "/graph.svg", &[]);
+    assert!(drawing.contains(r#"class="node object inferred""#));
+}
+
+#[test]
+fn a_paste_the_model_rejects_or_misplaces_creates_no_object() {
+    for reply in [
+        r#"{"slackThread": false}"#,
+        r#"{"slackThread": true, "title": "T", "participants": [], "channel": null, "firstLine": 2, "lastLine": 99}"#,
+        "not json at all",
+    ] {
+        let world = World::new();
+        world.session("s1", "One", &[user("u1", &format!("look:\n{THREAD}"))]);
+        world.hold(&["s1"]);
+        world.model("slack-thread", reply);
+
+        let graph = world.dump();
+        assert_eq!(graph["objects"], json!([]), "{reply}");
+        assert_eq!(world.asked("slack-thread"), 1);
+    }
+}
+
+#[test]
+fn a_slack_link_takes_its_title_from_text_pasted_beside_it_or_from_its_message() {
+    let link = "https://acme.slack.com/archives/C0123ABCD/p1773312120000200";
+
+    // The thread is pasted beside its link: one object, the linked one.
+    let world = World::new();
+    world.session(
+        "s1",
+        "One",
+        &[user("u1", &format!("from {link}:\n{THREAD}"))],
+    );
+    world.hold(&["s1"]);
+    world.model("slack-thread", THREAD_REPLY);
+    let graph = world.dump();
+    assert_eq!(graph["objects"].as_array().unwrap().len(), 1);
+    let object = &graph["objects"][0];
+    assert_eq!(object["label"], "Staging deploy fails on migration");
+    assert_eq!(
+        (&object["url"], &object["inferred"]),
+        (&json!(link), &json!(true))
+    );
+    assert_eq!(world.asked("slack-title"), 0);
+
+    // Only the message describes the thread.
+    let world = World::new();
+    world.session(
+        "s1",
+        "One",
+        &[user(
+            "u1",
+            &format!("the billing export bug is discussed in {link}"),
+        )],
+    );
+    world.hold(&["s1"]);
+    world.model("slack-title", r#"{"title": "Billing export bug"}"#);
+    let graph = world.dump();
+    let object = &graph["objects"][0];
+    assert_eq!(
+        (&object["label"], &object["inferred"]),
+        (&json!("Billing export bug"), &json!(true))
+    );
+    assert_eq!(world.asked("slack-thread"), 0);
+    assert!(
+        fs::read_to_string(world.path("model.log"))
+            .unwrap()
+            .contains(link)
+    );
+
+    // The message says nothing about it: the key names the thread, and nothing is inferred.
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", &format!("see {link}"))]);
+    world.hold(&["s1"]);
+    world.model("slack-title", r#"{"title": null}"#);
+    let graph = world.dump();
+    let object = &graph["objects"][0];
+    assert_eq!(object["label"], "Slack C0123ABCD · 12 Mar 10:42");
+    assert_eq!(object["inferred"], false);
 }

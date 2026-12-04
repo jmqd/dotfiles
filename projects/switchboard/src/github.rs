@@ -143,7 +143,7 @@ pub async fn resolve(
                     .or_default()
                     .push((format!("c{sha}"), key));
             }
-            ObjectKey::Slack { .. } => {}
+            ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } => {}
         }
     }
     if by_repo.is_empty() {
@@ -168,7 +168,7 @@ pub async fn resolve(
                     " {alias}: object(expression: {}) {{ {COMMIT_FIELDS} }}",
                     Value::from(sha.as_str())
                 )),
-                ObjectKey::Slack { .. } => {}
+                ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } => {}
             }
         }
         query.push_str(" }");

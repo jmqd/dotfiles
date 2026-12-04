@@ -1,0 +1,505 @@
+//! The model-backed parts of the graph: session names and summaries, groups
+//! of sessions, and Slack threads inferred from links and pasted text.
+//!
+//! A build never waits for the model. It uses the replies already stored and
+//! records the questions it still wants answered; the daemon's loop asks them
+//! and the next build picks the replies up. Everything the model contributes
+//! to an object is marked as inferred.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::engine::{
+    Assembled, Discovered, Engine, InitiativeView, MergedEdge, SightingRef, Summary, SummaryOrigin,
+    Thinking, TitleOrigin,
+};
+use crate::model::{self, Initiative, Member, PastedThread, Runner, SessionDigest};
+use crate::object::{EdgeKind, ObjectKey};
+use crate::store;
+use crate::transcript::{self, Sighting};
+
+/// Pause after a model call fails outright.
+const MODEL_BACKOFF: Duration = Duration::from_secs(300);
+
+/// A question for the model. The Slack questions quote a transcript entry,
+/// which is read only when the question is actually asked.
+pub(crate) enum Ask {
+    Ready(String),
+    SlackThread {
+        path: PathBuf,
+        place: Sighting,
+    },
+    SlackTitle {
+        path: PathBuf,
+        place: Sighting,
+        url: String,
+    },
+}
+
+/// What the model said about an object.
+pub(crate) struct Inference {
+    pub(crate) title: String,
+    pub(crate) basis: &'static str,
+    pub(crate) participants: Vec<String>,
+    pub(crate) channel: Option<String>,
+}
+
+/// A pasted Slack thread the model recognized in one user message.
+#[derive(Clone)]
+pub(crate) struct PasteFacts {
+    thread: PastedThread,
+    /// Hashes of the pasted lines, which tell two pastes of one thread apart
+    /// from two threads.
+    hashes: BTreeSet<String>,
+    first_line: String,
+}
+
+impl Engine {
+    /// How to reach the model; `None` when model use is off.
+    pub fn runner(&self) -> Option<Runner> {
+        Some(Runner {
+            omp: self.cfg.omp.clone(),
+            model: self.cfg.model.clone()?,
+            cwd: self.cfg.state_dir.clone(),
+        })
+    }
+
+    fn want(&mut self, digest: String, ask: Ask, thinking: Thinking) {
+        if thinking == Thinking::Ask {
+            self.wanted.insert(digest, ask);
+        }
+    }
+
+    /// Up to `room` unanswered questions as (digest, prompt), marked in flight.
+    pub fn next_asks(&mut self, room: usize) -> Vec<(String, String)> {
+        if self.cfg.model.is_none() || self.model_after.is_some_and(|until| Instant::now() < until)
+        {
+            return Vec::new();
+        }
+        let digests: Vec<String> = self
+            .wanted
+            .keys()
+            .filter(|digest| {
+                !self.in_flight.contains(*digest)
+                    && !self.replies.contains_key(*digest)
+                    && !self.unanswerable.contains(*digest)
+            })
+            .take(room)
+            .cloned()
+            .collect();
+        let mut asks = Vec::new();
+        for digest in digests {
+            let prompt = match &self.wanted[&digest] {
+                Ask::Ready(prompt) => Some(prompt.clone()),
+                Ask::SlackThread { path, place } => transcript::read_entry(path, place)
+                    .ok()
+                    .map(|entry| model::paste_prompt(&entry.text)),
+                Ask::SlackTitle { path, place, url } => transcript::read_entry(path, place)
+                    .ok()
+                    .map(|entry| model::link_title_prompt(url, &entry.text)),
+            };
+            match prompt {
+                Some(prompt) => {
+                    self.in_flight.insert(digest.clone());
+                    asks.push((digest, prompt));
+                }
+                // The entry was rewritten away; the question cannot be put.
+                None => {
+                    self.unanswerable.insert(digest);
+                }
+            }
+        }
+        asks
+    }
+
+    /// Records the outcome of a question from [`Engine::next_asks`]. A reply
+    /// is kept whatever it says, so an unusable one is not asked for again
+    /// until the question changes. A failed call pauses model use instead.
+    pub async fn answered(
+        &mut self,
+        digest: String,
+        reply: Result<String, String>,
+    ) -> Result<(), store::Error> {
+        self.in_flight.remove(&digest);
+        match reply {
+            Ok(reply) => {
+                self.store.put_reply(&digest, &reply).await?;
+                self.replies.insert(digest, reply);
+            }
+            Err(reason) => {
+                eprintln!("{reason}; pausing model calls");
+                self.model_after = Some(Instant::now() + MODEL_BACKOFF);
+            }
+        }
+        Ok(())
+    }
+
+    /// A session's name and summary. omp's title and a recap written after
+    /// the latest prompt are used as they are; the model fills what is missing.
+    pub(crate) fn narrate(
+        &mut self,
+        session: &Discovered,
+        strong_objects: &[String],
+        thinking: Thinking,
+    ) -> ((String, TitleOrigin), Option<Summary>) {
+        let (base_title, origin) = self.base_title(session);
+        let recap = self.facts(session).and_then(|facts| {
+            facts.recap.as_ref().map(|recap| Summary {
+                text: recap.text.clone(),
+                origin: SummaryOrigin::Recap,
+                // ISO-8601 UTC timestamps of one format order as text.
+                stale: recap.at < facts.last_user_at,
+            })
+        });
+        let need_name = origin != TitleOrigin::Omp;
+        let need_summary = recap.as_ref().is_none_or(|recap| recap.stale);
+        let question = match (&self.cfg.model, self.facts(session)) {
+            (Some(model), Some(facts))
+                if (need_name || need_summary) && facts.first_prompt.is_some() =>
+            {
+                let digest = SessionDigest {
+                    title: session.head.title.as_deref(),
+                    first_prompt: facts.first_prompt.as_deref(),
+                    recent_prompts: &facts.recent_prompts,
+                    last_assistant: facts.last_assistant.as_deref(),
+                    objects: strong_objects.iter().map(String::as_str).collect(),
+                };
+                let key = digest.key(model);
+                let prompt = (!self.replies.contains_key(&key)).then(|| digest.prompt());
+                Some((key, prompt))
+            }
+            _ => None,
+        };
+        let Some((key, prompt)) = question else {
+            return ((base_title, origin), recap);
+        };
+        if let Some(prompt) = prompt {
+            self.want(key.clone(), Ask::Ready(prompt), thinking);
+        }
+        match self
+            .replies
+            .get(&key)
+            .and_then(|reply| model::session_summary(reply))
+        {
+            Some(written) => (
+                if need_name {
+                    (written.name, TitleOrigin::Model)
+                } else {
+                    (base_title, origin)
+                },
+                if need_summary {
+                    Some(Summary {
+                        text: written.summary,
+                        origin: SummaryOrigin::Model,
+                        stale: false,
+                    })
+                } else {
+                    recap
+                },
+            ),
+            None => ((base_title, origin), recap),
+        }
+    }
+
+    /// Groups of sessions that serve one goal, by position in `participants`.
+    /// While a new grouping is being asked for, the previous one stands for
+    /// the sessions still present.
+    pub(crate) fn group(
+        &mut self,
+        participants: &[&Discovered],
+        assembled: &[Assembled],
+        titles: &[(String, TitleOrigin)],
+        summaries: &[Option<Summary>],
+        inferences: &BTreeMap<ObjectKey, Inference>,
+    ) -> Vec<Initiative> {
+        let Some(model) = self.cfg.model.clone() else {
+            return Vec::new();
+        };
+        if participants.len() < 2 {
+            return Vec::new();
+        }
+        let labels: Vec<Vec<String>> = assembled
+            .iter()
+            .map(|parts| {
+                parts
+                    .edges
+                    .iter()
+                    .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+                    .map(|(key, _)| self.object_detail(key, inferences.get(key)).view.label)
+                    .collect()
+            })
+            .collect();
+        // The grouping is asked for again when a session comes or goes, is
+        // renamed, or links a new object; summaries change too often to count.
+        let mut parts: Vec<String> = Vec::new();
+        for ((session, title), parts_of) in participants.iter().zip(titles).zip(assembled) {
+            parts.push(session.head.header.id.clone());
+            parts.push(title.0.clone());
+            parts.push(parts_of.repository.clone().unwrap_or_default());
+            parts.extend(
+                parts_of
+                    .edges
+                    .iter()
+                    .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+                    .map(|(key, _)| key.canonical()),
+            );
+            parts.push(String::new());
+        }
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let key = model::digest(&model, "initiatives", &parts);
+
+        let position = |id: &str| participants.iter().position(|s| s.head.header.id == id);
+        let previous: Vec<Initiative> = self
+            .last_initiatives
+            .iter()
+            .map(|InitiativeView { name, sessions }| Initiative {
+                name: name.clone(),
+                members: sessions.iter().filter_map(|id| position(id)).collect(),
+            })
+            .filter(|initiative| initiative.members.len() >= 2)
+            .collect();
+        match self.replies.get(&key) {
+            // An unusable reply groups nothing.
+            Some(reply) => model::initiatives(reply, participants.len()).unwrap_or_default(),
+            None => {
+                let members: Vec<Member<'_>> = participants
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| Member {
+                        title: &titles[index].0,
+                        summary: summaries[index]
+                            .as_ref()
+                            .map(|summary| summary.text.as_str()),
+                        repository: assembled[index].repository.as_deref(),
+                        objects: labels[index].iter().map(String::as_str).collect(),
+                    })
+                    .collect();
+                let prompt = model::initiatives_prompt(&members, &previous);
+                self.want(key, Ask::Ready(prompt), Thinking::Ask);
+                previous
+            }
+        }
+    }
+
+    /// The pasted thread the model found in one candidate message, if any.
+    fn paste(&mut self, digest: &str, path: &Path, place: &Sighting) -> Option<PasteFacts> {
+        if let Some(known) = self.pastes.get(digest) {
+            return known.clone();
+        }
+        let facts = (|| {
+            let reply = self.replies.get(digest)?;
+            let entry = transcript::read_entry(path, place).ok()?;
+            let lines = model::numbered_lines(&entry.text);
+            let thread = model::pasted_thread(reply, lines.len())??;
+            let pasted = &lines[thread.first_line..=thread.last_line];
+            Some(PasteFacts {
+                hashes: model::line_hashes(pasted),
+                first_line: pasted.first().copied().unwrap_or_default().to_owned(),
+                thread,
+            })
+        })();
+        self.pastes.insert(digest.to_owned(), facts.clone());
+        facts
+    }
+
+    /// Finds Slack threads in pasted text and titles for linked ones. Adds an
+    /// edge to `assembled` for each pasted thread that has no link, and
+    /// returns what was inferred per object.
+    pub(crate) fn infer_slack(
+        &mut self,
+        participants: &[&Discovered],
+        shown: &[bool],
+        assembled: &mut [Assembled],
+        thinking: Thinking,
+    ) -> BTreeMap<ObjectKey, Inference> {
+        let mut inferences = BTreeMap::new();
+        let Some(model) = self.cfg.model.clone() else {
+            return inferences;
+        };
+
+        struct Pasted {
+            session: usize,
+            place: Sighting,
+            facts: PasteFacts,
+        }
+        let mut loose: Vec<Pasted> = Vec::new();
+        // Messages whose paste question has no reply yet.
+        let mut undecided: HashSet<(usize, String)> = HashSet::new();
+        for (index, session) in participants.iter().enumerate() {
+            let path = session.file.path.clone();
+            let Some(path_text) = path.to_str() else {
+                continue;
+            };
+            let candidates = self
+                .facts(session)
+                .map(|facts| facts.slack_candidates.clone())
+                .unwrap_or_default();
+            for candidate in candidates {
+                let entry = &candidate.place.entry_id;
+                let digest = model::digest(&model, "slack-thread", &[path_text, entry]);
+                if !self.replies.contains_key(&digest) {
+                    undecided.insert((index, entry.clone()));
+                    if shown[index] {
+                        let place = candidate.place.clone();
+                        self.want(
+                            digest,
+                            Ask::SlackThread {
+                                path: path.clone(),
+                                place,
+                            },
+                            thinking,
+                        );
+                    }
+                    continue;
+                }
+                let Some(facts) = self.paste(&digest, &path, &candidate.place) else {
+                    continue;
+                };
+                match candidate.link {
+                    // Pasted beside its link: the paste describes that thread.
+                    Some(key) => {
+                        inferences.entry(key).or_insert_with(|| Inference {
+                            title: facts.thread.title.clone(),
+                            basis: "the thread text pasted beside the link",
+                            participants: facts.thread.participants.clone(),
+                            channel: facts.thread.channel.clone(),
+                        });
+                    }
+                    None => loose.push(Pasted {
+                        session: index,
+                        place: candidate.place,
+                        facts,
+                    }),
+                }
+            }
+        }
+
+        // Pastes of one thread, in any sessions, are one object.
+        let mut leader: Vec<usize> = (0..loose.len()).collect();
+        fn lead(leader: &mut [usize], mut at: usize) -> usize {
+            while leader[at] != at {
+                leader[at] = leader[leader[at]];
+                at = leader[at];
+            }
+            at
+        }
+        for a in 0..loose.len() {
+            for b in a + 1..loose.len() {
+                if model::same_thread(&loose[a].facts.hashes, &loose[b].facts.hashes) {
+                    let (a_lead, b_lead) = (lead(&mut leader, a), lead(&mut leader, b));
+                    leader[a_lead.max(b_lead)] = a_lead.min(b_lead);
+                }
+            }
+        }
+        let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for at in 0..loose.len() {
+            clusters.entry(lead(&mut leader, at)).or_default().push(at);
+        }
+        for members in clusters.values() {
+            let fingerprint = members
+                .iter()
+                .map(|member| model::fingerprint(&loose[*member].facts.hashes))
+                .min()
+                .unwrap_or_default();
+            let key = ObjectKey::SlackPaste { fingerprint };
+            let first = &loose[members[0]].facts.thread;
+            let mut participants_named: Vec<String> = Vec::new();
+            for member in members {
+                for name in &loose[*member].facts.thread.participants {
+                    if !participants_named.contains(name) {
+                        participants_named.push(name.clone());
+                    }
+                }
+            }
+            inferences.insert(
+                key.clone(),
+                Inference {
+                    title: first.title.clone(),
+                    basis: "thread text pasted into a session",
+                    participants: participants_named,
+                    channel: members
+                        .iter()
+                        .find_map(|member| loose[*member].facts.thread.channel.clone()),
+                },
+            );
+            for member in members {
+                let pasted = &loose[*member];
+                let edge = assembled[pasted.session]
+                    .edges
+                    .entry(key.clone())
+                    .or_insert_with(|| MergedEdge::of(EdgeKind::Pasted));
+                edge.count += 1;
+                edge.sightings.push(SightingRef {
+                    transcript: participants[pasted.session].file.path.clone(),
+                    kind: EdgeKind::Pasted,
+                    sighting: Sighting {
+                        needle: pasted.facts.first_line.clone(),
+                        ..pasted.place.clone()
+                    },
+                });
+            }
+        }
+
+        // A linked thread nothing has described yet: ask what the message
+        // around the link says about it.
+        for (index, session) in participants.iter().enumerate() {
+            let path = &session.file.path;
+            let Some(path_text) = path.to_str() else {
+                continue;
+            };
+            for (key, edge) in &assembled[index].edges {
+                let (ObjectKey::Slack { .. }, Some(url)) = (key, key.url()) else {
+                    continue;
+                };
+                if inferences.contains_key(key) {
+                    continue;
+                }
+                let Some(seen) = edge
+                    .sightings
+                    .iter()
+                    .find(|s| s.kind == EdgeKind::Pasted && s.transcript == *path)
+                else {
+                    continue;
+                };
+                let entry = &seen.sighting.entry_id;
+                // The paste question about this message is answered first; a
+                // paste beside the link names the thread better.
+                if undecided.contains(&(index, entry.clone())) {
+                    continue;
+                }
+                let digest =
+                    model::digest(&model, "slack-title", &[&key.canonical(), path_text, entry]);
+                match self
+                    .replies
+                    .get(&digest)
+                    .map(|reply| model::link_title(reply))
+                {
+                    Some(Some(Some(title))) => {
+                        inferences.insert(
+                            key.clone(),
+                            Inference {
+                                title,
+                                basis: "the message around the link",
+                                participants: Vec::new(),
+                                channel: None,
+                            },
+                        );
+                    }
+                    // The message says nothing usable; the key names the thread.
+                    Some(_) => {}
+                    None if shown[index] => {
+                        let ask = Ask::SlackTitle {
+                            path: path.clone(),
+                            place: seen.sighting.clone(),
+                            url,
+                        };
+                        self.want(digest, ask, thinking);
+                    }
+                    None => {}
+                }
+            }
+        }
+        inferences
+    }
+}

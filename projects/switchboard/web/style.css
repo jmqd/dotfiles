@@ -47,6 +47,8 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 440px)
 #graph .rel { stroke: var(--accent); stroke-width: 1.5; }
 #graph svg.focused .edge:not(.on), #graph svg.focused .rel:not(.on) { opacity: .15; }
 #graph .edge.on, #graph .rel.on { stroke: var(--accent); stroke-width: 2.5; }
+#graph .initiative { fill: none; stroke: var(--muted); stroke-dasharray: 4 3; }
+#graph .initiative-name { fill: var(--muted); font-size: 11px; }
 .card, #panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
 #panel { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
 #panel:empty { display: none; }

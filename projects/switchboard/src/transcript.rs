@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 2;
+pub const FACTS_VERSION: i64 = 3;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -31,6 +31,12 @@ const TAIL_WINDOW: u64 = 4096;
 const PROMPT_CHARS: usize = 300;
 /// Written files kept per transcript.
 const MAX_FILES: usize = 2000;
+/// User prompts kept for the summary, newest last, and their length.
+const RECENT_PROMPTS: usize = 5;
+const RECENT_PROMPT_CHARS: usize = 600;
+const ASSISTANT_CHARS: usize = 1500;
+/// Messages kept per transcript that may hold a pasted Slack thread.
+const MAX_CANDIDATES: usize = 50;
 /// Largest entry returned as evidence.
 pub const ENTRY_TEXT_MAX: usize = 256 * 1024;
 
@@ -105,6 +111,14 @@ struct PendingGh {
     intent: Intent,
 }
 
+/// A user message that may hold a pasted Slack thread; a model decides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlackCandidate {
+    pub place: Sighting,
+    /// The Slack link in the same message, when there is exactly one.
+    pub link: Option<ObjectKey>,
+}
+
 /// Everything extracted from one transcript so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
@@ -121,6 +135,11 @@ pub struct Facts {
     pending_gh: BTreeMap<String, PendingGh>,
     /// Files the `edit` and `write` tools changed, as absolute paths.
     pub files_written: BTreeSet<String>,
+    /// The latest user prompts, newest last.
+    pub recent_prompts: Vec<String>,
+    /// The latest assistant text.
+    pub last_assistant: Option<String>,
+    pub slack_candidates: Vec<SlackCandidate>,
     pub skipped_lines: u32,
 }
 
@@ -237,13 +256,42 @@ impl Facts {
                 } else {
                     EdgeKind::Mentioned
                 };
-                let mut first_text = None;
-                for text in message.content.texts() {
-                    first_text.get_or_insert(text);
-                    self.take_text(text, kind, at);
+                let text = message.content.texts().collect::<Vec<_>>().join("\n");
+                let found = refs::find(&text);
+                let prompt = text.trim();
+                if ctx.human && !prompt.is_empty() {
+                    if self.first_prompt.is_none() {
+                        self.first_prompt = Some(clip(prompt, PROMPT_CHARS));
+                    }
+                    if self.recent_prompts.len() == RECENT_PROMPTS {
+                        self.recent_prompts.remove(0);
+                    }
+                    self.recent_prompts.push(clip(prompt, RECENT_PROMPT_CHARS));
+                    if refs::clock_lines(&text) >= 2 && self.slack_candidates.len() < MAX_CANDIDATES
+                    {
+                        let mut links: Vec<&ObjectKey> = found
+                            .iter()
+                            .map(|f| &f.key)
+                            .filter(|key| matches!(key, ObjectKey::Slack { .. }))
+                            .collect();
+                        links.sort();
+                        links.dedup();
+                        self.slack_candidates.push(SlackCandidate {
+                            place: Sighting {
+                                entry_id: at.entry_id.to_owned(),
+                                offset: at.offset,
+                                at: at.at.map(str::to_owned),
+                                needle: String::new(),
+                            },
+                            link: match links.as_slice() {
+                                [only] => Some((*only).clone()),
+                                _ => None,
+                            },
+                        });
+                    }
                 }
-                if self.first_prompt.is_none() {
-                    self.first_prompt = first_text.map(|text| clip(text.trim(), PROMPT_CHARS));
+                for found in found {
+                    self.add_edge(found.key, kind, found.needle, found.anchor, at);
                 }
                 self.last_user_at = at.at.map(str::to_owned);
                 self.tail.last = Last::User;
@@ -255,11 +303,11 @@ impl Facts {
                     for block in blocks {
                         match block.kind.as_str() {
                             "text" => {
-                                self.take_text(
-                                    block.text.as_deref().unwrap_or_default(),
-                                    EdgeKind::Mentioned,
-                                    at,
-                                );
+                                let text = block.text.as_deref().unwrap_or_default();
+                                if !text.trim().is_empty() {
+                                    self.last_assistant = Some(clip(text.trim(), ASSISTANT_CHARS));
+                                }
+                                self.take_text(text, EdgeKind::Mentioned, at);
                             }
                             "toolCall" => {
                                 let id = block.id.as_deref().unwrap_or_default();

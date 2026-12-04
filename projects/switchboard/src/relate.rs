@@ -61,6 +61,10 @@ pub enum Reason {
         shared: usize,
         files: Vec<String>,
     },
+    /// A model put both sessions in the group with this name.
+    Initiative {
+        name: String,
+    },
 }
 
 /// For each subject, the indexes of the subjects it relates to and why.

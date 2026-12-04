@@ -22,6 +22,9 @@ const OBJECT_X: f64 = WIDTH - MARGIN - OBJECT_W;
 const OBJECT_H: f64 = 28.0;
 const OBJECT_GAP: f64 = 10.0;
 const SESSION_TITLE_CHARS: usize = 38;
+/// Room above an initiative's first session for its name, and around its box.
+const GROUP_LABEL: f64 = 18.0;
+const GROUP_PAD: f64 = 6.0;
 
 pub struct Filter<'a> {
     /// Weakest link drawn.
@@ -100,6 +103,7 @@ fn reasons_text(session: &SessionView, other: &str, labels: &BTreeMap<&str, &str
             }
             Reason::SameBranch { branch } => format!("same branch {branch}"),
             Reason::FileOverlap { shared, .. } => format!("{shared} files in common"),
+            Reason::Initiative { name } => format!("same initiative, {name} (inferred)"),
         });
     }
     parts.join("; ")
@@ -107,7 +111,7 @@ fn reasons_text(session: &SessionView, other: &str, labels: &BTreeMap<&str, &str
 
 /// The graph as one `<svg>` element.
 pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
-    let sessions: Vec<&SessionView> = graph
+    let listed: Vec<&SessionView> = graph
         .sessions
         .iter()
         .filter(|s| {
@@ -116,6 +120,22 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
                 .is_none_or(|repo| s.repository.as_deref() == Some(repo))
         })
         .collect();
+    // Members of one initiative sit together, where its first member stands.
+    let mut sessions: Vec<&SessionView> = Vec::new();
+    for session in &listed {
+        if sessions.iter().any(|placed| placed.id == session.id) {
+            continue;
+        }
+        match &session.initiative {
+            Some(name) => sessions.extend(
+                listed
+                    .iter()
+                    .copied()
+                    .filter(|other| other.initiative.as_ref() == Some(name)),
+            ),
+            None => sessions.push(session),
+        }
+    }
     let labels: BTreeMap<&str, &str> = graph
         .objects
         .iter()
@@ -145,15 +165,47 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
             .then_with(|| (&a.label, &a.id).cmp(&(&b.label, &b.id)))
     });
 
-    let column =
-        |count: usize, height: f64, gap: f64| (count as f64 * (height + gap) - gap).max(0.0);
-    let sessions_height = column(sessions.len(), SESSION_H, SESSION_GAP);
-    let objects_height = column(objects.len(), OBJECT_H, OBJECT_GAP);
+    // Session rows from the top down; an initiative adds room for its name
+    // above its first member and a little below its last.
+    let mut session_tops = Vec::new();
+    let mut groups: Vec<(&str, f64, f64)> = Vec::new();
+    let mut cursor = 0.0;
+    for (row, session) in sessions.iter().enumerate() {
+        let initiative = session.initiative.as_deref();
+        let continues = row > 0
+            && initiative.is_some()
+            && sessions[row - 1].initiative.as_deref() == initiative;
+        if row > 0 {
+            cursor += SESSION_GAP;
+            if !continues && sessions[row - 1].initiative.is_some() {
+                cursor += GROUP_PAD;
+            }
+        }
+        if let Some(name) = initiative {
+            if continues {
+                if let Some(group) = groups.last_mut() {
+                    group.2 = cursor + SESSION_H;
+                }
+            } else {
+                cursor += GROUP_LABEL;
+                groups.push((name, cursor, cursor + SESSION_H));
+            }
+        }
+        session_tops.push(cursor);
+        cursor += SESSION_H;
+    }
+    if sessions
+        .last()
+        .is_some_and(|last| last.initiative.is_some())
+    {
+        cursor += GROUP_PAD;
+    }
+    let sessions_height = cursor;
+    let objects_height = (objects.len() as f64 * (OBJECT_H + OBJECT_GAP) - OBJECT_GAP).max(0.0);
     let inner = sessions_height.max(objects_height).max(SESSION_H);
     let height = inner + 2.0 * MARGIN;
-    let session_y = |index: usize| {
-        MARGIN + (inner - sessions_height) / 2.0 + index as f64 * (SESSION_H + SESSION_GAP)
-    };
+    let sessions_top = MARGIN + (inner - sessions_height) / 2.0;
+    let session_y = |index: usize| sessions_top + session_tops[index];
     let object_y = |index: usize| {
         MARGIN + (inner - objects_height) / 2.0 + index as f64 * (OBJECT_H + OBJECT_GAP)
     };
@@ -176,6 +228,18 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
             r#"<text class="empty" x="{}" y="{}" text-anchor="middle">No open sessions</text>"#,
             WIDTH / 2.0,
             height / 2.0
+        ));
+    }
+    for (name, top, bottom) in &groups {
+        svg.push_str(&format!(
+            r#"<rect class="initiative" x="{x}" y="{y}" width="{width}" height="{height}" rx="10"/><text class="initiative-name" x="{text_x}" y="{text_y}">{name} · inferred</text>"#,
+            x = SESSION_X - GROUP_PAD,
+            y = sessions_top + top - GROUP_LABEL,
+            width = SESSION_W + 2.0 * GROUP_PAD,
+            height = bottom - top + GROUP_LABEL + GROUP_PAD,
+            text_x = SESSION_X,
+            text_y = sessions_top + top - 6.0,
+            name = escape(name),
         ));
     }
 

@@ -7,9 +7,9 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Longest label the page shows for an object, in grapheme clusters.
 pub const LABEL_MAX: usize = 50;
 
-/// Identity of an object, taken from a URL or a command. GitHub redirects
-/// between `/pull/N` and `/issues/N`, so one key covers both until the object
-/// is resolved.
+/// Identity of an object. All but `SlackPaste` are anchored: taken from a URL
+/// or a command. GitHub redirects between `/pull/N` and `/issues/N`, so one
+/// key covers both until the object is resolved.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ObjectKey {
@@ -23,6 +23,9 @@ pub enum ObjectKey {
         channel: String,
         ts: String,
     },
+    /// A Slack thread known only from text pasted into a session. The
+    /// fingerprint names the pasted content; there is no URL.
+    SlackPaste { fingerprint: String },
 }
 
 impl ObjectKey {
@@ -35,6 +38,7 @@ impl ObjectKey {
                 channel,
                 ts,
             } => format!("slack:{workspace}/{channel}/{ts}"),
+            ObjectKey::SlackPaste { fingerprint } => format!("slack-paste:{fingerprint}"),
         }
     }
 
@@ -43,21 +47,25 @@ impl ObjectKey {
         hex(&Sha256::digest(self.canonical().as_bytes())[..8])
     }
 
-    pub fn url(&self) -> String {
+    /// Where the object lives; a pasted thread has no address.
+    pub fn url(&self) -> Option<String> {
         match self {
             // GitHub redirects `/issues/N` to the pull request when it is one.
             ObjectKey::GitHub { repo, number } => {
-                format!("https://github.com/{repo}/issues/{number}")
+                Some(format!("https://github.com/{repo}/issues/{number}"))
             }
-            ObjectKey::Commit { repo, sha } => format!("https://github.com/{repo}/commit/{sha}"),
+            ObjectKey::Commit { repo, sha } => {
+                Some(format!("https://github.com/{repo}/commit/{sha}"))
+            }
             ObjectKey::Slack {
                 workspace,
                 channel,
                 ts,
-            } => format!(
+            } => Some(format!(
                 "https://{workspace}.slack.com/archives/{channel}/p{}",
                 ts.replace('.', "")
-            ),
+            )),
+            ObjectKey::SlackPaste { .. } => None,
         }
     }
 
@@ -75,6 +83,7 @@ impl ObjectKey {
                     None => format!("Slack {channel}"),
                 }
             }
+            ObjectKey::SlackPaste { .. } => "Pasted Slack thread".to_owned(),
         }
     }
 }
@@ -210,8 +219,8 @@ mod tests {
         };
         assert_eq!(key.fallback_title(), "Slack C0123ABCD · 12 Mar 10:42");
         assert_eq!(
-            key.url(),
-            "https://acme.slack.com/archives/C0123ABCD/p1773312120000200"
+            key.url().as_deref(),
+            Some("https://acme.slack.com/archives/C0123ABCD/p1773312120000200")
         );
     }
 }

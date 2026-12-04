@@ -1,5 +1,6 @@
 //! Builds the graph: finds sessions, scans them, looks up the objects they
-//! touch, and relates the sessions to each other.
+//! touch, and relates the sessions to each other. The model-backed parts
+//! (summaries, initiatives, Slack inference) live in `think.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use crate::refs;
 use crate::relate::{self, Reason, Subject};
 use crate::run::run;
 use crate::store::{self, Store, StoredResolution};
+use crate::think::{Ask, Inference, PasteFacts};
 use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
 
 pub struct Config {
@@ -28,6 +30,8 @@ pub struct Config {
     pub network: bool,
     /// How far back the history list reaches.
     pub history: Duration,
+    /// Model asked for summaries, groupings and Slack inference; none disables them.
+    pub model: Option<String>,
 }
 
 /// Seconds before a looked-up object is looked up again.
@@ -101,16 +105,28 @@ fn activity(liveness: Liveness, tail: &Tail) -> Activity {
 pub enum TitleOrigin {
     /// omp's own session title.
     Omp,
+    /// Written by the model.
+    Model,
     /// First line of the first prompt.
     Prompt,
     /// Nothing to name the session by.
     None,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SummaryOrigin {
+    /// omp's idle recap.
+    Recap,
+    /// Written by the model.
+    Model,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub text: String,
+    pub origin: SummaryOrigin,
     /// The recap was written before the latest user message.
     pub stale: bool,
 }
@@ -147,6 +163,8 @@ pub struct SessionView {
     pub title: String,
     pub title_origin: TitleOrigin,
     pub summary: Option<Summary>,
+    /// Name of the model-assigned group the session belongs to.
+    pub initiative: Option<String>,
     pub liveness: Liveness,
     pub activity: Activity,
     pub tty: Option<String>,
@@ -186,8 +204,17 @@ pub enum StateView {
 pub enum TitleSource {
     /// Read from the system that owns the object.
     Source,
+    /// Written by the model from session text.
+    Inferred,
     /// Built from the object's key.
     Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InferredField {
+    Identity,
+    Title,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -197,7 +224,8 @@ pub struct ObjectView {
     pub kind: ObjectKind,
     /// At most 50 characters.
     pub label: String,
-    pub url: String,
+    /// Absent for an object known only from pasted text.
+    pub url: Option<String>,
     pub state: StateView,
     /// A model produced the object's identity or title.
     pub inferred: bool,
@@ -229,6 +257,17 @@ pub struct ObjectSession {
     pub sightings: Vec<SightingView>,
 }
 
+/// What the model inferred about an object, and from what.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceView {
+    pub fields: Vec<InferredField>,
+    pub basis: String,
+    pub participants: Vec<String>,
+    pub channel: Option<String>,
+    pub model: String,
+}
+
 /// Everything known about one object.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -238,6 +277,7 @@ pub struct ObjectDetail {
     pub key: String,
     pub title: String,
     pub title_source: TitleSource,
+    pub inference: Option<InferenceView>,
     /// Unix seconds of the last lookup; absent when never looked up.
     pub fetched_at: Option<i64>,
     pub resolution: Option<Resolution>,
@@ -250,6 +290,14 @@ pub struct SightingRef {
     pub transcript: PathBuf,
     pub kind: EdgeKind,
     pub sighting: Sighting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitiativeView {
+    pub name: String,
+    /// Session ids.
+    pub sessions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -265,6 +313,8 @@ pub struct Graph {
     pub history_count: usize,
     /// Days the history window reaches back.
     pub history_days: u64,
+    /// Model-assigned groups of sessions.
+    pub initiatives: Vec<InitiativeView>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -287,32 +337,53 @@ struct Loaded {
     facts: Facts,
 }
 
-struct Discovered {
-    file: SessionFile,
-    head: Head,
-    liveness: Liveness,
+pub(crate) struct Discovered {
+    pub(crate) file: SessionFile,
+    pub(crate) head: Head,
+    pub(crate) liveness: Liveness,
 }
 
-struct MergedEdge {
-    kind: EdgeKind,
-    count: u32,
-    anchors: Vec<String>,
-    note: Option<String>,
-    sightings: Vec<SightingRef>,
+pub(crate) struct MergedEdge {
+    pub(crate) kind: EdgeKind,
+    pub(crate) count: u32,
+    pub(crate) anchors: Vec<String>,
+    pub(crate) note: Option<String>,
+    pub(crate) sightings: Vec<SightingRef>,
+}
+
+impl MergedEdge {
+    pub(crate) fn of(kind: EdgeKind) -> MergedEdge {
+        MergedEdge {
+            kind,
+            count: 0,
+            anchors: Vec::new(),
+            note: None,
+            sightings: Vec::new(),
+        }
+    }
 }
 
 /// One session's scanned facts, merged across its transcripts.
-struct Assembled {
-    repository: Option<String>,
-    branch: Option<String>,
-    subagents: usize,
-    edges: BTreeMap<ObjectKey, MergedEdge>,
-    files: BTreeSet<String>,
+pub(crate) struct Assembled {
+    pub(crate) repository: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) subagents: usize,
+    pub(crate) edges: BTreeMap<ObjectKey, MergedEdge>,
+    pub(crate) files: BTreeSet<String>,
+}
+
+/// Which model-backed work a build may ask for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Thinking {
+    /// Queue questions whose answers are missing, and group the sessions.
+    Ask,
+    /// Use the answers already stored; ask nothing.
+    StoredOnly,
 }
 
 pub struct Engine {
-    cfg: Config,
-    store: Store,
+    pub(crate) cfg: Config,
+    pub(crate) store: Store,
     heads: HashMap<PathBuf, CachedHead>,
     transcripts: HashMap<PathBuf, Loaded>,
     resolutions: HashMap<ObjectKey, (i64, Resolution)>,
@@ -325,6 +396,19 @@ pub struct Engine {
     /// Pull request of each (repository, branch), and when it was looked up.
     branch_prs: HashMap<(String, String), (Instant, Option<ObjectKey>)>,
     resolve_after: Option<Instant>,
+    /// Model replies by question digest.
+    pub(crate) replies: HashMap<String, String>,
+    /// Questions the latest build of open sessions wants answered.
+    pub(crate) wanted: BTreeMap<String, Ask>,
+    pub(crate) in_flight: HashSet<String>,
+    /// Questions whose transcript entry is gone.
+    pub(crate) unanswerable: HashSet<String>,
+    pub(crate) model_after: Option<Instant>,
+    /// Pasted threads by question digest; `None` when the reply found none.
+    pub(crate) pastes: HashMap<String, Option<PasteFacts>>,
+    /// The latest grouping, as (name, session ids), shown to the model so
+    /// names stay stable.
+    pub(crate) last_initiatives: Vec<InitiativeView>,
     version: u64,
     fingerprint: String,
 }
@@ -351,6 +435,7 @@ impl Engine {
             .map(|stored| (stored.key, (stored.fetched_at, stored.resolution)))
             .collect();
         let branches = store.branches().await?.into_iter().collect();
+        let replies = store.replies().await?.into_iter().collect();
         Ok(Engine {
             cfg,
             store,
@@ -362,6 +447,13 @@ impl Engine {
             branches,
             branch_prs: HashMap::new(),
             resolve_after: None,
+            replies,
+            wanted: BTreeMap::new(),
+            in_flight: HashSet::new(),
+            unanswerable: HashSet::new(),
+            model_after: None,
+            pastes: HashMap::new(),
+            last_initiatives: Vec::new(),
             version: 0,
             fingerprint: String::new(),
         })
@@ -376,7 +468,8 @@ impl Engine {
             .filter(|s| s.liveness == Liveness::Live)
             .collect();
         let shown = vec![true; live.len()];
-        let mut snapshot = self.build(&live, &shown).await?;
+        self.wanted.clear();
+        let mut snapshot = self.build(&live, &shown, Thinking::Ask).await?;
         snapshot.graph.lease_error = lease_error;
         snapshot.graph.history_count = history_count;
 
@@ -404,7 +497,9 @@ impl Engine {
             .iter()
             .map(|s| s.liveness != Liveness::Live)
             .collect();
-        let mut snapshot = self.build(&participants, &shown).await?;
+        let mut snapshot = self
+            .build(&participants, &shown, Thinking::StoredOnly)
+            .await?;
         snapshot.graph.sessions.sort_by(|a, b| {
             (std::cmp::Reverse(a.modified), &a.id).cmp(&(std::cmp::Reverse(b.modified), &b.id))
         });
@@ -427,6 +522,7 @@ impl Engine {
         &mut self,
         participants: &[&Discovered],
         shown: &[bool],
+        thinking: Thinking,
     ) -> Result<Snapshot, store::Error> {
         let terminals: Vec<HashMap<PathBuf, String>> =
             self.cfg.roots.iter().map(discover::terminals).collect();
@@ -434,6 +530,7 @@ impl Engine {
         for session in participants {
             assembled.push(self.assemble(session).await?);
         }
+        let inferences = self.infer_slack(participants, shown, &mut assembled, thinking);
         let wanted: Vec<ObjectKey> = assembled
             .iter()
             .zip(shown)
@@ -444,10 +541,26 @@ impl Engine {
             .collect();
         self.resolve(wanted).await?;
 
-        let titles: Vec<(String, TitleOrigin)> = participants
-            .iter()
-            .map(|session| self.title(session))
-            .collect();
+        // Names and summaries: omp's own where they exist, the model's in the gaps.
+        let mut titles = Vec::new();
+        let mut summaries = Vec::new();
+        for (index, (session, parts)) in participants.iter().zip(&assembled).enumerate() {
+            let strong: Vec<String> = parts
+                .edges
+                .iter()
+                .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+                .map(|(key, _)| self.object_detail(key, inferences.get(key)).view.label)
+                .collect();
+            let asking = if shown[index] {
+                thinking
+            } else {
+                Thinking::StoredOnly
+            };
+            let (title, summary) = self.narrate(session, &strong, asking);
+            titles.push(title);
+            summaries.push(summary);
+        }
+
         let subjects: Vec<Subject<'_>> = participants
             .iter()
             .zip(&assembled)
@@ -467,8 +580,34 @@ impl Engine {
                 files: &parts.files,
             })
             .collect();
-        let relations = relate::relate(&subjects);
+        let mut relations = relate::relate(&subjects);
         drop(subjects);
+
+        let initiatives = match thinking {
+            Thinking::Ask => self.group(participants, &assembled, &titles, &summaries, &inferences),
+            Thinking::StoredOnly => Vec::new(),
+        };
+        let mut initiative_of: Vec<Option<&str>> = vec![None; participants.len()];
+        for initiative in &initiatives {
+            for &member in &initiative.members {
+                initiative_of[member] = Some(&initiative.name);
+                for &other in initiative.members.iter().filter(|other| **other != member) {
+                    let reason = Reason::Initiative {
+                        name: initiative.name.clone(),
+                    };
+                    match relations[member]
+                        .iter_mut()
+                        .find(|(index, _)| *index == other)
+                    {
+                        Some((_, reasons)) => reasons.push(reason),
+                        None => relations[member].push((other, vec![reason])),
+                    }
+                }
+            }
+        }
+        for related in &mut relations {
+            related.sort_by_key(|(index, _)| *index);
+        }
 
         let mut views = Vec::new();
         let mut details: BTreeMap<String, ObjectDetail> = BTreeMap::new();
@@ -494,12 +633,20 @@ impl Engine {
                         .cloned()
                 })
                 .flatten();
-            let view = self.session_view(session, &parts, titles[index].clone(), tty, related);
+            let view = self.session_view(
+                session,
+                &parts,
+                titles[index].clone(),
+                summaries[index].clone(),
+                initiative_of[index].map(str::to_owned),
+                tty,
+                related,
+            );
             for (key, edge) in parts.edges {
                 let id = key.id();
                 let detail = details
                     .entry(id.clone())
-                    .or_insert_with(|| self.object_detail(&key));
+                    .or_insert_with(|| self.object_detail(&key, inferences.get(&key)));
                 let refs = sightings.entry(id).or_default();
                 detail.sessions.push(ObjectSession {
                     session: view.id.clone(),
@@ -533,6 +680,21 @@ impl Engine {
             }
             views.push(view);
         }
+        let initiative_views: Vec<InitiativeView> = initiatives
+            .iter()
+            .map(|initiative| InitiativeView {
+                name: initiative.name.clone(),
+                sessions: initiative
+                    .members
+                    .iter()
+                    .map(|member| participants[*member].head.header.id.clone())
+                    .collect(),
+            })
+            .collect();
+        if thinking == Thinking::Ask {
+            self.last_initiatives.clone_from(&initiative_views);
+        }
+        // Sessions that need the user first; members of one group stay adjacent.
         views.sort_by(|a, b| {
             (a.activity, std::cmp::Reverse(a.modified), &a.id).cmp(&(
                 b.activity,
@@ -549,6 +711,7 @@ impl Engine {
                 lease_error: None,
                 history_count: 0,
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
+                initiatives: initiative_views,
                 sessions: views,
                 objects,
             },
@@ -647,13 +810,9 @@ impl Engine {
             };
             files.extend(loaded.facts.files_written.iter().cloned());
             for facts in &loaded.facts.edges {
-                let merged = edges.entry(facts.key.clone()).or_insert(MergedEdge {
-                    kind: facts.kind,
-                    count: 0,
-                    anchors: Vec::new(),
-                    note: None,
-                    sightings: Vec::new(),
-                });
+                let merged = edges
+                    .entry(facts.key.clone())
+                    .or_insert_with(|| MergedEdge::of(facts.kind));
                 merged.kind = merged.kind.max(facts.kind);
                 merged.count += facts.count;
                 for anchor in &facts.anchors {
@@ -682,17 +841,13 @@ impl Engine {
         if let (Some(repository), Some(branch)) = (&repository, &branch)
             && let Some(key) = self.branch_pull_request(repository, branch).await?
         {
-            let note =
-                format!("The session works on branch {branch}, the head of this pull request.");
-            let edge = edges.entry(key).or_insert(MergedEdge {
-                kind: EdgeKind::Branch,
-                count: 0,
-                anchors: Vec::new(),
-                note: None,
-                sightings: Vec::new(),
-            });
+            let edge = edges
+                .entry(key)
+                .or_insert_with(|| MergedEdge::of(EdgeKind::Branch));
             edge.kind = edge.kind.max(EdgeKind::Branch);
-            edge.note = Some(note);
+            edge.note = Some(format!(
+                "The session works on branch {branch}, the head of this pull request."
+            ));
         }
         Ok(Assembled {
             repository,
@@ -875,7 +1030,7 @@ impl Engine {
         let now = unix_seconds();
         let mut due: Vec<ObjectKey> = wanted
             .into_iter()
-            .filter(|key| !matches!(key, ObjectKey::Slack { .. }))
+            .filter(|key| matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. }))
             .filter(|key| match self.resolutions.get(key) {
                 None => true,
                 Some((fetched_at, resolution)) => {
@@ -916,14 +1071,14 @@ impl Engine {
         Ok(())
     }
 
-    fn facts(&self, session: &Discovered) -> Option<&Facts> {
+    pub(crate) fn facts(&self, session: &Discovered) -> Option<&Facts> {
         self.transcripts
             .get(&session.file.path)
             .map(|loaded| &loaded.facts)
     }
 
     /// omp's title, or else the first line of the first prompt.
-    fn title(&self, session: &Discovered) -> (String, TitleOrigin) {
+    pub(crate) fn base_title(&self, session: &Discovered) -> (String, TitleOrigin) {
         let prompt_title = self
             .facts(session)
             .and_then(|facts| facts.first_prompt.as_deref())
@@ -936,11 +1091,17 @@ impl Engine {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call site; a struct would only rename the list"
+    )]
     fn session_view(
         &self,
         session: &Discovered,
         parts: &Assembled,
         (title, title_origin): (String, TitleOrigin),
+        summary: Option<Summary>,
+        initiative: Option<String>,
         tty: Option<String>,
         related: Vec<Related>,
     ) -> SessionView {
@@ -976,11 +1137,8 @@ impl Engine {
             branch: parts.branch.clone(),
             title,
             title_origin,
-            summary: facts.recap.as_ref().map(|recap| Summary {
-                text: recap.text.clone(),
-                // ISO-8601 UTC timestamps of one format order as text.
-                stale: recap.at < facts.last_user_at,
-            }),
+            summary,
+            initiative,
             liveness: session.liveness,
             activity: activity(session.liveness, &facts.tail),
             tty,
@@ -993,7 +1151,11 @@ impl Engine {
         }
     }
 
-    fn object_detail(&self, key: &ObjectKey) -> ObjectDetail {
+    pub(crate) fn object_detail(
+        &self,
+        key: &ObjectKey,
+        inference: Option<&Inference>,
+    ) -> ObjectDetail {
         let cached = self.resolutions.get(key);
         let source = match cached {
             Some((_, Resolution::Resolved(source))) => Some(source),
@@ -1004,16 +1166,19 @@ impl Engine {
             (_, Some(SourceKind::Issue)) => ObjectKind::Issue,
             (ObjectKey::Commit { .. }, _) | (_, Some(SourceKind::Commit)) => ObjectKind::Commit,
             (ObjectKey::GitHub { .. }, None) => ObjectKind::IssueOrPullRequest,
-            (ObjectKey::Slack { .. }, None) => ObjectKind::SlackThread,
+            (ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. }, None) => {
+                ObjectKind::SlackThread
+            }
         };
-        let (title, title_source) = match (key, source) {
-            (ObjectKey::GitHub { number, .. }, Some(source)) => {
+        let (title, title_source) = match (key, source, inference) {
+            (ObjectKey::GitHub { number, .. }, Some(source), _) => {
                 (format!("#{number} {}", source.title), TitleSource::Source)
             }
-            (ObjectKey::Commit { sha, .. }, Some(source)) => (
+            (ObjectKey::Commit { sha, .. }, Some(source), _) => (
                 format!("{} {}", &sha[..sha.len().min(7)], source.title),
                 TitleSource::Source,
             ),
+            (_, _, Some(inference)) => (inference.title.clone(), TitleSource::Inferred),
             _ => (key.fallback_title(), TitleSource::Fallback),
         };
         let state = match source.and_then(|s| s.state) {
@@ -1023,18 +1188,32 @@ impl Engine {
             Some(State::Closed) => StateView::Closed,
             None => StateView::Unknown,
         };
+        let inference = inference
+            .filter(|_| title_source == TitleSource::Inferred)
+            .map(|inference| InferenceView {
+                fields: if matches!(key, ObjectKey::SlackPaste { .. }) {
+                    vec![InferredField::Identity, InferredField::Title]
+                } else {
+                    vec![InferredField::Title]
+                },
+                basis: inference.basis.to_owned(),
+                participants: inference.participants.clone(),
+                channel: inference.channel.clone(),
+                model: self.cfg.model.clone().unwrap_or_default(),
+            });
         ObjectDetail {
             view: ObjectView {
                 id: key.id(),
                 kind,
                 label: label(&title),
-                url: source.map_or_else(|| key.url(), |s| s.url.clone()),
+                url: source.map(|s| s.url.clone()).or_else(|| key.url()),
                 state,
-                inferred: false,
+                inferred: inference.is_some(),
             },
             key: key.canonical(),
             title,
             title_source,
+            inference,
             fetched_at: cached.map(|(fetched_at, _)| *fetched_at),
             resolution: cached.map(|(_, resolution)| resolution.clone()),
             sessions: Vec::new(),

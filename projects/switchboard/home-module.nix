@@ -15,6 +15,17 @@ let
     cfg.ghBin
     "--git-bin"
     cfg.gitBin
+  ]
+  ++ (
+    if cfg.model == null then
+      [ "--no-llm" ]
+    else
+      [
+        "--model"
+        cfg.model
+      ]
+  )
+  ++ [
     "serve"
     "--port"
     (toString cfg.port)
@@ -40,7 +51,15 @@ in
     ompBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/omp";
-      description = "The omp executable, asked which sessions are open.";
+      description = "The omp executable, asked which sessions are open and run as the model.";
+    };
+    model = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "anthropic/claude-opus-5-5:low";
+      description = ''
+        Model that names and summarizes sessions, groups them, and infers Slack
+        threads from pasted text. Null turns model use off.
+      '';
     };
     ghBin = lib.mkOption {
       type = lib.types.str;
