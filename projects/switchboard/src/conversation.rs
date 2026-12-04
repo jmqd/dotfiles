@@ -19,12 +19,12 @@ use crate::transcript::{RawContent, RawEntry, clip};
 /// are found.
 const CHUNK: u64 = 1 << 20;
 /// Characters of a message, a tool's input and a tool's output that are sent.
-const TEXT_CHARS: usize = 16_000;
+pub(crate) const TEXT_CHARS: usize = 16_000;
 const DETAIL_CHARS: usize = 600;
-const RESULT_CHARS: usize = 2_000;
+pub(crate) const RESULT_CHARS: usize = 2_000;
 /// Steps of one assistant turn that are sent; a long autonomous run has
 /// hundreds, and its latest ones say where it stands.
-const STEPS: usize = 60;
+pub(crate) const STEPS: usize = 60;
 
 /// One tool call inside an assistant turn.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -285,7 +285,7 @@ fn turn_id(turn: &Turn) -> String {
 }
 
 /// A step for what the assistant said, unless it said nothing.
-fn text_step(whole: &str) -> Option<Step> {
+pub(crate) fn text_step(whole: &str) -> Option<Step> {
     let whole = whole.trim();
     let text = clip(whole, TEXT_CHARS);
     (!whole.is_empty()).then_some(Step::Text {
@@ -294,7 +294,7 @@ fn text_step(whole: &str) -> Option<Step> {
     })
 }
 
-fn tool_use(
+pub(crate) fn tool_use(
     name: &str,
     arguments: Option<&serde_json::Value>,
     result: Option<(String, bool)>,
@@ -305,15 +305,29 @@ fn tool_use(
             .and_then(|value| value.as_str())
     };
     // The argument that says what the call does; else all of them.
-    let detail = ["command", "code", "path", "input", "query", "pattern"]
-        .into_iter()
-        .find_map(field)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            arguments
-                .map(|arguments| arguments.to_string())
-                .unwrap_or_default()
-        });
+    let detail = [
+        "command",
+        "CommandLine",
+        "cmd",
+        "code",
+        "path",
+        "file_path",
+        "Path",
+        "input",
+        "query",
+        "pattern",
+    ]
+    .into_iter()
+    .find_map(field)
+    .map(str::to_owned)
+    .unwrap_or_else(|| {
+        arguments
+            .map(|arguments| match arguments {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    });
     let (result, failed) = match result {
         Some((output, failed)) => (Some(output), failed),
         None => (None, false),
@@ -322,6 +336,8 @@ fn tool_use(
         name: name.to_owned(),
         intent: field("i")
             .or_else(|| field("title"))
+            .or_else(|| field("description"))
+            .or_else(|| field("toolSummary"))
             .map(|intent| clip(intent, DETAIL_CHARS)),
         detail: clip(detail.trim(), DETAIL_CHARS),
         result,

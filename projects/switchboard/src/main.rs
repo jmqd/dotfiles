@@ -6,6 +6,7 @@ mod conversation;
 mod discover;
 mod engine;
 mod github;
+mod harness;
 mod http;
 mod links;
 mod model;
@@ -31,6 +32,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::discover::Root;
 use crate::engine::{Config, Engine};
+use crate::harness::HarnessKind;
 
 /// Name the page is served under; browsers resolve `*.localhost` to loopback.
 const HOST_NAME: &str = "switchboard.localhost";
@@ -61,9 +63,28 @@ struct Common {
     /// [default: ~/.pi/agent]
     #[arg(long, global = true)]
     archive_dir: Vec<PathBuf>,
+    /// Claude Code directory holding `projects/`; repeatable [default: ~/.claude]
+    #[arg(long, global = true)]
+    claude_dir: Vec<PathBuf>,
+    /// Antigravity CLI directory holding `brain/`; repeatable
+    /// [default: ~/.gemini/antigravity-cli]
+    #[arg(long, global = true)]
+    agy_dir: Vec<PathBuf>,
+    /// Gemini CLI directory holding `tmp/`; repeatable [default: ~/.gemini]
+    #[arg(long, global = true)]
+    gemini_dir: Vec<PathBuf>,
+    /// Codex directory holding `sessions/`; repeatable [default: ~/.codex]
+    #[arg(long, global = true)]
+    codex_dir: Vec<PathBuf>,
     /// The omp executable, asked which sessions are open
     #[arg(long, global = true, default_value = "omp")]
     omp_bin: PathBuf,
+    /// The Claude Code executable, asked which sessions are open
+    #[arg(long, global = true, default_value = "claude")]
+    claude_bin: PathBuf,
+    /// `lsof`, asked which lock and rollout files are open
+    #[arg(long, global = true, default_value = "lsof")]
+    lsof_bin: PathBuf,
     /// The GitHub CLI, asked for titles and states
     #[arg(long, global = true, default_value = "gh")]
     gh_bin: PathBuf,
@@ -112,7 +133,13 @@ enum Command {
 
 fn config(common: Common) -> Result<Config, String> {
     let home = std::env::home_dir().ok_or("cannot locate the home directory")?;
-    let roots = if common.agent_dir.is_empty() && common.archive_dir.is_empty() {
+    let explicit_roots = !common.agent_dir.is_empty()
+        || !common.archive_dir.is_empty()
+        || !common.claude_dir.is_empty()
+        || !common.agy_dir.is_empty()
+        || !common.gemini_dir.is_empty()
+        || !common.codex_dir.is_empty();
+    let roots = if !explicit_roots {
         discover::default_roots(&home)
     } else {
         let named = |dir: &PathBuf, leased| {
@@ -125,12 +152,45 @@ fn config(common: Common) -> Result<Config, String> {
                 .unwrap_or_else(|| "sessions".to_owned());
             Root::of_agent_dir(name, dir, leased)
         };
-        common
+        let mut roots: Vec<Root> = common
             .agent_dir
             .iter()
             .map(|dir| named(dir, true))
             .chain(common.archive_dir.iter().map(|dir| named(dir, false)))
-            .collect()
+            .collect();
+        for dir in &common.claude_dir {
+            roots.push(Root::of_harness(
+                "claude".into(),
+                HarnessKind::Claude,
+                dir,
+                "projects",
+            ));
+        }
+        for dir in &common.agy_dir {
+            roots.push(Root::of_harness(
+                "agy".into(),
+                HarnessKind::Antigravity,
+                dir,
+                "brain",
+            ));
+        }
+        for dir in &common.gemini_dir {
+            roots.push(Root::of_harness(
+                "gemini".into(),
+                HarnessKind::Gemini,
+                dir,
+                "tmp",
+            ));
+        }
+        for dir in &common.codex_dir {
+            roots.push(Root::of_harness(
+                "codex".into(),
+                HarnessKind::Codex,
+                dir,
+                "sessions",
+            ));
+        }
+        roots
     };
     let state_dir = match common.state_dir {
         Some(dir) => dir,
@@ -144,6 +204,8 @@ fn config(common: Common) -> Result<Config, String> {
         roots,
         state_dir,
         omp: common.omp_bin,
+        claude: common.claude_bin,
+        lsof: common.lsof_bin,
         gh: common.gh_bin,
         git: common.git_bin,
         network: !common.no_network,

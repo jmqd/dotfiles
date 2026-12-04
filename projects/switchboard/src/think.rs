@@ -14,10 +14,11 @@ use crate::engine::{
     Assembled, Discovered, Engine, InitiativeView, MergedEdge, SightingRef, Summary, SummaryOrigin,
     Thinking, TitleOrigin,
 };
+use crate::harness::{self, HarnessKind};
 use crate::model::{self, Initiative, Member, PastedThread, Runner, SessionDigest};
 use crate::object::{EdgeKind, ObjectKey};
 use crate::store::{self, About};
-use crate::transcript::{self, Sighting};
+use crate::transcript::Sighting;
 
 /// Pause after a model call fails outright.
 const MODEL_BACKOFF: Duration = Duration::from_secs(300);
@@ -27,10 +28,12 @@ const MODEL_BACKOFF: Duration = Duration::from_secs(300);
 pub(crate) enum Ask {
     Ready(String),
     SlackThread {
+        harness: HarnessKind,
         path: PathBuf,
         place: Sighting,
     },
     SlackTitle {
+        harness: HarnessKind,
         path: PathBuf,
         place: Sighting,
         url: String,
@@ -93,10 +96,19 @@ impl Engine {
             let (about, ask) = &self.wanted[&digest];
             let prompt = match ask {
                 Ask::Ready(prompt) => Some(prompt.clone()),
-                Ask::SlackThread { path, place } => transcript::read_entry(path, place)
+                Ask::SlackThread {
+                    harness,
+                    path,
+                    place,
+                } => harness::read_entry(*harness, path, place)
                     .ok()
                     .map(|entry| model::paste_prompt(&entry.text)),
-                Ask::SlackTitle { path, place, url } => transcript::read_entry(path, place)
+                Ask::SlackTitle {
+                    harness,
+                    path,
+                    place,
+                    url,
+                } => harness::read_entry(*harness, path, place)
                     .ok()
                     .map(|entry| model::link_title_prompt(url, &entry.text)),
             };
@@ -157,7 +169,7 @@ impl Engine {
                 stale: recap.at < facts.last_user_at,
             })
         });
-        let need_name = origin != TitleOrigin::Omp;
+        let need_name = !matches!(origin, TitleOrigin::Omp | TitleOrigin::Session);
         let need_summary = recap.as_ref().is_none_or(|recap| recap.stale);
         let question = match (&self.cfg.model, self.facts(session)) {
             (Some(model), Some(facts))
@@ -326,13 +338,19 @@ impl Engine {
     }
 
     /// The pasted thread the model found in one candidate message, if any.
-    fn paste(&mut self, digest: &str, path: &Path, place: &Sighting) -> Option<PasteFacts> {
+    fn paste(
+        &mut self,
+        harness: HarnessKind,
+        digest: &str,
+        path: &Path,
+        place: &Sighting,
+    ) -> Option<PasteFacts> {
         if let Some(known) = self.pastes.get(digest) {
             return known.clone();
         }
         let facts = (|| {
             let reply = self.replies.get(digest)?;
-            let entry = transcript::read_entry(path, place).ok()?;
+            let entry = harness::read_entry(harness, path, place).ok()?;
             let lines = model::numbered_lines(&entry.text);
             let thread = model::pasted_thread(reply, lines.len())??;
             let pasted = &lines[thread.first_line..=thread.last_line];
@@ -370,6 +388,7 @@ impl Engine {
         // Messages whose paste question has no reply yet.
         let mut undecided: HashSet<(usize, String)> = HashSet::new();
         for (index, session) in participants.iter().enumerate() {
+            let harness = self.cfg.roots[session.file.root].harness;
             let path = session.file.path.clone();
             let Some(path_text) = path.to_str() else {
                 continue;
@@ -394,6 +413,7 @@ impl Engine {
                             digest,
                             about,
                             Ask::SlackThread {
+                                harness,
                                 path: path.clone(),
                                 place,
                             },
@@ -402,7 +422,7 @@ impl Engine {
                     }
                     continue;
                 }
-                let Some(facts) = self.paste(&digest, &path, &candidate.place) else {
+                let Some(facts) = self.paste(harness, &digest, &path, &candidate.place) else {
                     continue;
                 };
                 match candidate.link {
@@ -480,6 +500,7 @@ impl Engine {
                     .or_insert_with(|| MergedEdge::of(EdgeKind::Pasted));
                 edge.count += 1;
                 edge.sightings.push(SightingRef {
+                    harness: self.cfg.roots[participants[pasted.session].file.root].harness,
                     transcript: participants[pasted.session].file.path.clone(),
                     kind: EdgeKind::Pasted,
                     sighting: Sighting {
@@ -493,6 +514,7 @@ impl Engine {
         // A linked thread nothing has described yet: ask what the message
         // around the link says about it.
         for (index, session) in participants.iter().enumerate() {
+            let harness = self.cfg.roots[session.file.root].harness;
             let path = &session.file.path;
             let Some(path_text) = path.to_str() else {
                 continue;
@@ -540,6 +562,7 @@ impl Engine {
                     Some(_) => {}
                     None if shown[index] => {
                         let ask = Ask::SlackTitle {
+                            harness,
                             path: path.clone(),
                             place: seen.sighting.clone(),
                             url,

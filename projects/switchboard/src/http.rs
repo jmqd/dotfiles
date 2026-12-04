@@ -25,12 +25,12 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
 use crate::auth::Token;
-use crate::conversation;
 use crate::engine::Snapshot;
+use crate::harness;
 use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
 use crate::svg;
-use crate::transcript::{self, EvidenceError};
+use crate::transcript::EvidenceError;
 
 /// Bytes of an entry shown around the match before the reader asks for more.
 const EXCERPT_BYTES: usize = 4096;
@@ -277,7 +277,7 @@ async fn conversation(
     Path(id): Path<String>,
     Query(query): Query<ConversationQuery>,
 ) -> Response {
-    let Some(path) = shared
+    let Some((harness, path)) = shared
         .scoped(query.scope)
         .and_then(|snapshot| snapshot.transcripts.get(&id).cloned())
     else {
@@ -285,7 +285,7 @@ async fn conversation(
     };
     let limit = query.limit.unwrap_or(TURNS).clamp(1, TURNS_MAX);
     let read = tokio::task::spawn_blocking(move || {
-        conversation::read(&path, limit, query.before.as_deref())
+        harness::read_conversation(harness, &path, limit, query.before.as_deref())
     })
     .await;
     match read {
@@ -345,9 +345,14 @@ async fn sighting(
     else {
         return failure(StatusCode::NOT_FOUND, "unknown sighting");
     };
-    let (path, wanted) = (place.transcript.clone(), place.sighting.clone());
+    let (harness, path, wanted) = (
+        place.harness,
+        place.transcript.clone(),
+        place.sighting.clone(),
+    );
     let needle = wanted.needle.clone();
-    let read = tokio::task::spawn_blocking(move || transcript::read_entry(&path, &wanted)).await;
+    let read =
+        tokio::task::spawn_blocking(move || harness::read_entry(harness, &path, &wanted)).await;
     match read {
         Ok(Ok(entry)) => {
             let (text, partial) = if query.full {

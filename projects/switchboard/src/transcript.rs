@@ -161,6 +161,17 @@ pub struct Context<'a> {
 /// Reads `path` from the previous cursor when the file only grew, or from the
 /// start when it is new or was rewritten.
 pub fn scan(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::Result<Facts> {
+    scan_jsonl(path, previous, |facts, line, offset| {
+        facts.take_line(line, offset, ctx);
+    })
+}
+
+/// Incremental JSONL scanner shared across line-oriented agent transcripts.
+pub(crate) fn scan_jsonl(
+    path: &Path,
+    previous: Option<Facts>,
+    mut on_line: impl FnMut(&mut Facts, &[u8], u64),
+) -> io::Result<Facts> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
@@ -190,12 +201,24 @@ pub fn scan(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::Resu
         if read == 0 || line.last() != Some(&b'\n') {
             break;
         }
-        facts.take_line(&line, offset, ctx);
+        on_line(&mut facts, &line, offset);
         offset += read as u64;
     }
     facts.cursor.offset = offset;
     facts.cursor.tail_hash = tail_hash(&file, offset)?;
     Ok(facts)
+}
+
+pub(crate) fn full_cursor(path: &Path) -> io::Result<Cursor> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let offset = meta.len();
+    Ok(Cursor {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        offset,
+        tail_hash: tail_hash(&file, offset)?,
+    })
 }
 
 fn tail_hash(file: &File, offset: u64) -> io::Result<String> {
@@ -257,51 +280,8 @@ impl Facts {
     fn take_message(&mut self, message: &RawMessage, at: &Place<'_>, ctx: &Context<'_>) {
         match message.role.as_str() {
             "user" => {
-                let kind = if ctx.human {
-                    EdgeKind::Pasted
-                } else {
-                    EdgeKind::Mentioned
-                };
                 let text = message.content.texts().collect::<Vec<_>>().join("\n");
-                let found = refs::find(&text);
-                let prompt = text.trim();
-                if ctx.human && !prompt.is_empty() {
-                    if self.first_prompt.is_none() {
-                        self.first_prompt = Some(clip(prompt, PROMPT_CHARS));
-                    }
-                    if self.recent_prompts.len() == RECENT_PROMPTS {
-                        self.recent_prompts.remove(0);
-                    }
-                    self.recent_prompts.push(clip(prompt, RECENT_PROMPT_CHARS));
-                    if refs::clock_lines(&text) >= 2 && self.slack_candidates.len() < MAX_CANDIDATES
-                    {
-                        let mut links: Vec<&ObjectKey> = found
-                            .iter()
-                            .map(|f| &f.key)
-                            .filter(|key| matches!(key, ObjectKey::Slack { .. }))
-                            .collect();
-                        links.sort();
-                        links.dedup();
-                        self.slack_candidates.push(SlackCandidate {
-                            place: Sighting {
-                                entry_id: at.entry_id.to_owned(),
-                                offset: at.offset,
-                                at: at.at.map(str::to_owned),
-                                needle: String::new(),
-                            },
-                            link: match links.as_slice() {
-                                [only] => Some((*only).clone()),
-                                _ => None,
-                            },
-                        });
-                    }
-                }
-                for found in found {
-                    self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
-                }
-                self.last_user_at = at.at.map(str::to_owned);
-                self.tail.last = Last::User;
-                self.tail.exit = None;
+                self.ingest_user_text(&text, at, ctx);
             }
             "assistant" => {
                 let stop_reason = message.stop_reason.clone().unwrap_or_default();
@@ -310,10 +290,7 @@ impl Facts {
                         match block.kind.as_str() {
                             "text" => {
                                 let text = block.text.as_deref().unwrap_or_default();
-                                if !text.trim().is_empty() {
-                                    self.last_assistant = Some(clip(text.trim(), ASSISTANT_CHARS));
-                                }
-                                self.take_text(text, EdgeKind::Mentioned, at);
+                                self.ingest_assistant_text(text, at);
                             }
                             "toolCall" => {
                                 let id = block.id.as_deref().unwrap_or_default();
@@ -342,54 +319,8 @@ impl Facts {
             }
             "toolResult" => {
                 let call_id = message.tool_call_id.as_deref().unwrap_or_default();
-                self.tail.pending_tools.remove(call_id);
-                self.tail.approvals.remove(call_id);
-                let mut awaited = self.pending_gh.remove(call_id);
-                // A loop can open several pull requests in one call, so every
-                // thread a successful create call prints for the first time
-                // was created by it; one this transcript already knew was not.
-                let creating = !message.is_error
-                    && matches!(
-                        awaited,
-                        Some(PendingGh {
-                            intent: Intent::Create,
-                            ..
-                        })
-                    );
-                let awaited_hint = awaited.as_ref().and_then(|p| p.hint);
-                for text in message.content.texts() {
-                    for found in refs::find(text) {
-                        let is_thread = matches!(found.key, ObjectKey::GitHub { .. });
-                        let (kind, cmd_hint) = if is_thread && creating {
-                            if self.edges.iter().any(|edge| edge.key == found.key) {
-                                (EdgeKind::Mentioned, None)
-                            } else {
-                                (EdgeKind::Created, awaited_hint)
-                            }
-                        } else {
-                            // Otherwise the first thread printed is the one
-                            // the command worked on.
-                            match awaited.take_if(|_| is_thread) {
-                                Some(PendingGh {
-                                    intent: Intent::Act,
-                                    hint,
-                                }) if !message.is_error => (EdgeKind::Acted, hint),
-                                Some(PendingGh { hint, .. }) => (EdgeKind::Viewed, hint),
-                                None => (EdgeKind::Mentioned, None),
-                            }
-                        };
-                        self.add_edge(
-                            found.key,
-                            kind,
-                            found.hint.or(cmd_hint),
-                            found.needle,
-                            found.anchor,
-                            at,
-                        );
-                    }
-                }
-                self.tail.last = Last::ToolResult;
-                self.tail.exit = None;
+                let texts: Vec<&str> = message.content.texts().collect();
+                self.ingest_tool_result(call_id, &texts, message.is_error, at);
             }
             _ => {
                 for text in message.content.texts() {
@@ -399,7 +330,117 @@ impl Facts {
         }
     }
 
-    fn take_tool_call(
+    pub(crate) fn ingest_user_text(&mut self, text: &str, at: &Place<'_>, ctx: &Context<'_>) {
+        let kind = if ctx.human {
+            EdgeKind::Pasted
+        } else {
+            EdgeKind::Mentioned
+        };
+        let found = refs::find(text);
+        let prompt = text.trim();
+        if ctx.human && !prompt.is_empty() {
+            if self.first_prompt.is_none() {
+                self.first_prompt = Some(clip(prompt, PROMPT_CHARS));
+            }
+            if self.recent_prompts.len() == RECENT_PROMPTS {
+                self.recent_prompts.remove(0);
+            }
+            self.recent_prompts.push(clip(prompt, RECENT_PROMPT_CHARS));
+            if refs::clock_lines(text) >= 2 && self.slack_candidates.len() < MAX_CANDIDATES {
+                let mut links: Vec<&ObjectKey> = found
+                    .iter()
+                    .map(|f| &f.key)
+                    .filter(|key| matches!(key, ObjectKey::Slack { .. }))
+                    .collect();
+                links.sort();
+                links.dedup();
+                self.slack_candidates.push(SlackCandidate {
+                    place: Sighting {
+                        entry_id: at.entry_id.to_owned(),
+                        offset: at.offset,
+                        at: at.at.map(str::to_owned),
+                        needle: String::new(),
+                    },
+                    link: match links.as_slice() {
+                        [only] => Some((*only).clone()),
+                        _ => None,
+                    },
+                });
+            }
+        }
+        for found in found {
+            self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
+        }
+        self.last_user_at = at.at.map(str::to_owned);
+        self.tail.last = Last::User;
+        self.tail.exit = None;
+    }
+
+    pub(crate) fn ingest_assistant_text(&mut self, text: &str, at: &Place<'_>) {
+        if !text.trim().is_empty() {
+            self.last_assistant = Some(clip(text.trim(), ASSISTANT_CHARS));
+        }
+        self.take_text(text, EdgeKind::Mentioned, at);
+    }
+
+    pub(crate) fn ingest_tool_result(
+        &mut self,
+        call_id: &str,
+        texts: &[&str],
+        is_error: bool,
+        at: &Place<'_>,
+    ) {
+        self.tail.pending_tools.remove(call_id);
+        self.tail.approvals.remove(call_id);
+        let mut awaited = self.pending_gh.remove(call_id);
+        // A loop can open several pull requests in one call, so every
+        // thread a successful create call prints for the first time
+        // was created by it; one this transcript already knew was not.
+        let creating = !is_error
+            && matches!(
+                awaited,
+                Some(PendingGh {
+                    intent: Intent::Create,
+                    ..
+                })
+            );
+        let awaited_hint = awaited.as_ref().and_then(|p| p.hint);
+        for text in texts {
+            for found in refs::find(text) {
+                let is_thread = matches!(found.key, ObjectKey::GitHub { .. });
+                let (kind, cmd_hint) = if is_thread && creating {
+                    if self.edges.iter().any(|edge| edge.key == found.key) {
+                        (EdgeKind::Mentioned, None)
+                    } else {
+                        (EdgeKind::Created, awaited_hint)
+                    }
+                } else {
+                    // Otherwise the first thread printed is the one
+                    // the command worked on.
+                    match awaited.take_if(|_| is_thread) {
+                        Some(PendingGh {
+                            intent: Intent::Act,
+                            hint,
+                        }) if !is_error => (EdgeKind::Acted, hint),
+                        Some(PendingGh { hint, .. }) => (EdgeKind::Viewed, hint),
+                        None => (EdgeKind::Mentioned, None),
+                    }
+                };
+                self.add_edge(
+                    found.key,
+                    kind,
+                    found.hint.or(cmd_hint),
+                    found.needle,
+                    found.anchor,
+                    at,
+                );
+            }
+        }
+        self.tail.last = Last::ToolResult;
+        self.tail.exit = None;
+    }
+
+    pub(crate) fn take_tool_call(
         &mut self,
         call_id: &str,
         name: &str,
@@ -408,10 +449,25 @@ impl Facts {
         ctx: &Context<'_>,
     ) {
         match name {
-            "bash" => {
+            "bash" | "Bash" | "run_command" | "run_shell_command" | "shell" | "shell_command"
+            | "exec_command" => {
+                let joined_cmd = arguments
+                    .get("command")
+                    .or_else(|| arguments.get("cmd"))
+                    .and_then(|v| v.as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    });
                 let command = arguments
                     .get("command")
+                    .or_else(|| arguments.get("CommandLine"))
+                    .or_else(|| arguments.get("cmd"))
                     .and_then(|c| c.as_str())
+                    .or(joined_cmd.as_deref())
                     .unwrap_or_default();
                 let mut awaited: Option<(Intent, Option<KindHint>)> = None;
                 for call in refs::gh_calls(command, ctx.default_repo) {
@@ -441,9 +497,12 @@ impl Facts {
                 }
                 self.take_text(command, EdgeKind::Mentioned, at);
             }
-            "read" => {
+            "read" | "Read" | "read_file" => {
                 let path = arguments
                     .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .or_else(|| arguments.get("Path"))
+                    .or_else(|| arguments.get("absolute_path"))
                     .and_then(|p| p.as_str())
                     .unwrap_or_default();
                 if let Some((key, hint)) = refs::internal_uri(path, ctx.default_repo) {
@@ -451,17 +510,22 @@ impl Facts {
                 }
                 self.take_text(path, EdgeKind::Viewed, at);
             }
-            "edit" | "write" => {
+            "edit" | "write" | "Edit" | "MultiEdit" | "Write" | "edit_file" | "write_file"
+            | "replace" | "apply_patch" => {
                 for path in written_paths(arguments) {
-                    if self.files_written.len() < MAX_FILES
-                        && let Some(path) = absolute(path, ctx.cwd)
-                    {
-                        self.files_written.insert(path);
-                    }
+                    self.record_written_path(path, ctx.cwd);
                 }
                 self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at);
             }
             _ => self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at),
+        }
+    }
+
+    pub(crate) fn record_written_path(&mut self, raw: &str, cwd: &str) {
+        if self.files_written.len() < MAX_FILES
+            && let Some(path) = absolute(raw, cwd)
+        {
+            self.files_written.insert(path);
         }
     }
 
@@ -485,7 +549,7 @@ impl Facts {
         }
     }
 
-    fn take_text(&mut self, text: &str, kind: EdgeKind, at: &Place<'_>) {
+    pub(crate) fn take_text(&mut self, text: &str, kind: EdgeKind, at: &Place<'_>) {
         for found in refs::find(text) {
             self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
         }
@@ -555,14 +619,26 @@ pub fn clip(text: &str, max: usize) -> String {
 }
 
 /// The file paths an `edit` or `write` call names. `edit` takes either a
-/// `path` or an `input` patch whose sections start with `[PATH#TAG]`.
+/// `path`/`Path` or an `input` patch whose sections start with `[PATH#TAG]`
+/// or Codex's `*** Update File: PATH` / `*** Add File: PATH`.
 fn written_paths(arguments: &serde_json::Value) -> Vec<&str> {
     let field = |name: &str| arguments.get(name).and_then(|v| v.as_str());
-    let mut paths: Vec<&str> = field("path").or(field("file_path")).into_iter().collect();
-    if let Some(patch) = field("input") {
+    let mut paths: Vec<&str> = field("path")
+        .or(field("file_path"))
+        .or(field("Path"))
+        .or(field("target_file"))
+        .into_iter()
+        .collect();
+    if let Some(patch) = field("input").or_else(|| arguments.as_str()) {
         paths.extend(patch.lines().filter_map(|line| {
-            let (path, tag) = line
-                .trim_end()
+            let trimmed = line.trim_end();
+            if let Some(rest) = trimmed
+                .strip_prefix("*** Update File: ")
+                .or_else(|| trimmed.strip_prefix("*** Add File: "))
+            {
+                return Some(rest.trim());
+            }
+            let (path, tag) = trimmed
                 .strip_prefix('[')?
                 .strip_suffix(']')?
                 .rsplit_once('#')?;
@@ -694,6 +770,16 @@ fn render(entry: RawEntry) -> EntryText {
             }
         }
     }
+    let (text, truncated) = cap_entry_text(text);
+    EntryText {
+        role,
+        at: entry.timestamp,
+        text,
+        truncated,
+    }
+}
+
+pub(crate) fn cap_entry_text(mut text: String) -> (String, bool) {
     let truncated = text.len() > ENTRY_TEXT_MAX;
     if truncated {
         let mut end = ENTRY_TEXT_MAX;
@@ -702,12 +788,7 @@ fn render(entry: RawEntry) -> EntryText {
         }
         text.truncate(end);
     }
-    EntryText {
-        role,
-        at: entry.timestamp,
-        text,
-        truncated,
-    }
+    (text, truncated)
 }
 
 /// The title omp keeps in the fixed-width slot that starts current files.

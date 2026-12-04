@@ -12,17 +12,20 @@ use sha2::{Digest, Sha256};
 
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
+use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
 use crate::store::{self, About, Store, StoredResolution, Used};
 use crate::think::{Ask, Inference, PasteFacts};
-use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
+use crate::transcript::{Context, Facts, Last, Sighting, Tail, clip};
 use crate::worktree::{self, Worktree, WorktreeView};
 
 pub struct Config {
     pub roots: Vec<Root>,
     pub state_dir: PathBuf,
     pub omp: PathBuf,
+    pub claude: PathBuf,
+    pub lsof: PathBuf,
     pub gh: PathBuf,
     pub git: PathBuf,
     /// Look objects up on GitHub.
@@ -112,6 +115,8 @@ fn activity(liveness: Liveness, tail: &Tail) -> Activity {
 pub enum TitleOrigin {
     /// omp's own session title.
     Omp,
+    /// Explicit title recorded by a non-omp harness.
+    Session,
     /// Written by the model.
     Model,
     /// First line of the first prompt.
@@ -166,7 +171,11 @@ pub struct Related {
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub id: String,
+    pub harness: HarnessKind,
     pub root: String,
+    pub control_mode: ControlMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
     pub cwd: String,
     /// `cwd` as shown on the page, with the home directory written `~`.
     pub folder: String,
@@ -322,6 +331,7 @@ pub struct ObjectDetail {
 /// Where the text behind a sighting lives.
 #[derive(Clone, Debug)]
 pub struct SightingRef {
+    pub harness: HarnessKind,
     pub transcript: PathBuf,
     pub kind: EdgeKind,
     pub sighting: Sighting,
@@ -385,8 +395,8 @@ pub struct Snapshot {
     pub graph: Graph,
     pub details: BTreeMap<String, ObjectDetail>,
     pub sightings: BTreeMap<String, Vec<SightingRef>>,
-    /// Each session's own transcript, by session id.
-    pub transcripts: BTreeMap<String, PathBuf>,
+    /// Each session's own harness and transcript, by session id.
+    pub transcripts: BTreeMap<String, (HarnessKind, PathBuf)>,
 }
 
 struct CachedHead {
@@ -911,7 +921,13 @@ impl Engine {
                 });
                 refs.extend(edge.sightings);
             }
-            transcripts.insert(view.id.clone(), session.file.path.clone());
+            transcripts.insert(
+                view.id.clone(),
+                (
+                    self.cfg.roots[session.file.root].harness,
+                    session.file.path.clone(),
+                ),
+            );
             views.push(view);
         }
         let initiative_views: Vec<InitiativeView> = initiatives
@@ -1030,9 +1046,16 @@ impl Engine {
         })
     }
 
-    /// Lists sessions and asks omp which are open. A failed lease query
-    /// leaves leased sessions with unknown liveness and returns the reason.
+    /// Lists sessions across all configured roots and queries each harness for
+    /// open sessions. A failed omp lease query leaves leased sessions with
+    /// unknown liveness and returns the reason.
     async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
+        let indices: Vec<RootIndex> = self
+            .cfg
+            .roots
+            .iter()
+            .map(|r| RootIndex::load(r.harness, &r.base))
+            .collect();
         let files = discover::session_files(&self.cfg.roots);
         let present: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
         self.heads.retain(|path, _| present.contains(path));
@@ -1042,9 +1065,10 @@ impl Engine {
         // One file per session id; a copied file keeps its id, so the newest wins.
         let mut by_id: BTreeMap<String, (SessionFile, Head)> = BTreeMap::new();
         for file in files {
+            let harness = self.cfg.roots[file.root].harness;
             let cached = self.heads.get(&file.path);
             if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size) {
-                let head = match discover::read_head(&file.path) {
+                let head = match discover::read_head_for(harness, &file.path, &indices[file.root]) {
                     Ok(head) => head,
                     Err(err) => {
                         eprintln!("cannot read {}: {err}", file.path.display());
@@ -1082,13 +1106,85 @@ impl Engine {
             discover::held_leases(&self.cfg.omp, &leased).await
         };
         let lease_error = held.as_ref().err().cloned();
+
+        let has_harness = |wanted: HarnessKind| {
+            by_id
+                .values()
+                .any(|(file, _)| self.cfg.roots[file.root].harness == wanted)
+        };
+        let claude_live = if has_harness(HarnessKind::Claude) {
+            Some(harness::active_claude_sessions(&self.cfg.claude).await)
+        } else {
+            None
+        };
+        let mut agy_live_ids: Option<Result<HashSet<String>, String>> = None;
+        if has_harness(HarnessKind::Antigravity) {
+            let mut ids = HashSet::new();
+            let mut err_out = None;
+            for root in self
+                .cfg
+                .roots
+                .iter()
+                .filter(|r| r.harness == HarnessKind::Antigravity)
+            {
+                match harness::open_files_in_dir(&self.cfg.lsof, &root.base.join("presence"), false)
+                    .await
+                {
+                    Ok(paths) => {
+                        for path in paths {
+                            if path.extension().is_some_and(|e| e == "lock")
+                                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                            {
+                                ids.insert(HarnessKind::Antigravity.format_id(stem));
+                            }
+                        }
+                    }
+                    Err(err) => err_out = Some(err),
+                }
+            }
+            agy_live_ids = Some(match err_out {
+                Some(err) if ids.is_empty() => Err(err),
+                _ => Ok(ids),
+            });
+        }
+        let mut open_transcript_paths: HashMap<usize, Result<HashSet<PathBuf>, String>> =
+            HashMap::new();
+        for (root_idx, root) in self.cfg.roots.iter().enumerate() {
+            if matches!(root.harness, HarnessKind::Codex | HarnessKind::Gemini)
+                && by_id.values().any(|(f, _)| f.root == root_idx)
+            {
+                let res = harness::open_files_in_dir(&self.cfg.lsof, &root.sessions, true).await;
+                open_transcript_paths.insert(root_idx, res);
+            }
+        }
+
         let sessions = by_id
             .into_iter()
             .map(|(id, (file, head))| {
-                let liveness = match (&held, self.cfg.roots[file.root].leased) {
-                    (Ok(held), true) if held.contains(&id) => Liveness::Live,
-                    (Ok(_), true) => Liveness::NotLive,
-                    (Err(_), true) | (_, false) => Liveness::Unknown,
+                let root = &self.cfg.roots[file.root];
+                let liveness = match root.harness {
+                    HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
+                        (Ok(held), true) if held.contains(&id) => Liveness::Live,
+                        (Ok(_), true) => Liveness::NotLive,
+                        (Err(_), true) | (_, false) => Liveness::Unknown,
+                    },
+                    HarnessKind::Claude => match &claude_live {
+                        Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                        Some(Ok(_)) => Liveness::NotLive,
+                        Some(Err(_)) | None => Liveness::Unknown,
+                    },
+                    HarnessKind::Antigravity => match &agy_live_ids {
+                        Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                        Some(Ok(_)) => Liveness::NotLive,
+                        Some(Err(_)) | None => Liveness::Unknown,
+                    },
+                    HarnessKind::Codex | HarnessKind::Gemini => {
+                        match open_transcript_paths.get(&file.root) {
+                            Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
+                            Some(Ok(_)) => Liveness::NotLive,
+                            Some(Err(_)) | None => Liveness::Unknown,
+                        }
+                    }
                 };
                 Discovered {
                     file,
@@ -1102,6 +1198,7 @@ impl Engine {
 
     /// Scans a session's transcripts and merges their facts.
     async fn assemble(&mut self, session: &Discovered) -> Result<Assembled, store::Error> {
+        let harness = self.cfg.roots[session.file.root].harness;
         let header = &session.head.header;
         let is_live = session.liveness == Liveness::Live;
         let worktree = self
@@ -1109,9 +1206,15 @@ impl Engine {
             .probe(&self.cfg.git, &header.cwd, is_live)
             .await;
         let repository = worktree.as_ref().and_then(|wt| wt.repository.clone());
-        let subagents = discover::subagent_transcripts(&session.file.path);
+        let subagents = match harness {
+            HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Claude => {
+                discover::subagent_transcripts(&session.file.path)
+            }
+            HarnessKind::Antigravity | HarnessKind::Gemini | HarnessKind::Codex => Vec::new(),
+        };
         let id = &header.id;
         self.scan(
+            harness,
             &session.file.path,
             id,
             repository.as_deref(),
@@ -1120,7 +1223,7 @@ impl Engine {
         )
         .await?;
         for path in &subagents {
-            self.scan(path, id, repository.as_deref(), &header.cwd, false)
+            self.scan(harness, path, id, repository.as_deref(), &header.cwd, false)
                 .await?;
         }
 
@@ -1151,6 +1254,7 @@ impl Engine {
                 merged
                     .sightings
                     .extend(facts.sightings.iter().map(|sighting| SightingRef {
+                        harness,
                         transcript: path.clone(),
                         kind: facts.kind,
                         sighting: sighting.clone(),
@@ -1185,6 +1289,7 @@ impl Engine {
     /// appended. `session_id` is the session the transcript belongs to.
     async fn scan(
         &mut self,
+        harness: HarnessKind,
         path: &Path,
         session_id: &str,
         default_repo: Option<&str>,
@@ -1228,7 +1333,7 @@ impl Engine {
             human,
             cwd,
         };
-        let facts = match transcript::scan(path, previous, &context) {
+        let facts = match harness::scan(harness, path, previous, &context) {
             Ok(facts) => facts,
             Err(err) => {
                 eprintln!("cannot scan {}: {err}", path.display());
@@ -1419,15 +1524,22 @@ impl Engine {
             .map(|loaded| &loaded.facts)
     }
 
-    /// omp's title, or else the first line of the first prompt.
+    /// Native session title, or else the first line of the first prompt.
     pub(crate) fn base_title(&self, session: &Discovered) -> (String, TitleOrigin) {
+        let harness = self.cfg.roots[session.file.root].harness;
         let prompt_title = self
             .facts(session)
             .and_then(|facts| facts.first_prompt.as_deref())
             .and_then(|prompt| prompt.lines().find(|line| !line.trim().is_empty()))
             .map(|line| clip(line.trim(), TITLE_CHARS));
         match (&session.head.title, prompt_title) {
-            (Some(title), _) => (title.clone(), TitleOrigin::Omp),
+            (Some(title), _) => {
+                let origin = match harness {
+                    HarnessKind::Omp | HarnessKind::Pi => TitleOrigin::Omp,
+                    _ => TitleOrigin::Session,
+                };
+                (title.clone(), origin)
+            }
             (None, Some(prompt)) => (prompt, TitleOrigin::Prompt),
             (None, None) => ("Untitled".to_owned(), TitleOrigin::None),
         }
@@ -1477,9 +1589,22 @@ impl Engine {
                 b_key,
             ))
         });
+        let root = &self.cfg.roots[session.file.root];
+        let harness = root.harness;
+        let id = session.head.header.id.clone();
+        let control_mode = ControlMode::classify(
+            harness,
+            session.liveness == Liveness::Live,
+            false,
+            false,
+            facts.unsupported,
+        );
         SessionView {
-            id: session.head.header.id.clone(),
-            root: self.cfg.roots[session.file.root].name.clone(),
+            resume_command: harness.resume_command(&id),
+            id,
+            harness,
+            root: root.name.clone(),
+            control_mode,
             cwd: session.head.header.cwd.clone(),
             folder: match Path::new(&session.head.header.cwd).strip_prefix(&self.cfg.home) {
                 Ok(inside) if inside.as_os_str().is_empty() => "~".to_owned(),

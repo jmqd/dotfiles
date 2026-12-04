@@ -367,7 +367,7 @@ pub fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
 }
 
 /// Forwards each frame read from a session; ends, closing `frames`, at the
@@ -399,6 +399,7 @@ mod tests {
     #[test]
     fn a_session_id_is_a_short_name_without_path_or_markup_characters() {
         assert!(valid_id("01a23f91-8379-7408-bf0d-68035ac89916"));
+        assert!(valid_id("claude:01a23f91-8379-7408-bf0d-68035ac89916"));
         for bad in ["", "a/b", "..", "a b", "<x>", &"a".repeat(129)] {
             assert!(!valid_id(bad), "{bad:?}");
         }

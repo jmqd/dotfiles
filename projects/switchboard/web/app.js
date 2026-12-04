@@ -625,7 +625,7 @@ async function act(action, body) {
   let unsure = false;
   let error = null;
   try {
-    const response = await fetch(`/api/sessions/${id}/${action}`, {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -669,7 +669,8 @@ async function sendMessage() {
   renderPanel();
 }
 
-const chatUrl = (selection) => `/api/sessions/${selection.id}/conversation?scope=${selection.scope}`;
+const chatUrl = (selection) =>
+  `/api/sessions/${encodeURIComponent(selection.id)}/conversation?scope=${selection.scope}`;
 
 /** Reads the latest turns once the session has changed since the last read. */
 async function refreshChat(selection, session) {
@@ -925,7 +926,7 @@ async function load() {
 }
 
 function selectionFromHash() {
-  const match = /^#(session|object)=([\w-]+)(&history)?$/.exec(location.hash);
+  const match = /^#(session|object)=([\w:-]+)(&history)?$/.exec(location.hash);
   return match ? { type: match[1], id: match[2], scope: match[3] ? "history" : "live" } : null;
 }
 

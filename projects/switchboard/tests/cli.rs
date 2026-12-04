@@ -2192,3 +2192,367 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
         "Two sessions editing PR 42."
     );
 }
+
+#[test]
+fn observes_claude_antigravity_gemini_and_codex_sessions_with_conversations_and_overlaps() {
+    let world = World::new();
+    let proj = world.path("proj");
+    let proj_str = proj.to_str().unwrap();
+    let pr_url = "https://github.com/acme/widgets/pull/99";
+
+    // 1. omp session pasting PR #99.
+    world.session(
+        "s1",
+        "Omp PR 99",
+        &[user("u1", &format!("Reviewing {pr_url}"))],
+    );
+    world.hold(&["s1"]);
+
+    // 2. Claude Code session creating PR #99 and named via custom-title.
+    let claude_dir = world.path("claude");
+    let claude_bucket = claude_dir.join("projects/-proj");
+    fs::create_dir_all(&claude_bucket).unwrap();
+    let claude_file = claude_bucket.join("c-live.jsonl");
+    let claude_lines = [
+        json!({
+            "type": "custom-title",
+            "sessionId": "c-live",
+            "customTitle": "Claude PR 99"
+        }),
+        json!({
+            "type": "user",
+            "sessionId": "c-live",
+            "uuid": "cu1",
+            "cwd": proj_str,
+            "timestamp": "2026-12-05T02:00:00Z",
+            "message": { "role": "user", "content": "Ship the fix" }
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": "c-live",
+            "uuid": "ca1",
+            "timestamp": "2026-12-05T02:00:05Z",
+            "message": {
+                "role": "assistant",
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "ct1",
+                    "name": "Bash",
+                    "input": { "command": "gh pr create --fill" }
+                }]
+            }
+        }),
+        json!({
+            "type": "user",
+            "sessionId": "c-live",
+            "uuid": "cu2",
+            "timestamp": "2026-12-05T02:00:10Z",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "ct1",
+                    "content": format!("{pr_url}\n"),
+                    "is_error": false
+                }]
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": "c-live",
+            "uuid": "ca2",
+            "timestamp": "2026-12-05T02:00:12Z",
+            "message": {
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "Opened PR 99." }]
+            }
+        }),
+    ];
+    fs::write(
+        &claude_file,
+        claude_lines
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    world.program(
+        "claude",
+        r#"#!/bin/sh
+printf '[{"sessionId":"c-live"}]\n'
+"#,
+    );
+
+    // 3. Antigravity session editing `src/wal.rs` and pasting PR #99, with an open lockfile.
+    let agy_dir = world.path("agy");
+    let agy_logs = agy_dir.join("brain/a-live/.system_generated/logs");
+    let agy_presence = agy_dir.join("presence");
+    fs::create_dir_all(&agy_logs).unwrap();
+    fs::create_dir_all(&agy_presence).unwrap();
+    let agy_lock = agy_presence.join("a-live.lock");
+    fs::write(&agy_lock, "").unwrap();
+    fs::write(
+        agy_dir.join("history.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "conversationId": "a-live",
+                "workspace": proj_str,
+                "display": "Polish PR 99",
+                "timestamp": 1_765_000_000_000_u64
+            })
+        ),
+    )
+    .unwrap();
+    let agy_lines = [
+        json!({
+            "type": "USER_INPUT",
+            "step_index": 0,
+            "created_at": "2026-12-05T02:01:00Z",
+            "content": format!("Polish {pr_url}")
+        }),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "created_at": "2026-12-05T02:01:05Z",
+            "content": "Updating wal.rs.",
+            "tool_calls": [{
+                "id": "at1",
+                "name": "edit_file",
+                "args": { "Path": "src/wal.rs" }
+            }]
+        }),
+        json!({
+            "type": "GENERIC",
+            "step_index": 2,
+            "created_at": "2026-12-05T02:01:06Z",
+            "content": "Made 1 replacement."
+        }),
+    ];
+    fs::write(
+        agy_logs.join("transcript.jsonl"),
+        agy_lines
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    // 4. Codex session (live via open rollout file) editing `src/wal.rs` via apply_patch.
+    let codex_dir = world.path("codex");
+    let codex_day = codex_dir.join("sessions/2026/12/05");
+    fs::create_dir_all(&codex_day).unwrap();
+    let codex_file = codex_day.join("rollout-2026-x-live.jsonl");
+    let codex_lines = [
+        json!({
+            "timestamp": "2026-12-05T02:02:00Z",
+            "type": "session_meta",
+            "payload": { "id": "x-live", "cwd": proj_str, "timestamp": "2026-12-05T02:02:00Z" }
+        }),
+        json!({
+            "timestamp": "2026-12-05T02:02:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Patch wal.rs" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-05T02:02:03Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "xc1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n*** Update File: src/wal.rs\n@@\n*** End Patch\n"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-05T02:02:04Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "xc1",
+                "output": "Success."
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-05T02:02:05Z",
+            "type": "event_msg",
+            "payload": { "type": "task_complete" }
+        }),
+    ];
+    fs::write(
+        &codex_file,
+        codex_lines
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    // 5. Gemini CLI session (closed, so it appears in history).
+    let gemini_dir = world.path("gemini");
+    let gemini_chats = gemini_dir.join("tmp/widgets/chats");
+    fs::create_dir_all(&gemini_chats).unwrap();
+    fs::write(
+        gemini_dir.join("projects.json"),
+        json!({ "projects": { proj_str: "widgets" } }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        gemini_chats.join("session-2026-g-hist.json"),
+        json!({
+            "sessionId": "g-hist",
+            "startTime": "2026-12-05T01:30:00Z",
+            "lastUpdated": "2026-12-05T01:31:00Z",
+            "messages": [
+                {
+                    "id": "gm1",
+                    "timestamp": "2026-12-05T01:30:00Z",
+                    "type": "user",
+                    "content": format!("Inspect {pr_url}")
+                },
+                {
+                    "id": "gm2",
+                    "timestamp": "2026-12-05T01:30:15Z",
+                    "type": "gemini",
+                    "content": "Looks clean."
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Stand-in lsof reports `agy/presence/a-live.lock` and `codex/.../rollout-2026-x-live.jsonl` open.
+    world.program(
+        "lsof",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*presence*) printf 'p100\\nn{}\\n' ;;\n*codex*) printf 'p101\\nn{}\\n' ;;\n*) exit 1 ;;\nesac\n",
+            agy_lock.display(),
+            codex_file.display()
+        ),
+    );
+
+    let claude_arg = claude_dir.to_str().unwrap();
+    let agy_arg = agy_dir.to_str().unwrap();
+    let gemini_arg = gemini_dir.to_str().unwrap();
+    let codex_arg = codex_dir.to_str().unwrap();
+    let claude_bin = world.path("bin/claude");
+    let lsof_bin = world.path("bin/lsof");
+    let extra = [
+        "--no-network",
+        "--claude-dir",
+        claude_arg,
+        "--agy-dir",
+        agy_arg,
+        "--gemini-dir",
+        gemini_arg,
+        "--codex-dir",
+        codex_arg,
+        "--claude-bin",
+        claude_bin.to_str().unwrap(),
+        "--lsof-bin",
+        lsof_bin.to_str().unwrap(),
+    ];
+
+    let graph = world.dump_with(&extra);
+    let ids: Vec<&str> = graph["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    for expected in ["s1", "claude:c-live", "agy:a-live", "codex:x-live"] {
+        assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+    }
+
+    let c_view = session(&graph, "claude:c-live");
+    assert_eq!(c_view["harness"], "claude");
+    assert_eq!(c_view["title"], "Claude PR 99");
+    assert_eq!(c_view["titleOrigin"], "session");
+    assert_eq!(c_view["activity"], "idle");
+    assert_eq!(c_view["controlMode"], "externalLiveTui");
+    assert_eq!(c_view["resumeCommand"], "claude --resume c-live");
+    assert_eq!(
+        edges(&graph, "claude:c-live"),
+        [pair("acme/widgets#99", "created")]
+    );
+
+    let a_view = session(&graph, "agy:a-live");
+    assert_eq!(a_view["harness"], "agy");
+    assert_eq!(a_view["resumeCommand"], "agy resume a-live");
+
+    // Cross-harness shared PR #99 overlap is detected between omp, claude, and agy.
+    let overlaps = graph["overlaps"].as_array().unwrap();
+    assert!(
+        overlaps.iter().any(|ov| {
+            ov["sessions"] == json!(["agy:a-live", "claude:c-live"])
+                && ov["details"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["kind"] == "sharedPullRequest")
+        }),
+        "{overlaps:?}"
+    );
+
+    // Closed Gemini session appears in history with resumableViaAcp.
+    let mut hist_args = vec!["--history"];
+    hist_args.extend_from_slice(&extra);
+    let history = world.dump_with(&hist_args);
+    let g_view = session(&history, "gemini:g-hist");
+    assert_eq!(g_view["harness"], "gemini");
+    assert_eq!(g_view["controlMode"], "resumableViaAcp");
+    assert_eq!(g_view["resumeCommand"], "gemini --resume g-hist");
+
+    // Serve and verify conversation & sighting evidence endpoints across harnesses.
+    let mut child = world
+        .command()
+        .args(extra)
+        .args(["serve", "--port", "0", "--poll-seconds", "3600"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().rsplit(':').next().unwrap().parse().unwrap();
+    let printed = world.run(&["login-url", "--port", &format!("{port}")]);
+    let address = String::from_utf8(printed.stdout).unwrap();
+    let (_, token) = address.trim().split_once("/#token=").unwrap();
+    let server = Server {
+        child,
+        port,
+        token: token.to_owned(),
+    };
+
+    let c_conv = server.get("/api/sessions/claude%3Ac-live/conversation");
+    assert_eq!(c_conv["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(c_conv["turns"][0]["text"], "Ship the fix");
+    assert_eq!(
+        c_conv["turns"][1]["steps"][0]["result"],
+        "https://github.com/acme/widgets/pull/99"
+    );
+
+    let a_conv = server.get("/api/sessions/agy%3Aa-live/conversation");
+    assert_eq!(a_conv["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(a_conv["turns"][1]["steps"][1]["name"], "edit_file");
+
+    let _ = server.get("/api/history");
+    let g_conv = server.get("/api/sessions/gemini%3Ag-hist/conversation?scope=history");
+    assert_eq!(g_conv["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(g_conv["turns"][1]["steps"][0]["text"], "Looks clean.");
+
+    let pr_id = graph["objects"][0]["id"].as_str().unwrap();
+    let detail = server.get(&format!("/api/objects/{pr_id}"));
+    assert_eq!(detail["sessions"].as_array().unwrap().len(), 3);
+    let sight = server.get(&format!("/api/objects/{pr_id}/sightings/0"));
+    assert!(sight["text"].as_str().unwrap().contains("99"));
+}

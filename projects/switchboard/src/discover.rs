@@ -8,14 +8,17 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
+use crate::harness::{self, HarnessKind, RootIndex};
 use crate::run::run;
 use crate::transcript::{self, Header};
 
 /// A directory of session buckets.
 #[derive(Clone, Debug)]
 pub struct Root {
-    /// Shown on the page: `omp`, `omp:<profile>` or `pi`.
+    /// Shown on the page: `omp`, `omp:<profile>`, `pi`, `claude`, `agy`, `gemini` or `codex`.
     pub name: String,
+    pub harness: HarnessKind,
+    pub base: PathBuf,
     pub sessions: PathBuf,
     /// Breadcrumbs that map a terminal to its session.
     pub terminal_sessions: PathBuf,
@@ -27,14 +30,37 @@ impl Root {
     pub fn of_agent_dir(name: String, agent_dir: &Path, leased: bool) -> Root {
         Root {
             name,
+            harness: if leased {
+                HarnessKind::Omp
+            } else {
+                HarnessKind::Pi
+            },
+            base: agent_dir.to_path_buf(),
             sessions: agent_dir.join("sessions"),
             terminal_sessions: agent_dir.join("terminal-sessions"),
             leased,
         }
     }
+
+    pub fn of_harness(
+        name: String,
+        harness: HarnessKind,
+        base: &Path,
+        sessions_subdir: &str,
+    ) -> Root {
+        Root {
+            name,
+            harness,
+            base: base.to_path_buf(),
+            sessions: base.join(sessions_subdir),
+            terminal_sessions: PathBuf::new(),
+            leased: false,
+        }
+    }
 }
 
-/// omp's agent directory and its profiles, then the legacy pi archive.
+/// omp's agent directory and its profiles, the legacy pi archive, and installed
+/// Claude Code, Antigravity, Gemini CLI and Codex transcript directories.
 pub fn default_roots(home: &Path) -> Vec<Root> {
     let mut roots = vec![Root::of_agent_dir(
         "omp".into(),
@@ -59,6 +85,30 @@ pub fn default_roots(home: &Path) -> Vec<Root> {
         &home.join(".pi/agent"),
         false,
     ));
+    roots.push(Root::of_harness(
+        "claude".into(),
+        HarnessKind::Claude,
+        &home.join(".claude"),
+        "projects",
+    ));
+    roots.push(Root::of_harness(
+        "agy".into(),
+        HarnessKind::Antigravity,
+        &home.join(".gemini/antigravity-cli"),
+        "brain",
+    ));
+    roots.push(Root::of_harness(
+        "gemini".into(),
+        HarnessKind::Gemini,
+        &home.join(".gemini"),
+        "tmp",
+    ));
+    roots.push(Root::of_harness(
+        "codex".into(),
+        HarnessKind::Codex,
+        &home.join(".codex"),
+        "sessions",
+    ));
     roots
 }
 
@@ -75,28 +125,42 @@ pub struct SessionFile {
 pub fn session_files(roots: &[Root]) -> Vec<SessionFile> {
     let mut files = Vec::new();
     for (root, config) in roots.iter().enumerate() {
-        let Ok(buckets) = fs::read_dir(&config.sessions) else {
-            continue;
-        };
-        for bucket in buckets.flatten() {
-            let Ok(entries) = fs::read_dir(bucket.path()) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|ext| ext != "jsonl") {
+        match config.harness {
+            HarnessKind::Omp | HarnessKind::Pi => {
+                let Ok(buckets) = fs::read_dir(&config.sessions) else {
                     continue;
+                };
+                for bucket in buckets.flatten() {
+                    let Ok(entries) = fs::read_dir(bucket.path()) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().is_none_or(|ext| ext != "jsonl") {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        files.push(SessionFile {
+                            root,
+                            path,
+                            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                            size: meta.len(),
+                        });
+                    }
                 }
-                let Ok(meta) = entry.metadata() else { continue };
-                if !meta.is_file() {
-                    continue;
+            }
+            other => {
+                for (path, modified, size) in harness::session_files(other, &config.sessions) {
+                    files.push(SessionFile {
+                        root,
+                        path,
+                        modified,
+                        size,
+                    });
                 }
-                files.push(SessionFile {
-                    root,
-                    path,
-                    modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    size: meta.len(),
-                });
             }
         }
     }
@@ -157,6 +221,22 @@ pub fn read_head(path: &Path) -> io::Result<Option<Head>> {
         reader.read_until(b'\n', &mut line)?;
     }
     Ok(transcript::header(&line).map(|header| Head { header, title }))
+}
+
+pub fn read_head_for(
+    harness: HarnessKind,
+    path: &Path,
+    index: &RootIndex,
+) -> io::Result<Option<Head>> {
+    match harness {
+        HarnessKind::Omp | HarnessKind::Pi => read_head(path),
+        other => Ok(
+            harness::read_head(other, path, index)?.map(|(header, title)| Head {
+                header,
+                title: title.map(|t| plain_title(&t)).filter(|t| !t.is_empty()),
+            }),
+        ),
+    }
 }
 
 /// Drops the private-use icon glyphs omp puts in titles; a browser without
