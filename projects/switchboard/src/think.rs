@@ -140,14 +140,14 @@ impl Engine {
         Ok(())
     }
 
-    /// A session's name and summary. omp's title and a recap written after
-    /// the latest prompt are used as they are; the model fills what is missing.
+    /// A session's name and summary, and whether a summary question is still
+    /// waiting for its model reply.
     pub(crate) fn narrate(
         &mut self,
         session: &Discovered,
         strong_objects: &[String],
         thinking: Thinking,
-    ) -> ((String, TitleOrigin), Option<Summary>) {
+    ) -> ((String, TitleOrigin), Option<Summary>, bool) {
         let (base_title, origin) = self.base_title(session);
         let recap = self.facts(session).and_then(|facts| {
             facts.recap.as_ref().map(|recap| Summary {
@@ -177,9 +177,10 @@ impl Engine {
             _ => None,
         };
         let Some((key, prompt)) = question else {
-            return ((base_title, origin), recap);
+            return ((base_title, origin), recap, false);
         };
         self.uses_reply(&key);
+        let pending = prompt.is_some() && thinking == Thinking::Ask;
         if let Some(prompt) = prompt {
             let about = About {
                 task: "session-summary",
@@ -207,20 +208,25 @@ impl Engine {
                 } else {
                     recap
                 },
+                false,
             ),
-            None => ((base_title, origin), recap),
+            None => {
+                let waiting = pending && recap.is_none();
+                ((base_title, origin), recap, waiting)
+            }
         }
     }
 
     /// Groups of sessions that serve one goal, by position in `participants`.
-    /// While a new grouping is being asked for, the previous one stands for
-    /// the sessions still present.
+    /// While a new grouping or a session's initial summary is being asked for,
+    /// the previous grouping stands for the sessions still present.
     pub(crate) fn group(
         &mut self,
         participants: &[&Discovered],
         assembled: &[Assembled],
         titles: &[(String, TitleOrigin)],
         summaries: &[Option<Summary>],
+        pending_summaries: &[bool],
         inferences: &BTreeMap<ObjectKey, Inference>,
     ) -> Vec<Initiative> {
         let Some(model) = self.cfg.model.clone() else {
@@ -228,6 +234,28 @@ impl Engine {
         };
         if participants.len() < 2 {
             return Vec::new();
+        }
+        let position = |id: &str| participants.iter().position(|s| s.head.header.id == id);
+        let previous: Vec<Initiative> = self
+            .last_initiatives
+            .iter()
+            .map(
+                |InitiativeView {
+                     name,
+                     summary,
+                     sessions,
+                 }| Initiative {
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    members: sessions.iter().filter_map(|id| position(id)).collect(),
+                },
+            )
+            .filter(|initiative| initiative.members.len() >= 2)
+            .collect();
+        // Wait for initial per-session summaries before asking the model to
+        // group sessions, so the grouping is not cached without them.
+        if pending_summaries.iter().any(|pending| *pending) {
+            return previous;
         }
         let labels: Vec<Vec<String>> = assembled
             .iter()
@@ -245,11 +273,17 @@ impl Engine {
             })
             .collect();
         // The grouping is asked for again when a session comes or goes, is
-        // renamed, or links a new object; summaries change too often to count.
+        // renamed, gains its summary, or links a new object.
         let mut parts: Vec<String> = Vec::new();
-        for ((session, title), parts_of) in participants.iter().zip(titles).zip(assembled) {
+        for (((session, title), summary), parts_of) in participants
+            .iter()
+            .zip(titles)
+            .zip(summaries)
+            .zip(assembled)
+        {
             parts.push(session.head.header.id.clone());
             parts.push(title.0.clone());
+            parts.push(if summary.is_some() { "1" } else { "0" }.to_owned());
             parts.push(parts_of.repository.clone().unwrap_or_default());
             parts.extend(
                 parts_of
@@ -264,16 +298,6 @@ impl Engine {
         let key = model::digest(&model, "initiatives", &parts);
         self.uses_reply(&key);
 
-        let position = |id: &str| participants.iter().position(|s| s.head.header.id == id);
-        let previous: Vec<Initiative> = self
-            .last_initiatives
-            .iter()
-            .map(|InitiativeView { name, sessions }| Initiative {
-                name: name.clone(),
-                members: sessions.iter().filter_map(|id| position(id)).collect(),
-            })
-            .filter(|initiative| initiative.members.len() >= 2)
-            .collect();
         match self.replies.get(&key) {
             // An unusable reply groups nothing.
             Some(reply) => model::initiatives(reply, participants.len()).unwrap_or_default(),

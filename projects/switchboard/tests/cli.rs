@@ -1794,21 +1794,33 @@ fn the_model_groups_sessions_into_named_initiatives() {
 }
 
 #[test]
-fn a_grouping_that_names_an_unknown_session_or_one_session_twice_groups_nothing() {
-    for reply in [
+fn a_grouping_that_names_an_unknown_session_is_discarded_while_duplicates_keep_first() {
+    let world = World::new();
+    world.session("a1", "A", &[user("u1", "hi")]);
+    world.session("b1", "B", &[user("u1", "hi")]);
+    world.hold(&["a1", "b1"]);
+    world.model(
+        "initiatives",
         r#"{"initiatives": [{"name": "X", "sessions": ["s1", "s7"]}]}"#,
-        r#"{"initiatives": [{"name": "X", "sessions": ["s1", "s2"]}, {"name": "Y", "sessions": ["s2", "s1"]}]}"#,
-    ] {
-        let world = World::new();
-        world.session("a1", "A", &[user("u1", "hi")]);
-        world.session("b1", "B", &[user("u1", "hi")]);
-        world.hold(&["a1", "b1"]);
-        world.model("initiatives", reply);
+    );
+    let graph = world.dump();
+    assert_eq!(graph["initiatives"], json!([]));
+    assert_eq!(session(&graph, "a1")["initiative"], Value::Null);
 
-        let graph = world.dump();
-        assert_eq!(graph["initiatives"], json!([]));
-        assert_eq!(session(&graph, "a1")["initiative"], Value::Null);
-    }
+    let world = World::new();
+    world.session("a1", "A", &[user("u1", "hi")]);
+    world.session("b1", "B", &[user("u1", "hi")]);
+    world.hold(&["a1", "b1"]);
+    world.model(
+        "initiatives",
+        r#"{"initiatives": [{"name": "X", "summary": "Shared goal.", "sessions": ["s1", "s2"]}, {"name": "Y", "sessions": ["s2", "s1"]}]}"#,
+    );
+    let graph = world.dump();
+    assert_eq!(
+        graph["initiatives"],
+        json!([{"name": "X", "summary": "Shared goal.", "sessions": ["a1", "b1"]}])
+    );
+    assert_eq!(session(&graph, "a1")["initiative"], "X");
 }
 
 const THREAD: &str = "Ana  10:42 AM\n\
@@ -2125,4 +2137,58 @@ fn branch_and_object_lookups_share_one_batch_and_surface_checks_and_reviews() {
     assert_eq!(pr["headBranch"], "fix-wal");
     assert_eq!(pr["baseBranch"], "main");
     assert_eq!(pr["anchors"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for_summaries() {
+    let world = World::new();
+    let pr_url = "https://github.com/acme/widgets/pull/42";
+    // `s1` and `s2` both pasted PR #42; `s3` only viewed it.
+    world.session(
+        "s1",
+        "Author",
+        &[user("u1", &format!("implement {pr_url}"))],
+    );
+    world.session(
+        "s2",
+        "Second",
+        &[user("u1", &format!("also edit {pr_url}"))],
+    );
+    world.session(
+        "s3",
+        "Reader",
+        &[
+            calls("a1", "c1", "bash", json!({"command": "gh pr view 42"})),
+            result("r1", "c1", "bash", pr_url),
+        ],
+    );
+    world.hold(&["s1", "s2", "s3"]);
+
+    let graph = world.dump_with(&["--no-network"]);
+    let overlaps = graph["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1);
+    assert_eq!(overlaps[0]["sessions"], json!(["s1", "s2"]));
+    assert_eq!(overlaps[0]["severity"], "high");
+    assert_eq!(overlaps[0]["details"][0]["kind"], "sharedPullRequest");
+    // Deterministic workstream forms around `s1` and `s2` even with `--no-llm`.
+    assert_eq!(graph["workstreams"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["workstreams"][0]["sessions"], json!(["s1", "s2"]));
+    assert_eq!(graph["workstreams"][0]["overlaps"], 1);
+
+    // When model summaries are enabled, `initiatives` receives the newly written summaries.
+    world.model(
+        "session-summary",
+        r#"{"name": "Fix PR 42", "summary": "Editing the WAL path on PR 42."}"#,
+    );
+    world.model(
+        "initiatives",
+        r#"{"initiatives": [{"name": "WAL PR 42", "summary": "Two sessions editing PR 42.", "sessions": ["s1", "s2"]}]}"#,
+    );
+    let graph = world.dump_with(&["--no-network"]);
+    let log = fs::read_to_string(world.path("model.log")).unwrap();
+    assert!(log.contains("Editing the WAL path on PR 42."));
+    assert_eq!(
+        graph["workstreams"][0]["summary"],
+        "Two sessions editing PR 42."
+    );
 }

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
-use crate::relate::{self, Reason, Subject};
+use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
 use crate::store::{self, About, Store, StoredResolution, Used};
 use crate::think::{Ask, Inference, PasteFacts};
 use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
@@ -331,8 +331,31 @@ pub struct SightingRef {
 #[serde(rename_all = "camelCase")]
 pub struct InitiativeView {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     /// Session ids.
     pub sessions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlapView {
+    pub sessions: [String; 2],
+    pub severity: OverlapSeverity,
+    pub details: Vec<OverlapDetail>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkstreamView {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub inferred: bool,
+    pub sessions: Vec<String>,
+    pub objects: Vec<String>,
+    pub overlaps: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -350,6 +373,10 @@ pub struct Graph {
     pub history_days: u64,
     /// Model-assigned groups of sessions.
     pub initiatives: Vec<InitiativeView>,
+    /// Groups of related sessions (model initiatives plus deterministic PR/branch clusters).
+    pub workstreams: Vec<WorkstreamView>,
+    /// Live session pairs working on overlapping pull requests, branches, worktrees or files.
+    pub overlaps: Vec<OverlapView>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -705,6 +732,7 @@ impl Engine {
         // Names and summaries: omp's own where they exist, the model's in the gaps.
         let mut titles = Vec::new();
         let mut summaries = Vec::new();
+        let mut pending_summaries = Vec::new();
         for (index, (session, parts)) in participants.iter().zip(&assembled).enumerate() {
             let strong: Vec<String> = parts
                 .edges
@@ -725,10 +753,24 @@ impl Engine {
             } else {
                 Thinking::StoredOnly
             };
-            let (title, summary) = self.narrate(session, &strong, asking);
+            let (title, summary, pending) = self.narrate(session, &strong, asking);
             titles.push(title);
             summaries.push(summary);
+            pending_summaries.push(pending);
         }
+
+        let is_active_pr = |key: &ObjectKey, edge_hint: Option<KindHint>| -> bool {
+            if !matches!(key, ObjectKey::GitHub { .. }) {
+                return false;
+            }
+            match self.resolutions.get(key) {
+                Some((_, Resolution::Resolved(source))) => {
+                    source.kind == SourceKind::PullRequest
+                        && matches!(source.state, Some(State::Open | State::Draft) | None)
+                }
+                _ => hints.get(key).copied().or(edge_hint) == Some(KindHint::PullRequest),
+            }
+        };
 
         let subjects: Vec<Subject<'_>> = participants
             .iter()
@@ -736,24 +778,43 @@ impl Engine {
             .map(|(session, parts)| Subject {
                 id: &session.head.header.id,
                 path: &session.file.path,
+                live: session.liveness == Liveness::Live,
                 parent: session.head.header.parent_session.as_deref(),
                 continuation_of: session.head.header.continuation_of.as_deref(),
                 repository: parts.repository.as_deref(),
                 branch: parts.branch.as_deref(),
+                worktree: parts.worktree.as_ref().map(|wt| wt.root.as_str()),
+                dirty_files: parts.worktree.as_ref().map(|wt| &wt.sample.modified_paths),
                 objects: parts
                     .edges
                     .iter()
                     .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
                     .map(|(key, _)| key)
                     .collect(),
+                active_prs: parts
+                    .edges
+                    .iter()
+                    .filter(|(key, edge)| {
+                        edge.kind >= EdgeKind::Pasted && is_active_pr(key, edge.hint)
+                    })
+                    .map(|(key, _)| key)
+                    .collect(),
                 files: &parts.files,
             })
             .collect();
         let mut relations = relate::relate(&subjects);
+        let raw_overlaps = relate::overlaps(&subjects);
         drop(subjects);
 
         let initiatives = match thinking {
-            Thinking::Ask => self.group(participants, &assembled, &titles, &summaries, &inferences),
+            Thinking::Ask => self.group(
+                participants,
+                &assembled,
+                &titles,
+                &summaries,
+                &pending_summaries,
+                &inferences,
+            ),
             Thinking::StoredOnly => Vec::new(),
         };
         let mut initiative_of: Vec<Option<&str>> = vec![None; participants.len()];
@@ -857,6 +918,7 @@ impl Engine {
             .iter()
             .map(|initiative| InitiativeView {
                 name: initiative.name.clone(),
+                summary: initiative.summary.clone(),
                 sessions: initiative
                     .members
                     .iter()
@@ -867,14 +929,86 @@ impl Engine {
         if thinking == Thinking::Ask {
             self.last_initiatives.clone_from(&initiative_views);
         }
+
+        let overlaps: Vec<OverlapView> = raw_overlaps
+            .iter()
+            .filter(|ov| shown[ov.a] && shown[ov.b])
+            .map(|ov| OverlapView {
+                sessions: [
+                    participants[ov.a].head.header.id.clone(),
+                    participants[ov.b].head.header.id.clone(),
+                ],
+                severity: ov.severity,
+                details: ov.details.clone(),
+            })
+            .collect();
+
+        let workstreams = build_workstreams(&views, &details, &initiative_views, &overlaps);
+        let mut group_slot: HashMap<String, String> = HashMap::new();
+        for ws in &workstreams {
+            for sid in &ws.sessions {
+                group_slot.insert(sid.clone(), format!("0:{}", ws.id));
+            }
+        }
+        let mut group_urgency: HashMap<String, (Activity, std::cmp::Reverse<u64>)> = HashMap::new();
+        for v in &views {
+            let slot = group_slot
+                .get(&v.id)
+                .cloned()
+                .unwrap_or_else(|| format!("1:{}", v.id));
+            let rank = (v.activity, std::cmp::Reverse(v.modified));
+            group_urgency
+                .entry(slot)
+                .and_modify(|held| {
+                    if rank < *held {
+                        *held = rank;
+                    }
+                })
+                .or_insert(rank);
+        }
         // Sessions that need the user first; members of one group stay adjacent.
         views.sort_by(|a, b| {
-            (a.activity, std::cmp::Reverse(a.modified), &a.id).cmp(&(
-                b.activity,
-                std::cmp::Reverse(b.modified),
-                &b.id,
-            ))
+            let slot_a = group_slot
+                .get(&a.id)
+                .cloned()
+                .unwrap_or_else(|| format!("1:{}", a.id));
+            let slot_b = group_slot
+                .get(&b.id)
+                .cloned()
+                .unwrap_or_else(|| format!("1:{}", b.id));
+            (
+                group_urgency[&slot_a],
+                &slot_a,
+                a.activity,
+                std::cmp::Reverse(a.modified),
+                &a.id,
+            )
+                .cmp(&(
+                    group_urgency[&slot_b],
+                    &slot_b,
+                    b.activity,
+                    std::cmp::Reverse(b.modified),
+                    &b.id,
+                ))
         });
+        // Keep each workstream's session list in the same display order.
+        let order: HashMap<&str, usize> = views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.id.as_str(), i))
+            .collect();
+        let mut workstreams = workstreams;
+        for ws in &mut workstreams {
+            ws.sessions
+                .sort_by_key(|sid| order.get(sid.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        workstreams.sort_by_key(|ws| {
+            ws.sessions
+                .first()
+                .and_then(|sid| order.get(sid.as_str()).copied())
+                .unwrap_or(usize::MAX)
+        });
+
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
         Ok(Snapshot {
@@ -885,6 +1019,8 @@ impl Engine {
                 history_count: 0,
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
                 initiatives: initiative_views,
+                workstreams,
+                overlaps,
                 sessions: views,
                 objects,
             },
@@ -1453,4 +1589,136 @@ impl Engine {
             sessions: Vec::new(),
         }
     }
+}
+
+/// Combines model-assigned initiatives with deterministic overlap/lineage
+/// clusters of ungrouped sessions so overlapping sessions share a workstream
+/// even when model use is off or has not answered yet.
+fn build_workstreams(
+    views: &[SessionView],
+    details: &BTreeMap<String, ObjectDetail>,
+    initiatives: &[InitiativeView],
+    overlaps: &[OverlapView],
+) -> Vec<WorkstreamView> {
+    let by_id: HashMap<&str, &SessionView> = views.iter().map(|v| (v.id.as_str(), v)).collect();
+    let collect_objects = |members: &[String]| -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for sid in members {
+            if let Some(session) = by_id.get(sid.as_str()) {
+                for edge in &session.objects {
+                    if edge.kind >= EdgeKind::Viewed && seen.insert(edge.object.clone()) {
+                        out.push(edge.object.clone());
+                    }
+                }
+            }
+        }
+        out
+    };
+    let count_overlaps = |members: &[String]| -> usize {
+        overlaps
+            .iter()
+            .filter(|ov| members.contains(&ov.sessions[0]) && members.contains(&ov.sessions[1]))
+            .count()
+    };
+
+    let mut assigned: HashSet<&str> = HashSet::new();
+    let mut workstreams = Vec::new();
+    for init in initiatives {
+        for sid in &init.sessions {
+            assigned.insert(sid.as_str());
+        }
+        let id = hex(&Sha256::digest(format!("init:{}", init.name).as_bytes())[..6]);
+        workstreams.push(WorkstreamView {
+            id,
+            name: init.name.clone(),
+            summary: init.summary.clone(),
+            inferred: true,
+            objects: collect_objects(&init.sessions),
+            overlaps: count_overlaps(&init.sessions),
+            sessions: init.sessions.clone(),
+        });
+    }
+
+    // Group remaining live sessions connected by an overlap or lineage.
+    let unassigned: Vec<&SessionView> = views
+        .iter()
+        .filter(|v| v.liveness == Liveness::Live && !assigned.contains(v.id.as_str()))
+        .collect();
+    if unassigned.len() < 2 {
+        return workstreams;
+    }
+    let idx_of: HashMap<&str, usize> = unassigned
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.id.as_str(), i))
+        .collect();
+    let mut parent: Vec<usize> = (0..unassigned.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for ov in overlaps {
+        if let (Some(&a), Some(&b)) = (
+            idx_of.get(ov.sessions[0].as_str()),
+            idx_of.get(ov.sessions[1].as_str()),
+        ) {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            parent[ra.max(rb)] = ra.min(rb);
+        }
+    }
+    for (i, v) in unassigned.iter().enumerate() {
+        for rel in &v.related {
+            let has_lineage = rel
+                .reasons
+                .iter()
+                .any(|r| matches!(r, Reason::Lineage { .. }));
+            if has_lineage && let Some(&j) = idx_of.get(rel.session.as_str()) {
+                let (ra, rb) = (find(&mut parent, i), find(&mut parent, j));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    let mut clusters: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, v) in unassigned.iter().enumerate() {
+        clusters
+            .entry(find(&mut parent, i))
+            .or_default()
+            .push(v.id.clone());
+    }
+    for members in clusters.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let objects = collect_objects(&members);
+        let name = objects
+            .first()
+            .and_then(|oid| details.get(oid))
+            .map(|d| d.view.label.clone())
+            .or_else(|| {
+                by_id
+                    .get(members[0].as_str())
+                    .and_then(|v| v.branch.clone())
+                    .filter(|b| !relate::TRUNKS.contains(&b.as_str()))
+            })
+            .unwrap_or_else(|| {
+                by_id
+                    .get(members[0].as_str())
+                    .map_or_else(|| "Related sessions".to_owned(), |v| label(&v.title))
+            });
+        let id = hex(&Sha256::digest(format!("det:{}", members.join(",")).as_bytes())[..6]);
+        workstreams.push(WorkstreamView {
+            id,
+            name,
+            summary: None,
+            inferred: false,
+            overlaps: count_overlaps(&members),
+            objects,
+            sessions: members,
+        });
+    }
+    workstreams
 }

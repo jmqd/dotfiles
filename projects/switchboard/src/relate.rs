@@ -1,4 +1,5 @@
-//! Finds how sessions relate to each other.
+//! Finds how sessions relate to each other, and which live sessions overlap
+//! on the same pull request, branch, working tree or modified files.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -46,16 +47,22 @@ const FILE_EXAMPLES: usize = 5;
 pub const TRUNKS: [&str; 3] = ["main", "master", "HEAD"];
 
 /// What relating needs to know about a session.
+#[derive(Clone)]
 pub struct Subject<'a> {
     pub id: &'a str,
     pub path: &'a Path,
+    pub live: bool,
     /// Header lineage markers; each is a session id or a session file path.
     pub parent: Option<&'a str>,
     pub continuation_of: Option<&'a str>,
     pub repository: Option<&'a str>,
     pub branch: Option<&'a str>,
+    pub worktree: Option<&'a str>,
+    pub dirty_files: Option<&'a BTreeSet<String>>,
     /// Objects linked at `Viewed` strength or more, sorted.
     pub objects: Vec<&'a ObjectKey>,
+    /// Open or active pull requests linked at `Pasted` strength or more, sorted.
+    pub active_prs: Vec<&'a ObjectKey>,
     pub files: &'a BTreeSet<String>,
 }
 
@@ -92,22 +99,56 @@ pub enum Reason {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OverlapSeverity {
+    Medium,
+    High,
+}
+
+/// Why two live sessions are flagged as overlapping work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum OverlapDetail {
+    /// Both live sessions share one git working tree with edits or dirty files.
+    #[serde(rename_all = "camelCase")]
+    SameWorktree {
+        worktree: String,
+        dirty_count: usize,
+    },
+    /// Both live sessions actively work on the same open pull request.
+    SharedPullRequest { object: String },
+    /// Both live sessions are checked out on the same non-trunk branch.
+    SameBranch { branch: String },
+    /// Live sessions on separate branches modify overlapping files.
+    #[serde(rename_all = "camelCase")]
+    CrossBranchFiles { shared: usize, files: Vec<String> },
+}
+
+/// An unforced overlap indicator between two live sessions `a` and `b`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlap {
+    pub a: usize,
+    pub b: usize,
+    pub severity: OverlapSeverity,
+    pub details: Vec<OverlapDetail>,
+}
+
+fn non_housekeeping<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<&'a String> {
+    paths
+        .filter(|path| {
+            let name = path.rsplit('/').next().unwrap_or_default().to_lowercase();
+            !HOUSEKEEPING.contains(&name.as_str())
+        })
+        .collect()
+}
+
 /// For each subject, the indexes of the subjects it relates to and why.
 pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
     let mut related = vec![Vec::new(); subjects.len()];
-    // The files that say what a session worked on.
     let files: Vec<BTreeSet<&String>> = subjects
         .iter()
-        .map(|subject| {
-            subject
-                .files
-                .iter()
-                .filter(|path| {
-                    let name = path.rsplit('/').next().unwrap_or_default().to_lowercase();
-                    !HOUSEKEEPING.contains(&name.as_str())
-                })
-                .collect()
-        })
+        .map(|subject| non_housekeeping(subject.files.iter()))
         .collect();
     for (i, a) in subjects.iter().enumerate() {
         for (j, b) in subjects.iter().enumerate().skip(i + 1) {
@@ -163,9 +204,171 @@ pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
     related
 }
 
+/// Finds live session pairs whose work overlaps on a pull request, branch,
+/// dirty working tree, or edited file set.
+pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
+    let written: Vec<BTreeSet<&String>> = subjects
+        .iter()
+        .map(|subject| non_housekeeping(subject.files.iter()))
+        .collect();
+    let touched: Vec<BTreeSet<&String>> = subjects
+        .iter()
+        .enumerate()
+        .map(|(i, subject)| {
+            let mut set = written[i].clone();
+            if let Some(dirty) = subject.dirty_files {
+                set.extend(non_housekeeping(dirty.iter()));
+            }
+            set
+        })
+        .collect();
+
+    let mut found = Vec::new();
+    for (i, a) in subjects.iter().enumerate() {
+        if !a.live {
+            continue;
+        }
+        for (j, b) in subjects.iter().enumerate().skip(i + 1) {
+            if !b.live {
+                continue;
+            }
+            let mut details = Vec::new();
+            let mut severity = OverlapSeverity::Medium;
+
+            for key in &a.active_prs {
+                if b.active_prs.binary_search(key).is_ok() {
+                    severity = OverlapSeverity::High;
+                    details.push(OverlapDetail::SharedPullRequest { object: key.id() });
+                }
+            }
+
+            let same_feature_branch = matches!(
+                (a.repository, a.branch, b.repository, b.branch),
+                (Some(ra), Some(ba), Some(rb), Some(bb))
+                    if ra == rb && ba == bb && !TRUNKS.contains(&ba)
+            );
+            if same_feature_branch && let Some(branch) = a.branch {
+                severity = OverlapSeverity::High;
+                details.push(OverlapDetail::SameBranch {
+                    branch: branch.to_owned(),
+                });
+            }
+
+            let same_worktree =
+                matches!((a.worktree, b.worktree), (Some(wa), Some(wb)) if wa == wb);
+            if same_worktree && let Some(wt) = a.worktree {
+                let dirty_count = a.dirty_files.map_or(0, BTreeSet::len);
+                let both_wrote = !written[i].is_empty() && !written[j].is_empty();
+                if dirty_count > 0 || both_wrote {
+                    severity = OverlapSeverity::High;
+                    details.push(OverlapDetail::SameWorktree {
+                        worktree: wt.to_owned(),
+                        dirty_count,
+                    });
+                }
+            }
+
+            // When two sessions work in separate worktrees/branches, include
+            // uncommitted files as well as transcript writes to spot impending
+            // merge conflicts; inside one shared worktree use transcript writes.
+            let (set_a, set_b) = if same_worktree {
+                (&written[i], &written[j])
+            } else {
+                (&touched[i], &touched[j])
+            };
+            let common: Vec<&String> = set_a.intersection(set_b).copied().collect();
+            let smaller = set_a.len().min(set_b.len());
+            if common.len() >= FILE_OVERLAP_MIN_FILES
+                && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
+            {
+                details.push(OverlapDetail::CrossBranchFiles {
+                    shared: common.len(),
+                    files: common.into_iter().take(FILE_EXAMPLES).cloned().collect(),
+                });
+            }
+
+            if !details.is_empty() {
+                found.push(Overlap {
+                    a: i,
+                    b: j,
+                    severity,
+                    details,
+                });
+            }
+        }
+    }
+    found
+}
+
 fn descends_from(child: &Subject<'_>, parent: &Subject<'_>) -> bool {
     [child.parent, child.continuation_of]
         .into_iter()
         .flatten()
         .any(|marker| marker == parent.id || Path::new(marker) == parent.path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_read_only_sessions_in_one_worktree_do_not_overlap_until_dirty_or_shared_pr() {
+        let pr = ObjectKey::GitHub {
+            repo: "acme/widgets".into(),
+            number: 42,
+        };
+        let empty = BTreeSet::new();
+        let dirty = BTreeSet::from(["/w/src/lib.rs".to_owned()]);
+
+        let clean = [
+            Subject {
+                id: "s1",
+                path: Path::new("/t/1.jsonl"),
+                live: true,
+                parent: None,
+                continuation_of: None,
+                repository: Some("acme/widgets"),
+                branch: Some("main"),
+                worktree: Some("/w"),
+                dirty_files: Some(&empty),
+                objects: vec![&pr],
+                active_prs: vec![],
+                files: &empty,
+            },
+            Subject {
+                id: "s2",
+                path: Path::new("/t/2.jsonl"),
+                live: true,
+                parent: None,
+                continuation_of: None,
+                repository: Some("acme/widgets"),
+                branch: Some("main"),
+                worktree: Some("/w"),
+                dirty_files: Some(&empty),
+                objects: vec![&pr],
+                active_prs: vec![],
+                files: &empty,
+            },
+        ];
+        // Both merely viewed PR #42 on clean `main`: related, not overlapping.
+        assert_eq!(relate(&clean)[0].len(), 1);
+        assert_eq!(overlaps(&clean), []);
+
+        let colliding = [
+            Subject {
+                dirty_files: Some(&dirty),
+                active_prs: vec![&pr],
+                ..clean[0].clone()
+            },
+            Subject {
+                dirty_files: Some(&dirty),
+                active_prs: vec![&pr],
+                ..clean[1].clone()
+            },
+        ];
+        let found = overlaps(&colliding);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].severity, OverlapSeverity::High);
+        assert_eq!(found[0].details.len(), 2);
+    }
 }
