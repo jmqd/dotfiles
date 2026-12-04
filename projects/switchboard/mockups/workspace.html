@@ -1,328 +1,299 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Switchboard workspace (mockup)</title>
+<meta name="color-scheme" content="light">
+<title>Switchboard (mockup)</title>
 <style>
-/* A static mockup of the v0.2 workspace. Nothing here talks to a daemon. */
 * { box-sizing: border-box; }
 :root {
-  --bg: #0b0c0e; --rail: #0f1013; --card: #131519; --card2: #181b20; --hover: #15181d; --point: #1a2234;
-  --line: #1e2127; --line2: #2b3038;
-  --fg: #e6e8eb; --fg2: #a4aab4; --fg3: #6c737e; --fg4: #454b55;
-  --accent: #8fa4ff; --accent-weak: rgba(143, 164, 255, .13);
-  --needs: #f0a83a; --needs-weak: rgba(240, 168, 58, .11);
-  --work: #41cf8f; --work-weak: rgba(65, 207, 143, .12);
-  --bad: #f0626c; --merged: #b594f5; --info: #62b0f5;
-  --omp: #7fb0ff; --agy: #c79bff;
-  --on-accent: #0b0c0e;
-  --shadow: 0 18px 50px rgba(0, 0, 0, .5);
+  color-scheme: light;
+  --bg: #f1f1ee; --pane: #fff; --side: #f8f8f6; --hover: #f4f4f1; --point: #e9ecfd;
+  --line: #e4e4df; --line2: #d0d0ca;
+  --fg: #18191c; --fg2: #474c54; --fg3: #676d76; --fg4: #a6acb4;
+  --accent: #3d4fd6; --accent-weak: #eef0fd;
+  --needs: #9c5600; --needs-dot: #e0931a; --needs-weak: #fdf3df; --needs-line: #e8cd9b;
+  --work: #0a7651; --work-dot: #1ea672; --work-weak: #e3f3ea;
+  --bad: #bd3228; --bad-weak: #fdebe9; --merged: #6a43d2; --info: #1462ae; --info-weak: #e7f0fb;
+  --omp: #295fc6; --agy: #7942c4;
+  --shadow: 0 14px 36px rgba(22, 26, 40, .16), 0 2px 6px rgba(22, 26, 40, .06);
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
 }
-:root[data-theme="light"] {
-  --bg: #f6f6f7; --rail: #eeeef0; --card: #fff; --card2: #f6f6f8; --hover: #e6e7ea; --point: #dbe2fb;
-  --line: #e1e2e6; --line2: #cdd0d6;
-  --fg: #17191c; --fg2: #4a5059; --fg3: #767c86; --fg4: #a9aeb6;
-  --accent: #3f5bf0; --accent-weak: rgba(63, 91, 240, .09);
-  --needs: #b46b00; --needs-weak: rgba(180, 107, 0, .09);
-  --work: #0e8a54; --work-weak: rgba(14, 138, 84, .1);
-  --bad: #cc3240; --merged: #7648de; --info: #1a6fc0;
-  --omp: #2f6fdc; --agy: #8a4fd6;
-  --on-accent: #fff;
-  --shadow: 0 18px 50px rgba(20, 24, 40, .2);
-}
 html, body { height: 100%; }
 body { margin: 0; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
-button, textarea, input { font: inherit; color: inherit; }
+button, textarea, input { color: inherit; font: inherit; }
+button { padding: 0; border: 0; background: none; }
 code { font-family: var(--mono); font-size: .92em; }
-
-#app { display: grid; grid-template-columns: 344px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 28px; height: 100vh; }
-#rail { grid-row: 1; overflow: auto; padding-bottom: 18px; border-right: 1px solid var(--line); background: var(--rail); scroll-padding-top: 46px; scrollbar-width: thin; user-select: none; }
-#work { grid-row: 1; display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; min-height: 0; }
-@media (max-width: 1150px) { #app { grid-template-columns: 300px minmax(0, 1fr); } }
-
-/* Small parts */
+h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.015em; line-height: 1.25; }
+p { margin: 0; }
+[hidden] { display: none !important; }
 .grow { flex: 1; }
-.link { color: var(--accent); cursor: pointer; }
+
 .ic { display: inline-flex; flex: none; width: 14px; height: 14px; color: var(--fg3); }
-.ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.4; }
+.ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .ic.good { color: var(--work); }
 .ic.bad, .ic.critical { color: var(--bad); }
-.ic.pending, .ic.needs, .ic.notice { color: var(--needs); }
+.ic.needs, .ic.notice { color: var(--needs); }
 .ic.info { color: var(--info); }
-.dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
-.dot.needs { background: var(--needs); }
-.dot.working { background: var(--work); animation: pulse 1.8s ease-in-out infinite; }
-.dot.idle { box-shadow: inset 0 0 0 1.5px var(--fg4); }
-@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--work) 50%, transparent); } 55% { box-shadow: 0 0 0 4px transparent; } }
-@keyframes blink { 50% { opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .dot.working, .caret { animation: none; } }
-kbd { display: inline-block; min-width: 18px; padding: 0 4px; border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px; background: var(--card2); color: var(--fg2); font: 600 10.5px/15px var(--mono); text-align: center; }
-.hx { flex: none; font: 600 10px/1 var(--mono); letter-spacing: .02em; }
-.hx.omp { color: var(--omp); }
-.hx.agy { color: var(--agy); }
-.tag { flex: none; padding: 0 5px; border: 1px solid var(--line2); border-radius: 4px; color: var(--fg3); font-size: 10.5px; line-height: 15px; white-space: nowrap; }
-.tag.acp { border-color: color-mix(in srgb, var(--agy) 40%, var(--line2)); color: var(--agy); }
-.tag.ro { border-style: dashed; }
-.tag.pv, .tag.notice { border-color: color-mix(in srgb, var(--needs) 45%, var(--line2)); color: var(--needs); }
-.tag.critical { border-color: color-mix(in srgb, var(--bad) 40%, var(--line2)); color: var(--bad); }
-.age { flex: none; min-width: 24px; color: var(--fg3); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: right; }
-.btn { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid var(--line2); border-radius: 6px; background: var(--card2); font-size: 12px; white-space: nowrap; cursor: pointer; }
-.btn:hover { border-color: var(--fg4); }
-.btn.primary { border-color: transparent; background: var(--accent); color: var(--on-accent); font-weight: 600; }
-.btn.primary kbd { border-color: rgba(0, 0, 0, .25); background: rgba(0, 0, 0, .13); color: inherit; }
-.btn.quiet { border-color: transparent; background: none; color: var(--fg2); }
+.ic.merged { color: var(--merged); }
+.dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg4); }
+.dot.needs { background: var(--needs-dot); box-shadow: 0 0 0 3px color-mix(in srgb, var(--needs-dot) 22%, transparent); }
+.dot.working { background: var(--work-dot); animation: pulse 1.8s ease-in-out infinite; }
+.dot.idle { border: 1.5px solid var(--fg4); background: none; }
+@keyframes pulse { 50% { opacity: .35; } }
+kbd { display: inline-block; min-width: 17px; padding: 0 4px; border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px; background: var(--pane); color: var(--fg2); font: 500 10.5px/15px var(--mono); text-align: center; }
+.hx { flex: none; padding: 0 5px; border-radius: 4px; font: 600 10px/16px var(--mono); }
+.hx.omp { background: color-mix(in srgb, var(--omp) 10%, transparent); color: var(--omp); }
+.hx.agy { background: color-mix(in srgb, var(--agy) 10%, transparent); color: var(--agy); }
+.tag { flex: none; padding: 0 6px; border: 1px solid var(--line2); border-radius: 4px; color: var(--fg3); font-size: 10.5px; line-height: 16px; white-space: nowrap; }
+.tag.acp { border-color: color-mix(in srgb, var(--info) 40%, var(--line)); color: var(--info); }
+.tag.critical { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); color: var(--bad); }
+.tag.notice { border-color: var(--needs-line); color: var(--needs); }
+.age { flex: none; min-width: 26px; color: var(--fg3); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: right; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border: 1px solid var(--line2); border-radius: 6px; background: var(--pane); color: var(--fg); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.btn:hover { background: var(--hover); }
+.btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+.btn.primary:hover { background: color-mix(in srgb, var(--accent) 88%, #000); }
+.btn.primary kbd { border-color: rgba(255, 255, 255, .4); background: rgba(255, 255, 255, .16); color: #fff; }
 .btn.danger { color: var(--bad); }
-
-/* Rail */
-.brand { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--rail); }
-.brand .ic { width: 16px; height: 16px; color: var(--accent); }
-.brand .mock { color: var(--fg3); font-size: 11px; }
-.tal { display: inline-flex; align-items: center; gap: 5px; color: var(--fg2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.row { position: relative; display: flex; align-items: center; gap: 7px; height: 25px; padding: 0 10px 0 calc(12px + var(--d, 0) * 13px); color: var(--fg2); font-size: 12.5px; white-space: nowrap; cursor: default; }
-.row:hover { background: var(--hover); }
-.row.point { background: var(--hover); color: var(--fg); }
-.row.point::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--fg4); }
-#rail.focus .row.point { background: var(--point); }
-#rail.focus .row.point::before { background: var(--accent); }
-.row .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.row .t.unread { color: var(--fg); font-weight: 600; }
-.row .n { flex: none; color: var(--fg3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.row.section { height: 26px; margin-top: 10px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
-.row.project { margin-top: 3px; color: var(--fg); font-weight: 600; }
-.row.ws { color: var(--fg); }
-.row.closed { color: var(--fg3); }
-.row.marked::after { content: ""; position: absolute; top: 9px; left: 5px; width: 6px; height: 6px; border-radius: 2px; background: var(--accent); }
-.chev { display: inline-flex; flex: none; width: 12px; margin-left: -3px; }
-.chev .ic { width: 12px; height: 12px; transition: transform .12s; }
-.open > .chev .ic { transform: rotate(90deg); }
-.sq { flex: none; width: 8px; height: 8px; border-radius: 2px; }
-.prmini { flex: none; color: var(--fg3); font: 600 10.5px var(--mono); }
-.prmini.bad { color: var(--bad); }
-.prmini.warn, .prmini.pending { color: var(--needs); }
-.prmini.good { color: var(--work); }
-.prmini.merged { color: var(--merged); }
-.slotn { flex: none; width: 14px; height: 14px; border-radius: 3px; background: var(--accent-weak); color: var(--accent); font: 700 9.5px/14px var(--mono); text-align: center; }
-
-/* Slots */
-.slot { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--line); container-type: inline-size; }
-@container (max-width: 640px) { .strip .model { display: none; } }
-.slot:first-child { border-left: 0; }
-.slot-tab { display: flex; flex: none; align-items: center; gap: 8px; height: 30px; padding: 0 12px; overflow: hidden; border-bottom: 1px solid var(--line); color: var(--fg3); font-size: 11.5px; white-space: nowrap; }
-.slot-tab .num { flex: none; width: 16px; height: 16px; border-radius: 4px; background: var(--card2); font: 700 10px/16px var(--mono); text-align: center; }
-.slot-tab .uri { font: 11px var(--mono); }
-.slot-tab .back { display: none; }
-.slot.focus .slot-tab { box-shadow: inset 0 2px 0 var(--accent); color: var(--fg2); }
-.slot.focus .slot-tab .num { background: var(--accent); color: var(--on-accent); }
-.slot-body { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
-
-/* Pages */
-.page { padding: 20px 24px 56px; }
-.page > * { max-width: 1240px; }
-.crumb { color: var(--fg3); font-size: 11.5px; }
-.crumb .link { color: var(--fg2); }
-.page-head { display: flex; align-items: center; gap: 10px; margin-top: 2px; }
-h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.012em; }
-.page-head .sub { color: var(--fg3); font-size: 12px; }
-h2 { display: flex; align-items: center; gap: 8px; margin: 26px 0 10px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
-h2 .plain { font-weight: 500; letter-spacing: 0; text-transform: none; }
-h2 .sq { width: 9px; height: 9px; }
-h2 .name { color: var(--fg); font-size: 13px; letter-spacing: 0; text-transform: none; cursor: pointer; }
-h2 .repo { font: 500 11px var(--mono); letter-spacing: 0; text-transform: none; }
-.lede { max-width: 760px; margin: 8px 0 0; color: var(--fg2); font-size: 13.5px; line-height: 1.5; }
-.lede .by { color: var(--fg3); font-size: 11.5px; }
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; align-items: start; }
-.card { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); cursor: default; }
-.card:hover { border-color: var(--line2); }
-.card-top { display: flex; align-items: center; gap: 8px; }
-.card-title { min-width: 0; overflow: hidden; font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.card .n { color: var(--fg3); font-size: 11.5px; }
-.sum { display: -webkit-box; margin: 0; overflow: hidden; color: var(--fg2); font-size: 12.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
-.pills { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.more { color: var(--fg3); font-size: 11.5px; }
-.minis { display: flex; flex-direction: column; margin: 2px -6px 0; padding-top: 6px; border-top: 1px solid var(--line); }
-.mini { display: flex; align-items: center; gap: 7px; height: 24px; padding: 0 6px; border-radius: 5px; color: var(--fg2); font-size: 12px; white-space: nowrap; }
-.mini:hover, .ov-line:hover { background: var(--hover); }
-.mini .t { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; color: var(--fg); text-overflow: ellipsis; }
-.mini .t.unread { font-weight: 600; }
-.mini .what { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--fg3); font-size: 11.5px; text-overflow: ellipsis; }
-.ov-line { display: flex; align-items: center; gap: 7px; margin: 0 -6px; padding: 4px 6px; border-radius: 5px; color: var(--fg2); font-size: 11.5px; }
-.ov-line span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 21px; padding: 0 7px; border: 1px solid var(--line2); border-radius: 5px; background: var(--card2); color: var(--fg2); font-size: 11.5px; white-space: nowrap; cursor: default; }
-.pill:hover { border-color: var(--fg4); color: var(--fg); }
-.pill .ic { width: 13px; height: 13px; }
-.pill .ref { color: var(--fg); font: 500 11px var(--mono); }
-.pill .lbl { overflow: hidden; text-overflow: ellipsis; }
+.btn.quiet { border-color: transparent; background: none; color: var(--fg3); }
+.pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 22px; padding: 0 7px; border: 1px solid var(--line); border-radius: 11px; background: var(--pane); font-size: 11.5px; white-space: nowrap; cursor: pointer; }
+.pill:hover { border-color: var(--accent); }
+.pill .ref { font: 500 11px var(--mono); }
+.pill .lbl { overflow: hidden; color: var(--fg3); text-overflow: ellipsis; }
 .pill.inferred { border-style: dashed; }
-.pill.pr.bad { border-color: color-mix(in srgb, var(--bad) 40%, var(--line2)); }
-.pill.pr.merged > .ic:first-child { color: var(--merged); }
-.pill.issue > .ic:first-child { color: var(--work); }
-.mk { color: var(--fg3); font-size: 10.5px; white-space: nowrap; }
+.pill.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.pill.warn { border-color: var(--needs-line); }
+.mk { flex: none; color: var(--fg3); font-size: 10.5px; }
 .mk.good { color: var(--work); }
 .mk.bad { color: var(--bad); }
 .mk.warn { color: var(--needs); }
 .mk.merged { color: var(--merged); }
-.wt { display: inline-flex; align-items: center; gap: 4px; color: var(--fg2); font: 500 11px var(--mono); white-space: nowrap; }
+.prmini { flex: none; padding: 0 5px; border-radius: 4px; background: var(--hover); color: var(--fg2); font: 500 10.5px/16px var(--mono); }
+.prmini.bad { background: var(--bad-weak); color: var(--bad); }
+.prmini.warn { background: var(--needs-weak); color: var(--needs); }
+.prmini.good { background: var(--work-weak); color: var(--work); }
+.prmini.merged { color: var(--merged); }
+.wt { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--fg3); font: 11px var(--mono); white-space: nowrap; }
 .wt .dirty { color: var(--needs); }
+.sq { flex: none; width: 8px; height: 8px; border-radius: 2.5px; }
+.sq.hollow { border: 1.5px solid var(--fg4); }
+.tal { display: inline-flex; flex: none; align-items: center; gap: 5px; color: var(--fg2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.link { color: var(--accent); cursor: pointer; }
 
-/* Asks */
-.asks { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
-.askcard { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 11px 14px 12px; border: 1px solid var(--line); border-left: 2px solid var(--needs); border-radius: 10px; background: var(--card); }
-.askcard.review { border-left-color: var(--info); }
-.ask-top { display: flex; align-items: center; gap: 7px; color: var(--fg3); font-size: 11px; }
-.kind { color: var(--needs); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
-.review .kind { color: var(--info); }
-.ask-title { font-size: 13.5px; font-weight: 600; }
-.ask-text { display: -webkit-box; margin: 0; overflow: hidden; color: var(--fg2); font-size: 12.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
-.cmd { margin: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: 11.5px/1.5 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
-.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+#app { display: grid; grid-template-rows: 40px minmax(0, 1fr) 28px; grid-template-columns: minmax(0, 1fr); height: 100vh; }
 
-/* A session */
-.sess { display: flex; flex-direction: column; overflow: hidden; }
-.strip { display: flex; flex: none; flex-direction: column; gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
-.strip .l1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.strip .title { min-width: 0; overflow: hidden; font-size: 15px; font-weight: 650; letter-spacing: -.01em; text-overflow: ellipsis; white-space: nowrap; }
-.strip .model { color: var(--fg3); font: 11px var(--mono); white-space: nowrap; }
-.strip .l2 { overflow: hidden; color: var(--fg2); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
-/* One line whatever the slot's width: what does not fit fades out, and the
-   card and the workstream page list every link. */
-.strip .l3 { display: flex; align-items: center; gap: 6px; overflow: hidden; mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
-.strip .l3 > * { flex: none; }
-.conv { flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 10px; scrollbar-width: thin; }
-.turn, .live, .askbar, .composer textarea, .cfoot { max-width: 820px; }
-.turn { margin: 0 0 14px; }
-.who { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; color: var(--fg3); font-size: 11px; font-weight: 600; }
-.who .how { font-weight: 500; }
-.turn .body { line-height: 1.52; overflow-wrap: anywhere; white-space: pre-wrap; }
+/* The lens bar: which list of the workspace is in front, and its leader key. */
+#bar { display: flex; align-items: center; gap: 2px; overflow: hidden; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--pane); white-space: nowrap; }
+.brand { display: inline-flex; align-items: center; gap: 7px; margin-right: 16px; font-weight: 650; }
+.brand .ic { width: 16px; height: 16px; color: var(--accent); }
+.brand .mock { color: var(--fg3); font-size: 11px; font-weight: 400; }
+#bar > kbd { margin-right: 6px; }
+.lens { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border-radius: 6px; color: var(--fg3); cursor: pointer; }
+.lens:hover { background: var(--hover); color: var(--fg); }
+.lens.on { background: var(--accent-weak); color: var(--accent); font-weight: 600; }
+.lens.on kbd { border-color: color-mix(in srgb, var(--accent) 35%, var(--line2)); color: var(--accent); }
+.lens.some { color: var(--needs); }
+.lens.some.on { background: var(--needs-weak); }
+.lens.some kbd { border-color: var(--needs-line); color: var(--needs); }
+
+/* One thing in focus. Beside a list, a preview of the row at point. */
+#main { display: grid; justify-content: center; min-height: 0; }
+#main.split { grid-template-columns: clamp(380px, 44%, 620px) minmax(0, 1fr); justify-content: stretch; }
+#main.solo { grid-template-columns: minmax(0, 760px); }
+#main.leaf { grid-template-columns: minmax(0, 920px); }
+#main.zin > * { animation: zin .16s ease-out; }
+#main.zout > * { animation: zout .16s ease-out; }
+@keyframes zin { from { opacity: 0; transform: translateX(16px); } }
+@keyframes zout { from { opacity: 0; transform: translateX(-16px); } }
+@media (prefers-reduced-motion: reduce) { #main > *, .dot.working { animation: none !important; } }
+.focus { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); background: var(--pane); }
+#main.solo .focus, #main.leaf .focus { border-left: 1px solid var(--line); }
+.head { flex: none; padding: 18px 22px 8px; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 8px; color: var(--fg3); font-size: 12px; }
+.crumbs .c { cursor: pointer; }
+.crumbs .c:hover { color: var(--accent); }
+.crumbs .sep { color: var(--fg4); }
+.titlerow { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.titlerow h1 { min-width: 0; overflow-wrap: anywhere; }
+.titlerow h1 .rest { font-weight: 500; }
+.titlerow h1.path { font: 600 16px var(--mono); letter-spacing: 0; }
+.titlerow .ic { width: 17px; height: 17px; }
+.titlerow .sq { width: 11px; height: 11px; border-radius: 3px; }
+.vitals { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 6px; color: var(--fg3); font-size: 12px; }
+.sumline { max-width: 68ch; margin-top: 8px; color: var(--fg2); line-height: 1.5; }
+.filter { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 5px 10px; border: 1px solid var(--line2); border-radius: 7px; }
+.filter:focus-within { border-color: var(--info); box-shadow: 0 0 0 3px var(--info-weak); }
+.filter .slash { color: var(--fg3); font-family: var(--mono); }
+.filter input { flex: 1; min-width: 0; border: 0; background: none; outline: none; }
+.list { flex: 1; min-height: 0; overflow: auto; padding: 2px 10px 28px; scrollbar-width: thin; }
+.sec { display: flex; align-items: center; gap: 7px; margin: 16px 12px 5px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+.sec .n { font-weight: 500; letter-spacing: 0; }
+.empty { margin: 18px 12px; color: var(--fg3); }
+
+.row { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 34px; padding: 6px 12px; border-radius: 8px; cursor: default; }
+.row:hover { background: var(--hover); }
+.row.point { background: var(--point); }
+.row.point::before { content: ""; position: absolute; top: 8px; bottom: 8px; left: 0; width: 3px; border-radius: 2px; background: var(--accent); }
+.row.marked { box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent); }
+.l1 { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.l1.child { padding-left: 18px; }
+.l2 { display: flex; align-items: center; gap: 6px; min-width: 0; padding-left: 15px; color: var(--fg3); font-size: 12px; white-space: nowrap; }
+.l2.wide { padding-left: 22px; }
+.row .t { min-width: 0; overflow: hidden; font-weight: 500; text-overflow: ellipsis; }
+.row .t.unread { font-weight: 650; }
+.row .t.plain { color: var(--fg2); font-weight: 400; }
+.row .t.path { font: 500 12px var(--mono); }
+.row .ref { flex: none; font: 500 12px var(--mono); }
+.row .what { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row code.what { font-size: 11.5px; }
+.row .place { flex: none; max-width: 46%; overflow: hidden; color: var(--fg3); font-size: 12px; text-overflow: ellipsis; }
+.row .n { flex: none; color: var(--fg3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tl { display: grid; grid-template-columns: 34px 1fr; gap: 4px 8px; margin: 0 12px; color: var(--fg2); font-size: 12px; }
+.tl .when { color: var(--fg3); font-variant-numeric: tabular-nums; text-align: right; }
+
+.peek { min-width: 0; min-height: 0; overflow: auto; padding: 14px 28px 40px; background: var(--side); scrollbar-width: thin; cursor: default; }
+.peek-tag { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; color: var(--fg3); font-size: 11px; }
+.peek h1 { font-size: 17px; }
+.peek .row { padding-right: 6px; padding-left: 6px; }
+.peek .row:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
+.peek .sec { margin-right: 6px; margin-left: 6px; }
+.peek .tl { margin: 0 6px; }
+.peek .more { margin: 2px 6px; color: var(--fg3); font-size: 12px; }
+.peek .none { margin-top: 30vh; color: var(--fg3); text-align: center; }
+.peek .pills, .card .pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+
+/* A session: the only thing here that is read rather than listed. */
+.strip { display: flex; flex: none; flex-direction: column; gap: 6px; padding: 16px 22px 12px; border-bottom: 1px solid var(--line); }
+.strip .crumbs { margin-bottom: 2px; }
+.strip .l1 { gap: 9px; }
+.strip h1 { min-width: 0; overflow: hidden; font-size: 18px; text-overflow: ellipsis; }
+.model { color: var(--fg3); font: 11px var(--mono); }
+.strip .sum { overflow: hidden; color: var(--fg2); text-overflow: ellipsis; white-space: nowrap; }
+.strip .links { display: flex; align-items: center; gap: 6px; overflow: hidden; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
+.strip .links > * { flex: none; }
+.strip .links .tag { cursor: pointer; }
+.conv { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px 10px; scrollbar-width: thin; }
+.turn { margin-bottom: 14px; }
+.who { display: flex; gap: 6px; margin-bottom: 3px; color: var(--fg3); font-size: 11px; font-weight: 600; }
+.who .how { font-weight: 400; }
+.turn .body { line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }
 .turn.user .body { padding: 8px 11px; border-radius: 8px; background: var(--accent-weak); }
-.steps { display: inline-flex; align-items: center; gap: 7px; margin-bottom: 6px; padding: 3px 9px 3px 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--fg3); font-size: 11.5px; }
+.steps { display: inline-flex; align-items: center; gap: 5px; margin-bottom: 4px; color: var(--fg3); font-size: 11.5px; }
 .ref-link { color: var(--accent); font: 500 .92em var(--mono); cursor: pointer; }
 .ref-link:hover { text-decoration: underline; }
-.live { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--fg3); font-size: 11.5px; }
+.live { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; color: var(--fg3); font-size: 12px; }
 .live code { color: var(--fg2); }
-.partial { flex-basis: 100%; padding-left: 10px; border-left: 2px solid var(--work); color: var(--fg); font-size: 13px; line-height: 1.52; }
-.caret { display: inline-block; width: 6px; height: 13px; margin-left: 2px; background: var(--work); vertical-align: -2px; animation: blink 1s steps(2) infinite; }
-.askbar { display: flex; flex: none; flex-direction: column; gap: 7px; margin: 0 18px 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--needs) 35%, var(--line2)); border-radius: 9px; background: var(--needs-weak); }
-.askbar.review { border-color: color-mix(in srgb, var(--info) 35%, var(--line2)); background: color-mix(in srgb, var(--info) 9%, transparent); }
-.askbar .head { display: flex; align-items: center; gap: 7px; }
-.askbar p { margin: 0; }
-.composer { flex: none; padding: 10px 18px 12px; border-top: 1px solid var(--line); }
-.composer textarea { display: block; width: 100%; min-height: 56px; padding: 8px 10px; border: 1px solid var(--line2); border-radius: 8px; background: var(--card); line-height: 1.45; outline: none; resize: none; }
-.composer textarea:focus { border-color: var(--work); box-shadow: 0 0 0 3px var(--work-weak); }
-.cfoot { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--fg3); font-size: 11.5px; }
-.cfoot .hint { overflow: hidden; white-space: nowrap; }
-.seg { display: inline-flex; flex: none; overflow: hidden; border: 1px solid var(--line2); border-radius: 6px; }
-.seg button { height: 22px; padding: 0 8px; border: 0; border-left: 1px solid var(--line2); background: none; color: var(--fg3); font-size: 11.5px; cursor: pointer; }
-.seg button:first-child { border-left: 0; }
-.seg button.on { background: var(--work-weak); color: var(--work); }
-.composer.ro p { margin: 0 0 8px; color: var(--fg2); font-size: 12.5px; }
+.partial { flex-basis: 100%; padding-left: 10px; border-left: 2px solid var(--work-dot); color: var(--fg2); font-size: 13px; line-height: 1.55; }
+.caret { display: inline-block; width: 6px; height: 13px; margin-left: 2px; background: var(--work-dot); vertical-align: -2px; animation: pulse 1s steps(2) infinite; }
+.askbar { display: flex; flex: none; flex-direction: column; gap: 7px; margin: 0 22px 12px; padding: 10px 12px; border: 1px solid var(--needs-line); border-radius: 9px; background: var(--needs-weak); }
+.askbar.review { border-color: color-mix(in srgb, var(--info) 30%, var(--line)); background: var(--info-weak); }
+.peek .askbar { margin: 14px 0 0; }
+.ask-top { display: flex; align-items: center; gap: 7px; }
+.kind { color: var(--needs); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.review .kind { color: var(--info); }
+.ask-top .age { min-width: 0; }
+.cmd { margin: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--pane); font: 11.5px/1.5 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.composer { flex: none; padding: 10px 22px 14px; border-top: 1px solid var(--line); }
+.composer textarea { display: block; width: 100%; min-height: 58px; padding: 8px 10px; border: 1px solid var(--line2); border-radius: 8px; background: var(--pane); line-height: 1.45; outline: none; resize: none; }
+.composer textarea:focus { border-color: var(--work-dot); box-shadow: 0 0 0 3px var(--work-weak); }
+.composer.steer textarea:focus { border-color: var(--needs-dot); box-shadow: 0 0 0 3px var(--needs-weak); }
+.composer.ro { display: flex; flex-direction: column; gap: 8px; color: var(--fg2); }
+.cfoot { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.cfoot .hint { overflow: hidden; color: var(--fg3); font-size: 11.5px; white-space: nowrap; }
+.seg { display: inline-flex; flex: none; padding: 2px; border-radius: 7px; background: var(--hover); }
+.seg button { height: 22px; padding: 0 9px; border-radius: 5px; color: var(--fg3); font-size: 11.5px; cursor: pointer; }
+.seg button.on { background: var(--pane); box-shadow: 0 0 0 1px var(--line2); color: var(--fg); font-weight: 500; }
 
-/* Tables, timeline, consolidation */
-.table { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
-.tr { display: flex; align-items: center; gap: 9px; min-height: 32px; padding: 4px 12px; border-top: 1px solid var(--line); font-size: 12.5px; white-space: nowrap; }
-.tr:first-child { border-top: 0; }
-.tr:hover { background: var(--hover); }
-.tr .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.tr .dim { color: var(--fg3); font-size: 11.5px; }
-.tr .ref { font: 500 11.5px var(--mono); }
-.tr.child { padding-left: 30px; }
-.tl { display: grid; grid-template-columns: 44px 1fr; gap: 4px 10px; color: var(--fg2); font-size: 12.5px; }
-.tl .at { color: var(--fg3); font-variant-numeric: tabular-nums; text-align: right; }
-.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 16px; }
-.opt { display: flex; align-items: flex-start; gap: 12px; max-width: 760px; margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); cursor: pointer; }
-.opt:hover { border-color: var(--line2); }
+/* Consolidating overlapping sessions. */
+.page { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px 40px; }
+.lede { margin-top: 8px; color: var(--fg2); }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 16px; }
+.card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.card:hover { border-color: var(--accent); }
+.card .sum { margin-top: 6px; color: var(--fg2); }
+.page h2 { margin: 22px 0 8px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+.opt { display: flex; gap: 10px; align-items: flex-start; padding: 9px 10px; border: 1px solid transparent; border-radius: 8px; cursor: pointer; }
+.opt:hover { background: var(--hover); }
 .opt.on { border-color: var(--accent); background: var(--accent-weak); }
-.opt p { margin: 2px 0 0; color: var(--fg2); font-size: 12.5px; }
-.brief { max-width: 760px; margin: 12px 0 0; padding: 12px 14px; border: 1px dashed var(--line2); border-radius: 9px; color: var(--fg2); font: 12px/1.55 var(--mono); white-space: pre-wrap; }
+.opt p { color: var(--fg3); font-size: 12px; }
+.brief { margin: 14px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--side); font: 11.5px/1.6 var(--mono); white-space: pre-wrap; }
 
-/* Bottom line, which-key, picker, card, help */
-#line { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; overflow: hidden; padding-right: 12px; border-top: 1px solid var(--line); background: var(--rail); color: var(--fg3); font-size: 11.5px; white-space: nowrap; }
-.mode { display: flex; align-items: center; align-self: stretch; padding: 0 10px; background: var(--accent); color: var(--on-accent); font: 700 10.5px var(--mono); letter-spacing: .06em; }
+/* The bottom line: the mode, and what the daemon would be asked to do. */
+#line { display: flex; align-items: center; gap: 12px; overflow: hidden; padding-right: 12px; border-top: 1px solid var(--line2); background: #e9e9e5; font-size: 12px; white-space: nowrap; }
+.mode { display: inline-flex; align-items: center; align-self: stretch; justify-content: center; min-width: 68px; padding: 0 10px; background: var(--accent); color: #fff; font: 700 11px var(--mono); letter-spacing: .04em; }
 .mode.INSERT { background: var(--work); }
+.mode.STEER { background: var(--needs); }
+.mode.FILTER { background: var(--info); }
 .mode.LEADER { background: var(--merged); }
-.mode.PICKER { background: var(--needs); }
-.km { font: 600 10.5px var(--mono); }
-.echo, .where { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.echo { color: var(--fg); }
-.echo .name { color: var(--work); font-weight: 600; }
-.echo code, .where .uri { color: var(--fg2); font: 11px var(--mono); }
-.echo .not { color: var(--fg3); }
-.hints { display: flex; flex: none; gap: 10px; }
-.hints span { display: inline-flex; align-items: center; gap: 4px; }
-#whichkey[hidden], #picker[hidden], #card[hidden], #help[hidden] { display: none; }
-#whichkey, #picker { position: fixed; inset: auto 0 28px; border-top: 1px solid var(--line2); background: var(--card); box-shadow: 0 -14px 34px rgba(0, 0, 0, .35); }
-#whichkey { z-index: 30; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 5px 20px; padding: 10px 16px 12px; }
-.wk-path { grid-column: 1 / -1; margin-bottom: 2px; color: var(--fg3); font: 11px var(--mono); }
-.wk { display: flex; align-items: center; gap: 9px; color: var(--fg2); font-size: 12.5px; }
-.wk.prefix .lbl { color: var(--accent); }
-#picker { z-index: 40; display: flex; flex-direction: column; max-height: 44vh; }
-.pk-in { display: flex; flex: none; align-items: center; gap: 9px; padding: 9px 16px; border-bottom: 1px solid var(--line); }
-.pk-in .prompt { color: var(--needs); font-weight: 600; }
-.pk-in input { flex: 1; min-width: 0; border: 0; background: none; font-size: 13px; outline: none; }
-.pk-in .n { color: var(--fg3); font-size: 11.5px; }
-.pk-list { overflow: auto; padding: 4px 0 6px; scrollbar-width: thin; }
-.pk { display: flex; align-items: center; gap: 9px; height: 26px; padding: 0 16px; color: var(--fg2); font-size: 12.5px; white-space: nowrap; }
-.pk.on { background: var(--point); color: var(--fg); }
-.pk .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.pk mark { background: none; color: var(--needs); font-weight: 600; }
-.pk .ann { display: flex; gap: 16px; margin-left: auto; padding-left: 16px; color: var(--fg3); font-size: 11.5px; }
-.pk .ann span { width: 150px; overflow: hidden; text-overflow: ellipsis; }
-.pk .ann span:nth-child(2) { width: 110px; }
-.pk-empty { padding: 10px 16px; color: var(--fg3); }
-#card { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: 392px; max-width: calc(100vw - 24px); padding: 12px 14px; border: 1px solid var(--line2); border-radius: 10px; background: var(--card); box-shadow: var(--shadow); font-size: 12.5px; pointer-events: none; }
-#card .ct { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; }
-#card .cm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--fg3); font-size: 11.5px; }
-#card p { margin: 0; color: var(--fg2); line-height: 1.45; }
-#card .q { padding: 6px 9px; border-left: 2px solid var(--needs); border-radius: 0 6px 6px 0; background: var(--needs-weak); color: var(--fg); }
-#card .ck { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--fg2); }
-#card .ck .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#card .foot { display: flex; gap: 10px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--fg3); font-size: 11px; }
-#help { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: rgba(0, 0, 0, .45); }
-.help { width: min(780px, calc(100vw - 32px)); max-height: calc(100vh - 60px); overflow: auto; padding: 18px 22px 20px; border: 1px solid var(--line2); border-radius: 12px; background: var(--card); box-shadow: var(--shadow); }
-.help h3 { margin: 14px 0 6px; color: var(--fg3); font-size: 10.5px; letter-spacing: .07em; text-transform: uppercase; }
-.help .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 5px 18px; }
-.help .k { display: flex; align-items: center; gap: 8px; color: var(--fg2); font-size: 12.5px; }
-.help .k > span:first-child { display: inline-flex; gap: 3px; min-width: 70px; }
+.line-km { color: var(--fg3); font: 11px var(--mono); }
+.line-where { min-width: 0; overflow: hidden; color: var(--fg2); text-overflow: ellipsis; }
+.line-where .act { color: var(--accent); font: 600 11.5px var(--mono); }
+.dim { color: var(--fg3); }
+.line-hints { display: flex; flex: none; gap: 12px; color: var(--fg3); }
+.line-hints span, .line-tally { display: inline-flex; flex: none; align-items: center; gap: 5px; }
+.line-tally { gap: 10px; }
 
-/* A strip beside the terminal: the rail alone, and one slot when asked for.
-   Last, so that it wins over the rules above. */
-@media (max-width: 700px) {
-  #app { grid-template-columns: minmax(0, 1fr); }
-  #work, body.in-slot #rail, .slot + .slot, .hints, .strip .model { display: none; }
-  body.in-slot #work { display: grid; }
-  .slot-tab .back { display: inline-flex; }
+#whichkey { position: fixed; right: 0; bottom: 28px; left: 0; z-index: 30; padding: 12px 18px 14px; border-top: 1px solid var(--line2); background: var(--pane); box-shadow: 0 -10px 30px rgba(22, 26, 40, .1); }
+.wk-path { margin-bottom: 8px; color: var(--fg3); font: 11.5px var(--mono); }
+.wk-group { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 8px; align-items: baseline; margin-top: 8px; }
+.wk-group.bare { grid-template-columns: minmax(0, 1fr); }
+.wk-label { color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+.wk-keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px 18px; }
+.wk { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.wk.prefix span { color: var(--merged); }
+
+#help { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(24, 25, 28, .28); }
+.help-box { width: min(840px, calc(100vw - 32px)); max-height: calc(100vh - 60px); overflow: auto; padding: 20px 24px; border: 1px solid var(--line2); border-radius: 12px; background: var(--pane); box-shadow: var(--shadow); }
+.help-box h2 { margin: 0 0 4px; font-size: 16px; }
+.help-box h3 { margin: 16px 0 6px; color: var(--fg3); font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+.keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px 18px; }
+.keys div { display: flex; align-items: center; gap: 8px; }
+.keys .caps { display: inline-flex; flex: none; gap: 3px; min-width: 66px; }
+
+@media (max-width: 860px) {
+  .line-hints, .brand .mock { display: none; }
+  .lens:not(.on):not(.some) span { display: none; }
+  #bar > kbd { display: none; }
+}
+@media (max-width: 560px) {
+  .head, .strip, .conv, .composer, .page { padding-right: 14px; padding-left: 14px; }
+  .askbar { margin-right: 14px; margin-left: 14px; }
+  .peek { padding: 12px 14px 32px; }
+  .cfoot .hint, .model, .line-tally, .brand .name, .lens .words { display: none; }
+  .brand { margin-right: 6px; }
 }
 </style>
 </head>
 <body>
 <div id="app">
-  <aside id="rail" aria-label="Triage and work"></aside>
-  <main id="work"></main>
+  <nav id="bar" aria-label="Lenses"></nav>
+  <main id="main"></main>
   <footer id="line"></footer>
 </div>
 <div id="whichkey" hidden></div>
-<div id="picker" hidden></div>
-<div id="card" hidden></div>
 <div id="help" hidden></div>
+
 <script>
 'use strict';
-// A static mockup of the Switchboard v0.2 workspace: made-up data, no daemon.
-// Each action the real page would send to the daemon is named in the bottom
-// line instead of being carried out.
+// A static mockup of the Switchboard workspace as lenses with zoom: made-up
+// data, no daemon. Each action the real page would send to the daemon is
+// named in the bottom line instead of being carried out.
 
 // The daemon serves the keymap; these are its two presets.
 const KEYMAPS = {
-  hjkl: { up: 'k', down: 'j', left: 'h', right: 'l', insert: 'i' },
-  ijkl: { up: 'i', down: 'k', left: 'j', right: 'l', insert: 'I' },
+  hjkl: { up: 'k', down: 'j', left: 'h', right: 'l', insert: 'i', steer: 'I' },
+  ijkl: { up: 'i', down: 'k', left: 'j', right: 'l', insert: 'I', steer: 'S' },
 };
 
 const PROJECTS = [
-  { id: 'sb', name: 'Switchboard', hue: '#8fa4ff', repos: ['jmqd/dotfiles'] },
-  { id: 'tu', name: 'Turso', hue: '#41cf8f', repos: ['tursodatabase/turso'] },
-  { id: 'ab', name: 'Agent box', hue: '#f0a83a', repos: ['jmqd/dotfiles'] },
-  { id: 'ns', name: 'Notes and site', hue: '#e58fb1', repos: ['notes', 'site'] },
+  { id: 'sb', name: 'Switchboard', hue: '#5468e0' },
+  { id: 'tu', name: 'Turso', hue: '#17a673' },
+  { id: 'ab', name: 'Agent box', hue: '#d98a0b' },
+  { id: 'ns', name: 'Notes and site', hue: '#d0558a' },
 ];
 
 const WORKSTREAMS = [
@@ -335,6 +306,32 @@ const WORKSTREAMS = [
   { id: 'w7', project: 'tu', name: 'Review queue', status: 'active', summary: 'Reviewing #9388. One comment is drafted.' },
   { id: 'w8', project: 'ab', name: 'First-run VM setup', status: 'active', summary: 'The VM image builds from the flake. First-run setup is being fixed.' },
   { id: 'w9', project: 'ns', name: 'Org PDF export', status: 'active', summary: 'TeX Live is enabled for Org export. Committed.' },
+];
+
+const REPOS = [
+  { id: 'turso', name: 'tursodatabase/turso' },
+  { id: 'dotfiles', name: 'jmqd/dotfiles' },
+  { id: 'notes', name: 'notes' },
+  { id: 'none', name: 'Outside a repository' },
+];
+
+// `dirty` lists the uncommitted paths of a worktree.
+const WORKTREES = [
+  { id: 't1', repo: 'dotfiles', root: '~/src/dotfiles', branch: 'reply-from-page', ahead: 2, dirty: ['projects/switchboard/web/app.js', 'projects/switchboard/extension/index.ts', 'projects/switchboard/tests/extension_socket.rs'] },
+  { id: 't2', repo: 'dotfiles', root: '~/src/dotfiles-harness', branch: 'harness-adapters', ahead: 4, dirty: ['projects/switchboard/src/harness/agy.rs'] },
+  { id: 't3', repo: 'dotfiles', root: '~/src/dotfiles-matrix', branch: 'capability-matrix', ahead: 0, dirty: ['plans/harness-matrix.md', 'plans/switchboard.md'] },
+  { id: 't4', repo: 'dotfiles', root: '~/src/dotfiles-ui', branch: 'workspace-ui', ahead: 1, dirty: ['projects/switchboard/mockups/workspace.html'] },
+  { id: 't5', repo: 'dotfiles', root: '~/src/dotfiles-store', branch: 'store-metadata', ahead: 2, dirty: [] },
+  { id: 't6', repo: 'turso', root: '~/src/turso-repro', branch: 'wal-repro', ahead: 1, dirty: [] },
+  { id: 't7', repo: 'turso', root: '~/src/turso-wal', branch: 'wal-flag', ahead: 3, dirty: ['core/storage/wal.rs', 'core/storage/pager.rs'] },
+  { id: 't8', repo: 'turso', root: '~/src/turso', branch: 'main', ahead: 0, dirty: [] },
+  { id: 't9', repo: 'dotfiles', root: '~/src/dotfiles-merge', branch: 'merge-pr-dry-run', ahead: 0, dirty: [] },
+  { id: 't10', repo: 'turso', root: '~/src/turso-review', branch: 'pr-9388', ahead: 0, dirty: [] },
+  { id: 't11', repo: 'dotfiles', root: '~/src/dotfiles-agent-box', branch: 'agent-box', ahead: 1, dirty: [] },
+  { id: 't12', repo: 'dotfiles', root: '~/src/dotfiles-agent-box-test', branch: 'agent-box-smoke', ahead: 0, dirty: [] },
+  { id: 't13', repo: 'notes', root: '~/notes', branch: 'main', ahead: 0, dirty: [] },
+  { id: 't14', repo: 'dotfiles', root: '~/src/dotfiles-input', branch: 'pin-input', ahead: 1, dirty: [] },
+  { id: 't15', repo: 'none', root: '~', branch: null, ahead: 0, dirty: [] },
 ];
 
 // `pr.checks` are [name, passed], with null for a check still running.
@@ -368,9 +365,9 @@ const OBJECTS = [
 // reached through the omp bridge, `acp` one started here over ACP, and `ro`
 // a terminal session of a harness with no bridge. Times are in minutes.
 const SESSIONS = [
-  { id: 's1', uri: 'omp:01a2f39c', ws: 'w1', title: 'Reply box and live text', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 4, unread: true,
+  { id: 's1', uri: 'omp:01a2f39c', ws: 'w1', wt: 't1', title: 'Reply box and live text', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 4, unread: true,
     ask: { kind: 'question', text: 'Commit c45fcaa holds two changes under one subject. Split it into two before pushing?', choices: ['Split, then push', 'Push as is'] },
-    wt: { root: '~/src/dotfiles', branch: 'reply-from-page', ahead: 2, dirty: 3 }, term: { pane: 41, tty: 'ttys003' },
+    term: { pane: 41, tty: 'ttys003' },
     summary: 'Reply box, Stop and live text work against a real omp session. One commit mixes two changes and is not pushed.',
     links: [['o1', 'created'], ['o2', 'created'], ['o3', 'pasted'], ['o4', 'acted'], ['o5', 'created']],
     turns: [
@@ -379,36 +376,36 @@ const SESSIONS = [
       { role: 'user', text: 'commit and push' },
       { role: 'assistant', steps: 9, text: 'Commit c45fcaa holds two changes under one subject: the fix in src/conversation.rs and the safe resend. Split it into two before pushing?' },
     ] },
-  { id: 's2', uri: 'omp:01a2f7d1', ws: 'w1', title: 'Extension socket tests', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'cargo test --locked', elapsed: 2,
-    wt: { root: '~/src/dotfiles', branch: 'reply-from-page', ahead: 2, dirty: 3 }, term: { pane: 44, tty: 'ttys007' },
+  { id: 's2', uri: 'omp:01a2f7d1', ws: 'w1', wt: 't1', title: 'Extension socket tests', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'cargo test --locked', elapsed: 2,
+    term: { pane: 44, tty: 'ttys007' },
     summary: 'Adds tests for the extension socket: hello, partial, changed, and a dropped connection.',
     first: 'cover the extension socket with tests through the real socket', partial: 'The stand-in extension connects, and the first three cases pass. The dropped connection',
     links: [['o1', 'branch'], ['o4', 'viewed']] },
-  { id: 's3', uri: 'agy:7c41d0aa', ws: 'w2', title: 'Antigravity adapter spike', harness: 'agy', model: 'gemini-3-pro', control: 'acp', state: 'working', step: 'read transcript.jsonl', elapsed: 6,
-    wt: { root: '~/src/dotfiles-harness', branch: 'harness-adapters', ahead: 4, dirty: 1 }, term: null,
+  { id: 's3', uri: 'agy:7c41d0aa', ws: 'w2', wt: 't2', title: 'Antigravity adapter spike', harness: 'agy', model: 'gemini-3-pro', control: 'acp', state: 'working', step: 'read transcript.jsonl', elapsed: 6,
+    term: null,
     summary: 'Lists and reads Antigravity sessions from disk. Driving them goes through ACP.',
     first: 'find where Antigravity keeps its sessions on disk and read one', partial: 'Sessions live under the brain directory, one folder each. The transcript is JSON lines, and each line carries',
     links: [['o6', 'viewed'], ['o8', 'created'], ['o7', 'pasted']] },
-  { id: 's4', uri: 'omp:01a30b22', ws: 'w2', title: 'Harness capability matrix', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 38, unread: true,
+  { id: 's4', uri: 'omp:01a30b22', ws: 'w2', wt: 't3', title: 'Harness capability matrix', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 38, unread: true,
     ask: { kind: 'review', text: 'Finished: the matrix covers omp, agy, claude, gemini and codex. Two files changed, not committed.' },
-    wt: { root: '~/src/dotfiles-matrix', branch: 'capability-matrix', ahead: 0, dirty: 2 }, term: { pane: 47, tty: 'ttys010' },
+    term: { pane: 47, tty: 'ttys010' },
     summary: 'Wrote which harness can be listed, read, driven, forked and resumed, and how.',
     first: 'write down what each harness lets us do', links: [['o6', 'acted'], ['o7', 'viewed']] },
-  { id: 's5', uri: 'omp:01a31c05', ws: 'w3', title: 'Modal workspace mockup', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'edit mockups/workspace.html', elapsed: 1,
-    wt: { root: '~/src/dotfiles-ui', branch: 'workspace-ui', ahead: 1, dirty: 1 }, term: { pane: 52, tty: 'ttys012' },
-    summary: 'A clickable mockup of the rail, the slots, the leader keys and the picker.',
+  { id: 's5', uri: 'omp:01a31c05', ws: 'w3', wt: 't4', title: 'Modal workspace mockup', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'edit mockups/workspace.html', elapsed: 1,
+    term: { pane: 52, tty: 'ttys012' },
+    summary: 'A clickable mockup of the lenses, the zoom and the leader keys.',
     first: 'mock up the modal workspace', links: [['o19', 'created'], ['o4', 'viewed']] },
-  { id: 's6', uri: 'omp:01a2e810', ws: 'w4', title: 'Date stored rows and clean stale ones', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 190,
-    wt: { root: '~/src/dotfiles-store', branch: 'store-metadata', ahead: 2, dirty: 0 }, term: { pane: 28, tty: 'ttys002' },
+  { id: 's6', uri: 'omp:01a2e810', ws: 'w4', wt: 't5', title: 'Date stored rows and clean stale ones', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 190,
+    term: { pane: 28, tty: 'ttys002' },
     summary: 'Every stored row carries dates and a session id; stale rows are removed daily.',
     first: 'give the tables created_at, refreshed_at and session_id', links: [['o18', 'created'], ['o20', 'created']] },
-  { id: 's7', uri: 'omp:01a2c4e9', ws: 'w5', title: 'Reproduce #9362 with two writers', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 40,
-    wt: { root: '~/src/turso-repro', branch: 'wal-repro', ahead: 1, dirty: 0 }, term: { pane: 31, tty: 'ttys004' },
+  { id: 's7', uri: 'omp:01a2c4e9', ws: 'w5', wt: 't6', title: 'Reproduce #9362 with two writers', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 40,
+    term: { pane: 31, tty: 'ttys004' },
     summary: 'The repro fails 200 of 200 runs when one of two writers opens without the flag.',
     first: 'reproduce #9362 with two writers', links: [['o9', 'pasted'], ['o10', 'acted'], ['o12', 'created']] },
-  { id: 's8', uri: 'omp:01a2d6f0', ws: 'w5', title: 'Reject openers without the flag', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 11, unread: true,
+  { id: 's8', uri: 'omp:01a2d6f0', ws: 'w5', wt: 't7', title: 'Reject openers without the flag', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'needs', waited: 11, unread: true,
     ask: { kind: 'approval', text: 'Wants to run a command', command: 'git push --force-with-lease origin wal-flag', cwd: '~/src/turso-wal' },
-    wt: { root: '~/src/turso-wal', branch: 'wal-flag', ahead: 3, dirty: 2 }, term: { pane: 33, tty: 'ttys005' },
+    term: { pane: 33, tty: 'ttys005' },
     summary: 'Draft #9373 rejects an opener without the flag. CI fails on clippy and fmt; the fix and the handshake are ready to push.',
     links: [['o10', 'created'], ['o21', 'created'], ['o9', 'viewed'], ['o11', 'pasted']],
     turns: [
@@ -417,37 +414,37 @@ const SESSIONS = [
       { role: 'user', text: 'fix those, and do the handshake on first open as a second PR on top' },
       { role: 'assistant', steps: 34, text: 'Both are ready. The handshake is #9374, stacked on wal-flag. Rebasing rewrote wal-flag, so the push needs --force-with-lease.' },
     ] },
-  { id: 's9', uri: 'agy:5e09b3c2', ws: 'w5', title: 'WAL handshake design options', harness: 'agy', model: 'gemini-3-pro', control: 'ro', state: 'idle', age: 125,
-    wt: { root: '~/src/turso', branch: 'main', ahead: 0, dirty: 0 }, term: { pane: 36, tty: 'ttys008' },
+  { id: 's9', uri: 'agy:5e09b3c2', ws: 'w5', wt: 't8', title: 'WAL handshake design options', harness: 'agy', model: 'gemini-3-pro', control: 'ro', state: 'idle', age: 125,
+    term: { pane: 36, tty: 'ttys008' },
     summary: 'Compares three handshakes for the first open, and recommends a version byte in the WAL header.',
     first: 'compare ways to do the handshake on first open', links: [['o9', 'viewed'], ['o11', 'viewed'], ['o22', 'created']] },
-  { id: 's10', uri: 'omp:01a29a77', ws: 'w6', title: 'turso_merge_pr dry run', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 300,
-    wt: { root: '~/src/dotfiles-merge', branch: 'merge-pr-dry-run', ahead: 0, dirty: 0 }, term: { pane: 25, tty: 'ttys006' },
+  { id: 's10', uri: 'omp:01a29a77', ws: 'w6', wt: 't9', title: 'turso_merge_pr dry run', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 300,
+    term: { pane: 25, tty: 'ttys006' },
     summary: 'Dry-run mode for the merge tool is merged.', first: 'add a dry-run mode to turso_merge_pr', links: [['o13', 'created']] },
-  { id: 's11', uri: 'omp:01a3220e', ws: 'w7', title: 'Review #9388: fsync before truncate', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'gh pr diff 9388', elapsed: 3,
-    wt: { root: '~/src/turso-review', branch: 'pr-9388', ahead: 0, dirty: 0 }, term: { pane: 38, tty: 'ttys009' },
+  { id: 's11', uri: 'omp:01a3220e', ws: 'w7', wt: 't10', title: 'Review #9388: fsync before truncate', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'gh pr diff 9388', elapsed: 3,
+    term: { pane: 38, tty: 'ttys009' },
     summary: 'Reviewing the checkpoint change. One comment is drafted about frames lost on truncate.',
     first: 'review #9388', links: [['o14', 'viewed'], ['o15', 'created']] },
-  { id: 's12', uri: 'omp:01a2b1c3', ws: 'w8', title: 'Fix first-run VM and flake setup', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'nix build .#agent-box-vm', elapsed: 9,
-    wt: { root: '~/src/dotfiles-agent-box', branch: 'agent-box', ahead: 1, dirty: 0 }, term: { pane: 22, tty: 'ttys001' },
+  { id: 's12', uri: 'omp:01a2b1c3', ws: 'w8', wt: 't11', title: 'Fix first-run VM and flake setup', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'working', step: 'nix build .#agent-box-vm', elapsed: 9,
+    term: { pane: 22, tty: 'ttys001' },
     summary: 'The VM image builds; first-run setup still fails on a missing key.', first: 'fix the first-run setup of the agent box VM', links: [['o16', 'created']] },
-  { id: 's13', uri: 'agy:91be44d7', ws: 'w8', title: 'VM smoke test checklist', harness: 'agy', model: 'gemini-3-pro', control: 'ro', state: 'idle', age: 1560,
-    wt: { root: '~/src/dotfiles-agent-box-test', branch: 'agent-box-smoke', ahead: 0, dirty: 0 }, term: { pane: 19, tty: 'ttys011' },
+  { id: 's13', uri: 'agy:91be44d7', ws: 'w8', wt: 't12', title: 'VM smoke test checklist', harness: 'agy', model: 'gemini-3-pro', control: 'ro', state: 'idle', age: 1560,
+    term: { pane: 19, tty: 'ttys011' },
     summary: 'A checklist for the first boot: network, keys, the flake, one agent run.', first: 'write a smoke test checklist for the VM', links: [] },
-  { id: 's14', uri: 'omp:01a33a40', ws: 'w9', title: 'Org export to PDF through TeX Live', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 20,
-    wt: { root: '~/notes', branch: 'main', ahead: 0, dirty: 0 }, term: { pane: 54, tty: 'ttys013' },
+  { id: 's14', uri: 'omp:01a33a40', ws: 'w9', wt: 't13', title: 'Org export to PDF through TeX Live', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 20,
+    term: { pane: 54, tty: 'ttys013' },
     summary: 'TeX Live is enabled, and one note exports cleanly.', first: 'make org export to PDF work', links: [['o17', 'created']] },
-  { id: 's15', uri: 'omp:01a340f1', ws: null, title: 'launchd KeepAlive question', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 130,
-    wt: { root: '~', branch: null, ahead: 0, dirty: 0 }, term: { pane: 55, tty: 'ttys014' },
+  { id: 's15', uri: 'omp:01a340f1', ws: null, wt: 't15', title: 'launchd KeepAlive question', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 130,
+    term: { pane: 55, tty: 'ttys014' },
     summary: 'A one-off question about how launchd restarts a job.', first: 'how does launchd KeepAlive decide to restart', links: [] },
-  { id: 's16', uri: 'omp:01a34b92', ws: null, suggest: 'w3', title: 'Pin the input box while scrolling', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 64,
-    wt: { root: '~/src/dotfiles-input', branch: 'pin-input', ahead: 1, dirty: 0 }, term: { pane: 57, tty: 'ttys015' },
+  { id: 's16', uri: 'omp:01a34b92', ws: null, suggest: 'w3', wt: 't14', title: 'Pin the input box while scrolling', harness: 'omp', model: 'claude-fable-5-2', control: 'tui', state: 'idle', age: 64,
+    term: { pane: 57, tty: 'ttys015' },
     summary: 'The reply box stays in place while the conversation scrolls.', first: 'pin the input box while scrolling', links: [['o4', 'viewed']] },
 ];
 
 const OVERLAPS = [
-  { id: 'ov1', kind: 'Same worktree', level: 'critical', sessions: ['s1', 's2'], where: '~/src/dotfiles on reply-from-page', note: '3 uncommitted paths, one session working' },
-  { id: 'ov2', kind: 'Shared pull request', level: 'notice', sessions: ['s8', 's7'], object: 'o10', where: '#9373', note: 'both changed it' },
+  { id: 'ov1', kind: 'Same worktree', level: 'critical', sessions: ['s1', 's2'], tree: 't1', where: '~/src/dotfiles on reply-from-page', note: '3 uncommitted paths, one session working' },
+  { id: 'ov2', kind: 'Shared pull request', level: 'notice', sessions: ['s8', 's7'], where: '#9373', note: 'both changed it' },
 ];
 
 const CLOSED = [
@@ -464,7 +461,12 @@ const TIMELINE = {
 
 const REL = ['mentioned', 'viewed', 'pasted', 'acted', 'branch', 'created'];
 const REL_WORD = { mentioned: 'mentioned', viewed: 'looked at', pasted: 'you pasted', acted: 'changed', branch: "its branch's PR", created: 'created' };
+const REL_HEAD = { created: 'Created by the session', branch: "Its branch's pull request", acted: 'Changed by the session', pasted: 'Pasted by you', viewed: 'Looked at', mentioned: 'Only mentioned' };
 const KIND_WORD = { pr: 'Pull request', issue: 'Issue', commit: 'Commit', slack: 'Slack thread', file: 'File', doc: 'Document', evidence: 'Evidence', data: 'Data', comment: 'Comment' };
+const OBJECT_GROUPS = [['Pull requests', ['pr']], ['Issues', ['issue']], ['Slack threads', ['slack']], ['Commits', ['commit']], ['Files, evidence and data', ['file', 'evidence', 'data']], ['Documents and comments', ['doc', 'comment']]];
+const PR_ORDER = ['bad', 'warn', 'pending', 'plain', 'good', 'merged'];
+const PR_TINT = { bad: 'bad', warn: 'needs', pending: '', plain: '', good: 'good', merged: 'merged' };
+const STATE_ORDER = { needs: 0, working: 1, idle: 2 };
 const HARNESS = { omp: 'Oh My Pi', agy: 'Antigravity' };
 const CONTROL = {
   tui: ['TUI', 'Lives in a terminal; driven through the omp bridge'],
@@ -474,11 +476,17 @@ const CONTROL = {
 const ASK_ICON = { approval: 'bang', question: 'q', review: 'eye' };
 const ASK_WORD = { approval: 'Approval', question: 'Question', review: 'Finished' };
 const ASK_RANK = { approval: 0, question: 1, review: 2 };
-const KEYCAP = { Enter: '⏎', ' ': 'SPC', Tab: 'TAB', ArrowUp: '↑', ArrowDown: '↓' };
+const KEYCAP = { Enter: 'RET', Esc: 'ESC', ' ': 'SPC', Tab: 'TAB', ArrowUp: '↑', ArrowDown: '↓' };
+const cap = (key) => KEYCAP[key] ?? key;
+// How a message reaches a turn under way: [what it does, the reply box's prompt].
+const WAYS = {
+  'follow-up': ['Wait until the turn ends', 'Queue a message for when the turn ends…'],
+  steer: ['Redirect the turn now', 'Steer the turn under way…'],
+  aside: ['Add context without redirecting', 'Add context to the turn under way…'],
+};
 
 const ICONS = {
   logo: '<circle cx="4" cy="4.6" r="2"/><circle cx="12" cy="11.4" r="2"/><path d="M6 4.6h2.6a2.6 2.6 0 0 1 2.6 2.6v2.2"/>',
-  chev: '<path d="M6 3.5 10.5 8 6 12.5"/>',
   pr: '<circle cx="4.5" cy="3.8" r="1.6"/><circle cx="4.5" cy="12.2" r="1.6"/><circle cx="11.5" cy="12.2" r="1.6"/><path d="M4.5 5.4v5.2M11.5 10.6V7.2a2 2 0 0 0-2-2H7.6M9 3.6 7.4 5.2 9 6.8"/>',
   issue: '<circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="1.3" fill="currentColor" stroke="none"/>',
   commit: '<circle cx="8" cy="8" r="2.6"/><path d="M1.8 8h3.6M10.6 8h3.6"/>',
@@ -501,17 +509,18 @@ const ICONS = {
 };
 
 const byId = (list) => Object.fromEntries(list.map((item) => [item.id, item]));
-const P = byId(PROJECTS), W = byId(WORKSTREAMS), O = byId(OBJECTS), S = byId(SESSIONS);
+const P = byId(PROJECTS), W = byId(WORKSTREAMS), O = byId(OBJECTS), S = byId(SESSIONS), T = byId(WORKTREES), R = byId(REPOS);
 
-// What the page holds itself: where point is, what is folded, what each slot
-// shows. Everything else would come from the daemon.
+// What the page holds itself: the path of views from a lens down to the thing
+// in focus, and where point is in each. Everything else would come from the
+// daemon.
+const view = (ent, point = null) => ({ ent, point, at: 0, filter: '', filtering: false });
 const st = {
-  keymap: 'ijkl', mode: 'NORMAL', focus: 'rail', active: 0, point: 'need/s8',
-  folded: new Set(['sec:history', 'ws:w4', 'ws:w6']), marked: new Set(),
-  slots: [{ buf: { t: 'board' }, prev: null, preview: null, scroll: null }],
-  nodes: [], leader: null, picker: null, card: null, pending: null,
-  echo: null, drafts: {}, delivery: {}, chosen: {}, markedOverlap: null,
+  keymap: 'ijkl', path: [view({ t: 'lens', id: 'projects' })], last: null,
+  marked: new Set(), preview: null, leader: null, pending: null, chooser: null,
+  echo: null, drafts: {}, delivery: {}, chosen: {}, markedOverlap: null, scrolls: {},
 };
+const cur = () => st.path[st.path.length - 1];
 
 // ---------- building blocks ----------
 const $ = (selector) => document.querySelector(selector);
@@ -532,24 +541,36 @@ function ic(name, cls = '') {
   span.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[name]}</svg>`;
   return span;
 }
-const kbd = (key) => h('kbd', {}, KEYCAP[key] ?? key);
+const kbd = (key) => h('kbd', {}, cap(key));
 const dot = (state) => h('i', { class: `dot ${state}` });
 const hx = (s) => h('span', { class: `hx ${s.harness}`, title: HARNESS[s.harness] }, s.harness);
 const controlTag = (s) => h('span', { class: `tag ${s.control}`, title: CONTROL[s.control][1] }, CONTROL[s.control][0]);
-const btn = (label, run, cls = '') => h('button', { class: `btn ${cls}`, onclick: (event) => { event.stopPropagation(); run(); } }, label);
+// A clicked button gives the caret back, so that the next key is a normal-mode key.
+const btn = (label, run, cls = '') => h('button', { class: `btn ${cls}`, onclick: (event) => { event.stopPropagation(); event.currentTarget.blur(); run(); } }, label);
 const age = (minutes) => (minutes < 1 ? 'now' : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`);
 const short = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+const count = (n, noun, plural = `${noun}s`) => `${n} ${n === 1 ? noun : plural}`;
+const titleRow = (...kids) => h('div', { class: 'titlerow' }, kids);
+const vitals = (...kids) => h('div', { class: 'vitals' }, kids.flat(3).filter(Boolean).map((kid) => (typeof kid === 'string' ? h('span', {}, kid) : kid)));
+const secLabel = (sec) => sec.label && h('div', { class: 'sec' }, sec.label, h('span', { class: 'n' }, sec.n ?? sec.rows.length));
 
 const wsOf = (p) => WORKSTREAMS.filter((w) => w.project === p.id);
 const sessionsOf = (w) => SESSIONS.filter((s) => s.ws === w.id);
 const ungrouped = () => SESSIONS.filter((s) => !s.ws);
+const treesOf = (repo) => WORKTREES.filter((tree) => tree.repo === repo.id);
+const sessionsIn = (tree) => SESSIONS.filter((s) => s.wt === tree.id);
+const reposOf = (ss) => [...new Set(ss.map((s) => R[T[s.wt].repo].name))];
+const prsOf = (repo) => OBJECTS.filter((o) => o.kind === 'pr' && o.repo === repo.name);
 const needs = () => SESSIONS.filter((s) => s.state === 'needs').sort((a, b) => ASK_RANK[a.ask.kind] - ASK_RANK[b.ask.kind] || b.waited - a.waited);
 const rollup = (ss) => (ss.some((s) => s.state === 'needs') ? 'needs' : ss.some((s) => s.state === 'working') ? 'working' : 'idle');
 const overlapsOf = (sid) => OVERLAPS.filter((o) => !o.muted && o.sessions.includes(sid));
-const overlapsIn = (w) => OVERLAPS.filter((o) => !o.muted && o.sessions.some((sid) => S[sid].ws === w.id));
-const ovText = (o) => `${o.kind}: ${o.where}${o.note ? `, ${o.note}` : ''}`;
+const overlapsAmong = (ss) => OVERLAPS.filter((o) => !o.muted && o.sessions.some((sid) => ss.includes(S[sid])));
+const overlapOf = (id) => (id === 'marked' ? st.markedOverlap : OVERLAPS.find((o) => o.id === id));
+const worst = (overlaps) => (overlaps.some((o) => o.level === 'critical') ? 'critical' : 'notice');
 const ageOf = (s) => age(s.state === 'needs' ? s.waited : s.state === 'working' ? s.elapsed : s.age);
-const tally = () => ({ needs: needs().length, working: SESSIONS.filter((s) => s.state === 'working').length, idle: SESSIONS.filter((s) => s.state === 'idle').length });
+const deliveryOf = (s) => st.delivery[s.id] ?? 'follow-up';
+const tally = (ss = SESSIONS) => ({ needs: ss.filter((s) => s.state === 'needs').length, working: ss.filter((s) => s.state === 'working').length, idle: ss.filter((s) => s.state === 'idle').length });
+const tallyEl = (ss) => Object.entries(tally(ss)).filter(([, n]) => n > 0).map(([state, n]) => h('span', { class: 'tal' }, dot(state), n));
 
 /** The objects a set of sessions link, each with its strongest link, strongest first. */
 function objectsOf(ss) {
@@ -582,23 +603,20 @@ function prMarks(o) {
   if (o.state === 'merged') return h('span', { class: 'mk merged' }, 'merged');
   return [
     o.state === 'draft' && h('span', { class: 'mk' }, 'draft'),
-    pr.ci === 'pass' ? ic('check', 'good') : pr.ci === 'fail' ? ic('cross', 'bad') : ic('clock', 'pending'),
+    pr.ci === 'pass' ? ic('check', 'good') : pr.ci === 'fail' ? ic('cross', 'bad') : ic('clock'),
     pr.review === 'approved' && h('span', { class: 'mk good' }, 'approved'),
     pr.review === 'changes' && h('span', { class: 'mk bad' }, 'changes asked'),
     pr.threads.length > 0 && h('span', { class: 'mk warn' }, `${pr.threads.length} open`),
   ];
 }
-function pill(o, inert = false) {
+const prMini = (o) => h('span', { class: `prmini ${prHealth(o)}` }, o.ref);
+function pill(o) {
   const cls = ['pill', o.kind, o.inferred && 'inferred', o.kind === 'pr' && prHealth(o)].filter(Boolean).join(' ');
-  const ent = { t: 'object', id: o.id };
-  return h('span', {
-    class: cls,
-    onclick: inert ? null : (event) => { event.stopPropagation(); visit(ent); },
-    onmouseenter: inert ? null : (event) => hoverCard(ent, event.currentTarget),
-    onmouseleave: inert ? null : hideHover,
-  }, ic(o.kind), h('span', { class: 'ref' }, o.ref), o.kind === 'pr' ? prMarks(o) : o.title && h('span', { class: 'lbl' }, short(o.title, 30)), o.inferred && h('span', { class: 'mk' }, 'inferred'));
+  return h('span', { class: cls, onclick: (event) => { event.stopPropagation(); zoomIn({ t: 'object', id: o.id }); } },
+    ic(o.kind), h('span', { class: 'ref' }, o.ref), o.kind === 'pr' ? prMarks(o) : o.title && h('span', { class: 'lbl' }, short(o.title, 30)), o.inferred && h('span', { class: 'mk' }, 'inferred'));
 }
-const wt = (s) => h('span', { class: 'wt', title: s.wt.root }, ic('branch'), s.wt.branch ?? 'no repository', s.wt.ahead > 0 && ` ↑${s.wt.ahead}`, s.wt.dirty > 0 && h('span', { class: 'dirty' }, ` ±${s.wt.dirty}`));
+const wtState = (tree) => h('span', { class: 'wt', title: tree.root }, tree.branch ?? 'no branch', tree.ahead > 0 && ` ↑${tree.ahead}`, tree.dirty.length > 0 && h('span', { class: 'dirty' }, ` ±${tree.dirty.length}`));
+const wtChip = (tree) => h('span', { class: 'wt', title: tree.root }, ic('branch'), wtState(tree));
 
 /** The conversation of a session; most are stood in for by their first prompt and summary. */
 function turnsOf(s) {
@@ -613,12 +631,14 @@ function linkify(text) {
   for (const match of text.matchAll(REF)) {
     const ref = match[0];
     const o = OBJECTS.find((object) => object.ref === ref);
-    const ent = o && { t: 'object', id: o.id };
     out.push(text.slice(last, match.index), h('span', {
       class: 'ref-link',
-      onclick: () => (o ? visit(ent) : ref.includes('.') ? act('OpenEditor', `emacsclient -n ${ref}`) : act('OpenUrl', `/usr/bin/open https://github.com/… ${ref}`)),
-      onmouseenter: o ? (event) => hoverCard(ent, event.currentTarget) : null,
-      onmouseleave: o ? hideHover : null,
+      onclick: (event) => {
+        event.stopPropagation();
+        if (o) zoomIn({ t: 'object', id: o.id });
+        else if (ref.includes('.')) act('OpenEditor', `emacsclient -n ${ref}`);
+        else act('OpenUrl', `/usr/bin/open https://github.com/… ${ref}`);
+      },
     }, ref));
     last = match.index + ref.length;
   }
@@ -626,315 +646,466 @@ function linkify(text) {
   return out;
 }
 
-// ---------- the rail ----------
-function railNodes() {
-  const out = [];
-  const add = (node) => { out.push(node); return !st.folded.has(node.id); };
-  const section = (id, label, count) => add({ id, kind: 'section', label, count, depth: 0, foldable: true });
-  if (section('sec:needs', 'Needs you', needs().length)) for (const s of needs()) add({ id: `need/${s.id}`, kind: 'ask', s, depth: 1 });
-  const overlaps = OVERLAPS.filter((o) => !o.muted);
-  if (section('sec:overlaps', 'Overlaps', overlaps.length)) for (const o of overlaps) add({ id: `ovl:${o.id}`, kind: 'overlap', o, depth: 1 });
-  if (section('sec:work', 'Work', SESSIONS.length)) {
-    for (const p of PROJECTS) {
-      if (!add({ id: `proj:${p.id}`, kind: 'project', p, depth: 1, foldable: true })) continue;
-      for (const w of wsOf(p)) {
-        if (!add({ id: `ws:${w.id}`, kind: 'ws', w, depth: 2, foldable: true })) continue;
-        for (const s of sessionsOf(w)) add({ id: s.id, kind: 'session', s, depth: 3 });
-      }
-    }
-    if (ungrouped().length && add({ id: 'ws:none', kind: 'ungrouped', depth: 1, foldable: true })) {
-      for (const s of ungrouped()) add({ id: s.id, kind: 'session', s, depth: 2 });
-    }
-  }
-  if (section('sec:history', 'History', CLOSED_TOTAL)) for (const c of CLOSED) add({ id: `hist:${c.id}`, kind: 'closed', c, depth: 1 });
-  return out;
-}
-const pointNode = () => st.nodes.find((node) => node.id === st.point);
-const slotBadge = (s) => {
-  const at = st.slots.findIndex((slot) => slot.buf.t === 'session' && slot.buf.id === s.id);
-  return at >= 0 && h('span', { class: 'slotn', title: `Shown in slot ${at + 1}` }, at + 1);
-};
-function entityOf(node) {
-  if (node.kind === 'ask' || node.kind === 'session') return { t: 'session', id: node.s.id };
-  if (node.kind === 'ws') return { t: 'ws', id: node.w.id };
-  if (node.kind === 'project') return { t: 'project', id: node.p.id };
-  if (node.kind === 'overlap') return { t: 'overlap', id: node.o.id };
-  return null;
-}
-function rowFor(node) {
-  const open = node.foldable && !st.folded.has(node.id);
-  const marked = node.s && st.marked.has(node.s.id);
-  const props = {
-    class: ['row', node.kind, node.id === st.point && 'point', open && 'open', marked && 'marked'].filter(Boolean).join(' '),
-    style: `--d:${node.depth}`, 'data-id': node.id,
-    onmouseenter: (event) => { const ent = entityOf(node); if (ent) hoverCard(ent, event.currentTarget); },
-    onmouseleave: hideHover,
+// ---------- rows: one or two lines about a thing, shaped for its kind ----------
+// A row with an `ent` can be zoomed into. `enter` is what Enter does when
+// that is not the default for its kind; `hint` stands in for a preview.
+const sid = (s) => `session:${s.id}`;
+const askLine = (s) => (s.ask.kind === 'approval' ? ['wants to run ', h('code', {}, s.ask.command)] : s.ask.text);
+function rowSession(s, { where = true, rel = null, note = null } = {}) {
+  const w = W[s.ws], tree = T[s.wt], overlaps = overlapsOf(s.id);
+  const place = where ? (w ? `${P[w.project].name} › ${w.name}` : 'Ungrouped') : tree.branch ?? tree.root;
+  return {
+    id: sid(s), ent: { t: 'session', id: s.id }, s,
+    hay: [s.title, s.uri, HARNESS[s.harness], w?.name, w && P[w.project].name, s.state === 'needs' ? 'needs you' : s.state, tree.branch, R[tree.repo].name].join(' '),
+    cells: () => [
+      h('div', { class: 'l1' }, dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title), h('span', { class: 'grow' }),
+        s.state === 'idle' && h('span', { class: 'place' }, place),
+        rel && h('span', { class: 'tag' }, REL_WORD[rel]),
+        overlaps.length > 0 && ic('overlap', worst(overlaps)),
+        s.control !== 'tui' && controlTag(s), hx(s), h('span', { class: 'age' }, ageOf(s))),
+      s.state !== 'idle' && h('div', { class: 'l2' },
+        s.ask ? [ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'what' }, askLine(s))] : h('code', { class: 'what' }, s.step),
+        h('span', { class: 'grow' }), h('span', { class: 'place' }, place)),
+      note && h('div', { class: 'l2' }, note),
+    ],
   };
-  const chev = node.foldable && h('span', { class: 'chev' }, ic('chev'));
-  if (node.kind === 'section') return h('div', props, chev, h('span', { class: 't' }, node.label), h('span', { class: 'n' }, node.count));
-  if (node.kind === 'ask') {
-    const s = node.s;
-    return h('div', props, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 't' }, s.title), slotBadge(s), hx(s), h('span', { class: 'age' }, age(s.waited)));
-  }
-  if (node.kind === 'overlap') {
-    const o = node.o;
-    return h('div', props, ic('overlap', o.level), h('span', { class: 't' }, o.kind), h('span', { class: 'n' }, `${o.sessions.length} sessions`));
-  }
-  if (node.kind === 'project') {
-    const ss = wsOf(node.p).flatMap(sessionsOf);
-    const asking = ss.filter((s) => s.state === 'needs').length, working = ss.filter((s) => s.state === 'working').length;
-    return h('div', props, chev, h('i', { class: 'sq', style: `background:${node.p.hue}` }), h('span', { class: 't' }, node.p.name),
-      asking > 0 && h('span', { class: 'tal' }, dot('needs'), asking), working > 0 && h('span', { class: 'tal' }, dot('working'), working), h('span', { class: 'n' }, ss.length));
-  }
-  if (node.kind === 'ws') {
-    const w = node.w, ss = sessionsOf(w);
-    const prs = objectsOf(ss).filter((link) => link.o.kind === 'pr');
-    const overlaps = overlapsIn(w);
-    return h('div', props, chev, dot(rollup(ss)), h('span', { class: 't' }, w.name),
-      w.status !== 'active' && h('span', { class: 'tag' }, w.status),
-      prs.slice(0, 2).map((link) => h('span', { class: `prmini ${prHealth(link.o)}` }, link.o.ref)),
-      overlaps.length > 0 && ic('overlap', overlaps.some((o) => o.level === 'critical') ? 'critical' : 'notice'),
-      h('span', { class: 'n' }, ss.length));
-  }
-  if (node.kind === 'ungrouped') return h('div', props, chev, h('span', { class: 't' }, 'Ungrouped'), h('span', { class: 'n' }, ungrouped().length));
-  if (node.kind === 'closed') return h('div', props, h('span', { class: 't' }, node.c.title), hx(node.c), h('span', { class: 'age' }, age(node.c.age)));
-  const s = node.s, overlaps = overlapsOf(s.id);
-  return h('div', props, dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title),
-    overlaps.length > 0 && ic('overlap', overlaps.some((o) => o.level === 'critical') ? 'critical' : 'notice'),
-    s.control !== 'tui' && controlTag(s), slotBadge(s), hx(s), h('span', { class: 'age' }, ageOf(s)));
 }
-function renderRail() {
-  const before = st.nodes.findIndex((node) => node.id === st.point);
-  st.nodes = railNodes();
-  // A row that went away, such as an answered ask, hands point to the row
-  // that took its place, so the next ask is already under point.
-  if (!pointNode()) st.point = st.nodes[Math.min(Math.max(before, 0), st.nodes.length - 1)].id;
-  const rail = $('#rail'), top = rail.scrollTop, count = tally();
-  rail.classList.toggle('focus', st.focus === 'rail');
-  rail.replaceChildren(
-    h('div', { class: 'brand' }, ic('logo'), h('b', {}, 'Switchboard'), h('span', { class: 'mock' }, 'mockup'), h('span', { class: 'grow' }),
-      h('span', { class: 'tal', title: 'Need you' }, dot('needs'), count.needs), h('span', { class: 'tal', title: 'Working' }, dot('working'), count.working), h('span', { class: 'tal', title: 'Idle' }, dot('idle'), count.idle)),
-    ...st.nodes.map(rowFor));
-  rail.scrollTop = top;
-  rail.querySelector('.row.point')?.scrollIntoView({ block: 'nearest' });
+function rowClosed(c) {
+  return {
+    id: `closed:${c.id}`, ent: null, hay: `${c.title} ${c.uri} ${HARNESS[c.harness]} closed`,
+    hint: 'Closed. Enter resumes it over ACP.',
+    enter: () => act('ResumeSession', `${c.harness} acp · session/load ${c.uri}`),
+    cells: () => [h('div', { class: 'l1' }, dot('closed'), h('span', { class: 't plain' }, c.title), h('span', { class: 'grow' }), hx(c), h('span', { class: 'age' }, age(c.age)))],
+  };
+}
+function rowProject(p) {
+  const streams = wsOf(p), ss = streams.flatMap(sessionsOf), repos = reposOf(ss);
+  return {
+    id: `project:${p.id}`, ent: { t: 'project', id: p.id }, hay: `${p.name} ${repos.join(' ')} project`,
+    cells: () => [
+      h('div', { class: 'l1' }, h('i', { class: 'sq', style: `background:${p.hue}` }), h('span', { class: 't' }, p.name), h('span', { class: 'grow' }), tallyEl(ss)),
+      h('div', { class: 'l2' }, h('span', { class: 'what' }, `${count(streams.length, 'workstream')} · ${repos.join(' · ')}`)),
+    ],
+  };
+}
+const rowUngrouped = () => ({
+  id: 'ungrouped', ent: { t: 'ungrouped' }, hay: 'ungrouped sessions',
+  cells: () => [
+    h('div', { class: 'l1' }, h('i', { class: 'sq hollow' }), h('span', { class: 't' }, 'Ungrouped'), h('span', { class: 'grow' }), tallyEl(ungrouped())),
+    h('div', { class: 'l2' }, 'Sessions that belong to no workstream yet'),
+  ],
+});
+function rowWs(w, where = false) {
+  const ss = sessionsOf(w), prs = objectsOf(ss).filter((link) => link.o.kind === 'pr'), overlaps = overlapsAmong(ss);
+  return {
+    id: `ws:${w.id}`, ent: { t: 'ws', id: w.id }, hay: `${w.name} ${P[w.project].name} ${w.status} workstream`,
+    cells: () => [
+      h('div', { class: 'l1' }, dot(rollup(ss)), h('span', { class: 't' }, w.name), w.status !== 'active' && h('span', { class: 'tag' }, w.status), h('span', { class: 'grow' }),
+        prs.map((link) => prMini(link.o)), overlaps.length > 0 && ic('overlap', worst(overlaps)), h('span', { class: 'n' }, count(ss.length, 'session'))),
+      h('div', { class: 'l2' }, h('span', { class: 'what' }, w.summary), where && [h('span', { class: 'grow' }), h('span', { class: 'place' }, P[w.project].name)]),
+    ],
+  };
+}
+function rowRepo(repo) {
+  const trees = treesOf(repo), ss = trees.flatMap(sessionsIn), overlaps = overlapsAmong(ss);
+  const dirty = trees.filter((tree) => tree.dirty.length > 0).length;
+  return {
+    id: `repo:${repo.id}`, ent: { t: 'repo', id: repo.id }, hay: `${repo.name} repository`,
+    cells: () => [
+      h('div', { class: 'l1' }, ic('folder'), h('span', { class: 't' }, repo.name), h('span', { class: 'grow' }), overlaps.length > 0 && ic('overlap', worst(overlaps)), tallyEl(ss)),
+      h('div', { class: 'l2 wide' }, h('span', { class: 'what' }, `${count(trees.length, 'worktree')}${dirty ? `, ${dirty} with uncommitted changes` : ''}`), h('span', { class: 'grow' }), prsOf(repo).filter((o) => o.state !== 'merged').map(prMini)),
+    ],
+  };
+}
+function rowWorktree(tree) {
+  const ss = sessionsIn(tree), overlaps = OVERLAPS.filter((o) => !o.muted && o.tree === tree.id);
+  return {
+    id: `worktree:${tree.id}`, ent: { t: 'worktree', id: tree.id }, hay: `${tree.root} ${tree.branch ?? ''} ${R[tree.repo].name} worktree`,
+    cells: () => [
+      h('div', { class: 'l1' }, ic('branch'), h('span', { class: 't path' }, tree.root), h('span', { class: 'grow' }), overlaps.length > 0 && ic('overlap', worst(overlaps)), wtState(tree), tallyEl(ss)),
+      h('div', { class: 'l2 wide' }, h('span', { class: 'what' }, ss.length ? ss.map((s) => s.title).join(' · ') : 'No open session')),
+    ],
+  };
+}
+function rowObject(o, { rel = null, child = false } = {}) {
+  const linked = SESSIONS.filter((s) => s.links.some(([oid]) => oid === o.id)).length;
+  return {
+    id: `object:${o.id}`, ent: { t: 'object', id: o.id }, hay: `${o.ref} ${o.title} ${KIND_WORD[o.kind]} ${o.repo ?? ''} ${o.state ?? ''}`,
+    cells: () => [h('div', { class: `l1${child ? ' child' : ''}` }, ic(o.kind, o.kind === 'pr' ? PR_TINT[prHealth(o)] : ''), h('span', { class: 'ref' }, o.ref), h('span', { class: 't plain' }, o.title), o.inferred && h('span', { class: 'tag' }, 'inferred'), h('span', { class: 'grow' }),
+      o.kind === 'pr' && prMarks(o), rel ? h('span', { class: 'place' }, REL_WORD[rel]) : h('span', { class: 'n' }, count(linked, 'session')))],
+  };
+}
+const rowOverlap = (o) => ({
+  id: `overlap:${o.id}`, ent: { t: 'overlap', id: o.id }, hay: `${o.kind} ${o.where} overlap`,
+  cells: () => [
+    h('div', { class: 'l1' }, ic('overlap', o.level), h('span', { class: 't' }, o.kind), h('span', { class: 'grow' }), h('span', { class: 'n' }, count(o.sessions.length, 'session'))),
+    h('div', { class: 'l2 wide' }, h('span', { class: 'what' }, `${o.where}${o.note ? `, ${o.note}` : ''}`)),
+  ],
+});
+const rowPath = (tree, path) => ({
+  id: `path:${path}`, ent: null, hay: path, hint: 'An uncommitted path. Enter opens it in the editor.',
+  enter: () => act('OpenEditor', `emacsclient -n ${tree.root}/${path}`),
+  cells: () => [h('div', { class: 'l1' }, ic('file'), h('span', { class: 't path' }, path))],
+});
+const rowCheck = (o, [name, ok]) => ({
+  id: `check:${name}`, ent: null, hay: `${name} check`, hint: ok === false ? 'A failed check. Enter opens its details.' : 'A check of this pull request.',
+  enter: ok === false ? () => act('OpenUrl', `/usr/bin/open the details of ${name} on ${o.ref}`) : null,
+  cells: () => [h('div', { class: 'l1' }, ok === null ? ic('clock') : ok ? ic('check', 'good') : ic('cross', 'bad'), h('span', { class: 't plain' }, name), h('span', { class: 'grow' }), h('span', { class: `mk${ok === false ? ' bad' : ''}` }, ok === null ? 'running' : ok ? 'passed' : 'failed'))],
+});
+const rowThread = (o, [path, line, text]) => ({
+  id: `thread:${path}:${line}`, ent: null, hay: `${path} ${text} thread`, hint: 'An unresolved review thread. Enter opens it on GitHub.',
+  enter: () => act('OpenUrl', `/usr/bin/open the thread at ${path}:${line} on ${o.ref}`),
+  cells: () => [h('div', { class: 'l1' }, ic('comment', 'needs'), h('span', { class: 'ref' }, `${path}:${line}`), h('span', { class: 't plain' }, text))],
+});
+
+// ---------- pages: a thing, and the things one level below it ----------
+const isLeaf = (ent) => ent.t === 'session' || ent.t === 'overlap';
+const entKey = (ent) => `${ent.t}:${ent.id ?? ''}`;
+const same = (a, b) => entKey(a) === entKey(b);
+const isLens = (id) => cur().ent.t === 'lens' && cur().ent.id === id;
+const lensHead = (name, ...facts) => () => [titleRow(h('h1', {}, name)), facts.length > 0 && vitals(facts)];
+
+// The lenses: each is the workspace seen as a list of one kind of thing.
+const BAR = ['projects', 'sessions', 'repos', 'workstreams', 'objects'];
+const LENS = {
+  projects: { key: 'p', name: 'Projects', page: () => ({
+    head: lensHead('Projects', count(PROJECTS.length, 'project'), count(WORKSTREAMS.length, 'workstream'), count(SESSIONS.length, 'open session')),
+    sections: [{ rows: [...PROJECTS.map(rowProject), ...(ungrouped().length ? [rowUngrouped()] : [])] }],
+  }) },
+  sessions: { key: 's', name: 'Sessions', page: () => {
+    const n = tally(), by = (state, order) => SESSIONS.filter((s) => s.state === state).sort(order).map((s) => rowSession(s));
+    return {
+      head: lensHead('Sessions', `${SESSIONS.length} open`, `${n.needs} need you`, `${n.working} working`, `${n.idle} idle`),
+      sections: [
+        { label: 'Needs you', rows: needs().map((s) => rowSession(s)) },
+        { label: 'Working', rows: by('working', (a, b) => a.elapsed - b.elapsed) },
+        { label: 'Idle', rows: by('idle', (a, b) => a.age - b.age) },
+        { label: 'Closed this week', n: `${CLOSED.length} of ${CLOSED_TOTAL}`, rows: CLOSED.map(rowClosed) },
+      ],
+    };
+  } },
+  repos: { key: 'r', name: 'Repositories', short: 'Repos', page: () => ({
+    head: lensHead('Repositories', count(REPOS.length - 1, 'repository', 'repositories'), count(WORKTREES.length, 'worktree'), count(OBJECTS.filter((o) => o.kind === 'pr' && o.state !== 'merged').length, 'open pull request'), count(OVERLAPS.filter((o) => !o.muted).length, 'overlap')),
+    sections: [{ rows: REPOS.map(rowRepo) }],
+  }) },
+  workstreams: { key: 'w', name: 'Workstreams', page: () => {
+    const of = (status) => WORKSTREAMS.filter((w) => w.status === status).sort((a, b) => STATE_ORDER[rollup(sessionsOf(a))] - STATE_ORDER[rollup(sessionsOf(b))]).map((w) => rowWs(w, true));
+    return {
+      head: lensHead('Workstreams', count(WORKSTREAMS.length, 'workstream'), `in ${count(PROJECTS.length, 'project')}`),
+      sections: [{ label: 'Active', rows: of('active') }, { label: 'Parked', rows: of('parked') }, { label: 'Done', rows: of('done') }],
+    };
+  } },
+  objects: { key: 'o', name: 'Objects', page: () => ({
+    head: lensHead('Objects', 'everything a session made, changed or was shown'),
+    sections: OBJECT_GROUPS.map(([label, kinds]) => ({
+      label,
+      rows: OBJECTS.filter((o) => kinds.includes(o.kind)).sort((a, b) => (a.pr && b.pr ? PR_ORDER.indexOf(prHealth(a)) - PR_ORDER.indexOf(prHealth(b)) : 0)).map((o) => rowObject(o)),
+    })),
+  }) },
+  needs: { key: 'n', name: 'Needs you', page: () => {
+    const asks = needs();
+    return {
+      head: lensHead('Needs you', asks.length ? `${asks.length} waiting` : null, asks.length ? `the longest for ${age(Math.max(...asks.map((s) => s.waited)))}` : null),
+      sections: [{ rows: asks.map((s) => rowSession(s)) }],
+      empty: 'Nothing needs you.',
+    };
+  } },
+  jump: { name: 'Jump to anything', page: () => ({
+    head: lensHead('Jump to anything'),
+    sections: [
+      { label: 'Sessions', rows: SESSIONS.map((s) => rowSession(s)) },
+      { label: 'Workstreams', rows: WORKSTREAMS.map((w) => rowWs(w, true)) },
+      { label: 'Projects', rows: PROJECTS.map(rowProject) },
+      { label: 'Repositories', rows: REPOS.map(rowRepo) },
+      { label: 'Worktrees', rows: WORKTREES.map(rowWorktree) },
+      { label: 'Objects', rows: OBJECTS.map((o) => rowObject(o)) },
+    ],
+  }) },
+  choose: { name: 'Choose', page: () => ({
+    head: lensHead(st.chooser?.title ?? 'Choose'),
+    sections: [{ rows: WORKSTREAMS.map((w) => rowWs(w, true)) }],
+  }) },
+};
+
+function nameOf(ent) {
+  switch (ent.t) {
+    case 'lens': return ent.id === 'choose' ? st.chooser?.title ?? 'Choose' : LENS[ent.id].name;
+    case 'project': return P[ent.id].name;
+    case 'ungrouped': return 'Ungrouped';
+    case 'ws': return W[ent.id].name;
+    case 'session': return S[ent.id].title;
+    case 'links': return 'Links';
+    case 'repo': return R[ent.id].name;
+    case 'worktree': return T[ent.id].root;
+    case 'object': return O[ent.id].ref;
+    case 'overlap': return 'Consolidate';
+  }
 }
 
-// ---------- slots and what they show ----------
-const same = (a, b) => a.t === b.t && a.id === b.id;
-function bufTitle(buf) {
-  if (buf.t === 'board') return 'Work board';
-  if (buf.t === 'project') return `Project · ${P[buf.id].name}`;
-  if (buf.t === 'ws') return `Workstream · ${W[buf.id].name}`;
-  if (buf.t === 'session') return [h('span', { class: 'uri' }, S[buf.id].uri), ` · ${S[buf.id].title}`];
-  if (buf.t === 'object') return `${KIND_WORD[O[buf.id].kind]} · ${O[buf.id].ref}`;
-  return 'Consolidate';
-}
-function slotEl(slot, index) {
-  const buf = slot.preview ?? slot.buf;
-  const key = `${buf.t}:${buf.id ?? ''}`;
-  const body = VIEWS[buf.t](buf);
-  const scroller = body.querySelector('.conv') ?? body;
-  scroller.addEventListener('scroll', () => {
-    slot.scroll = { key, top: scroller.scrollTop, end: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40 };
-  });
-  // A conversation opens at its end and stays there unless it was scrolled up.
-  queueMicrotask(() => {
-    const held = slot.scroll?.key === key ? slot.scroll : null;
-    scroller.scrollTop = held && !(buf.t === 'session' && held.end) ? held.top : buf.t === 'session' ? scroller.scrollHeight : 0;
-  });
-  return h('section', { class: `slot${st.focus === index ? ' focus' : ''}`, 'data-slot': index, onmousedown: () => { if (st.focus !== index) setFocus(index); } },
-    h('div', { class: 'slot-tab' },
-      h('span', { class: 'btn quiet back', onclick: () => setFocus('rail') }, '‹ Rail'),
-      h('span', { class: 'num' }, index + 1), bufTitle(buf), slot.preview && h('span', { class: 'tag pv' }, 'preview'), h('span', { class: 'grow' }),
-      st.slots.length > 1 && h('span', { class: 'link', onclick: (event) => { event.stopPropagation(); st.active = index; closeSlot(); } }, 'close')),
-    body);
-}
-function renderWork() {
-  // Redrawing must not cost the reader a half-typed reply.
-  const typing = document.activeElement?.matches?.('textarea[data-sid]') ? document.activeElement : null;
-  const held = typing && { sid: typing.dataset.sid, from: typing.selectionStart, to: typing.selectionEnd };
-  $('#work').replaceChildren(...st.slots.map(slotEl));
-  if (held) {
-    const again = document.querySelector(`textarea[data-sid="${held.sid}"]`);
-    again?.focus();
-    again?.setSelectionRange(held.from, held.to);
+/** A thing as a heading and the sections of rows below it. Sessions and overlaps have their own views. */
+function page(ent) {
+  switch (ent.t) {
+    case 'lens': return LENS[ent.id].page();
+    case 'project': {
+      const p = P[ent.id], streams = wsOf(p), ss = streams.flatMap(sessionsOf);
+      return {
+        head: () => [titleRow(h('i', { class: 'sq', style: `background:${p.hue}` }), h('h1', {}, p.name), h('span', { class: 'grow' }), tallyEl(ss)), vitals(reposOf(ss).join(' · '), count(streams.length, 'workstream'), count(ss.length, 'session'))],
+        sections: [{ label: 'Workstreams', rows: streams.map((w) => rowWs(w)) }],
+      };
+    }
+    case 'ungrouped': return {
+      head: lensHead('Ungrouped', 'sessions that belong to no workstream yet'),
+      sections: [{ rows: ungrouped().map((s) => rowSession(s, { where: false, note: s.suggest && [ic('folder'), `Looks like part of ${W[s.suggest].name}. SPC g w moves it.`] })) }],
+      empty: 'Every session belongs to a workstream.',
+    };
+    case 'ws': {
+      const w = W[ent.id], ss = sessionsOf(w), links = objectsOf(ss), events = TIMELINE[w.id];
+      return {
+        head: () => [titleRow(dot(rollup(ss)), h('h1', {}, w.name), h('span', { class: 'tag' }, w.status)), vitals(P[w.project].name, count(ss.length, 'session'), reposOf(ss).join(' · ')), h('p', { class: 'sumline' }, w.summary)],
+        sections: [
+          { label: 'Sessions', rows: ss.map((s) => rowSession(s, { where: false })) },
+          { label: 'Pull requests', rows: links.filter((link) => link.o.kind === 'pr').map(({ o }) => rowObject(o, { child: Boolean(o.pr.on) })) },
+          { label: 'Linked', rows: links.filter((link) => link.o.kind !== 'pr').map(({ o, rel }) => rowObject(o, { rel })) },
+          { label: 'Overlaps', rows: overlapsAmong(ss).map(rowOverlap) },
+        ],
+        after: () => events && [h('div', { class: 'sec' }, 'Lately'), h('div', { class: 'tl' }, events.map(([when, text]) => [h('span', { class: 'when' }, when), h('span', {}, text)]))],
+        empty: 'No session in this workstream.',
+      };
+    }
+    case 'links': {
+      const s = S[ent.id], w = W[s.ws];
+      const partners = [...new Set(overlapsOf(s.id).flatMap((o) => o.sessions))].filter((other) => other !== s.id).map((other) => S[other]);
+      const siblings = w ? sessionsOf(w).filter((other) => other !== s && !partners.includes(other)) : [];
+      return {
+        head: () => [titleRow(h('h1', {}, 'Links')), vitals(`what ${s.title} made, changed or was shown`)],
+        sections: [
+          ...[...REL].reverse().map((rel) => ({ label: REL_HEAD[rel], rows: s.links.filter(([, held]) => held === rel).map(([oid]) => rowObject(O[oid])) })),
+          { label: 'Overlapping sessions', rows: partners.map((other) => rowSession(other)) },
+          { label: 'Same workstream', rows: siblings.map((other) => rowSession(other)) },
+        ],
+        empty: 'This session links nothing yet.',
+      };
+    }
+    case 'repo': {
+      const repo = R[ent.id], trees = treesOf(repo), ss = trees.flatMap(sessionsIn), prs = prsOf(repo);
+      return {
+        head: () => [titleRow(ic('folder'), h('h1', {}, repo.name), h('span', { class: 'grow' }), tallyEl(ss)), vitals(count(trees.length, 'worktree'), count(prs.filter((o) => o.state !== 'merged').length, 'open pull request'), count(ss.length, 'session'))],
+        sections: [
+          { label: 'Worktrees', rows: [...trees].sort((a, b) => STATE_ORDER[rollup(sessionsIn(a))] - STATE_ORDER[rollup(sessionsIn(b))]).map(rowWorktree) },
+          { label: 'Pull requests', rows: [...prs].sort((a, b) => (a.state === 'merged') - (b.state === 'merged')).map((o) => rowObject(o, { child: Boolean(o.pr.on) })) },
+          { label: 'Overlaps', rows: overlapsAmong(ss).map(rowOverlap) },
+        ],
+      };
+    }
+    case 'worktree': {
+      const tree = T[ent.id], ss = sessionsIn(tree);
+      const pr = OBJECTS.find((o) => o.kind === 'pr' && o.pr.head === tree.branch && o.repo === R[tree.repo].name);
+      return {
+        head: () => [titleRow(ic('branch'), h('h1', { class: 'path' }, tree.root)), vitals(R[tree.repo].name, wtState(tree), tree.dirty.length ? count(tree.dirty.length, 'uncommitted path') : 'clean')],
+        sections: [
+          { label: 'Sessions here', rows: ss.map((s) => rowSession(s)) },
+          { label: 'Uncommitted', rows: tree.dirty.map((path) => rowPath(tree, path)) },
+          { label: "This branch's pull request", rows: pr ? [rowObject(pr)] : [] },
+          { label: 'Overlaps', rows: OVERLAPS.filter((o) => !o.muted && o.tree === tree.id).map(rowOverlap) },
+        ],
+        empty: 'No open session here, and nothing uncommitted.',
+      };
+    }
+    case 'object': {
+      const o = O[ent.id], pr = o.pr;
+      const stack = pr ? [pr.on && O[pr.on], ...OBJECTS.filter((other) => other.pr?.on === o.id)].filter(Boolean) : [];
+      return {
+        head: () => [
+          titleRow(ic(o.kind, pr ? PR_TINT[prHealth(o)] : ''), h('h1', {}, o.ref, o.title && h('span', { class: 'rest' }, ` ${o.title}`)), o.state && h('span', { class: 'tag' }, o.state), h('span', { class: 'grow' }), btn(['Open ', kbd('o')], () => openObject(o))),
+          vitals(KIND_WORD[o.kind], o.repo, o.inferred && 'inferred by the model from pasted text', pr && h('code', {}, `${pr.base} ← ${pr.head}`), pr && (pr.review === 'approved' ? 'approved' : pr.review === 'changes' ? 'changes asked for' : 'review required')),
+        ],
+        sections: [
+          { label: 'Checks', rows: (pr?.checks ?? []).map((check) => rowCheck(o, check)) },
+          { label: 'Unresolved review threads', rows: (pr?.threads ?? []).map((thread) => rowThread(o, thread)) },
+          { label: 'Stack', rows: stack.map((other) => rowObject(other, { child: other.pr.on === o.id })) },
+          { label: 'Linked from', rows: SESSIONS.flatMap((s) => s.links.filter(([oid]) => oid === o.id).map(([, rel]) => rowSession(s, { rel }))) },
+        ],
+        empty: 'No open session links this.',
+      };
+    }
   }
 }
-function visit(buf, { focus = true } = {}) {
-  const slot = st.slots[st.active];
-  if (!same(slot.buf, buf)) { slot.prev = slot.buf; slot.buf = buf; }
-  slot.preview = null;
-  if (buf.t === 'session') S[buf.id].unread = false;
-  if (focus) st.focus = st.active;
-  closeCard();
-  render();
+
+/** The page of a view with its filter applied: words in any order, all of them. */
+function sectionsOf(v) {
+  const tokens = v.filter.toLowerCase().split(/\s+/).filter(Boolean), pg = page(v.ent);
+  const sections = pg.sections.map((sec) => ({ ...sec, rows: sec.rows.filter((row) => tokens.every((token) => row.hay.toLowerCase().includes(token))) })).filter((sec) => sec.rows.length > 0);
+  return { pg, sections, rows: sections.flatMap((sec) => sec.rows) };
 }
-function pointTo(id) {
-  const s = S[id.replace('need/', '')];
-  if (id.startsWith('need/')) st.folded.delete('sec:needs');
-  else if (s) for (const fold of ['sec:work', s.ws ? `ws:${s.ws}` : 'ws:none', s.ws && `proj:${W[s.ws].project}`]) st.folded.delete(fold);
-  st.point = id;
+const pointRow = () => (isLeaf(cur().ent) ? null : sectionsOf(cur()).rows.find((row) => row.id === cur().point) ?? null);
+/** The session a key would act on: the one in focus, or the one at point. */
+const subjectSession = () => (cur().ent.t === 'session' ? S[cur().ent.id] : pointRow()?.s ?? null);
+// A list needs its width first: under 560px there is no room for a preview.
+const previewOn = () => innerWidth >= 560 && (st.preview ?? innerWidth >= 980);
+
+// ---------- drawing ----------
+const rowEl = (row, point = false) => h('div', { class: ['row', point && 'point', row.s && st.marked.has(row.s.id) && 'marked'].filter(Boolean).join(' '), 'data-id': row.id }, row.cells());
+const crumbs = () => st.path.length > 1 && h('div', { class: 'crumbs' }, st.path.slice(0, -1).map((v, depth) => [h('span', { class: 'c', 'data-depth': depth }, nameOf(v.ent)), h('span', { class: 'sep' }, '›')]));
+
+function filterEl(v) {
+  if (!v.filtering && !v.filter) return null;
+  const input = h('input', { 'data-keep': 'filter', type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: 'words in any order', oninput: (event) => { v.filter = event.target.value; v.point = null; v.at = 0; render(); } });
+  input.value = v.filter;
+  return h('div', { class: 'filter' }, h('span', { class: 'slash' }, '/'), input, v.filter && h('span', { class: 'link', onclick: () => { v.filter = ''; v.filtering = false; render(); } }, 'clear'));
+}
+function focusPane(v, { pg, sections, rows }) {
+  return h('section', { class: 'focus' },
+    h('header', { class: 'head' }, crumbs(), pg.head(), filterEl(v)),
+    h('div', { class: 'list', 'data-scroll': `list:${st.path.length}:${entKey(v.ent)}` },
+      sections.map((sec) => [secLabel(sec), sec.rows.map((row) => rowEl(row, row.id === v.point))]),
+      rows.length === 0 && h('p', { class: 'empty' }, v.filter ? 'Nothing matches.' : pg.empty ?? 'Nothing here.'),
+      pg.after?.()));
 }
 
-const crumb = (...parts) => h('div', { class: 'crumb' }, parts.flatMap((part, index) => [index > 0 && ' › ', typeof part === 'string' ? part : h('span', { class: 'link', onclick: () => visit(part[1]) }, part[0])]));
-const openSession = (s, row) => { pointTo(row ?? s.id); visit({ t: 'session', id: s.id }, { focus: false }); };
-
+const turnEl = (s) => (turn) => h('div', { class: `turn ${turn.role}` },
+  h('div', { class: 'who' }, turn.role === 'user' ? 'You' : HARNESS[s.harness], turn.how && h('span', { class: 'how' }, `· sent as ${turn.how}`)),
+  turn.steps && h('div', { class: 'steps' }, ic('steps'), `${turn.steps} steps`),
+  h('div', { class: 'body' }, linkify(turn.text)));
+const liveEl = (s) => h('div', { class: 'live' }, dot('working'), h('code', {}, s.step), h('span', {}, age(s.elapsed)), s.partial && h('div', { class: 'partial' }, s.partial, h('i', { class: 'caret' })));
 function askButtons(s) {
   const k = KEYMAPS[st.keymap], ask = s.ask;
   if (ask.kind === 'approval') return [btn(['Allow once ', kbd('a')], () => permit(s, 'allow_once'), 'primary'), btn(['Always ', kbd('A')], () => permit(s, 'allow_always')), btn(['Deny ', kbd('d')], () => permit(s, 'reject_once'), 'danger')];
   if (ask.kind === 'question') return [ask.choices.map((choice, index) => btn([`${choice} `, kbd(String(index + 1))], () => send(s, choice), index === 0 ? 'primary' : '')), btn(['Reply ', kbd(k.insert)], () => insert(s), 'quiet')];
   return [btn(['Mark as seen ', kbd('x')], () => seen(s)), btn(['Reply ', kbd(k.insert)], () => insert(s), 'quiet')];
 }
-function askCard(s) {
-  const w = W[s.ws];
-  return h('article', { class: `askcard ${s.ask.kind}`, onclick: () => openSession(s, `need/${s.id}`) },
-    h('div', { class: 'ask-top' }, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'kind' }, ASK_WORD[s.ask.kind]), h('span', {}, w ? `${P[w.project].name} › ${w.name}` : 'Ungrouped'), h('span', { class: 'grow' }), hx(s), h('span', { class: 'age' }, age(s.waited))),
-    h('div', { class: 'ask-title' }, s.title),
-    s.ask.command ? h('pre', { class: 'cmd' }, s.ask.command) : h('p', { class: 'ask-text' }, s.ask.text),
-    h('div', { class: 'acts' }, askButtons(s)));
-}
-const mini = (s) => h('div', { class: 'mini', onclick: (event) => { event.stopPropagation(); openSession(s); }, onmouseenter: (event) => hoverCard({ t: 'session', id: s.id }, event.currentTarget), onmouseleave: hideHover },
-  dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title), h('span', { class: 'what' }, what(s)), s.control !== 'tui' && controlTag(s), hx(s), h('span', { class: 'age' }, ageOf(s)));
-const ovLine = (o) => h('div', { class: 'ov-line', onclick: (event) => { event.stopPropagation(); visit({ t: 'overlap', id: o.id }); } }, ic('overlap', o.level), h('span', {}, ovText(o)), h('span', { class: 'grow' }), h('span', { class: 'link' }, 'Consolidate'));
-function wsCard(w) {
-  const ss = sessionsOf(w), links = objectsOf(ss);
-  const prs = links.filter((link) => link.o.kind === 'pr'), rest = links.filter((link) => link.o.kind !== 'pr');
-  return h('article', { class: 'card', onclick: () => visit({ t: 'ws', id: w.id }) },
-    h('div', { class: 'card-top' }, dot(rollup(ss)), h('span', { class: 'card-title' }, w.name), w.status !== 'active' && h('span', { class: 'tag' }, w.status), h('span', { class: 'grow' }), h('span', { class: 'n' }, ss.length === 1 ? '1 session' : `${ss.length} sessions`)),
-    h('p', { class: 'sum' }, w.summary),
-    links.length > 0 && h('div', { class: 'pills' }, prs.map((link) => pill(link.o)), rest.slice(0, 2).map((link) => pill(link.o)), rest.length > 2 && h('span', { class: 'more' }, `+${rest.length - 2}`)),
-    h('div', { class: 'minis' }, ss.map(mini)),
-    overlapsIn(w).map(ovLine));
-}
+const askBar = (s) => h('div', { class: `askbar ${s.ask.kind}` },
+  h('div', { class: 'ask-top' }, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'kind' }, ASK_WORD[s.ask.kind]), h('span', { class: 'grow' }), h('span', { class: 'age' }, `waiting ${age(s.waited)}`)),
+  s.ask.command ? [h('pre', { class: 'cmd' }, s.ask.command), h('span', { class: 'wt' }, `in ${s.ask.cwd}`)] : h('p', {}, linkify(s.ask.text)),
+  h('div', { class: 'acts' }, askButtons(s)));
 
-const VIEWS = {
-  board() {
-    const count = tally(), loose = ungrouped();
-    return h('div', { class: 'slot-body page' },
-      h('div', { class: 'page-head' }, h('h1', {}, 'Work'), h('span', { class: 'sub' }, `${SESSIONS.length} open sessions in ${PROJECTS.length} projects · ${count.needs} need you · ${count.working} working · ${OVERLAPS.filter((o) => !o.muted).length} overlaps`)),
-      count.needs > 0 && [h('h2', {}, 'Needs you', h('span', { class: 'plain' }, count.needs)), h('div', { class: 'asks' }, needs().map(askCard))],
-      PROJECTS.map((p) => [
-        h('h2', {}, h('i', { class: 'sq', style: `background:${p.hue}` }), h('span', { class: 'name', onclick: () => visit({ t: 'project', id: p.id }) }, p.name), h('span', { class: 'repo' }, p.repos.join(' · '))),
-        h('div', { class: 'cards' }, wsOf(p).map(wsCard)),
-      ]),
-      loose.length > 0 && [
-        h('h2', {}, 'Ungrouped', h('span', { class: 'plain' }, 'sessions that belong to no workstream yet')),
-        h('div', { class: 'cards' }, h('article', { class: 'card' }, h('div', { class: 'minis', style: 'border:0;padding:0;margin-top:0' }, loose.map((s) => [mini(s),
-          s.suggest && h('div', { class: 'ov-line' }, ic('folder'), h('span', {}, `Looks like part of ${W[s.suggest].name}`), h('span', { class: 'grow' }), h('span', { class: 'link', onclick: (event) => { event.stopPropagation(); move([s], W[s.suggest]); } }, 'Move it there'))])))),
-      ]);
-  },
-  project({ id }) {
-    const p = P[id], ss = wsOf(p).flatMap(sessionsOf);
-    return h('div', { class: 'slot-body page' },
-      crumb(['Work', { t: 'board' }]),
-      h('div', { class: 'page-head' }, h('i', { class: 'sq', style: `background:${p.hue};width:11px;height:11px` }), h('h1', {}, p.name), h('span', { class: 'sub' }, `${p.repos.join(' · ')} · ${wsOf(p).length} workstreams · ${ss.length} sessions`)),
-      h('h2', {}, 'Workstreams'), h('div', { class: 'cards' }, wsOf(p).map(wsCard)));
-  },
-  ws({ id }) {
-    const w = W[id], p = P[w.project], ss = sessionsOf(w), links = objectsOf(ss);
-    const prs = links.filter((link) => link.o.kind === 'pr'), rest = links.filter((link) => link.o.kind !== 'pr');
-    const overlaps = overlapsIn(w), events = TIMELINE[id];
-    return h('div', { class: 'slot-body page' },
-      crumb(['Work', { t: 'board' }], [p.name, { t: 'project', id: p.id }]),
-      h('div', { class: 'page-head' }, dot(rollup(ss)), h('h1', {}, w.name), h('span', { class: 'tag' }, w.status), h('span', { class: 'grow' }),
-        btn('New session here', () => act('NewSession', `acp session/new in ${w.name}`))),
-      h('p', { class: 'lede' }, w.summary, h('span', { class: 'by' }, ` Written by the model from ${ss.length === 1 ? 'its session' : `its ${ss.length} sessions`}.`)),
-      prs.length > 0 && [h('h2', {}, 'Pull requests'), h('div', { class: 'table' }, prs.map(({ o }) => h('div', { class: `tr${o.pr.on ? ' child' : ''}`, onclick: () => visit({ t: 'object', id: o.id }) },
-        ic('pr', prHealth(o) === 'bad' ? 'bad' : ''), h('span', { class: 'ref' }, o.ref), h('span', { class: 't' }, o.title), prMarks(o),
-        o.pr.ci === 'fail' && h('span', { class: 'mk bad' }, o.pr.checks.filter((check) => check[1] === false).map((check) => check[0]).join(', ')),
-        h('span', { class: 'dim' }, o.pr.on ? `on ${O[o.pr.on].ref}` : `${o.pr.base} ← ${o.pr.head}`))))],
-      h('h2', {}, 'Sessions'), h('div', { class: 'table' }, ss.map((s) => h('div', { class: 'tr', onclick: () => openSession(s) },
-        dot(s.state), h('span', { class: `t${s.unread ? ' unread' : ''}` }, s.title), h('span', { class: 'dim' }, short(what(s), 44)), wt(s), s.control !== 'tui' && controlTag(s), hx(s), h('span', { class: 'age' }, ageOf(s))))),
-      overlaps.length > 0 && [h('h2', {}, 'Overlaps'), h('div', { class: 'table' }, overlaps.map((o) => h('div', { class: 'tr', onclick: () => visit({ t: 'overlap', id: o.id }) }, ic('overlap', o.level), h('span', { class: 't' }, ovText(o)), h('span', { class: 'link' }, 'Consolidate'))))],
-      rest.length > 0 && [h('h2', {}, 'Linked objects'), h('div', { class: 'table' }, rest.map(({ o, rel, by }) => h('div', { class: 'tr', onclick: () => visit({ t: 'object', id: o.id }) },
-        ic(o.kind), h('span', { class: 'ref' }, o.ref), h('span', { class: 't' }, o.title), o.inferred && h('span', { class: 'tag' }, 'inferred'), h('span', { class: 'dim' }, `${REL_WORD[rel]} · ${short(by.title, 28)}`))))],
-      events && [h('h2', {}, 'Lately'), h('div', { class: 'tl' }, events.map(([at, text]) => [h('span', { class: 'at' }, at), h('span', {}, linkify(text))]))]);
-  },
-  session({ id }) {
-    const s = S[id], w = W[s.ws], overlaps = overlapsOf(s.id);
-    return h('div', { class: 'slot-body sess' },
-      h('header', { class: 'strip' },
-        w ? crumb(['Work', { t: 'board' }], [P[w.project].name, { t: 'project', id: w.project }], [w.name, { t: 'ws', id: w.id }]) : crumb(['Work', { t: 'board' }], 'Ungrouped'),
-        h('div', { class: 'l1' }, dot(s.state), h('span', { class: 'title' }, s.title), hx(s), h('span', { class: 'model' }, s.model), controlTag(s), h('span', { class: 'grow' }),
-          s.state === 'working' && s.control !== 'ro' && btn('Stop', () => stop(s), 'danger'),
-          s.term && btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))),
-        h('div', { class: 'l2' }, s.summary),
-        h('div', { class: 'l3' }, wt(s),
-          overlaps.map((o) => h('span', { class: `tag ${o.level}`, onclick: () => visit({ t: 'overlap', id: o.id }) }, `${o.kind.toLowerCase()} · ${o.sessions.length}`)),
-          s.links.map(([oid]) => pill(O[oid])))),
-      h('div', { class: 'conv' },
-        turnsOf(s).map((turn) => h('div', { class: `turn ${turn.role}` },
-          h('div', { class: 'who' }, turn.role === 'user' ? 'You' : HARNESS[s.harness], turn.how && h('span', { class: 'how' }, `· sent as ${turn.how}`)),
-          turn.steps && h('div', { class: 'steps' }, ic('steps'), `${turn.steps} steps`),
-          h('div', { class: 'body' }, linkify(turn.text)))),
-        s.state === 'working' && h('div', { class: 'live' }, dot('working'), h('code', {}, s.step), h('span', {}, age(s.elapsed)), s.partial && h('div', { class: 'partial' }, s.partial, h('i', { class: 'caret' })))),
-      s.ask && h('div', { class: `askbar ${s.ask.kind}` },
-        h('div', { class: 'head' }, ic(ASK_ICON[s.ask.kind], s.ask.kind === 'review' ? 'info' : 'needs'), h('span', { class: 'kind' }, ASK_WORD[s.ask.kind]), h('span', { class: 'grow' }), h('span', { class: 'age' }, `waiting ${age(s.waited)}`)),
-        s.ask.command ? [h('pre', { class: 'cmd' }, s.ask.command), h('span', { class: 'wt' }, `in ${s.ask.cwd}`)] : h('p', {}, linkify(s.ask.text)),
-        h('div', { class: 'acts' }, askButtons(s))),
-      composer(s));
-  },
-  object({ id }) {
-    const o = O[id];
-    const from = SESSIONS.flatMap((s) => s.links.filter(([oid]) => oid === id).map(([, rel]) => ({ s, rel })));
-    const stacked = OBJECTS.filter((other) => other.pr?.on === id);
-    return h('div', { class: 'slot-body page' },
-      h('div', { class: 'crumb' }, KIND_WORD[o.kind], o.repo && ` · ${o.repo}`, o.inferred && ' · inferred by the model from pasted text'),
-      h('div', { class: 'page-head' }, ic(o.kind), h('h1', {}, o.ref, o.title && ` ${o.title}`), o.state && h('span', { class: 'tag' }, o.state), h('span', { class: 'grow' }),
-        btn(['Open ', kbd('o')], () => openObject(o), 'primary')),
-      o.pr && [
-        h('h2', {}, 'Checks'), h('div', { class: 'table' }, o.pr.checks.map(([name, ok]) => h('div', { class: 'tr' }, ok === null ? ic('clock', 'pending') : ok ? ic('check', 'good') : ic('cross', 'bad'), h('span', { class: 't' }, name), ok === false && h('span', { class: 'link', onclick: () => act('OpenUrl', `/usr/bin/open the details of ${name}`) }, 'details')))),
-        h('h2', {}, 'Review', h('span', { class: 'plain' }, o.pr.review === 'approved' ? 'approved' : o.pr.review === 'changes' ? 'changes asked for' : 'review required')),
-        o.pr.threads.length > 0 ? h('div', { class: 'table' }, o.pr.threads.map(([path, line, text]) => h('div', { class: 'tr', onclick: () => act('OpenUrl', `/usr/bin/open the thread at ${path}:${line}`) }, ic('comment', 'needs'), h('span', { class: 'ref' }, `${path}:${line}`), h('span', { class: 't' }, text), h('span', { class: 'link' }, 'open'))))
-          : h('p', { class: 'lede' }, 'No unresolved threads.'),
-        h('h2', {}, 'Branches'), h('div', { class: 'table' },
-          h('div', { class: 'tr' }, ic('branch'), h('span', { class: 't' }, `${o.pr.base} ← ${o.pr.head}`), o.pr.on && h('span', { class: 'dim' }, `stacked on ${O[o.pr.on].ref}`)),
-          stacked.map((other) => h('div', { class: 'tr child', onclick: () => visit({ t: 'object', id: other.id }) }, ic('pr'), h('span', { class: 'ref' }, other.ref), h('span', { class: 't' }, other.title), h('span', { class: 'dim' }, 'stacked on this')))),
-      ],
-      h('h2', {}, 'Linked from'),
-      from.length > 0 ? h('div', { class: 'table' }, from.map(({ s, rel }) => h('div', { class: 'tr', onclick: () => openSession(s) }, dot(s.state), h('span', { class: 't' }, s.title), h('span', { class: 'tag' }, REL_WORD[rel]), h('span', { class: 'dim' }, W[s.ws]?.name ?? 'ungrouped'), hx(s))))
-        : h('p', { class: 'lede' }, 'No open session links this.'));
-  },
-  overlap({ id }) {
-    const o = id === 'marked' ? st.markedOverlap : OVERLAPS.find((overlap) => overlap.id === id);
-    const ss = o.sessions.map((sid) => S[sid]), chosen = st.chosen[o.id];
-    const options = [
-      ['Fold into the survivor', "Drafts a handoff brief from the donor into the survivor's reply box. You can then close the donor."],
-      ['Distill into a fresh session', 'Starts a clean session over ACP from a brief of both sessions and the pull request. Both are retired.'],
-      ['Mute this overlap', 'Records the pair as meant, such as an author and a reviewer on one pull request.'],
-    ];
-    return h('div', { class: 'slot-body page' },
-      h('div', { class: 'crumb' }, 'Overlap'),
-      h('div', { class: 'page-head' }, ic('overlap', o.level), h('h1', {}, `Consolidate ${ss.length} sessions`), h('span', { class: `tag ${o.level}` }, o.kind), o.muted && h('span', { class: 'tag' }, 'muted')),
-      h('p', { class: 'lede' }, `${ovText(o)}. Nothing changes unless you choose.`),
-      h('div', { class: 'pair' }, ss.map((s, index) => h('article', { class: 'card', onclick: () => openSession(s) },
-        h('div', { class: 'card-top' }, dot(s.state), h('span', { class: 'card-title' }, s.title), h('span', { class: 'grow' }), h('span', { class: 'tag' }, index === 0 ? 'survivor' : 'donor'), hx(s)),
-        h('p', { class: 'sum' }, s.summary), h('div', { class: 'pills' }, wt(s), s.links.slice(0, 3).map(([oid]) => pill(O[oid]))), h('div', { class: 'mini', style: 'padding:0' }, h('span', { class: 'what' }, what(s)), h('span', { class: 'age' }, ageOf(s)))))),
-      h('h2', {}, 'Choose'),
-      options.map(([name, text], index) => h('div', { class: `opt${chosen === index ? ' on' : ''}`, onclick: () => choose(o, index) }, kbd(String(index + 1)), h('div', {}, h('b', {}, name), h('p', {}, text)))),
-      chosen === 0 && h('pre', { class: 'brief' }, `Handoff brief, drafted for "${ss[0].title}"\n\nSummary\n  ${ss[1].summary}\n\nPrompts so far\n  ${turnsOf(ss[1]).filter((turn) => turn.role === 'user').map((turn) => turn.text).join('\n  ')}\n\nEdited and uncommitted\n  ${ss[1].wt.root} on ${ss[1].wt.branch ?? 'no branch'}, ${ss[1].wt.dirty} uncommitted paths\n\nLeft to do\n  ${what(ss[1])}`));
-  },
-};
 function composer(s) {
   if (s.control === 'ro') {
     return h('div', { class: 'composer ro' },
       h('p', {}, `This session lives in a terminal, and ${HARNESS[s.harness]} has no bridge into it. You can read it here; to drive it, fork it over ACP or go to its terminal.`),
-      h('div', { class: 'acts' }, btn('Fork over ACP', () => act('ForkSession', `${s.harness} acp · session/fork ${s.uri}`)), btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))));
+      h('div', { class: 'acts' }, btn('Fork over ACP', () => forkSession(s)), btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))));
   }
-  const working = s.state === 'working', how = st.delivery[s.id] ?? 'steer';
+  const working = s.state === 'working', how = deliveryOf(s);
   const sendIt = () => { const text = area.value.trim(); if (text) send(s, text); };
   const area = h('textarea', {
-    'data-sid': s.id, rows: 2, placeholder: working ? 'Steer the turn under way…' : s.ask ? 'Answer in your own words…' : 'Message this session…',
+    'data-keep': `reply:${s.id}`, rows: 2, placeholder: working ? WAYS[how][1] : s.ask ? 'Answer in your own words…' : 'Message this session…',
     oninput: (event) => { st.drafts[s.id] = event.target.value; },
     onkeydown: (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendIt(); } },
   });
   area.value = st.drafts[s.id] ?? '';
-  const ways = { steer: 'Redirect the turn now', 'follow-up': 'Wait until the turn ends', aside: 'Add context without redirecting' };
-  return h('div', { class: 'composer' }, area,
+  return h('div', { class: `composer${working && how === 'steer' ? ' steer' : ''}` }, area,
     h('div', { class: 'cfoot' },
-      working && h('div', { class: 'seg' }, Object.entries(ways).map(([name, title]) => h('button', { class: name === how ? 'on' : '', title, onclick: () => { st.delivery[s.id] = name; renderWork(); } }, name))),
+      // Pressing a way must not take the caret out of the reply box.
+      working && h('div', { class: 'seg' }, Object.entries(WAYS).map(([name, [title]]) => h('button', { class: name === how ? 'on' : '', title, onmousedown: (event) => event.preventDefault(), onclick: () => { st.delivery[s.id] = name; render(); } }, name))),
       h('span', { class: 'hint' }, kbd('Enter'), ' send  ', kbd('⇧'), kbd('Enter'), ' new line  ', kbd('Esc'), ' normal, draft kept'),
       h('span', { class: 'grow' }), btn('Send', sendIt, 'primary')));
+}
+function viewSession(s) {
+  const overlaps = overlapsOf(s.id);
+  return h('section', { class: 'focus sess' },
+    h('header', { class: 'strip' }, crumbs(),
+      h('div', { class: 'l1' }, dot(s.state), h('h1', {}, s.title), hx(s), h('span', { class: 'model' }, s.model), controlTag(s), h('span', { class: 'grow' }),
+        s.state === 'working' && s.control !== 'ro' && btn('Stop', () => stopTurn(s), 'danger'),
+        s.term && btn(['Terminal ', kbd('Enter')], () => focusTerminal(s))),
+      h('div', { class: 'sum' }, s.summary),
+      h('div', { class: 'links' }, wtChip(T[s.wt]),
+        overlaps.map((o) => h('span', { class: `tag ${o.level}`, onclick: () => zoomIn({ t: 'overlap', id: o.id }) }, `${o.kind.toLowerCase()} · ${o.sessions.length}`)),
+        s.links.map(([oid]) => pill(O[oid])))),
+    h('div', { class: 'conv', 'data-scroll': `conv:${s.id}` }, turnsOf(s).map(turnEl(s)), s.state === 'working' && liveEl(s)),
+    s.ask && askBar(s),
+    composer(s));
+}
+function viewOverlap(o) {
+  const ss = o.sessions.map((id) => S[id]), chosen = st.chosen[o.id], donor = T[ss[1].wt];
+  const options = [
+    ['Fold into the survivor', "Drafts a handoff brief from the donor into the survivor's reply box. You can then close the donor."],
+    ['Distill into a fresh session', 'Starts a clean session over ACP from a brief of both sessions and the pull request. Both are retired.'],
+    ['Mute this overlap', 'Records the pair as meant, such as an author and a reviewer on one pull request.'],
+  ];
+  return h('section', { class: 'focus' }, h('div', { class: 'page', 'data-scroll': `page:${o.id}` },
+    crumbs(),
+    titleRow(ic('overlap', o.level), h('h1', {}, `Consolidate ${ss.length} sessions`), h('span', { class: `tag ${o.level}` }, o.kind), o.muted && h('span', { class: 'tag' }, 'muted')),
+    h('p', { class: 'lede' }, `${o.kind}: ${o.where}${o.note ? `, ${o.note}` : ''}. Nothing changes unless you choose.`),
+    h('div', { class: 'pair' }, ss.map((s, index) => h('article', { class: 'card', onclick: () => zoomIn({ t: 'session', id: s.id }) },
+      h('div', { class: 'l1' }, dot(s.state), h('b', {}, s.title), h('span', { class: 'grow' }), h('span', { class: 'tag' }, index === 0 ? 'survivor' : 'donor'), hx(s)),
+      h('p', { class: 'sum' }, s.summary), h('div', { class: 'pills' }, wtChip(T[s.wt]), s.links.slice(0, 3).map(([oid]) => pill(O[oid])))))),
+    h('h2', {}, 'Choose'),
+    options.map(([name, text], index) => h('div', { class: `opt${chosen === index ? ' on' : ''}`, onclick: () => chooseOverlap(o, index) }, kbd(String(index + 1)), h('div', {}, h('b', {}, name), h('p', {}, text)))),
+    chosen === 0 && h('pre', { class: 'brief' }, `Handoff brief, drafted for "${ss[0].title}"\n\nSummary\n  ${ss[1].summary}\n\nPrompts so far\n  ${turnsOf(ss[1]).filter((turn) => turn.role === 'user').map((turn) => turn.text).join('\n  ')}\n\nEdited and uncommitted\n  ${donor.root} on ${donor.branch ?? 'no branch'}, ${count(donor.dirty.length, 'uncommitted path')}\n\nLeft to do\n  ${what(ss[1])}`)));
+}
+
+// The preview is the next zoom level, drawn small: what the row at point
+// would show once it is in focus.
+function peekSession(s) {
+  const turns = turnsOf(s);
+  return [
+    titleRow(dot(s.state), h('h1', {}, s.title)),
+    vitals(hx(s), s.model, controlTag(s), s.term ? `${s.term.tty}, pane ${s.term.pane}` : 'no terminal', wtChip(T[s.wt])),
+    h('p', { class: 'sumline' }, s.summary),
+    s.links.length > 0 && h('div', { class: 'pills' }, s.links.slice(0, 5).map(([oid]) => pill(O[oid]))),
+    s.ask && askBar(s),
+    h('div', { class: 'sec' }, turns.length > 2 ? `The last 2 of ${turns.length} turns` : 'Conversation'),
+    turns.slice(-2).map(turnEl(s)), s.state === 'working' && liveEl(s),
+  ];
+}
+const peekOverlap = (o) => [
+  titleRow(ic('overlap', o.level), h('h1', {}, o.kind)),
+  vitals(o.where, o.note),
+  h('div', { class: 'sec' }, 'Sessions'), o.sessions.map((id) => rowEl(rowSession(S[id]))),
+  h('p', { class: 'sumline' }, 'Zoom in to fold one into the other, distill both into a fresh session, or mute the overlap.'),
+];
+function peekPage(ent) {
+  const { pg, sections } = sectionsOf(view(ent));
+  return [pg.head(), sections.map((sec) => [secLabel(sec), sec.rows.slice(0, 8).map((row) => rowEl(row)), sec.rows.length > 8 && h('div', { class: 'more' }, `and ${sec.rows.length - 8} more`)]), sections.length === 0 && h('p', { class: 'empty' }, pg.empty ?? 'Nothing here.'), pg.after?.()];
+}
+function peekPane(row) {
+  const ent = row?.ent;
+  if (!ent) return h('aside', { class: 'peek' }, h('p', { class: 'none' }, row?.hint ?? 'Nothing to preview.'));
+  const body = ent.t === 'session' ? peekSession(S[ent.id]) : ent.t === 'overlap' ? peekOverlap(overlapOf(ent.id)) : peekPage(ent);
+  return h('aside', { class: 'peek', 'data-peek': '' }, h('div', { class: 'peek-tag' }, 'Preview', h('span', { class: 'grow' }), kbd(KEYMAPS[st.keymap].right), 'zooms in'), body);
+}
+
+function renderBar() {
+  const root = st.path[0].ent.id, asks = needs().length;
+  const tab = (id, label, cls = '') => h('button', { class: `lens${root === id ? ' on' : ''}${cls}`, 'data-lens': id, title: `SPC ${LENS[id].key}` }, kbd(LENS[id].key), h('span', {}, label));
+  $('#bar').replaceChildren(
+    h('span', { class: 'brand' }, ic('logo'), h('span', { class: 'name' }, 'Switchboard'), h('span', { class: 'mock' }, 'mockup')),
+    kbd(' '), ...BAR.map((id) => tab(id, LENS[id].short ?? LENS[id].name)),
+    h('span', { class: 'grow' }), tab('needs', asks ? [String(asks), h('span', { class: 'words' }, ' need you')] : 'Nothing needs you', asks ? ' some' : ''));
+}
+function renderMain(dir) {
+  const main = $('#main'), v = cur();
+  // Redrawing must cost the reader neither a half-typed reply nor their place.
+  const active = document.activeElement;
+  const held = active?.dataset?.keep ? { keep: active.dataset.keep, from: active.selectionStart, to: active.selectionEnd } : null;
+  for (const el of main.querySelectorAll('[data-scroll]')) st.scrolls[el.dataset.scroll] = { top: el.scrollTop, end: el.scrollHeight - el.scrollTop - el.clientHeight < 40 };
+  let kids, layout = 'leaf';
+  if (v.ent.t === 'session') kids = [viewSession(S[v.ent.id])];
+  else if (v.ent.t === 'overlap') kids = [viewOverlap(overlapOf(v.ent.id))];
+  else {
+    const shown = sectionsOf(v), { rows } = shown;
+    // A row that went away, such as an answered ask, hands point to the row
+    // that took its place, so the next one is already under point.
+    if (!rows.some((row) => row.id === v.point)) v.point = rows[Math.min(v.at, rows.length - 1)]?.id ?? null;
+    v.at = Math.max(rows.findIndex((row) => row.id === v.point), 0);
+    layout = previewOn() ? 'split' : 'solo';
+    kids = [focusPane(v, shown), previewOn() && peekPane(rows.find((row) => row.id === v.point))];
+  }
+  main.className = `${layout}${dir ? ` ${dir}` : ''}`;
+  main.replaceChildren(...kids.filter(Boolean));
+  for (const el of main.querySelectorAll('[data-scroll]')) {
+    const was = st.scrolls[el.dataset.scroll];
+    // A conversation opens at its end and stays there unless it was scrolled up.
+    el.scrollTop = el.dataset.scroll.startsWith('conv:') ? (was && !was.end ? was.top : el.scrollHeight) : was?.top ?? 0;
+  }
+  main.querySelector('.focus .row.point')?.scrollIntoView({ block: 'nearest' });
+  const again = held && main.querySelector(`[data-keep="${held.keep}"]`);
+  if (again) { again.focus(); again.setSelectionRange(held.from, held.to); }
+}
+function render(dir) {
+  renderBar();
+  renderMain(dir);
+  renderLine();
+  document.title = `${st.path.map((v) => nameOf(v.ent)).reverse().join(' · ')} · Switchboard (mockup)`;
 }
 
 // ---------- what the daemon would be asked to do ----------
@@ -950,7 +1121,7 @@ const act = (name, effect) => echo({ name, effect });
 const say = (text) => echo({ say: text });
 function focusTerminal(s) {
   if (s.term) return act('FocusTerminal', `wezterm cli activate-pane --pane-id ${s.term.pane}  (${s.term.tty}, ${s.uri})`);
-  visit({ t: 'session', id: s.id });
+  if (!same(cur().ent, { t: 'session', id: s.id })) zoomIn({ t: 'session', id: s.id });
   say(`${s.uri} has no terminal: it was started here and is driven over ACP.`);
 }
 function openObject(o) {
@@ -959,39 +1130,43 @@ function openObject(o) {
   const path = o.kind === 'pr' ? `pull/${o.ref.slice(1)}` : o.kind === 'issue' ? `issues/${o.ref.slice(1)}` : o.kind === 'commit' ? `commit/${o.ref}` : '';
   act('OpenUrl', `/usr/bin/open https://${o.repo ? `github.com/${o.repo}/${path}` : 'agentclientprotocol.com'}`);
 }
+const forkSession = (s) => act('ForkSession', `${s.harness} acp · session/fork ${s.uri}`);
 /** The mockup's stand-in for a session doing its turn. */
 function finishLater(s, text) {
   setTimeout(() => {
     turnsOf(s).push({ role: 'assistant', steps: 3, text });
-    Object.assign(s, { state: 'idle', age: 0, partial: null, unread: !st.slots.some((slot) => same(slot.buf, { t: 'session', id: s.id })) });
+    Object.assign(s, { state: 'idle', age: 0, partial: null, unread: !same(cur().ent, { t: 'session', id: s.id }) });
     render();
   }, 2800);
 }
+/** After an answer given from a list, point stays where it is, so that the next ask comes to it. */
+function answered(name, effect) {
+  if (!isLeaf(cur().ent)) cur().point = null;
+  act(name, effect);
+  render();
+}
 function send(s, text) {
-  const how = s.state === 'working' ? st.delivery[s.id] ?? 'steer' : null;
+  const how = s.state === 'working' ? deliveryOf(s) : null;
   turnsOf(s).push({ role: 'user', text, how });
   st.drafts[s.id] = '';
   // Sent means done here: back to normal, so the next key moves on.
   document.activeElement?.blur?.();
   Object.assign(s, { ask: null, state: 'working', step: 'thinking', elapsed: 0, partial: null });
-  act('Prompt', s.control === 'acp' ? `acp session/prompt → ${s.uri}` : `bridge → ${s.uri}, deliverAs ${how ?? 'prompt'}`);
-  render();
+  answered('Prompt', s.control === 'acp' ? `acp session/prompt → ${s.uri}` : `bridge → ${s.uri}, deliverAs ${how ?? 'prompt'}`);
   finishLater(s, 'Done. A real session would answer here; the mockup only shows the round trip.');
 }
 function permit(s, choice) {
   const command = s.ask.command;
   Object.assign(s, { ask: null, state: 'working', step: command, elapsed: 0 });
-  act('AnswerPermission', `session/request_permission → ${choice}  (${s.uri})`);
-  render();
+  answered('AnswerPermission', `session/request_permission → ${choice}  (${s.uri})`);
   if (choice.startsWith('allow')) finishLater(s, 'Pushed. #9373 and #9374 are up to date with the branch.');
   else finishLater(s, 'Understood. I did not push.');
 }
 function seen(s) {
   Object.assign(s, { ask: null, state: 'idle', age: s.waited, unread: false });
-  act('MarkSeen', s.uri);
-  render();
+  answered('MarkSeen', s.uri);
 }
-function stop(s) {
+function stopTurn(s) {
   act('CancelTurn', s.control === 'acp' ? `acp session/cancel → ${s.uri}` : `bridge → ${s.uri}, abort`);
   Object.assign(s, { state: 'idle', age: 0, partial: null });
   render();
@@ -1000,265 +1175,241 @@ function move(ss, w) {
   for (const s of ss) { s.ws = w.id; s.suggest = null; }
   st.marked.clear();
   act('MoveSession', `${ss.map((s) => s.uri).join(', ')} → ${w.name}`);
-  pointTo(ss[0].id);
   render();
 }
-function choose(o, index) {
+function chooseOverlap(o, index) {
   st.chosen[o.id] = index;
-  if (index === 2) { o.muted = true; act('MuteOverlap', `${o.sessions.map((sid) => S[sid].uri).join(' + ')}`); }
-  else act(index === 0 ? 'DraftHandoff' : 'DistillSession', o.sessions.map((sid) => S[sid].uri).join(' + '));
+  if (index === 2) { o.muted = true; act('MuteOverlap', o.sessions.map((id) => S[id].uri).join(' + ')); }
+  else act(index === 0 ? 'DraftHandoff' : 'DistillSession', o.sessions.map((id) => S[id].uri).join(' + '));
   render();
 }
 
-// ---------- the bottom line ----------
-function hints() {
-  const k = KEYMAPS[st.keymap], node = pointNode(), s = targetSession();
-  if (st.mode === 'INSERT') return [['Enter', 'send'], ['Esc', 'normal']];
-  if (st.mode === 'PICKER') return [['↑', ''], ['↓', 'move'], ['Enter', 'open'], ['Esc', 'cancel']];
-  if (st.mode === 'LEADER') return [['Esc', 'cancel']];
-  const answer = s?.ask?.kind === 'approval' ? [['a', 'allow'], ['d', 'deny']] : s?.ask?.kind === 'question' ? [['1', ''], ['2', 'answer']] : s?.ask ? [['x', 'seen']] : [];
-  if (st.focus !== 'rail') return [...answer, s && [k.insert, 'reply'], s?.term && ['Enter', 'terminal'], [k.left, 'rail'], [' ', 'leader']].filter(Boolean);
-  if (node?.s) return [...answer, ['Enter', node.s.term ? 'terminal' : 'open'], [k.right, 'open here'], [k.insert, 'reply'], ['K', 'card'], ['m', 'mark'], [' ', 'leader']];
-  if (node?.foldable) return [['Enter', node.kind === 'project' || node.kind === 'ws' ? 'open' : 'fold'], ['Tab', 'fold'], ['K', 'card'], ['n', 'next ask'], [' ', 'leader']];
-  return [['Enter', 'open'], ['K', 'card'], ['n', 'next ask'], [' ', 'leader']];
+// ---------- moving: between lenses, and in and out of things ----------
+function zoomIn(ent, point = null) {
+  cur().filtering = false;
+  st.path.push(view(ent, point));
+  if (ent.t === 'session') S[ent.id].unread = false;
+  render('zin');
 }
-function renderLine() {
-  const node = pointNode(), count = tally(), s = targetSession();
-  const where = st.leader ? ['SPC', ...st.leader.map((key) => KEYCAP[key] ?? key)].join(' ') + ' …'
-    : st.pending ? `${st.pending} …`
-      : s ? [h('span', { class: 'uri' }, s.uri), ` · ${s.title}`]
-        : node?.kind === 'ws' ? `workstream · ${node.w.name}` : node?.kind === 'project' ? `project · ${node.p.name}` : node?.kind === 'overlap' ? `overlap · ${node.o.kind}` : '';
-  $('#line').replaceChildren(
-    h('span', { class: `mode ${st.mode}` }, st.mode),
-    h('span', { class: 'km', title: 'The keymap the daemon serves' }, st.keymap),
-    st.echo
-      ? h('span', { class: 'echo' }, st.echo.say ?? [h('span', { class: 'name' }, `→ daemon  ${st.echo.name}`), '  ', h('code', {}, st.echo.effect), h('span', { class: 'not' }, '  · not run, this is a mockup')])
-      : h('span', { class: 'where' }, where, st.marked.size > 0 && ` · ${st.marked.size} marked`),
-    h('span', { class: 'grow' }),
-    h('span', { class: 'hints' }, hints().map(([key, label]) => h('span', {}, kbd(key), label))),
-    h('span', { class: 'tal' }, dot('needs'), count.needs), h('span', { class: 'tal' }, dot('working'), count.working), h('span', { class: 'tal' }, dot('idle'), count.idle));
+function zoomOut() {
+  if (st.path.length === 1) return say('This is the top of the lens. SPC goes to another.');
+  if (isLens('choose')) st.chooser = null;
+  st.path.pop();
+  render('zout');
 }
-function render() {
-  renderRail();
-  renderWork();
-  renderLine();
-  document.body.classList.toggle('in-slot', st.focus !== 'rail');
-  document.title = `(${tally().needs}) Switchboard`;
-  if (st.card?.why === 'point') pointCard();
+/** Enter: the real thing. A terminal for a session, the link for an object. */
+function primary(row) {
+  if (!row) return;
+  if (isLens('choose')) return picked(row);
+  if (isLens('jump')) return teleport(row.ent);
+  if (row.enter) return row.enter();
+  if (row.s) return focusTerminal(row.s);
+  if (row.ent?.t === 'object') return openObject(O[row.ent.id]);
+  if (row.ent) return zoomIn(row.ent);
+  say(row.hint);
 }
-function setFocus(target) {
-  st.focus = target;
-  if (target !== 'rail') st.active = target;
-  $('#rail').classList.toggle('focus', target === 'rail');
-  document.querySelectorAll('.slot').forEach((el, index) => el.classList.toggle('focus', index === target));
-  document.body.classList.toggle('in-slot', target !== 'rail');
-  renderLine();
+function into(row) {
+  if (!row) return;
+  if (isLens('choose')) return picked(row);
+  if (isLens('jump')) return teleport(row.ent);
+  if (row.ent) zoomIn(row.ent); else say('Nothing further in. Enter opens it.');
 }
-
-// ---------- detail cards ----------
-/** A line of facts. Each is an item of its own, so the gaps between them hold. */
-const meta = (...parts) => h('div', { class: 'cm' }, parts.filter(Boolean).map((part) => (typeof part === 'string' ? h('span', {}, part) : part)));
-function cardFor(ent) {
+/** The thing under attention, as the session, workstream, project and repository it belongs to. */
+function context() {
+  const ent = pointRow()?.ent ?? cur().ent;
+  const s = ent.t === 'session' || ent.t === 'links' ? S[ent.id] : null;
+  const w = s ? W[s.ws] : ent.t === 'ws' ? W[ent.id] : null;
+  const tree = s ? T[s.wt] : ent.t === 'worktree' ? T[ent.id] : null;
+  const o = ent.t === 'object' ? O[ent.id] : null;
+  return {
+    session: s && sid(s), ws: w && `ws:${w.id}`, object: o && `object:${o.id}`,
+    project: w ? `project:${w.project}` : ent.t === 'project' ? `project:${ent.id}` : null,
+    repo: tree ? `repo:${tree.repo}` : ent.t === 'repo' ? `repo:${ent.id}` : o?.repo ? `repo:${REPOS.find((repo) => repo.name === o.repo)?.id}` : null,
+  };
+}
+/** Switches lens, with point on the row the thing under attention belongs to. */
+function lens(id) {
+  const c = context();
+  const point = { projects: c.project, sessions: c.session, needs: c.session, repos: c.repo, workstreams: c.ws, objects: c.object }[id];
+  st.last = st.path;
+  st.chooser = null;
+  st.path = [view({ t: 'lens', id }, point ?? null)];
+  render();
+}
+function lastView() {
+  if (!st.last) return say('No earlier view yet.');
+  [st.path, st.last] = [st.last, st.path];
+  render();
+}
+/** The path a thing has through its own lens, so that zooming out from it goes somewhere sensible. */
+function naturalPath(ent) {
+  const root = (id, point) => view({ t: 'lens', id }, point);
   if (ent.t === 'session') {
     const s = S[ent.id], w = W[s.ws];
-    return [
-      h('div', { class: 'ct' }, dot(s.state), s.title),
-      meta(hx(s), s.model, controlTag(s), s.term ? `${s.term.tty} · pane ${s.term.pane}` : 'no terminal', wt(s)),
-      h('p', {}, s.summary),
-      s.ask ? h('p', { class: 'q' }, s.ask.command ? ['Wants to run ', h('code', {}, s.ask.command)] : s.ask.text)
-        : s.state === 'working' && h('div', { class: 'ck' }, dot('working'), h('code', {}, s.step), age(s.elapsed)),
-      s.links.length > 0 && h('div', { class: 'pills' }, s.links.slice(0, 4).map(([oid]) => pill(O[oid], true))),
-      overlapsOf(s.id).map((o) => h('div', { class: 'ck' }, ic('overlap', o.level), h('span', { class: 't' }, ovText(o)))),
-      h('div', { class: 'foot' }, w ? `${P[w.project].name} › ${w.name}` : 'Ungrouped', h('span', { class: 'grow' }), s.uri),
-    ];
+    return w ? [root('projects', `project:${w.project}`), view({ t: 'project', id: w.project }, `ws:${w.id}`), view({ t: 'ws', id: w.id }, sid(s)), view(ent)] : [root('sessions', sid(s)), view(ent)];
   }
-  if (ent.t === 'ws') {
-    const w = W[ent.id], ss = sessionsOf(w);
-    return [
-      h('div', { class: 'ct' }, dot(rollup(ss)), w.name),
-      meta(P[w.project].name, w.status, ss.length === 1 ? '1 session' : `${ss.length} sessions`),
-      h('p', {}, w.summary),
-      objectsOf(ss).filter((link) => link.o.kind === 'pr').map(({ o }) => h('div', { class: 'ck' }, ic('pr'), h('code', {}, o.ref), prMarks(o), h('span', { class: 't' }, o.title))),
-      ss.map((s) => h('div', { class: 'ck' }, dot(s.state), h('span', { class: 't' }, s.title), h('span', { class: 'grow' }), hx(s))),
-      overlapsIn(w).map((o) => h('div', { class: 'ck' }, ic('overlap', o.level), h('span', { class: 't' }, ovText(o)))),
-    ];
-  }
-  if (ent.t === 'project') {
-    const p = P[ent.id];
-    return [
-      h('div', { class: 'ct' }, h('i', { class: 'sq', style: `background:${p.hue}` }), p.name),
-      meta(p.repos.join(' · ')),
-      wsOf(p).map((w) => h('div', { class: 'ck' }, dot(rollup(sessionsOf(w))), h('span', { class: 't' }, w.name), h('span', { class: 'grow' }), w.status !== 'active' && h('span', { class: 'mk' }, w.status), h('span', { class: 'mk' }, sessionsOf(w).length))),
-    ];
-  }
-  if (ent.t === 'overlap') {
-    const o = OVERLAPS.find((overlap) => overlap.id === ent.id);
-    return [
-      h('div', { class: 'ct' }, ic('overlap', o.level), o.kind),
-      h('p', {}, `${o.where}. ${o.note}.`),
-      o.sessions.map((sid) => h('div', { class: 'ck' }, dot(S[sid].state), h('span', { class: 't' }, S[sid].title), h('span', { class: 'grow' }), hx(S[sid]))),
-      h('div', { class: 'foot' }, 'Enter opens the choices. Nothing is merged for you.'),
-    ];
-  }
-  const o = O[ent.id];
-  const from = SESSIONS.flatMap((s) => s.links.filter(([oid]) => oid === o.id).map(([, rel]) => ({ s, rel })));
-  return [
-    h('div', { class: 'ct' }, ic(o.kind), o.ref, o.state && h('span', { class: 'tag' }, o.state)),
-    o.title && h('p', {}, o.title),
-    meta(KIND_WORD[o.kind], o.repo, o.inferred && 'inferred from pasted text'),
-    o.pr && [
-      h('div', { class: 'ck' }, prMarks(o), o.pr.ci === 'fail' && h('span', { class: 'mk bad' }, o.pr.checks.filter((check) => check[1] === false).map((check) => check[0]).join(', ')), h('span', { class: 'grow' }), h('code', {}, o.pr.on ? `on ${O[o.pr.on].ref}` : `${o.pr.base} ← ${o.pr.head}`)),
-      o.pr.threads.slice(0, 2).map(([path, line, text]) => h('div', { class: 'ck' }, ic('comment', 'needs'), h('span', { class: 't' }, `${path.split('/').pop()}:${line}  ${text}`))),
-    ],
-    from.map(({ s, rel }) => h('div', { class: 'ck' }, dot(s.state), h('span', { class: 't' }, s.title), h('span', { class: 'grow' }), h('span', { class: 'mk' }, REL_WORD[rel]))),
-  ];
+  if (ent.t === 'ws') return [root('projects', `project:${W[ent.id].project}`), view({ t: 'project', id: W[ent.id].project }, `ws:${ent.id}`), view(ent)];
+  if (ent.t === 'project') return [root('projects', `project:${ent.id}`), view(ent)];
+  if (ent.t === 'repo') return [root('repos', `repo:${ent.id}`), view(ent)];
+  if (ent.t === 'worktree') return [root('repos', `repo:${T[ent.id].repo}`), view({ t: 'repo', id: T[ent.id].repo }, `worktree:${ent.id}`), view(ent)];
+  return [root('objects', `object:${ent.id}`), view(ent)];
 }
-let hoverTimer = null, lastMove = 0;
-document.addEventListener('mousemove', (event) => { if (event.movementX || event.movementY) lastMove = performance.now(); });
-function showCard(ent, rect, why) {
-  const card = $('#card');
-  st.card = { ent, why };
-  card.replaceChildren(...cardFor(ent).flat(4).filter(Boolean));
-  card.hidden = false;
-  // Beside a rail row; below anything in a slot.
-  const beside = rect.right <= $('#rail').getBoundingClientRect().right + 2;
-  const left = beside ? rect.right + 10 : Math.min(rect.left, innerWidth - card.offsetWidth - 12);
-  const top = beside ? rect.top - 8 : rect.bottom + 8;
-  card.style.left = `${Math.max(12, left)}px`;
-  card.style.top = `${Math.max(12, Math.min(top, innerHeight - card.offsetHeight - 40))}px`;
+function teleport(ent) {
+  st.last = st.path.slice(0, -1);
+  st.path = naturalPath(ent);
+  if (ent.t === 'session') S[ent.id].unread = false;
+  render('zin');
 }
-function closeCard() {
-  clearTimeout(hoverTimer);
-  st.card = null;
-  $('#card').hidden = true;
+function jump() {
+  st.path.push(Object.assign(view({ t: 'lens', id: 'jump' }), { filtering: true }));
+  render('zin');
+  $('[data-keep="filter"]').focus();
 }
-function hoverCard(ent, anchor) {
-  clearTimeout(hoverTimer);
-  // Only a pointer that was really moved here: a redraw under a resting
-  // pointer must not pop a card.
-  hoverTimer = setTimeout(() => {
-    if (performance.now() - lastMove < 600 && st.mode === 'NORMAL' && st.card?.why !== 'point' && anchor.isConnected) showCard(ent, anchor.getBoundingClientRect(), 'hover');
-  }, 380);
+function chooseWorkstream(ss) {
+  st.chooser = { title: `Move ${ss.length === 1 ? ss[0].title : count(ss.length, 'session')} to`, onPick: (ent) => move(ss, W[ent.id]) };
+  st.path.push(Object.assign(view({ t: 'lens', id: 'choose' }), { filtering: true }));
+  render('zin');
+  $('[data-keep="filter"]').focus();
 }
-function hideHover() {
-  clearTimeout(hoverTimer);
-  if (st.card?.why === 'hover') closeCard();
+function picked(row) {
+  const { onPick } = st.chooser;
+  st.chooser = null;
+  st.path.pop();
+  onPick(row.ent);
 }
-function pointCard() {
-  const node = pointNode(), ent = node && entityOf(node), row = $('#rail .row.point');
-  if (ent && row && st.focus === 'rail') showCard(ent, row.getBoundingClientRect(), 'point');
-  else closeCard();
+/** The next or previous thing of the same kind in the list one level up, without going there and back. */
+function sibling(step) {
+  if (st.path.length < 2) return;
+  const parent = st.path[st.path.length - 2], kind = cur().ent.t;
+  const rows = isLeaf(parent.ent) ? [] : sectionsOf(parent).rows.filter((row) => row.ent?.t === kind);
+  const at = rows.findIndex((row) => same(row.ent, cur().ent));
+  // One that has left the list, such as an answered ask, hands on to the list's first.
+  const next = at === -1 ? rows[step > 0 ? 0 : rows.length - 1] : rows[at + step];
+  if (!next) return say(step > 0 ? 'Nothing after this in the list above.' : 'Nothing before this in the list above.');
+  parent.point = next.id;
+  st.path[st.path.length - 1] = view(next.ent);
+  if (next.s) next.s.unread = false;
+  render(step > 0 ? 'zin' : 'zout');
+}
+function movePoint(to) {
+  const v = cur(), { rows } = sectionsOf(v);
+  if (!rows.length) return;
+  const at = Math.max(rows.findIndex((row) => row.id === v.point), 0);
+  v.point = rows[to === 'top' ? 0 : to === 'bottom' ? rows.length - 1 : Math.min(Math.max(at + to, 0), rows.length - 1)].id;
+  render();
+}
+function leafScroll(to) {
+  const el = $('#main .conv') ?? $('#main .page');
+  if (to === 'top' || to === 'end') el.scrollTop = to === 'top' ? 0 : el.scrollHeight;
+  else el.scrollBy({ top: to * 80 });
+}
+function startFilter() {
+  cur().filtering = true;
+  render();
+  $('[data-keep="filter"]').focus();
+}
+/** Opens the reply box. A turn under way is not interrupted unless steering was asked for. */
+function insert(s, how = 'follow-up') {
+  if (!s) return say('No session at point.');
+  if (s.control === 'ro') return say(`${s.uri} is read-only here: ${HARNESS[s.harness]} has no bridge. Fork it over ACP, or press Enter for its terminal.`);
+  if (s.state === 'working') st.delivery[s.id] = how;
+  if (same(cur().ent, { t: 'session', id: s.id })) render(); else zoomIn({ t: 'session', id: s.id });
+  $(`[data-keep="reply:${s.id}"]`).focus();
+}
+function toggleMark(row) {
+  if (st.marked.has(row.s.id)) st.marked.delete(row.s.id); else st.marked.add(row.s.id);
+  movePoint(1);
 }
 
 // ---------- leader keys ----------
-function targetSession() {
-  if (st.focus === 'rail') return pointNode()?.s ?? null;
-  const buf = st.slots[st.focus].buf;
-  return buf.t === 'session' ? S[buf.id] : null;
-}
-const withSession = (run) => { const s = targetSession(); if (s) run(s); else say('No session at point.'); };
-function lastBuffer() {
-  const slot = st.slots[st.active];
-  if (slot.prev) visit(slot.prev); else say('This slot has shown nothing else yet.');
-}
-function split() {
-  if (st.slots.length > 1) return say('Two slots are open already.');
-  const node = pointNode(), wanted = st.focus === 'rail' && node ? entityOf(node) : null;
-  st.slots.push({ buf: wanted ?? { ...st.slots[0].buf }, prev: null, preview: null, scroll: null });
-  st.active = 1;
-  st.focus = 1;
-  render();
-}
-function closeSlot() {
-  if (st.slots.length === 1) return say('The last slot stays.');
-  st.slots.splice(st.active, 1);
-  st.active = 0;
-  st.focus = 0;
-  render();
-}
-function only() {
-  st.slots = [st.slots[st.active]];
-  st.active = 0;
-  if (st.focus !== 'rail') st.focus = 0;
-  render();
-}
-function focusDir(step) {
-  const order = ['rail', ...st.slots.map((_, index) => index)];
-  setFocus(order[Math.min(Math.max(order.indexOf(st.focus) + step, 0), order.length - 1)]);
-}
 function consolidate() {
-  const node = pointNode();
   if (st.marked.size >= 2) {
-    st.markedOverlap = { id: 'marked', kind: 'Marked by you', level: 'notice', sessions: [...st.marked], where: `${st.marked.size} sessions`, note: '' };
-    return visit({ t: 'overlap', id: 'marked' });
+    st.markedOverlap = { id: 'marked', kind: 'Marked by you', level: 'notice', sessions: [...st.marked], where: 'the sessions you marked', note: '' };
+    return zoomIn({ t: 'overlap', id: 'marked' });
   }
-  const o = node?.kind === 'overlap' ? node.o : targetSession() && overlapsOf(targetSession().id)[0];
-  if (o) visit({ t: 'overlap', id: o.id }); else say('Mark two sessions with m, or put point on an overlap.');
+  const row = pointRow(), s = subjectSession();
+  const o = row?.ent?.t === 'overlap' ? overlapOf(row.ent.id) : s ? overlapsOf(s.id)[0] : null;
+  if (o) zoomIn({ t: 'overlap', id: o.id }); else say('Nothing to consolidate: mark two sessions with m, or put point on an overlap.');
 }
 function moveSessions() {
-  const ss = st.marked.size ? [...st.marked].map((sid) => S[sid]) : [targetSession()].filter(Boolean);
-  if (!ss.length) return say('No session at point, and none marked.');
-  openPicker('workstreams', (item) => move(ss, W[item.buf.id]));
+  const ss = st.marked.size ? [...st.marked].map((id) => S[id]) : [subjectSession()].filter(Boolean);
+  if (ss.length) chooseWorkstream(ss); else say('No session at point to move.');
 }
-function muteAtPoint() {
-  const node = pointNode();
-  if (node?.kind !== 'overlap') return say('Put point on an overlap first.');
-  node.o.muted = true;
-  act('MuteOverlap', node.o.sessions.map((sid) => S[sid].uri).join(' + '));
+function muteOverlap() {
+  const row = pointRow(), s = subjectSession();
+  const o = cur().ent.t === 'overlap' ? overlapOf(cur().ent.id) : row?.ent?.t === 'overlap' ? overlapOf(row.ent.id) : s ? overlapsOf(s.id)[0] : null;
+  if (!o) return say('No overlap at point.');
+  o.muted = true;
+  act('MuteOverlap', o.sessions.map((id) => S[id].uri).join(' + '));
   render();
 }
 function openAtPoint() {
-  const buf = st.focus === 'rail' ? null : st.slots[st.focus].buf;
-  const s = targetSession();
-  const o = buf?.t === 'object' ? O[buf.id] : s ? objectsOf([s])[0]?.o : pointNode()?.w ? objectsOf(sessionsOf(pointNode().w))[0]?.o : null;
-  if (o) openObject(o); else say('Nothing to open at point.');
+  const v = cur(), ent = pointRow()?.ent ?? v.ent;
+  const o = ent.t === 'object' ? O[ent.id] : ent.t === 'session' ? objectsOf([S[ent.id]])[0]?.o : ent.t === 'ws' ? objectsOf(sessionsOf(W[ent.id]))[0]?.o : v.ent.t === 'object' ? O[v.ent.id] : null;
+  if (o) openObject(o); else say('Nothing linked here to open.');
 }
-function toggleTheme() {
-  const root = document.documentElement;
-  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+function newSession() {
+  const ent = pointRow()?.ent ?? cur().ent, s = subjectSession();
+  const tree = s ? T[s.wt] : ent.t === 'worktree' ? T[ent.id] : null;
+  act('NewSession', `omp acp · session/new in ${tree?.root ?? 'a directory you choose'}${ent.t === 'ws' ? `, in ${W[ent.id].name}` : ''}`);
 }
+const withSession = (run) => () => { const s = subjectSession(); if (s) run(s); else say('No session at point.'); };
 function toggleKeymap() {
   st.keymap = st.keymap === 'ijkl' ? 'hjkl' : 'ijkl';
   render();
-  say(`Keymap ${st.keymap}: ${Object.entries(KEYMAPS[st.keymap]).map(([name, key]) => `${key} ${name}`).join(', ')}.`);
+  say(`Keymap ${st.keymap}: ${Object.values(KEYMAPS[st.keymap]).slice(0, 4).join(' ')} move, ${KEYMAPS[st.keymap].insert} replies.`);
 }
+function togglePreview() {
+  if (innerWidth < 560) return say('This window is too narrow for a preview.');
+  st.preview = !previewOn();
+  render();
+}
+/** Under SPC: first where to go, then what to do to the thing at point. */
 function leaderMap() {
-  const k = KEYMAPS[st.keymap];
+  const go = (id) => [LENS[id].name, () => lens(id), 'go'];
   return {
-    ' ': ['Jump to anything', () => openPicker('all')],
-    Tab: ['Last buffer', lastBuffer],
-    s: ['+sessions', {
-      s: ['Switch session', () => openPicker('sessions')], t: ['Go to its terminal', () => withSession(focusTerminal)], x: ['Stop the turn', () => withSession(stop)],
-      f: ['Fork over ACP', () => withSession((s) => act('ForkSession', `${s.harness} acp · session/fork ${s.uri}`))],
-      n: ['New session here', () => act('NewSession', 'acp session/new in the workstream at point')], r: ['Resume a closed one', () => act('ResumeSession', 'acp session/resume, chosen from History')],
+    p: go('projects'), s: go('sessions'), r: go('repos'), w: go('workstreams'), o: go('objects'), n: go('needs'),
+    ' ': ['Jump to anything', jump, 'go'],
+    Tab: ['Last view', lastView, 'go'],
+    a: ['+session', {
+      n: ['New session here', newSession],
+      f: ['Fork over ACP', withSession(forkSession)],
+      x: ['Stop the turn', withSession((s) => (s.state === 'working' ? stopTurn(s) : say(`${s.uri} is not in a turn.`)))],
+      r: ['Resume a closed session', () => { const row = pointRow(); if (row?.id.startsWith('closed:')) row.enter(); else say('Point is not on a closed session.'); }],
+      t: ['Go to its terminal', withSession(focusTerminal)],
     }],
-    p: ['+objects', { p: ['Find an object', () => openPicker('objects')], o: ['Open at point', openAtPoint], y: ['Copy its link', () => say('Copied. (Not really: this is a mockup.)')] }],
     g: ['+group', {
-      c: ['Consolidate', consolidate], m: ['Move to a workstream', moveSessions], u: ['Mute this overlap', muteAtPoint],
-      l: ['Pin a link here', () => act('PinObject', 'the URL on the clipboard, to the session at point')], n: ['New workstream from marked', () => act('NewWorkstream', `${st.marked.size || 1} session(s)`)],
+      c: ['Consolidate', consolidate],
+      w: ['Move to a workstream', moveSessions],
+      l: ['Pin a link', withSession((s) => act('PinObject', `a pull request, issue, thread or URL → ${s.uri}`))],
+      m: ['Mute this overlap', muteOverlap],
     }],
-    w: ['+window', { v: ['Split', split], d: ['Close this slot', closeSlot], o: ['Only this slot', only], [k.left]: ['Focus left', () => focusDir(-1)], [k.right]: ['Focus right', () => focusDir(1)], b: ['Work board', () => visit({ t: 'board' })] }],
-    t: ['+toggle', { t: ['Light or dark', toggleTheme], k: [`Keymap ${st.keymap === 'ijkl' ? 'hjkl' : 'ijkl'}`, toggleKeymap] }],
+    t: ['+toggle', {
+      k: [`Keymap ${st.keymap === 'ijkl' ? 'hjkl' : 'ijkl'}`, toggleKeymap],
+      v: ['Preview pane', togglePreview],
+    }],
     '?': ['All keys', toggleHelp],
   };
 }
-function leaderLevel() {
-  let level = leaderMap();
-  for (const key of st.leader) level = level[key][1];
-  return level;
-}
+const leaderLevel = () => st.leader.reduce((map, key) => map[key][1], leaderMap());
+const leaderPath = (keys) => ['SPC', ...keys.map(cap)].join(' ');
 function renderWhichKey() {
+  const entries = Object.entries(leaderLevel());
+  const entry = ([key, [label, next]]) => h('div', { class: `wk${typeof next === 'function' ? '' : ' prefix'}`, onclick: () => leaderKey({ key, preventDefault() {} }) }, kbd(key), h('span', {}, label));
+  const groups = st.leader.length ? [[null, entries]] : [['Go to', entries.filter(([, [, , group]]) => group === 'go')], ['Do', entries.filter(([, [, , group]]) => group !== 'go')]];
   const el = $('#whichkey');
-  el.hidden = !st.leader;
-  if (!st.leader) return;
-  el.replaceChildren(
-    h('div', { class: 'wk-path' }, ['SPC', ...st.leader.map((key) => KEYCAP[key] ?? key)].join(' ')),
-    ...Object.entries(leaderLevel()).map(([key, [label, target]]) => h('div', { class: `wk${typeof target === 'function' ? '' : ' prefix'}` }, kbd(key), h('span', { class: 'lbl' }, label))));
+  el.replaceChildren(h('div', { class: 'wk-path' }, `${leaderPath(st.leader)} …`),
+    ...groups.map(([label, list]) => h('div', { class: `wk-group${label ? '' : ' bare'}` }, label && h('div', { class: 'wk-label' }, label), h('div', { class: 'wk-keys' }, list.map(entry)))));
+  el.hidden = false;
+}
+function startLeader() {
+  st.leader = [];
+  renderWhichKey();
+  renderLine();
 }
 function endLeader() {
   st.leader = null;
-  st.mode = 'NORMAL';
-  renderWhichKey();
+  $('#whichkey').hidden = true;
   renderLine();
 }
 function leaderKey(event) {
@@ -1266,258 +1417,173 @@ function leaderKey(event) {
   event.preventDefault();
   const hit = leaderLevel()[event.key];
   if (!hit) {
-    const path = ['SPC', ...st.leader, event.key].map((key) => KEYCAP[key] ?? key).join(' ');
+    const path = leaderPath([...st.leader, event.key]);
     endLeader();
     return say(`${path} is not bound.`);
   }
-  if (typeof hit[1] === 'function') { endLeader(); hit[1](); } else { st.leader.push(event.key); renderWhichKey(); renderLine(); }
+  if (typeof hit[1] === 'function') { endLeader(); hit[1](); }
+  else { st.leader.push(event.key); renderWhichKey(); renderLine(); }
 }
 
-// ---------- the picker ----------
-const PICKER_TITLE = { all: 'Jump to', sessions: 'Session', objects: 'Object', workstreams: 'Move to workstream' };
-function pickerItems(kind) {
-  const sessions = SESSIONS.map((s) => {
-    const w = W[s.ws];
-    return { lead: () => dot(s.state), label: s.title, ann: [w ? w.name : 'ungrouped', s.harness, short(what(s), 28)], buf: { t: 'session', id: s.id },
-      hay: [s.title, s.uri, HARNESS[s.harness], w?.name, w && P[w.project].name, s.state === 'needs' ? 'needs you' : s.state, s.wt.branch].join(' ') };
-  });
-  const streams = WORKSTREAMS.map((w) => ({ lead: () => ic('folder'), label: w.name, ann: [P[w.project].name, `${sessionsOf(w).length} sessions`, w.status], buf: { t: 'ws', id: w.id }, hay: `${w.name} ${P[w.project].name} workstream ${w.status}` }));
-  const projects = PROJECTS.map((p) => ({ lead: () => h('i', { class: 'sq', style: `background:${p.hue}` }), label: p.name, ann: [p.repos.join(', '), 'project', ''], buf: { t: 'project', id: p.id }, hay: `${p.name} project ${p.repos.join(' ')}` }));
-  const objects = OBJECTS.map((o) => ({ lead: () => ic(o.kind), label: o.title ? `${o.ref}  ${o.title}` : o.ref, ann: [o.repo ?? '', KIND_WORD[o.kind], o.state ?? (o.inferred ? 'inferred' : '')], buf: { t: 'object', id: o.id }, hay: `${o.ref} ${o.title} ${KIND_WORD[o.kind]} ${o.kind} ${o.repo ?? ''} ${o.state ?? ''}` }));
-  return { all: [...sessions, ...streams, ...projects, ...objects], sessions, objects, workstreams: streams }[kind];
+// ---------- the bottom line ----------
+function modeNow() {
+  if (st.leader) return 'LEADER';
+  const keep = document.activeElement?.dataset?.keep ?? '';
+  if (keep === 'filter') return 'FILTER';
+  if (!keep.startsWith('reply:')) return 'NORMAL';
+  const s = S[keep.slice(6)];
+  return s.state === 'working' && deliveryOf(s) === 'steer' ? 'STEER' : 'INSERT';
 }
-/** `text` with the first match of each token emphasised. */
-function emphasise(text, tokens) {
-  if (!text || !tokens.length) return text;
-  const lower = text.toLowerCase();
-  const hits = tokens.map((token) => [lower.indexOf(token), token.length]).filter(([at]) => at >= 0).sort((a, b) => a[0] - b[0]);
-  const out = [];
-  let from = 0;
-  for (const [at, length] of hits) {
-    if (at < from) continue;
-    out.push(text.slice(from, at), h('mark', {}, text.slice(at, at + length)));
-    from = at + length;
-  }
-  out.push(text.slice(from));
-  return out;
+function hints(mode) {
+  const k = KEYMAPS[st.keymap], v = cur(), s = subjectSession(), row = pointRow();
+  if (mode === 'LEADER') return [['Esc', 'cancel']];
+  if (mode === 'INSERT' || mode === 'STEER') return [['Enter', mode === 'STEER' ? 'steer now' : 'send'], ['Esc', 'normal, draft kept']];
+  if (mode === 'FILTER') return [['↓', 'next'], ['Enter', isLens('jump') ? 'go' : isLens('choose') ? 'choose' : 'keep'], ['Esc', 'clear']];
+  const answer = s?.ask?.kind === 'approval' ? [['a', 'allow'], ['d', 'deny']] : s?.ask?.kind === 'question' ? [['1', s.ask.choices[0].toLowerCase()]] : s?.ask?.kind === 'review' ? [['x', 'seen']] : [];
+  if (v.ent.t === 'overlap') return [['1', 'fold'], ['2', 'distill'], ['3', 'mute'], [k.left, 'out'], [' ', 'go']];
+  if (v.ent.t === 'session') return [...answer, [k.insert, 'reply'], ['Enter', 'terminal'], [k.right, 'links'], [k.left, 'out'], [']', 'next'], [' ', 'go']];
+  return [...answer, row?.ent && [k.right, row.s ? 'open' : 'in'], st.path.length > 1 && [k.left, 'out'], row?.s && ['Enter', 'terminal'], row?.s && [k.insert, 'reply'], ['/', 'filter'], [' ', 'go']].filter(Boolean);
 }
-function renderPickerList() {
-  const picker = st.picker;
-  // Words in any order: an item stays while it holds every one of them.
-  const tokens = picker.query.toLowerCase().split(/\s+/).filter(Boolean);
-  picker.shown = picker.items.filter((item) => tokens.every((token) => item.hay.toLowerCase().includes(token)));
-  picker.index = Math.min(picker.index, Math.max(picker.shown.length - 1, 0));
-  const list = $('#picker .pk-list');
-  list.replaceChildren(...(picker.shown.length
-    ? picker.shown.map((item, index) => h('div', { class: `pk${index === picker.index ? ' on' : ''}`, onmousedown: (event) => { event.preventDefault(); picker.index = index; pick(); } },
-      item.lead(), h('span', { class: 't' }, emphasise(item.label, tokens)), h('span', { class: 'ann' }, item.ann.map((text) => h('span', {}, emphasise(text, tokens))))))
-    : [h('div', { class: 'pk-empty' }, 'Nothing matches.')]));
-  $('#picker .pk-in .n').textContent = `${picker.shown.length} of ${picker.items.length}`;
-  list.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
-  // The slot shows what the highlighted item would open, until Esc.
-  const slot = st.slots[st.active], item = picker.shown[picker.index];
-  const preview = !picker.onPick && item && !same(item.buf, slot.buf) ? item.buf : null;
-  if ((preview && !slot.preview) || (!preview && slot.preview) || (preview && !same(preview, slot.preview))) {
-    slot.preview = preview;
-    renderWork();
-  }
-}
-function openPicker(kind, onPick = null) {
-  closeCard();
-  st.picker = { kind, onPick, query: '', index: 0, items: pickerItems(kind), shown: [] };
-  st.mode = 'PICKER';
-  const input = h('input', { type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: 'words in any order, such as “turso needs”', oninput: (event) => { st.picker.query = event.target.value; st.picker.index = 0; renderPickerList(); } });
-  const el = $('#picker');
-  el.replaceChildren(h('div', { class: 'pk-in' }, h('span', { class: 'prompt' }, PICKER_TITLE[kind]), input, h('span', { class: 'n' })), h('div', { class: 'pk-list' }));
-  el.hidden = false;
-  input.focus();
-  renderPickerList();
-  renderLine();
-}
-function closePicker() {
-  st.slots[st.active].preview = null;
-  st.picker = null;
-  st.mode = 'NORMAL';
-  $('#picker').hidden = true;
-}
-function pick() {
-  const picker = st.picker, item = picker.shown[picker.index];
-  if (!item) return;
-  closePicker();
-  if (picker.onPick) picker.onPick(item); else visit(item.buf);
-}
-function pickerKey(event) {
-  const picker = st.picker;
-  const down = event.key === 'ArrowDown' || (event.ctrlKey && (event.key === 'n' || event.key === 'j'));
-  const up = event.key === 'ArrowUp' || (event.ctrlKey && (event.key === 'p' || event.key === 'k'));
-  if (event.key === 'Escape') { event.preventDefault(); closePicker(); render(); }
-  else if (event.key === 'Enter') { event.preventDefault(); pick(); }
-  else if ((down || up) && picker.shown.length) {
-    event.preventDefault();
-    picker.index = (picker.index + (down ? 1 : picker.shown.length - 1)) % picker.shown.length;
-    renderPickerList();
-  }
+function renderLine() {
+  const mode = modeNow(), n = tally();
+  const where = st.leader ? `${leaderPath(st.leader)} …`
+    : st.pending ? `${st.pending} …`
+    : st.echo?.say ? st.echo.say
+    : st.echo ? [h('span', { class: 'act' }, st.echo.name), ` ${st.echo.effect}`, h('span', { class: 'dim' }, '  · not run, this is a mockup')]
+    : [st.path.map((v) => nameOf(v.ent)).join(' › '), st.marked.size > 0 && h('span', { class: 'dim' }, `  · ${st.marked.size} marked`)];
+  $('#line').replaceChildren(
+    h('span', { class: `mode ${mode}` }, mode), h('span', { class: 'line-km' }, st.keymap),
+    h('span', { class: 'line-where' }, where), h('span', { class: 'grow' }),
+    h('span', { class: 'line-hints' }, hints(mode).map(([key, label]) => h('span', {}, kbd(key), label))),
+    h('span', { class: 'line-tally' }, Object.entries(n).map(([state, value]) => h('span', { class: 'tal' }, dot(state), value))));
 }
 
 // ---------- help ----------
 function toggleHelp() {
   const el = $('#help'), k = KEYMAPS[st.keymap];
-  el.hidden = !el.hidden;
-  if (el.hidden) return;
-  const group = (title, keys) => [h('h3', {}, title), h('div', { class: 'keys' }, keys.map(([caps, label]) => h('div', { class: 'k' }, h('span', {}, caps.map(kbd)), label)))];
-  el.replaceChildren(h('div', { class: 'help' },
-    h('div', { class: 'page-head' }, h('h1', {}, 'Keys'), h('span', { class: 'sub' }, `keymap ${st.keymap}, served by the daemon · SPC t k switches`)),
-    group('In the rail', [[[k.up, k.down], 'up and down'], [[k.left], 'fold, or go to the parent'], [[k.right], 'unfold, or open here'], [['g', 'g'], 'top'], [['G'], 'bottom'], [['Tab'], 'fold'], [['K'], 'detail card'], [['m'], 'mark']]),
-    group('In a slot', [[[k.up, k.down], 'scroll'], [['g', 'g'], 'its top'], [['G'], 'its end'], [[k.left], 'toward the rail'], [[k.right], 'to the slot on the right']]),
-    group('Anywhere', [[['Enter'], "the real thing: a session's terminal, an object's link"], [[k.insert], 'reply: open here and type'], [['n'], 'next session that needs you'], [['N'], 'the one before'], [['o'], 'open its link through the daemon'], [['/'], 'jump to anything']]),
-    group('Answer without opening', [[['a'], 'allow once'], [['A'], 'always allow'], [['d'], 'deny'], [['1'], 'first choice of a question'], [['x'], 'mark a finished turn as seen']]),
-    group('Leader', [[[' '], 'then a key; the choices are shown'], [[' ', ' '], 'jump to anything'], [[' ', 'Tab'], 'last buffer'], [[' ', 'w', 'v'], 'split into two slots'], [[' ', 'g', 'c'], 'consolidate'], [[' ', 'g', 'm'], 'move to a workstream']]),
-    group('Modes', [[['Esc'], 'normal, from anywhere; a draft is kept'], [['Enter'], 'in a reply: send'], [['⇧', 'Enter'], 'in a reply: new line']])));
+  if (!el.hidden) { el.hidden = true; return; }
+  const group = (name, keys) => [h('h3', {}, name), h('div', { class: 'keys' }, keys.map(([caps, label]) => h('div', {}, h('span', { class: 'caps' }, caps.map(kbd)), label)))];
+  el.replaceChildren(h('div', { class: 'help-box' },
+    h('h2', {}, 'Keys'), h('p', { class: 'dim' }, `Keymap ${st.keymap}. One thing is in focus at a time: a list of things, or a session.`),
+    group('Go to a lens', [[[' ', 'p'], 'Projects'], [[' ', 's'], 'Sessions'], [[' ', 'r'], 'Repositories'], [[' ', 'w'], 'Workstreams'], [[' ', 'o'], 'Objects'], [[' ', 'n'], 'Needs you'], [[' ', ' '], 'Jump to anything'], [[' ', 'Tab'], 'The view before this one']]),
+    group('Zoom', [[[k.up, k.down], 'Move point, or scroll a session'], [[k.right], 'Zoom into the thing at point'], [[k.left], 'Zoom back out'], [['[', ']'], 'Previous or next in the list above'], [['g', 'g'], 'Top'], [['G'], 'Bottom'], [['/'], 'Filter this list'], [['K'], 'Show or hide the preview']]),
+    group('Act on the thing at point', [[['Enter'], 'The real thing: its terminal, or its link'], [[k.insert], 'Reply; a turn under way ends first'], [[k.steer], 'Steer the turn under way now'], [['a', 'A', 'd'], 'Allow once, always, deny'], [['1', '2'], 'Pick an offered answer'], [['x'], 'Mark a finished session as seen'], [['o'], 'Open its strongest link'], [['m'], 'Mark a session'], [['u'], 'Clear the marks']]),
+    group('Do more', [[[' ', 'a'], 'Session: new, fork, stop, terminal'], [[' ', 'g'], 'Group: consolidate, move, pin, mute'], [[' ', 't'], 'Toggle the keymap or the preview']]),
+    group('Modes', [[['Esc'], 'Back to normal; a draft is kept'], [['Enter'], 'Send, in the reply box'], [['⇧', 'Enter'], 'A new line, in the reply box']])));
+  el.hidden = false;
 }
 
 // ---------- keys ----------
-function toggleFold(node) {
-  if (!node.foldable) return;
-  if (st.folded.has(node.id)) st.folded.delete(node.id); else st.folded.add(node.id);
-  render();
-}
-function movePoint(to) {
-  const at = st.nodes.findIndex((node) => node.id === st.point);
-  const next = to === 'top' ? 0 : to === 'bottom' ? st.nodes.length - 1 : Math.min(Math.max(at + to, 0), st.nodes.length - 1);
-  st.point = st.nodes[next].id;
-  renderRail();
-  renderLine();
-  if (st.card?.why === 'point') pointCard(); else closeCard();
-}
-function left(node) {
-  if (node.foldable && !st.folded.has(node.id)) return toggleFold(node);
-  const at = st.nodes.indexOf(node);
-  const parent = st.nodes.slice(0, at).reverse().find((other) => other.depth < node.depth);
-  if (parent) { st.point = parent.id; renderRail(); renderLine(); }
-}
-function right(node) {
-  if (node.foldable && st.folded.has(node.id)) return toggleFold(node);
-  if (node.foldable) return movePoint(1);
-  const buf = entityOf(node);
-  if (buf) visit(buf); else say('Closed. Enter resumes it over ACP.');
-}
-/** Enter: the real thing at point. */
-function primary(node) {
-  if (node.kind === 'ask' || node.kind === 'session') return focusTerminal(node.s);
-  if (node.kind === 'closed') return act('ResumeSession', `acp session/resume ${node.c.uri}`);
-  const buf = entityOf(node);
-  if (buf) visit(buf); else toggleFold(node);
-}
-function insert(session) {
-  const s = session ?? targetSession();
-  if (!s) return say('No session at point.');
-  if (s.control === 'ro') return say(`${s.uri} is read-only here. SPC s f forks it over ACP; Enter goes to its terminal.`);
-  if (st.focus === 'rail' || !same(st.slots[st.active].buf, { t: 'session', id: s.id })) visit({ t: 'session', id: s.id });
-  requestAnimationFrame(() => document.querySelector(`.slot[data-slot="${st.active}"] textarea`)?.focus());
-}
-function nextNeed(step) {
-  const asks = needs();
-  if (!asks.length) return say('Nothing needs you.');
-  // From the ask already open; otherwise from before the first one.
-  const open = st.slots[st.active].buf;
-  const at = asks.findIndex((s) => open.t === 'session' && open.id === s.id);
-  const s = asks[(at + step + asks.length) % asks.length];
-  st.focus = 'rail';
-  openSession(s, `need/${s.id}`);
-}
-function toggleMark(node) {
-  if (!node.s) return;
-  if (st.marked.has(node.s.id)) st.marked.delete(node.s.id); else st.marked.add(node.s.id);
-  movePoint(1);
-}
-/** The part of the focused slot that scrolls. */
-function slotScroller() {
-  const el = document.querySelector(`.slot[data-slot="${st.focus}"]`);
-  return el.querySelector('.conv') ?? el.querySelector('.slot-body');
-}
-function scrollSlot(step) {
-  slotScroller().scrollBy({ top: step * 90 });
-}
 function toNormal() {
-  if (st.picker) closePicker();
-  st.leader = null;
+  if (!$('#help').hidden) return toggleHelp();
+  if (st.leader) return endLeader();
   st.pending = null;
-  st.mode = 'NORMAL';
-  $('#help').hidden = true;
-  closeCard();
-  renderWhichKey();
-  document.activeElement?.blur?.();
+  st.echo = null;
+  const v = cur(), active = document.activeElement;
+  if (isLens('jump') || isLens('choose')) return zoomOut();
+  if (active?.dataset?.keep === 'filter' || v.filter) {
+    v.filter = '';
+    v.filtering = false;
+    return render();
+  }
+  if (active?.dataset?.keep) active.blur();
+  renderLine();
+}
+function filterKey(event) {
+  const down = event.key === 'ArrowDown' || (event.ctrlKey && (event.key === 'n' || event.key === 'j'));
+  const up = event.key === 'ArrowUp' || (event.ctrlKey && (event.key === 'p' || event.key === 'k'));
+  if (down || up) { event.preventDefault(); return movePoint(down ? 1 : -1); }
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  if (isLens('jump') || isLens('choose')) return pointRow() ? primary(pointRow()) : say('Nothing matches.');
+  // The filter stays; the caret leaves it.
+  cur().filtering = false;
+  document.activeElement.blur();
   render();
 }
 function normalKey(event) {
-  const k = KEYMAPS[st.keymap], key = event.key, inRail = st.focus === 'rail';
-  const node = pointNode(), s = targetSession();
+  const k = KEYMAPS[st.keymap], key = event.key, v = cur(), leaf = isLeaf(v.ent);
+  const row = pointRow(), s = subjectSession();
   if (st.pending === 'g') {
     st.pending = null;
-    if (key === 'g' && inRail) return movePoint('top');
-    if (key === 'g') slotScroller().scrollTop = 0;
-    if (key === 'x') return openAtPoint();
+    if (key === 'g') { event.preventDefault(); if (leaf) leafScroll('top'); else movePoint('top'); }
     return renderLine();
   }
-  const overlap = !inRail && st.slots[st.focus].buf.t === 'overlap';
-  if (overlap && '123'.includes(key)) {
-    const buf = st.slots[st.focus].buf;
-    return choose(buf.id === 'marked' ? st.markedOverlap : OVERLAPS.find((o) => o.id === buf.id), Number(key) - 1);
-  }
-  if (s?.ask?.kind === 'approval' && ['a', 'A', 'd'].includes(key)) return permit(s, { a: 'allow_once', A: 'allow_always', d: 'reject_once' }[key]);
+  if (v.ent.t === 'overlap' && ['1', '2', '3'].includes(key)) return chooseOverlap(overlapOf(v.ent.id), Number(key) - 1);
+  if (s?.ask?.kind === 'approval' && ['a', 'A', 'd'].includes(key)) return permit(s, key === 'a' ? 'allow_once' : key === 'A' ? 'allow_always' : 'reject_once');
   if (s?.ask?.kind === 'question' && s.ask.choices[Number(key) - 1]) return send(s, s.ask.choices[Number(key) - 1]);
   if (s?.ask?.kind === 'review' && key === 'x') return seen(s);
+  const up = () => (leaf ? leafScroll(-1) : movePoint(-1)), down = () => (leaf ? leafScroll(1) : movePoint(1));
+  const right = () => (v.ent.t === 'session' ? zoomIn({ t: 'links', id: v.ent.id }) : leaf ? say('Nothing further in.') : into(row));
   const run = {
-    [k.up]: () => (inRail ? movePoint(-1) : scrollSlot(-1)), ArrowUp: () => (inRail ? movePoint(-1) : scrollSlot(-1)),
-    [k.down]: () => (inRail ? movePoint(1) : scrollSlot(1)), ArrowDown: () => (inRail ? movePoint(1) : scrollSlot(1)),
-    [k.left]: () => (inRail ? left(node) : focusDir(-1)), ArrowLeft: () => (inRail ? left(node) : focusDir(-1)),
-    [k.right]: () => (inRail ? right(node) : focusDir(1)), ArrowRight: () => (inRail ? right(node) : focusDir(1)),
-    Tab: () => inRail && toggleFold(node),
-    Enter: () => (inRail ? primary(node) : s ? focusTerminal(s) : null),
-    [k.insert]: () => insert(),
-    K: () => (st.card?.why === 'point' ? closeCard() : pointCard()),
-    m: () => inRail && toggleMark(node),
-    n: () => nextNeed(1), N: () => nextNeed(-1),
+    [k.up]: up, ArrowUp: up, [k.down]: down, ArrowDown: down,
+    [k.left]: zoomOut, ArrowLeft: zoomOut, [k.right]: right, ArrowRight: right,
+    Enter: () => (v.ent.t === 'session' ? focusTerminal(s) : primary(row)),
+    [k.insert]: () => insert(s),
+    [k.steer]: () => insert(s, 'steer'),
+    K: togglePreview,
+    m: () => (row?.s ? toggleMark(row) : say('Only sessions can be marked.')),
+    u: () => { st.marked.clear(); render(); },
     o: openAtPoint,
+    ']': () => sibling(1), '[': () => sibling(-1),
     g: () => { st.pending = 'g'; renderLine(); },
-    G: () => { if (inRail) movePoint('bottom'); else slotScroller().scrollTop = slotScroller().scrollHeight; },
-    '/': () => openPicker('all'),
-    ' ': () => { st.mode = 'LEADER'; st.leader = []; closeCard(); renderWhichKey(); renderLine(); },
+    G: () => (leaf ? leafScroll('end') : movePoint('bottom')),
+    '/': () => (leaf ? say('A session has no list to filter. SPC SPC jumps to anything.') : startFilter()),
+    ' ': startLeader,
     '?': toggleHelp,
   }[key];
   if (run) { event.preventDefault(); run(); }
 }
+// Captured, so that the Enter that sends a reply is not also a normal-mode
+// Enter once the reply box has let go of the caret.
 document.addEventListener('keydown', (event) => {
   if (event.metaKey || event.altKey) return;
-  if (st.picker) return pickerKey(event);
   if (event.key === 'Escape') { event.preventDefault(); return toNormal(); }
-  if (event.target.matches?.('textarea, input')) return;
-  if (!$('#help').hidden) return toNormal();
-  if (st.mode === 'LEADER') return leaderKey(event);
-  if (!event.ctrlKey) normalKey(event);
+  if (!$('#help').hidden) { event.preventDefault(); return toggleHelp(); }
+  const mode = modeNow();
+  if (mode === 'LEADER') return leaderKey(event);
+  if (mode === 'FILTER') return filterKey(event);
+  if (mode === 'NORMAL' && !event.ctrlKey) normalKey(event);
 }, true);
-document.addEventListener('focusin', (event) => { if (event.target.matches?.('textarea[data-sid]')) { st.mode = 'INSERT'; renderLine(); } });
-document.addEventListener('focusout', (event) => { if (event.target.matches?.('textarea[data-sid]') && st.mode === 'INSERT') { st.mode = 'NORMAL'; renderLine(); } });
+// The mode follows where the caret is.
+document.addEventListener('focusin', () => renderLine());
+document.addEventListener('focusout', (event) => {
+  const left = event.target.dataset?.keep;
+  setTimeout(() => {
+    const v = cur();
+    // An emptied filter that lost the caret goes away.
+    if (left === 'filter' && document.activeElement?.dataset?.keep !== 'filter' && v.filtering && !isLens('jump') && !isLens('choose')) {
+      v.filtering = false;
+      if (!v.filter) return render();
+    }
+    renderLine();
+  });
+});
 
 // ---------- the pointer ----------
-function nodeAt(target) {
-  const row = target?.closest?.('.row');
-  return row && st.nodes.find((node) => node.id === row.dataset.id);
-}
-$('#rail').addEventListener('click', (event) => {
-  const node = nodeAt(event.target);
-  if (!node) return;
-  // The first click redraws the row, so no `dblclick` reaches it; the
-  // click count says this is the second of two.
-  if (event.detail === 2 && node.s) return focusTerminal(node.s);
-  st.focus = 'rail';
-  st.point = node.id;
-  closeCard();
-  const buf = !event.target.closest('.chev') && entityOf(node);
-  if (buf) visit(buf, { focus: false }); else if (node.foldable) toggleFold(node); else render();
+$('#bar').addEventListener('click', (event) => {
+  const tab = event.target.closest('[data-lens]');
+  if (tab) lens(tab.dataset.lens);
 });
-$('#help').addEventListener('click', toNormal);
-
+$('#main').addEventListener('click', (event) => {
+  const crumb = event.target.closest('[data-depth]');
+  if (crumb) {
+    st.path.length = Number(crumb.dataset.depth) + 1;
+    st.chooser = null;
+    return render('zout');
+  }
+  const node = event.target.closest('.row'), row = pointRow();
+  // Anywhere in the preview zooms into the thing it previews, onto the row clicked.
+  if (event.target.closest('[data-peek]')) return isLens('jump') || isLens('choose') ? into(row) : zoomIn(row.ent, node?.dataset.id ?? null);
+  if (!node || isLeaf(cur().ent)) return;
+  const hit = sectionsOf(cur()).rows.find((other) => other.id === node.dataset.id);
+  if (!hit) return;
+  // The first click moves point; a click on the row at point opens it.
+  if (hit.id === cur().point || event.detail === 2) return hit.ent ? into(hit) : primary(hit);
+  cur().point = hit.id;
+  render();
+});
+addEventListener('resize', () => render());
 render();
 </script>
 </body>
