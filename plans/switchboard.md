@@ -1,9 +1,10 @@
 # Switchboard Design
 
-Status: **Stages 1 to 3 are built (2026-12-04). Stage 4 has not started.**
+Status: **v0.1 (Stages 1 to 3) is built (2026-12-04). v0.2 architecture is settled (2026-12-05) and not started; see [v0.2 Design](#v02-design) below.**
 
-The code is in [`projects/switchboard`](../projects/switchboard). This document
-records the design and where the build departed from the first plan.
+The code is in [`projects/switchboard`](../projects/switchboard). The first
+half of this document records the v0.1 build as it runs today; the second half
+specifies v0.2.
 
 ## Goal
 
@@ -470,12 +471,7 @@ under an open page.
 - **`dump`** cannot share a state directory with a running daemon.
 - **The graph** is server-drawn SVG rather than Cytoscape.js.
 
-## Stage 4, not started
-
-An omp extension with `/graph` (open the page) and `/link <url>`, which would
-append a namespaced `custom` entry that the daemon reads as a `pinned` edge.
-
-## Risks
+## Risks (v0.1)
 
 - **Slack rules are untested.** No Slack link or paste exists on this machine.
   The candidate rule, the prompts, and the merge thresholds need real pastes.
@@ -488,3 +484,243 @@ append a namespaced `custom` entry that the daemon reads as a `pinned` edge.
   in each session that is mid-turn.
 - **Label width.** The SVG does not measure text, so a label of wide glyphs can
   overrun its box.
+
+---
+
+## v0.2 Design
+
+Settled on 2026-12-05 after reviewing v0.1 against the real target workload:
+8 to 16+ concurrent agent sessions across multiple harnesses, 8 to 16+ open pull
+requests, fast modal keyboard navigation, 1-click deep linking, optional
+consolidation of overlapping sessions, and full agent interaction without
+leaving Switchboard.
+
+### Why v0.1 needs to change
+
+1. **Desktop hides every summary.** Above 900 px (`web/style.css`), `#sessions`
+   is hidden, the SVG fits only a 40-character title and 36-character metadata
+   line, and `#panel` opens to `Conversation`. None of the model-written
+   summaries or omp recaps is visible without clicking a session and switching
+   to `Details`.
+2. **Repository grouping collapses multi-worktree work and hides collisions.**
+   `svg::group_key` groups by `repository ?? folder`. Twelve git worktrees of
+   one repository collapse into one `owner/repo · 12 folders` box, while two
+   live sessions sharing one uncommitted working tree on `main` are not flagged
+   until both write three non-housekeeping files.
+3. **Coordinated work and accidental duplication share one flat relation list.**
+   `relate::Reason` treats an intentional multi-PR initiative, a read-only
+   `Viewed` reference, and two live sessions actively mutating the same PR or
+   branch identically. In addition, three v0.1 bugs weaken grouping:
+   - `think::group` leaves summaries out of its cache digest while passing them
+     in the prompt, so the pre-summary grouping cached on first scan never
+     re-runs when session summaries arrive.
+   - `engine::build` sorts sessions only by `(activity, Reverse(modified), id)`
+     despite its comment promising group adjacency.
+   - `model::initiatives` discards every group when the model assigns one
+     boundary session to two groups.
+4. **Sequential branch lookups stall at 16 sessions, and PR metadata is too thin.**
+   `engine::assemble` spawns one `gh api graphql` subprocess per `(repo, branch)`
+   before batched resolution runs, and `github::THREAD_FIELDS` omits CI status,
+   review decisions, merge conflicts, and unresolved review comment URLs.
+5. **`waitingOnUser` cannot be answered from the page.** Tool approvals and
+   `ask` calls trigger `WaitingOnUser`, yet `extension/index.ts` sends only
+   `deliverAs: "followUp"`, which queues behind the blocked turn.
+
+### v0.2 decisions
+
+1. **Multi-harness from the start**, backed by a `HarnessKind` +
+   `HarnessAdapter` split into a passive `TranscriptObserver` and an active
+   `SessionDriver` (ACP-first).
+2. **Every consequential control, data, and host action goes through the
+   daemon.** The UI holds only local viewport state (`point`, folds, slots,
+   modal state); outbound URL opens, editor jumps, session control, and graph
+   curation are typed daemon actions (`POST /api/actions` and `switchboard act`).
+3. **Keep the headless daemon + embedded HTML/CSS/JS, hosted in a dedicated
+   window.** Step 1 launches a chromeless standalone `--app` window via
+   `switchboard open`; Step 2 adds a separate thin WebView binary
+   (`switchboard-desktop`, `tao` + `wry` / `WKWebView`) packaged as its own Nix
+   derivation on `PATH` via Home Manager, loading the same daemon URL with zero
+   UI or auth rewrite.
+4. **Modal Vi + `SPC`-leader interface with hover/point detail previews.** `Esc`
+   enters `NORMAL` mode from anywhere (calling `preventDefault()` so browsers
+   never drop SSE). Rows stay dense enough to show 16+ sessions at once, while
+   mouse hover or pressing `K` at `point` opens a rich detail card.
+5. **Default movement is `hjkl` (`i` = insert), configurable via the daemon;
+   `home/switchboard.nix` sets `ijkl` movement with `Shift-I` (`I`) = insert.**
+6. **Overlaps are calm signals on groups, never forced merges.** When two or
+   more sessions overlap (or are marked), a user-triggered `Consolidate` action
+   offers survivor handoff, distillation into a fresh ACP session, or muting an
+   intentional pair.
+7. **Slack stays zero-token for now** behind a pluggable `ObjectResolver` trait,
+   while preserving reply permalinks, optional `slack://` URIs, and manual
+   `Pinned` URLs.
+
+### Multi-harness ACP & observer findings
+
+Probed on this machine (2026-12-05) against ACP `initialize` (`protocolVersion: 1`):
+
+- **`omp acp` (`19.1.0`)**: built in; advertises `loadSession`,
+  `sessionCapabilities: { list, fork, resume, close }`,
+  `_meta.steering.supported: true`, and `session/request_permission`
+  (`allow_once`, `allow_always`, `reject_once`, `reject_always`), reusing
+  `~/.omp` credentials.
+- **`agy acp` (`1.5.14`)**: built in; advertises `loadSession`,
+  `sessionCapabilities: { list, load, resume, close, additionalDirectories }`,
+  and `--process-per-session`. Transcripts live under
+  `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`.
+- **`gemini --acp` (`0.71.0`)**: built in; advertises `loadSession` and
+  streaming prompt capabilities. Transcripts live under `~/.gemini/tmp`.
+- **`claude`**: `claude agents --json` lists active interactive and background
+  sessions without a terminal; transcripts live under `~/.claude/projects`.
+  Control runs through `claude-code-acp` or `--input-format stream-json` with
+  `--permission-prompts host`.
+- **`codex`**: rollout transcripts live under `~/.codex/sessions`.
+
+ACP is a parent-child `stdio` protocol: the process that spawns `<agent> acp`
+owns the session lock. An interactive TUI started in WezTerm holds its own lease
+(`~/.omp/run/session-owners`), so a separate `omp acp` process cannot attach to
+it while the TUI is open without failing the lock or forking. Each harness
+therefore separates two planes:
+
+1. **`TranscriptObserver` (read-only, per harness)**: incrementally scans disk
+   transcripts and queries native liveness (`omp session lease --json`,
+   `claude agents --json`, ACP process table). Covers 100% of machine sessions.
+2. **`SessionDriver` (bidirectional control)**:
+   - **`AcpDriver` (`src/acp.rs`)**: one shared Rust JSON-RPC client driving all
+     sessions spawned, forked, or resumed inside Switchboard (`session/new`,
+     `resume`, `fork`, `close`, `prompt`, `cancel`, `_meta.steering`,
+     `session/update`, and `session/request_permission`). Closed sessions carry
+     `ControlMode::ResumableViaAcp` and wake lazily into ACP when answered from
+     the composer.
+   - **`OmpTuiBridge` (`extension.sock`)**: kept and upgraded for live WezTerm
+     `omp` sessions, exposing `deliverAs: "steer" | "followUp" | "aside"`,
+     queued-message visibility, and approval/`ask` cards. Live external TUIs in
+     other harnesses are readable live and offer 1-click `Fork via ACP` (or
+     `Resume via ACP` once closed).
+
+Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
+`gemini:<id>`, `codex:<id>`, `pi:<id>`).
+
+### Worktrees, enriched GitHub resolution, and deep links
+
+- **`Worktree` entity**: resolved per working directory via
+  `git rev-parse --show-toplevel --git-common-dir` and sampled with
+  `git status --porcelain=v2 --branch -uno` (recording `root`, `repo`, `branch`,
+  `ahead_behind`, and uncommitted `modified_paths` in one call).
+- **Batched GitHub GraphQL**: `branch_pull_request` joins the single batched
+  alias query in `src/github.rs` instead of running per session. `PullRequest`
+  nodes add `headRefName`, `baseRefName` (for stacked-PR detection),
+  `reviewDecision`, `mergeStateStatus`, `statusCheckRollup` (failing check names
+  and `detailsUrl`), and `reviewThreads(first: 20)` (unresolved count plus
+  comment `url`, `author`, `path`, `line`, and snippet).
+- **Typed sub-object `ObjectAnchor`s**: replace raw `anchors: Vec<String>` with
+  structured records (`PrReviewComment`, `PrReview`, `IssueComment`, `CiCheck`,
+  `SlackReply`) carrying deep-link URLs and short labels.
+- **Extractor fixes & pinning**: preserve `/pull/` vs `/issues/` hints on
+  `EdgeFacts` before network lookup; preserve specific Slack reply permalinks
+  alongside thread roots; linkify URLs, `owner/repo#N`, commit SHAs, and file
+  paths inside conversation turns; add `EdgeKind::Pinned` stored in Turso and
+  writable from both the UI (`SPC g l`) and `/link <url>`.
+
+### Workstreams, graded overlaps, and consolidation
+
+Session relationships split into two orthogonal layers:
+
+1. **Workstreams (grouping & summarization)**: deterministic seed groups (shared
+   PR stack, session lineage, or pinned group) merged by the model into named
+   workstreams, each with a 1–2 sentence cross-session summary. Every live
+   session belongs to a workstream or an explicit ungrouped list; `think::group`
+   waits for initial per-session summaries before caching and tolerates
+   duplicate model assignments by keeping the first group.
+2. **Graded overlaps (collision detection)**:
+   - `SameWorktree`: ≥2 live sessions in one `Worktree.root` (critical when
+     working or dirty).
+   - `SharedActivePr`: ≥2 live sessions linking one open PR at
+     `Created | Branch | Acted` (or both `Pasted`). Read-only `Viewed` never
+     raises an overlap.
+   - `SameBranch`: ≥2 live sessions on the same non-trunk branch.
+   - `CrossPrFileOverlap`: ≥2 live sessions on different branches/PRs editing or
+     leaving dirty overlapping non-housekeeping files (predicting merge
+     conflicts).
+
+Overlaps render as calm badges on workstreams and sessions. Triggering
+`Consolidate` (`SPC g c` or group menu) on overlapping or marked (`m`) sessions
+offers three unforced choices:
+
+1. **Fold into survivor**: draft a structured handoff brief (summary, prompts,
+   edited/dirty files, conclusions) from donor session(s) into the survivor's
+   composer, then optionally close the donor and record `superseded_by` in Turso.
+2. **Distill into fresh ACP session**: start a clean `session/new` ACP session
+   with a synthesized brief from the selected sessions and current PR state, and
+   retire the donors.
+3. **Mute overlap**: record an intentional pair (e.g. author + reviewer on one
+   PR) in Turso.
+
+### Daemon-authoritative actions & Nix packaging
+
+- **`POST /api/actions` & CLI parity**: every consequential action runs in the
+  daemon—ACP/bridge session commands, `PinObject` / `UnpinObject`,
+  `MuteOverlap`, `MarkSuperseded`, `OpenUrl` (`/usr/bin/open` on Darwin,
+  `xdg-open` on Linux, strictly allowlisting `https://` and `slack://`),
+  `OpenEditor` (`emacsclient -n +line path`), and `FocusTerminal`. When
+  `switchboard serve` holds the Turso lock, `switchboard dump` and
+  `switchboard act` route through the daemon using `state_dir/token`.
+- **Incremental window host**:
+  - **Step 1**: `switchboard open` launches a standalone `--app` window using
+    `#token=<hex>` fragment sign-in (`--class=switchboard` on Linux i3).
+  - **Step 2**: `switchboard-desktop`, a separate Cargo crate and Nix derivation
+    installed into `home.packages` (`PATH`) by `services.switchboard` alongside
+    `switchboard`, wraps the daemon URL in a thin native WebView with a global
+    summon hotkey and tray/menu-bar waiting count, keeping the daemon's Cargo
+    closure small.
+
+### Modal Vi + `SPC`-leader UI & configurable keymaps
+
+- **Layout**: persistent left **Triage & Workstream** rail (`Needs You`,
+  `Overlaps`, `Workstreams`, `History`) beside a **1- or 2-slot main workspace**
+  (wide conversation with a pinned 3-line summary/links/overlap header strip,
+  side-by-side session comparison, or full-width Workstream Board / clustered
+  SVG topology).
+- **Hover & point detail cards**: mouse hover or pressing `K` in `NORMAL` mode
+  opens a floating detail popover for any session, workstream, or object pill.
+- **State primitives**: uniform `Entity` index, declarative `CommandRegistry`,
+  `slots` with logical `point` per slot, Magit-style foldable `Section` nodes,
+  `marked: Set<EntityUri>`, and keyed DOM patching by `data-uri` (never
+  wholesale `replaceChildren` on SSE refreshes).
+- **Modes & configurable keymaps**:
+  - Modes: `NORMAL` (`Esc` from anywhere, including composer, keeping drafts),
+    `INSERT` (`Enter` sends/steers, `Shift+Enter` newline), `LEADER` (`SPC` with
+    `which-key` hints: `SPC s` sessions, `SPC p` PRs/objects, `SPC g`
+    group/consolidate/pin, `SPC w` slots/splits/board, `SPC TAB` last buffer),
+    and `PICKER` (`Orderless`-style space-separated token narrowing with live
+    slot preview).
+  - **Built-in default keymap (`hjkl`)**: `h` left/fold, `j` down, `k` up, `l`
+    right/unfold, `i` enter `INSERT`, `I` steer/insert at start, `K` hover card,
+    `o` / `gx` `OpenUrl` daemon action, `m` mark, `Tab` fold, `/` filter, and
+    `SPC w h/j/k/l` slot focus.
+  - **Configurable keymap**: the daemon serves the active keymap from flags /
+    config (`--keymap hjkl|ijkl` plus per-binding overrides), exposed as typed
+    options in `services.switchboard` (`home-module.nix`).
+  - **Dotfiles default (`home/switchboard.nix`)**: sets the `ijkl` preset (`i`
+    up, `j` left/fold, `k` down, `l` right/unfold, `SPC w i/j/k/l` slot focus)
+    with **`I` (`Shift-I`)** bound to enter `INSERT` mode.
+
+### Build sequence
+
+1. **Phase 1 — Multi-harness observers, worktrees, batched GitHub, workstreams &
+   daemon actions**: `HarnessKind` + `TranscriptObserver` (`omp`, `claude`,
+   `agy`, `gemini`, `codex`), `Worktree` status probing, batched GraphQL with
+   PR checks/reviews/threads, `ObjectAnchor`s, the three grouping fixes +
+   Workstream/Overlap split, `POST /api/actions` + daemon-routed `dump`, and
+   `switchboard open`.
+2. **Phase 2 — Universal ACP driver & upgraded `omp` TUI bridge**: `src/acp.rs`
+   (`omp acp`, `agy acp`, `gemini --acp`, `claude-code-acp`) with permissions,
+   steering, fork, and lazy `ResumableViaAcp`, plus `steer`/`followUp`/`aside`
+   and full-entry loading on `extension.sock`.
+3. **Phase 3 — Modal Vi + `SPC`-leader workspace, hover cards & consolidation**:
+   `Entity` index, `CommandRegistry`, configurable `hjkl`/`ijkl` (`Shift-I`
+   insert) keymaps wired through `home-module.nix` and `home/switchboard.nix`,
+   1/2-slot workspace, hover/`K` cards, chat linkification, and `Consolidate`.
+4. **Phase 4 — `switchboard-desktop` Nix package**: thin native WebView wrapper
+   installed onto `PATH` via `services.switchboard`, with auto-token sign-in,
+   global hotkey, and waiting-session indicator.
