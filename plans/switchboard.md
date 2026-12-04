@@ -181,13 +181,31 @@ Strongest first:
 | `viewed` | `gh pr view`, `diff`, `checks`; a `pr://` or `issue://` read |
 | `mentioned` | The URL appears anywhere else |
 
-A `gh` command with no target on its command line takes the first PR or issue
-URL of its result. A failed `gh pr create` that prints an existing PR is graded
-`viewed`. A user message in a subagent transcript is the parent agent's task
-text, so its references are `mentioned`, not `pasted`. Each edge keeps a count
-and up to 20 sightings per transcript: entry id, byte offset, time, and the
-matched text. `mentioned` edges are hidden by default and never relate two
-sessions.
+Rules for `gh` commands, each drawn from a command seen in real sessions:
+
+- The target is the first argument that is not a flag or a flag's value, when
+  it is a number or a URL. Switches such as `--squash` take no value; any
+  unknown long flag is assumed to take one, so `--limit 5` never invents a
+  target.
+- A command with no such target (a branch name, a shell variable, or no
+  argument) takes the first PR or issue URL of its result.
+- A successful call that runs `gh pr create` creates every PR its result
+  prints for the first time. A loop can open several, and a PR the transcript
+  already knew was not created by it.
+- A failed `gh pr create` that prints an existing PR is graded `viewed`.
+- A script handed to `sh -c` is read as commands; text quoted for any other
+  program is not.
+- `acted` records the attempt. The result of one command inside a script
+  cannot be told apart, so a refused merge still counts.
+
+A user message in a subagent transcript is the parent agent's task text, so
+its references are `mentioned`, not `pasted`. Each edge keeps a count and up
+to 20 sightings per transcript: entry id, byte offset, time, and the matched
+text. `mentioned` edges are hidden by default and never relate two sessions.
+
+Over the last 70 days of real sessions these rules gave 48 `created`, 7
+`acted`, 9 `viewed`, 3 `pasted`, and 572 `mentioned` edges across 165
+sessions, and related 68 of those sessions to at least one other.
 
 ### Relations between sessions
 

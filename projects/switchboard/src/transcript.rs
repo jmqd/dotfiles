@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 3;
+pub const FACTS_VERSION: i64 = 4;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -339,18 +339,35 @@ impl Facts {
                 self.tail.pending_tools.remove(call_id);
                 self.tail.approvals.remove(call_id);
                 let mut awaited = self.pending_gh.remove(call_id);
+                // A loop can open several pull requests in one call, so every
+                // thread a successful create call prints for the first time
+                // was created by it; one this transcript already knew was not.
+                let creating = !message.is_error
+                    && matches!(
+                        awaited,
+                        Some(PendingGh {
+                            intent: Intent::Create
+                        })
+                    );
                 for text in message.content.texts() {
                     for found in refs::find(text) {
                         let is_thread = matches!(found.key, ObjectKey::GitHub { .. });
-                        let kind = match awaited.take_if(|_| is_thread) {
-                            Some(PendingGh {
-                                intent: Intent::Create,
-                            }) if !message.is_error => EdgeKind::Created,
-                            Some(PendingGh {
-                                intent: Intent::Act,
-                            }) if !message.is_error => EdgeKind::Acted,
-                            Some(_) => EdgeKind::Viewed,
-                            None => EdgeKind::Mentioned,
+                        let kind = if is_thread && creating {
+                            if self.edges.iter().any(|edge| edge.key == found.key) {
+                                EdgeKind::Mentioned
+                            } else {
+                                EdgeKind::Created
+                            }
+                        } else {
+                            // Otherwise the first thread printed is the one
+                            // the command worked on.
+                            match awaited.take_if(|_| is_thread) {
+                                Some(PendingGh {
+                                    intent: Intent::Act,
+                                }) if !message.is_error => EdgeKind::Acted,
+                                Some(_) => EdgeKind::Viewed,
+                                None => EdgeKind::Mentioned,
+                            }
                         };
                         self.add_edge(found.key, kind, found.needle, found.anchor, at);
                     }

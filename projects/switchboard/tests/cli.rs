@@ -441,6 +441,40 @@ fn references_are_graded_by_who_wrote_them_and_what_the_agent_did() {
 }
 
 #[test]
+fn every_pull_request_one_call_opens_is_created_but_one_already_known_is_not() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Stack",
+        &[
+            user("u1", "split https://github.com/acme/widgets/pull/1 into a stack"),
+            calls(
+                "a1",
+                "c1",
+                "bash",
+                json!({"command": "for b in one two; do gh pr create --head $b --fill; done; gh pr view 1 --json url -q .url"}),
+            ),
+            result(
+                "r1",
+                "c1",
+                "bash",
+                "https://github.com/acme/widgets/pull/21\nhttps://github.com/acme/widgets/pull/22\nhttps://github.com/acme/widgets/pull/1",
+            ),
+        ],
+    );
+    world.hold(&["s1"]);
+
+    assert_eq!(
+        edges(&world.dump(), "s1"),
+        [
+            pair("acme/widgets#1", "pasted"),
+            pair("acme/widgets#21", "created"),
+            pair("acme/widgets#22", "created"),
+        ]
+    );
+}
+
+#[test]
 fn only_sessions_whose_lease_is_held_are_open() {
     let world = World::new();
     world.session("live", "Live", &[user("u1", "hi"), says("a1", "hello")]);

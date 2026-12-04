@@ -243,15 +243,50 @@ fn shell_words(command: &str) -> Vec<String> {
     words
 }
 
+/// Shells whose `-c` argument is a script that runs.
+const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "dash", "ksh"];
+/// How deep `sh -c` scripts are followed.
+const SCRIPT_DEPTH: usize = 3;
+
 /// The `gh` invocations in a shell command that carry intent toward one
-/// pull request or issue.
+/// pull request or issue. A quoted script handed to `sh -c` is read too; text
+/// quoted for any other program (`echo`, a commit message) is not a command.
 pub fn gh_calls(command: &str, default_repo: Option<&str>) -> Vec<GhCall> {
+    let mut calls = Vec::new();
+    collect_gh_calls(command, default_repo, SCRIPT_DEPTH, &mut calls);
+    calls
+}
+
+fn collect_gh_calls(
+    command: &str,
+    default_repo: Option<&str>,
+    depth: usize,
+    calls: &mut Vec<GhCall>,
+) {
     if !command.contains("gh ") {
-        return Vec::new();
+        return;
     }
     let words = shell_words(command);
-    let mut calls = Vec::new();
     for segment in words.split(|w| w == ";") {
+        if depth > 0 {
+            for (index, word) in segment.iter().enumerate() {
+                let name = word.rsplit('/').next().unwrap_or_default();
+                if !SHELLS.contains(&name) {
+                    continue;
+                }
+                // `sh -c script`, `bash -lc script`, `bash -e -c script`.
+                let flags = segment[index + 1..]
+                    .iter()
+                    .take_while(|w| w.starts_with('-'))
+                    .count();
+                let runs_script = segment[index + 1..index + 1 + flags]
+                    .iter()
+                    .any(|flag| !flag.starts_with("--") && flag.ends_with('c'));
+                if let (true, Some(script)) = (runs_script, segment.get(index + 1 + flags)) {
+                    collect_gh_calls(script, default_repo, depth - 1, calls);
+                }
+            }
+        }
         let Some(at) = segment.iter().position(|w| w == "gh") else {
             continue;
         };
@@ -274,7 +309,59 @@ pub fn gh_calls(command: &str, default_repo: Option<&str>) -> Vec<GhCall> {
             });
         }
     }
-    calls
+}
+
+/// `gh pr` and `gh issue` flags that stand alone. Any other long flag is
+/// taken to consume the next word: misreading a switch loses a target, but
+/// misreading `--limit 5` would invent one.
+const SWITCHES: [&str; 30] = [
+    "--admin",
+    "--approve",
+    "--auto",
+    "--comments",
+    "--create-if-none",
+    "--delete-branch",
+    "--delete-last",
+    "--detach",
+    "--disable-auto",
+    "--draft",
+    "--dry-run",
+    "--edit-last",
+    "--editor",
+    "--fail-fast",
+    "--fill",
+    "--fill-first",
+    "--fill-verbose",
+    "--force",
+    "--merge",
+    "--name-only",
+    "--no-maintainer-edit",
+    "--patch",
+    "--rebase",
+    "--request-changes",
+    "--required",
+    "--squash",
+    "--undo",
+    "--watch",
+    "--web",
+    "--yes",
+];
+
+/// Whether `flag` of `gh pr <verb>` or `gh issue <verb>` consumes the next word.
+fn takes_value(verb: &str, flag: &str) -> bool {
+    if flag.contains('=') {
+        return false;
+    }
+    match flag {
+        // `gh pr review --comment` is a switch; `gh pr close --comment` takes text.
+        "--comment" | "-c" => verb == "close",
+        // In `merge` these pick the strategy; elsewhere they take a value.
+        "-m" | "-r" | "-s" => verb != "merge",
+        "-R" | "-a" | "-b" | "-F" | "-t" | "-B" | "-H" | "-l" | "-p" | "-T" | "-q" | "-i"
+        | "-L" | "-A" | "-n" => true,
+        long if long.starts_with("--") => !SWITCHES.contains(&long),
+        _ => false,
+    }
 }
 
 fn gh_thread_call(
@@ -282,7 +369,8 @@ fn gh_thread_call(
     args: &[String],
     default_repo: Option<&str>,
 ) -> Option<(Intent, Option<ObjectKey>)> {
-    let intent = intent_of(noun, args.first()?)?;
+    let verb = args.first()?.as_str();
+    let intent = intent_of(noun, verb)?;
     let rest = &args[1..];
     // The value is free text from a command line; keep only `owner/name`.
     let repo_flag = rest
@@ -294,27 +382,33 @@ fn gh_thread_call(
                 .find_map(|w| w.strip_prefix("--repo=").map(str::to_lowercase))
         })
         .filter(|repo| REPO_NAME.is_match(repo));
-    // The first bare number that is not a flag's value, as in `--limit 5`.
-    let number = rest.iter().enumerate().find_map(|(index, word)| {
-        let is_flag_value = index > 0 && rest[index - 1].starts_with('-');
-        (!word.is_empty() && !is_flag_value && word.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| word.parse::<u64>().ok())
-            .flatten()
-    });
-    let target = match number {
-        Some(number) => repo_flag
-            .as_deref()
-            .or(default_repo)
-            .map(|repo| ObjectKey::GitHub {
+    // The target is the first argument that is not a flag or a flag's value.
+    // Only a number or a URL names it; a branch name leaves it to the result.
+    let mut positional = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let word = rest[index].as_str();
+        if word.starts_with('-') {
+            index += if takes_value(verb, word) { 2 } else { 1 };
+            continue;
+        }
+        positional = Some(word);
+        break;
+    }
+    let target = positional.and_then(|word| {
+        if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+            let repo = repo_flag.as_deref().or(default_repo)?;
+            Some(ObjectKey::GitHub {
                 repo: repo.to_owned(),
-                number,
-            }),
-        None => rest
-            .iter()
-            .find_map(|w| find(w).into_iter().next())
-            .map(|found| found.key)
-            .filter(|key| matches!(key, ObjectKey::GitHub { .. })),
-    };
+                number: word.parse().ok()?,
+            })
+        } else {
+            find(word)
+                .into_iter()
+                .map(|found| found.key)
+                .find(|key| matches!(key, ObjectKey::GitHub { .. }))
+        }
+    });
     // A created object is named by the result, never by an argument.
     Some((
         intent,
@@ -450,6 +544,70 @@ mod tests {
         );
         let explicit = gh_calls("gh api -X GET repos/a/b/issues/3 -f per_page=1", None);
         assert_eq!(explicit[0].intent, Intent::View);
+    }
+
+    #[test]
+    fn a_target_after_switches_is_found_and_a_flag_value_is_never_one() {
+        let target = |command: &str| {
+            gh_calls(command, Some("a/b"))
+                .into_iter()
+                .next()
+                .and_then(|call| call.target)
+        };
+        assert_eq!(
+            target("gh pr merge --squash --delete-branch 42"),
+            Some(gh("a/b", 42))
+        );
+        assert_eq!(target("gh pr merge -s -d 42"), Some(gh("a/b", 42)));
+        assert_eq!(
+            target("gh pr merge -R o/r 9 --merge 2>&1 | tail"),
+            Some(gh("o/r", 9))
+        );
+        assert_eq!(
+            target("gh pr close --comment 'done in 7' 12"),
+            Some(gh("a/b", 12))
+        );
+        assert_eq!(
+            target("gh pr review --comment 12 -b 'looks fine'"),
+            Some(gh("a/b", 12))
+        );
+        assert_eq!(
+            target("gh pr merge https://github.com/x/y/pull/3 --repo x/y --merge"),
+            Some(gh("x/y", 3))
+        );
+        // A branch name names the pull request only through the result.
+        assert_eq!(target("gh pr merge fix-lease --merge"), None);
+        // Numbers and URLs that are flag values are not targets.
+        assert_eq!(target("gh pr edit --milestone 3"), None);
+        assert_eq!(
+            target("gh pr comment --body 'see https://github.com/a/b/pull/5'"),
+            None
+        );
+        assert_eq!(target("gh pr view --json number -q .number"), None);
+        assert_eq!(
+            target("gh pr merge --match-head-commit 1234567 8"),
+            Some(gh("a/b", 8))
+        );
+    }
+
+    #[test]
+    fn a_script_handed_to_a_shell_runs_but_quoted_text_for_other_programs_does_not() {
+        let targets = |command: &str| -> Vec<Option<ObjectKey>> {
+            gh_calls(command, Some("a/b"))
+                .into_iter()
+                .map(|call| call.target)
+                .collect()
+        };
+        assert_eq!(
+            targets("box run -- sh -c '\nset -x\ngh pr merge 1 -R o/r --merge 2>&1 | tail -2\n'"),
+            [Some(gh("o/r", 1))]
+        );
+        assert_eq!(
+            targets(r#"/bin/bash -lc "gh pr close 4""#),
+            [Some(gh("a/b", 4))]
+        );
+        assert_eq!(targets(r#"echo "then run gh pr merge 5""#), []);
+        assert_eq!(targets(r#"git commit -m "gh pr merge 5 was wrong""#), []);
     }
 
     #[test]
