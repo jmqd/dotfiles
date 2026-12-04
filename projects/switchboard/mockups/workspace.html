@@ -1367,8 +1367,9 @@ function toggleHelp() {
   const group = (title, keys) => [h('h3', {}, title), h('div', { class: 'keys' }, keys.map(([caps, label]) => h('div', { class: 'k' }, h('span', {}, caps.map(kbd)), label)))];
   el.replaceChildren(h('div', { class: 'help' },
     h('div', { class: 'page-head' }, h('h1', {}, 'Keys'), h('span', { class: 'sub' }, `keymap ${st.keymap}, served by the daemon · SPC t k switches`)),
-    group('Move', [[[k.up, k.down], 'up and down'], [[k.left], 'fold, or go to the parent'], [[k.right], 'unfold, or open here'], [['g', 'g'], 'top'], [['G'], 'bottom'], [['n'], 'next session that needs you'], [['N'], 'the one before']]),
-    group('At point', [[['Enter'], "the real thing: a session's terminal, an object's link"], [[k.insert], 'reply: open here and type'], [['K'], 'detail card'], [['m'], 'mark'], [['Tab'], 'fold'], [['o'], 'open its link through the daemon'], [['/'], 'jump to anything']]),
+    group('In the rail', [[[k.up, k.down], 'up and down'], [[k.left], 'fold, or go to the parent'], [[k.right], 'unfold, or open here'], [['g', 'g'], 'top'], [['G'], 'bottom'], [['Tab'], 'fold'], [['K'], 'detail card'], [['m'], 'mark']]),
+    group('In a slot', [[[k.up, k.down], 'scroll'], [['g', 'g'], 'its top'], [['G'], 'its end'], [[k.left], 'toward the rail'], [[k.right], 'to the slot on the right']]),
+    group('Anywhere', [[['Enter'], "the real thing: a session's terminal, an object's link"], [[k.insert], 'reply: open here and type'], [['n'], 'next session that needs you'], [['N'], 'the one before'], [['o'], 'open its link through the daemon'], [['/'], 'jump to anything']]),
     group('Answer without opening', [[['a'], 'allow once'], [['A'], 'always allow'], [['d'], 'deny'], [['1'], 'first choice of a question'], [['x'], 'mark a finished turn as seen']]),
     group('Leader', [[[' '], 'then a key; the choices are shown'], [[' ', ' '], 'jump to anything'], [[' ', 'Tab'], 'last buffer'], [[' ', 'w', 'v'], 'split into two slots'], [[' ', 'g', 'c'], 'consolidate'], [[' ', 'g', 'm'], 'move to a workstream']]),
     group('Modes', [[['Esc'], 'normal, from anywhere; a draft is kept'], [['Enter'], 'in a reply: send'], [['⇧', 'Enter'], 'in a reply: new line']])));
@@ -1429,9 +1430,13 @@ function toggleMark(node) {
   if (st.marked.has(node.s.id)) st.marked.delete(node.s.id); else st.marked.add(node.s.id);
   movePoint(1);
 }
-function scrollSlot(step) {
+/** The part of the focused slot that scrolls. */
+function slotScroller() {
   const el = document.querySelector(`.slot[data-slot="${st.focus}"]`);
-  (el.querySelector('.conv') ?? el.querySelector('.slot-body')).scrollBy({ top: step * 90 });
+  return el.querySelector('.conv') ?? el.querySelector('.slot-body');
+}
+function scrollSlot(step) {
+  slotScroller().scrollBy({ top: step * 90 });
 }
 function toNormal() {
   if (st.picker) closePicker();
@@ -1450,6 +1455,7 @@ function normalKey(event) {
   if (st.pending === 'g') {
     st.pending = null;
     if (key === 'g' && inRail) return movePoint('top');
+    if (key === 'g') slotScroller().scrollTop = 0;
     if (key === 'x') return openAtPoint();
     return renderLine();
   }
@@ -1474,7 +1480,7 @@ function normalKey(event) {
     n: () => nextNeed(1), N: () => nextNeed(-1),
     o: openAtPoint,
     g: () => { st.pending = 'g'; renderLine(); },
-    G: () => inRail && movePoint('bottom'),
+    G: () => { if (inRail) movePoint('bottom'); else slotScroller().scrollTop = slotScroller().scrollHeight; },
     '/': () => openPicker('all'),
     ' ': () => { st.mode = 'LEADER'; st.leader = []; closeCard(); renderWhichKey(); renderLine(); },
     '?': toggleHelp,
