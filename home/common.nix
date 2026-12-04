@@ -9,7 +9,7 @@ let
   # Keep expensive local-build packages out of the baseline switch path.
   # Flip these to true on machines that explicitly want them.
   enableMise = false;
-  enableTexliveOrgPdf = false;
+  enableTexliveOrgPdf = true;
 
   berkleyMono = pkgs.callPackage ../pkgs/berkley-mono { };
   spotifyExport = pkgs.callPackage ../projects/spotify-export { };
