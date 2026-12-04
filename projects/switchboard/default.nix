@@ -1,5 +1,6 @@
 {
   lib,
+  callPackage,
   rustPlatform,
   runCommandLocal,
   symlinkJoin,
@@ -50,6 +51,8 @@ let
     mkdir -p "$out/share/switchboard"
     cp -R ${assetsSrc}/. "$out/share/switchboard/"
   '';
+
+  desktop = callPackage ./desktop { switchboard = bin; };
 in
 symlinkJoin {
   name = "${pname}-${version}";
@@ -59,7 +62,7 @@ symlinkJoin {
     assets
   ];
   passthru = {
-    inherit bin assets;
+    inherit bin assets desktop;
   };
   inherit (bin) meta;
 }

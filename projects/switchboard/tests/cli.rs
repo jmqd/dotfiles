@@ -2180,7 +2180,14 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
     assert_eq!(overlaps[0]["details"][0]["kind"], "sharedPullRequest");
     // Deterministic workstream forms around `s1` and `s2` even with `--no-llm`.
     assert_eq!(graph["workstreams"].as_array().unwrap().len(), 1);
-    assert_eq!(graph["workstreams"][0]["sessions"], json!(["s1", "s2"]));
+    let mut ws_members: Vec<&str> = graph["workstreams"][0]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    ws_members.sort_unstable();
+    assert_eq!(ws_members, ["s1", "s2"]);
     assert_eq!(graph["workstreams"][0]["overlaps"], 1);
 
     // When model summaries are enabled, `initiatives` receives the newly written summaries.

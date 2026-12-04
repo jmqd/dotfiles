@@ -59,6 +59,17 @@ in
       default = pkgs.callPackage ./default.nix { };
       description = "The switchboard package.";
     };
+    enableDesktop = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install switchboard-desktop onto PATH alongside the daemon.";
+    };
+    desktopPackage = lib.mkOption {
+      type = lib.types.package;
+      default = cfg.package.desktop or (pkgs.callPackage ./desktop { switchboard = cfg.package; });
+      defaultText = lib.literalExpression "config.services.switchboard.package.desktop";
+      description = "Dedicated desktop WebView wrapper package placed on PATH.";
+    };
     port = lib.mkOption {
       type = lib.types.port;
       default = 8788;
@@ -129,7 +140,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = [ cfg.package ];
+    home.packages = [ cfg.package ] ++ lib.optional cfg.enableDesktop cfg.desktopPackage;
 
     # omp loads this in every session. It connects interactive ones to the
     # daemon, which is what lets the page type into them.

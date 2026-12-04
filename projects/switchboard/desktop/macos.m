@@ -1,0 +1,258 @@
+#import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
+#include <stdio.h>
+#include <string.h>
+
+static NSString *resolveStateDir(NSString *overrideDir) {
+  if (overrideDir.length > 0) return overrideDir;
+  NSDictionary *env = NSProcessInfo.processInfo.environment;
+  NSString *explicitDir = env[@"SWITCHBOARD_STATE_DIR"];
+  if (explicitDir.length > 0) return explicitDir;
+  NSString *xdg = env[@"XDG_STATE_HOME"];
+  if (xdg.length > 0 && [xdg hasPrefix:@"/"]) {
+    return [xdg stringByAppendingPathComponent:@"switchboard"];
+  }
+  return [[NSHomeDirectory() stringByAppendingPathComponent:@".local/state"]
+      stringByAppendingPathComponent:@"switchboard"];
+}
+
+static NSUInteger resolvePort(NSString *stateDir, NSUInteger explicitPort) {
+  if (explicitPort > 0) return explicitPort;
+  NSString *infoPath = [stateDir stringByAppendingPathComponent:@"daemon.json"];
+  NSData *data = [NSData dataWithContentsOfFile:infoPath];
+  if (data) {
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([parsed isKindOfClass:[NSDictionary class]]) {
+      NSNumber *p = parsed[@"port"];
+      if ([p isKindOfClass:[NSNumber class]] && p.unsignedIntegerValue > 0) {
+        return p.unsignedIntegerValue;
+      }
+    }
+  }
+  return 8788;
+}
+
+static NSString *readToken(NSString *stateDir) {
+  NSString *tokenPath = [stateDir stringByAppendingPathComponent:@"token"];
+  NSString *raw = [NSString stringWithContentsOfFile:tokenPath
+                                            encoding:NSUTF8StringEncoding
+                                               error:nil];
+  if (!raw) return nil;
+  NSString *trimmed = [raw stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  return trimmed.length > 0 ? trimmed : nil;
+}
+
+@interface SwitchboardAppDelegate : NSObject <NSApplicationDelegate, WKNavigationDelegate>
+@property(nonatomic, copy) NSString *stateDir;
+@property(nonatomic, assign) NSUInteger explicitPort;
+@property(nonatomic, strong) NSWindow *window;
+@property(nonatomic, strong) WKWebView *webView;
+@property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, strong) NSTimer *pollTimer;
+@end
+
+@implementation SwitchboardAppDelegate
+
+- (NSURL *)dashboardURL {
+  NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
+  NSString *token = readToken(self.stateDir);
+  NSString *urlStr = token
+                         ? [NSString stringWithFormat:@"http://switchboard.localhost:%lu/#token=%@",
+                                                      (unsigned long)port, token]
+                         : [NSString stringWithFormat:@"http://switchboard.localhost:%lu/",
+                                                      (unsigned long)port];
+  return [NSURL URLWithString:urlStr];
+}
+
+- (void)buildMenu {
+  NSMenu *menubar = [[NSMenu alloc] init];
+  NSMenuItem *appItem = [[NSMenuItem alloc] init];
+  [menubar addItem:appItem];
+
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Switchboard"];
+  [appMenu addItemWithTitle:@"Reload Dashboard"
+                     action:@selector(reloadPage:)
+              keyEquivalent:@"r"];
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  [appMenu addItemWithTitle:@"Hide Switchboard"
+                     action:@selector(hide:)
+              keyEquivalent:@"h"];
+  [appMenu addItemWithTitle:@"Close Window"
+                     action:@selector(performClose:)
+              keyEquivalent:@"w"];
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  [appMenu addItemWithTitle:@"Quit Switchboard"
+                     action:@selector(terminate:)
+              keyEquivalent:@"q"];
+  appItem.submenu = appMenu;
+
+  // Standard Edit menu so Cmd+C, Cmd+V, Cmd+X, Cmd+A, Cmd+Z work inside WKWebView.
+  NSMenuItem *editItem = [[NSMenuItem alloc] init];
+  [menubar addItem:editItem];
+  NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+  [editMenu addItemWithTitle:@"Undo" action:NSSelectorFromString(@"undo:") keyEquivalent:@"z"];
+  [editMenu addItemWithTitle:@"Redo" action:NSSelectorFromString(@"redo:") keyEquivalent:@"Z"];
+  [editMenu addItem:[NSMenuItem separatorItem]];
+  [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+  [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+  [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+  [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+  editItem.submenu = editMenu;
+
+  NSApp.mainMenu = menubar;
+}
+
+- (void)buildStatusItem {
+  self.statusItem = [[NSStatusBar systemStatusBar]
+      statusItemWithLength:NSVariableStatusItemLength];
+  self.statusItem.button.title = @"SB";
+  self.statusItem.button.target = self;
+  self.statusItem.button.action = @selector(toggleWindow:);
+}
+
+- (void)toggleWindow:(id)sender {
+  (void)sender;
+  if (self.window.isVisible && NSApp.isActive) {
+    [self.window orderOut:nil];
+  } else {
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.window makeKeyAndOrderFront:nil];
+  }
+}
+
+- (void)reloadPage:(id)sender {
+  (void)sender;
+  [self.webView loadRequest:[NSURLRequest requestWithURL:[self dashboardURL]]];
+}
+
+- (void)pollWaitingCount {
+  NSString *token = readToken(self.stateDir);
+  if (!token) return;
+  NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
+  NSURL *url = [NSURL
+      URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%lu/api/graph",
+                                               (unsigned long)port]];
+  NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+  [req setValue:[NSString stringWithFormat:@"switchboard.localhost:%lu", (unsigned long)port]
+      forHTTPHeaderField:@"Host"];
+  [req setValue:[NSString stringWithFormat:@"Bearer %@", token]
+      forHTTPHeaderField:@"Authorization"];
+  req.timeoutInterval = 3.0;
+
+  NSURLSessionDataTask *task = [NSURLSession.sharedSession
+      dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+          if (error || !data || ![response isKindOfClass:[NSHTTPURLResponse class]]) return;
+          if (((NSHTTPURLResponse *)response).statusCode != 200) return;
+          id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+          if (![json isKindOfClass:[NSDictionary class]]) return;
+          NSArray *sessions = json[@"sessions"];
+          NSArray *perms = json[@"pendingPermissions"];
+          NSUInteger waiting = [perms isKindOfClass:[NSArray class]] ? perms.count : 0;
+          if ([sessions isKindOfClass:[NSArray class]]) {
+            for (id item in sessions) {
+              if ([item isKindOfClass:[NSDictionary class]] &&
+                  [item[@"activity"] isEqual:@"waitingOnUser"]) {
+                waiting++;
+              }
+            }
+          }
+          dispatch_async(dispatch_get_main_queue(), ^{
+            self.statusItem.button.title =
+                waiting > 0 ? [NSString stringWithFormat:@"SB · %lu", (unsigned long)waiting]
+                            : @"SB";
+          });
+        }];
+  [task resume];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  (void)notification;
+  [self buildMenu];
+  [self buildStatusItem];
+
+  NSRect frame = NSMakeRect(0, 0, 1440, 900);
+  NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                            NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+  self.window = [[NSWindow alloc] initWithContentRect:frame
+                                            styleMask:style
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+  self.window.title = @"Switchboard";
+  self.window.releasedWhenClosed = NO;
+  [self.window center];
+
+  WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+  self.webView = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+  self.webView.navigationDelegate = self;
+  self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  self.window.contentView = self.webView;
+
+  [self reloadPage:nil];
+  [NSApp activateIgnoringOtherApps:YES];
+  [self.window makeKeyAndOrderFront:nil];
+
+  [self pollWaitingCount];
+  self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+                                                    target:self
+                                                  selector:@selector(pollWaitingCount)
+                                                  userInfo:nil
+                                                   repeats:YES];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+  (void)sender;
+  if (!flag) [self.window makeKeyAndOrderFront:nil];
+  return YES;
+}
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+  (void)webView;
+  NSURL *url = navigationAction.request.URL;
+  NSString *scheme = url.scheme.lowercaseString;
+  NSString *host = url.host.lowercaseString;
+  BOOL isLocal = [host isEqualToString:@"switchboard.localhost"] ||
+                 [host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"];
+  if (!isLocal && ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"slack"])) {
+    [NSWorkspace.sharedWorkspace openURL:url];
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
+  decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+@end
+
+int main(int argc, const char *argv[]) {
+  @autoreleasepool {
+    NSString *stateDirOverride = nil;
+    NSUInteger explicitPort = 0;
+    for (int i = 1; i < argc; i++) {
+      if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+        printf("switchboard-desktop 0.2.0\n");
+        return 0;
+      }
+      if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        printf("Usage: switchboard-desktop [--state-dir <dir>] [--port <port>]\n");
+        return 0;
+      }
+      if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
+        stateDirOverride = [NSString stringWithUTF8String:argv[++i]];
+      } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+        explicitPort = (NSUInteger)strtoul(argv[++i], NULL, 10);
+      }
+    }
+
+    NSApplication *app = [NSApplication sharedApplication];
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    SwitchboardAppDelegate *delegate = [[SwitchboardAppDelegate alloc] init];
+    delegate.stateDir = resolveStateDir(stateDirOverride);
+    delegate.explicitPort = explicitPort;
+    app.delegate = delegate;
+    [app run];
+  }
+  return 0;
+}

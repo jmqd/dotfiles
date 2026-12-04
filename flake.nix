@@ -750,6 +750,7 @@
             secrets-lint = secretsLint;
             spotify-export = local.spotify-export;
             switchboard = local.switchboard;
+            switchboard-desktop = local.switchboard.desktop;
             turso-merge-pr = local.turso-merge-pr;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -786,6 +787,7 @@
             shellcheck-bin-scripts = shellcheckCheck;
             shfmt-bin-scripts = shfmtCheck;
             switchboard = local.switchboard;
+            switchboard-desktop = local.switchboard.desktop;
             switchboard-extension-tests = switchboardExtensionTests;
             turso-merge-pr = local.turso-merge-pr;
           }
