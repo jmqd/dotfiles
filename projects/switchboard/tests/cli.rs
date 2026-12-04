@@ -1476,8 +1476,15 @@ fn what_is_typed_on_the_page_reaches_the_session_only_through_its_extension() {
     let elsewhere = server.post("/api/sessions/nope/prompt", json!({"text": "go"}));
     assert_eq!(elsewhere.0, 404);
 
-    // A terminal that closes takes its session off the list.
-    drop(extension);
+    // A terminal that closes after taking a command, without saying what it
+    // did, may have acted: the page must not be told the message was unsent.
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| prompt("one last thing"));
+        extension.hear();
+        drop(extension);
+        assert_eq!(sent.join().unwrap().0, 504);
+    });
+    // The closed terminal's session is off the list, and nothing more is sent.
     events.next("links", |links| *links == json!([]));
     assert_eq!(prompt("go").0, 409);
 }

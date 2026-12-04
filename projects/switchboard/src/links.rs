@@ -59,9 +59,10 @@ pub enum Action {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommandError {
-    /// No extension speaks for the session.
+    /// No extension speaks for the session; nothing was sent.
     NotConnected,
-    /// The session did not answer in time; whether it acted is unknown.
+    /// The command was sent and no answer came, in time or before the
+    /// connection closed; whether the session acted is unknown.
     Unanswered,
     /// The session answered that it did not act, and why.
     Refused(String),
@@ -201,8 +202,9 @@ impl Links {
         match tokio::time::timeout(ANSWER, answered).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(why))) => Err(CommandError::Refused(why)),
-            // The connection closed and took the waiting answer with it.
-            Ok(Err(_)) => Err(CommandError::NotConnected),
+            // The connection closed and took the waiting answer with it. The
+            // session may have acted first, so this is not "nothing sent".
+            Ok(Err(_)) => Err(CommandError::Unanswered),
             Err(_) => {
                 self.lock().pending.remove(&request);
                 Err(CommandError::Unanswered)

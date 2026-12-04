@@ -48,6 +48,8 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+/** The width below which the panel sits under the list instead of beside it. */
+const NARROW = matchMedia("(max-width: 900px)");
 
 function el(tag, props, ...children) {
   const node = document.createElement(tag);
@@ -115,6 +117,8 @@ function select(selection) {
     : "";
   if (location.hash !== hash) history.replaceState(null, "", hash || location.pathname);
   render();
+  // On a narrow screen the panel is below the list, out of sight.
+  if (selection && NARROW.matches) $("panel").scrollIntoView();
 }
 
 function chip(object, kind, scope) {
@@ -246,7 +250,7 @@ function sessionHead(session, scope) {
             render();
           },
         },
-        state.wide ? "Show the map" : "Hide the map",
+        state.wide ? "Show all sessions" : "Only this session",
       ),
     ),
   ];
@@ -556,6 +560,8 @@ function drawChat(session, grewAbove) {
   // Stay at the latest turn when the reader was there; else hold still.
   if (first || atEnd) body.scrollTop = body.scrollHeight;
   else if (grewAbove) body.scrollTop = body.scrollHeight - fromEnd;
+  // The page was too short to bring the panel up until the turns were in it.
+  if (first && state.selection && NARROW.matches) $("panel").scrollIntoView();
 }
 
 /**
@@ -607,23 +613,33 @@ function drawComposer(session, scope) {
 /** Asks the daemon to act on the reply box's session; says why if it did not. */
 async function act(action, body) {
   const id = composing;
-  const response = await fetch(`/api/sessions/${id}/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const error = response.ok
-    ? null
-    : ((await response.json().catch(() => null))?.error ?? `error ${response.status}`);
+  let ok = false;
+  // No answer is not a refusal: the session may have acted, and sending
+  // again could say it twice.
+  let unsure = false;
+  let error = null;
+  try {
+    const response = await fetch(`/api/sessions/${id}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    ok = response.ok;
+    unsure = response.status === 504;
+    if (!ok) error = (await response.json().catch(() => null))?.error ?? `error ${response.status}`;
+  } catch {
+    // The request may have reached the daemon before the connection failed.
+    unsure = true;
+    error = "switchboard did not answer";
+  }
   if (composing === id) {
-    // No answer is not a refusal: sending again could say it twice.
     $("composer-status").textContent = !error
       ? ""
-      : response.status === 504
+      : unsure
         ? `Unsure: ${error}. Read the conversation before trying again.`
         : `Not done: ${error}.`;
   }
-  return { id, ok: response.ok };
+  return { id, ok };
 }
 
 async function sendMessage() {

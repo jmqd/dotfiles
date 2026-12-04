@@ -99,9 +99,9 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1
 #sessions, #history-sessions { flex-direction: column; gap: 10px; }
 #history-sessions { display: flex; margin-top: 8px; }
 #history > summary { cursor: pointer; padding: 6px 2px; color: var(--muted); }
-h2.folder { display: flex; gap: 8px; align-items: baseline; margin: 8px 2px 0; font-size: 13px; }
+h2.folder { display: flex; gap: 8px; align-items: baseline; margin: 8px 2px 0; font-size: 13px; overflow-wrap: anywhere; }
 h2.folder .muted { font-weight: 400; }
-h2.folder .count { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); }
+h2.folder .count { flex: none; margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); }
 .card { padding: 10px 12px; }
 .card.selected { border-color: var(--accent); }
 .title { display: flex; gap: 8px; align-items: baseline; width: 100%; font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; }

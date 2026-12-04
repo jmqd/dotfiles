@@ -306,7 +306,8 @@ links.
 - **Narrow screens.** Below 900 px the map is hidden and the sessions are
   cards under folder headings. The history fold-down always uses cards.
 - **Conversation.** A session opens to its conversation, with a reply box
-  under it. The details are a second tab, and the map can be hidden.
+  under it. The details are a second tab, and "Only this session" hides the
+  map. On a narrow screen, opening a session scrolls to it.
 
 About 1000 lines of plain JavaScript add selection, the two filters, the
 history fold-down, the conversation, and live refresh over server-sent
@@ -328,8 +329,11 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   abort) and `ping` the other. A message sent during a turn is queued as a
   follow-up.
 - **Outcomes.** The daemon waits 10 s for the session's answer: 204 done,
-  409 no terminal connected, 502 the session refused and why, 504 unknown.
-  It never resends; the page says the outcome is unknown.
+  409 no terminal connected and nothing sent, 502 the session refused and
+  why, 504 unknown. Unknown covers a command that was sent and never
+  answered, whether time ran out or the terminal's connection closed: the
+  session may have acted. The daemon never resends, and the page says the
+  outcome is unknown, as it does when its own request to the daemon fails.
 - **Live text.** omp writes a message to the transcript when it is complete.
   Text in progress comes from the extension (the last 8000 characters, four
   times a second) and is shown below the turns until the finished message
@@ -402,8 +406,9 @@ stand-in daemon and a stand-in omp host.
 Checked by hand in a browser against the real sessions: the list, graph,
 panels, filters, history, and related-session navigation, at desktop and phone
 widths, with no console errors. Replies were checked against a real omp
-session with the extension loaded: a message typed on the page, the answer
-streaming in, and Stop.
+session with the extension loaded and the Nix-built binary: a message typed
+on the page, the answer streaming in, Stop, sending by keyboard alone, the
+phone width, and the daemon stopping and restarting under an open page.
 
 ## Departures from the first plan
 
