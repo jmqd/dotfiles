@@ -158,8 +158,8 @@ struct DrawQuery {
     /// Weakest link drawn.
     #[serde(default = "weakest_drawn")]
     min: EdgeKind,
-    /// Only sessions in this repository.
-    repo: Option<String>,
+    /// Only sessions in this repository, or in this folder outside one.
+    group: Option<String>,
 }
 
 async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQuery>) -> Response {
@@ -167,7 +167,7 @@ async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQu
         &shared.live().graph,
         &svg::Filter {
             min: query.min,
-            repository: query.repo.as_deref().filter(|repo| !repo.is_empty()),
+            group: query.group.as_deref().filter(|group| !group.is_empty()),
         },
     );
     ([(CONTENT_TYPE, "image/svg+xml; charset=utf-8")], drawing).into_response()

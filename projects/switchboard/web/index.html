@@ -10,18 +10,18 @@
 <header>
   <h1>switchboard</h1>
   <p id="status" role="status">Loading…</p>
-  <label>Links
+  <label>Links shown
     <select id="strength">
-      <option value="created">created only</option>
-      <option value="branch">branch and up</option>
-      <option value="acted">acted and up</option>
-      <option value="pasted">pasted and up</option>
-      <option value="viewed" selected>viewed and up</option>
-      <option value="mentioned">every mention</option>
+      <option value="created">only what a session created</option>
+      <option value="branch">+ its branch's pull request</option>
+      <option value="acted">+ what it changed</option>
+      <option value="pasted">+ what you pasted</option>
+      <option value="viewed" selected>+ what it looked at</option>
+      <option value="mentioned">everything, even mentions</option>
     </select>
   </label>
-  <label>Repository
-    <select id="repository">
+  <label>Folder
+    <select id="folder">
       <option value="">all</option>
     </select>
   </label>
@@ -29,7 +29,22 @@
 <p id="notice" hidden></p>
 <main>
   <div id="content">
-    <section id="graph" aria-label="Graph of open sessions and related objects"></section>
+    <section id="map" aria-label="Open sessions by folder, and what they link">
+      <ul id="legend" aria-label="Legend">
+        <li><span class="dot is-working"></span>working</li>
+        <li><span class="dot is-waitingOnUser"></span>waiting on you</li>
+        <li><span class="dot is-idle"></span>idle</li>
+        <li class="gap"><span class="line created"></span>created</li>
+        <li><span class="line branch"></span>branch's PR</li>
+        <li><span class="line acted"></span>changed</li>
+        <li><span class="line pasted"></span>you pasted</li>
+        <li><span class="line viewed"></span>looked at</li>
+        <li><span class="line mentioned"></span>mentioned</li>
+        <li class="gap"><span class="line rel"></span>related sessions</li>
+        <li><span class="swatch inferred"></span>inferred by the model</li>
+      </ul>
+      <div id="graph"></div>
+    </section>
     <section id="sessions" aria-label="Open sessions"></section>
     <details id="history" hidden>
       <summary id="history-summary"></summary>

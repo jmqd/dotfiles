@@ -1109,9 +1109,52 @@ fn the_drawn_graph_escapes_titles_and_honours_the_strength_filter() {
     let (_, pasted_only) = server.request("GET", "/graph.svg?min=pasted", &[]);
     assert_eq!(pasted_only.matches(r#"class="node object""#).count(), 1);
     assert!(pasted_only.contains("acme/widgets#1"));
-    let (_, other_repo) = server.request("GET", "/graph.svg?repo=other/repo", &[]);
-    assert!(other_repo.contains("No open sessions"));
+    let (_, other_folder) = server.request("GET", "/graph.svg?group=other/repo", &[]);
+    assert!(other_folder.contains("No open sessions"));
     assert_eq!(server.request("GET", "/graph.svg?min=bogus", &[]).0, 400);
+}
+
+#[test]
+fn sessions_are_grouped_by_the_repository_or_folder_they_run_in() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.session("s2", "Two", &[user("u1", "hi")]);
+    // A folder that is not a repository is its own group.
+    world.session_with_header(
+        "s3",
+        "Three",
+        json!({"cwd": world.path("scratch")}),
+        &[user("u1", "hi")],
+    );
+    world.hold(&["s1", "s2", "s3"]);
+
+    let graph = world.dump();
+    assert_eq!(
+        (
+            &session(&graph, "s1")["repository"],
+            &session(&graph, "s1")["folder"]
+        ),
+        (&json!("acme/widgets"), &json!("~/proj"))
+    );
+    assert_eq!(
+        (
+            &session(&graph, "s3")["repository"],
+            &session(&graph, "s3")["folder"]
+        ),
+        (&Value::Null, &json!("~/scratch"))
+    );
+
+    let server = world.serve();
+    let (_, drawing) = server.request("GET", "/graph.svg", &[]);
+    assert_eq!(drawing.matches(r#"class="folder""#).count(), 2);
+    assert!(
+        drawing
+            .contains(r#">acme/widgets<tspan class="folder-path" dx="8">~/proj · on main</tspan>"#)
+    );
+    assert!(drawing.contains(r#">~/scratch<tspan"#));
+    let (_, one_folder) = server.request("GET", "/graph.svg?group=~%2Fscratch", &[]);
+    assert!(one_folder.contains(r#"data-session="s3""#));
+    assert!(!one_folder.contains(r#"data-session="s1""#));
 }
 
 #[test]
@@ -1311,18 +1354,12 @@ fn the_model_groups_sessions_into_named_initiatives() {
     world.dump();
     assert_eq!(world.asked("initiatives"), 1);
 
-    // The drawing boxes the group and keeps its members together.
+    // The drawing joins the members with an arc that says why.
     let server = world.serve();
     let (_, drawing) = server.request("GET", "/graph.svg", &[]);
-    assert!(drawing.contains(r#"class="initiative""#));
-    assert!(drawing.contains("Lease work · inferred"));
-    let row = |id: &str| {
-        drawing
-            .find(&format!(r#"class="node session" data-session="{id}""#))
-            .unwrap()
-    };
-    // The outsider is drawn above both members or below both, never between.
-    assert_eq!(row("b1") < row("a1"), row("b1") < row("c1"));
+    assert_eq!(drawing.matches(r#"class="rel""#).count(), 1);
+    assert!(drawing.contains("Related: same initiative, Lease work (inferred)"));
+    assert!(!drawing.contains(r#"data-other="b1""#));
 }
 
 #[test]

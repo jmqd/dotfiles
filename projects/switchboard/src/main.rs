@@ -139,6 +139,7 @@ fn config(common: Common) -> Result<Config, String> {
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
         model: (!common.no_llm).then_some(common.model),
+        home,
     })
 }
 

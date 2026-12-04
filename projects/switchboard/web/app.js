@@ -1,21 +1,30 @@
 "use strict";
 
 // Every string from the server is inserted as text, never as markup. The one
-// exception is the graph, which the server draws as escaped SVG.
+// exception is the map, which the server draws as escaped SVG.
 
-const ORDER = ["mentioned", "viewed", "pasted", "acted", "branch", "created"];
+/** Link kinds, weakest first, with the words the page uses for each. */
+const LINKS = {
+  mentioned: { tag: "mentioned", heading: "Only mentioned in the session's output" },
+  viewed: { tag: "looked at", heading: "Looked at by the session" },
+  pasted: { tag: "you pasted", heading: "Pasted by you" },
+  acted: { tag: "changed", heading: "Changed by the session" },
+  branch: { tag: "branch's PR", heading: "Pull request of the session's branch" },
+  created: { tag: "created", heading: "Created by the session" },
+};
+const ORDER = Object.keys(LINKS);
 const ACTIVITY = {
   waitingOnUser: "waiting on you",
   working: "working",
   idle: "idle",
-  unknown: "unknown",
+  unknown: "state unknown",
   interrupted: "interrupted",
   closed: "closed",
 };
 const KIND = {
   pullRequest: "pull request",
   issue: "issue",
-  issueOrPullRequest: "issue or pull request",
+  issueOrPullRequest: "pull request or issue",
   commit: "commit",
   slackThread: "Slack thread",
 };
@@ -48,12 +57,14 @@ function link(url, text) {
   return el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text);
 }
 
+const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
 function ago(millis) {
   const minutes = Math.max(0, Math.round((Date.now() - millis) / 60000));
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  if (minutes < 60 * 48) return `${Math.round(minutes / 60)}h ago`;
-  return `${Math.round(minutes / 1440)}d ago`;
+  if (minutes < 1) return "active just now";
+  if (minutes < 60) return `active ${minutes}m ago`;
+  if (minutes < 60 * 48) return `active ${Math.round(minutes / 60)}h ago`;
+  return `active ${Math.round(minutes / 1440)}d ago`;
 }
 
 function when(iso) {
@@ -62,8 +73,30 @@ function when(iso) {
 }
 
 const minStrength = () => ORDER.indexOf($("strength").value);
-const repository = () => $("repository").value;
+const folderFilter = () => $("folder").value;
 const scopeData = (scope) => (scope === "history" ? state.history : state.graph);
+/** What sessions are grouped by: the repository, or the folder outside one. */
+const groupKey = (session) => session.repository ?? session.folder;
+
+/** Sessions grouped by repository or folder, in order of first appearance. */
+function groups(sessions) {
+  const byKey = new Map();
+  for (const session of sessions) {
+    const key = groupKey(session);
+    if (!byKey.has(key)) byKey.set(key, { key, repository: session.repository, folders: [], sessions: [] });
+    const group = byKey.get(key);
+    if (!group.folders.includes(session.folder)) group.folders.push(session.folder);
+    group.sessions.push(session);
+  }
+  return [...byKey.values()];
+}
+
+/** The selection shown: the chosen one, or else the first open session. */
+function shownSelection() {
+  if (state.selection) return state.selection;
+  const first = state.graph?.sessions.find((s) => !folderFilter() || groupKey(s) === folderFilter());
+  return first ? { type: "session", id: first.id, scope: "live" } : null;
+}
 
 function select(selection) {
   state.selection = selection;
@@ -79,24 +112,24 @@ function chip(object, kind, scope) {
     "button",
     {
       class: `chip${object.inferred ? " inferred" : ""}`,
-      title: `${KIND[object.kind]}${kind ? ` · ${kind}` : ""}`,
+      title: `Open this ${KIND[object.kind]}`,
       onclick: () => select({ type: "object", id: object.id, scope }),
     },
     el("span", { class: `dot ${object.state}` }),
     el("span", { class: "label" }, object.label),
-    kind && el("span", { class: `tag ${kind}` }, kind),
+    kind && el("span", { class: `tag ${kind}` }, LINKS[kind].tag),
     object.inferred && el("span", { class: "tag" }, "inferred"),
   );
 }
 
+/** What a session is doing and where, without its folder. */
 function sessionMeta(session) {
-  const place = session.repository ?? session.cwd.split("/").filter(Boolean).pop() ?? session.cwd;
   return [
     ACTIVITY[session.activity],
-    session.branch ? `${place} @ ${session.branch}` : place,
-    session.tty,
-    session.subagents ? `${session.subagents} subagent${session.subagents === 1 ? "" : "s"}` : null,
-    session.root === "omp" ? null : session.root,
+    session.branch && `branch ${session.branch}`,
+    session.tty && `terminal ${session.tty}`,
+    session.subagents ? plural(session.subagents, "subagent") : null,
+    session.root === "omp" ? null : `${session.root} archive`,
     ago(session.modified),
   ]
     .filter(Boolean)
@@ -106,27 +139,44 @@ function sessionMeta(session) {
 function sessionCard(session, scope) {
   const objects = new Map(scopeData(scope).objects.map((o) => [o.id, o]));
   const shown = session.objects.filter((edge) => ORDER.indexOf(edge.kind) >= minStrength());
-  const hidden = session.objects.length - shown.length;
-  const selected = state.selection?.type === "session" && state.selection.id === session.id;
+  const hidden = session.objects.filter((edge) => ORDER.indexOf(edge.kind) < minStrength());
+  // Mentions are the usual hidden kind; say so when they all are.
+  const hiddenWords = hidden.every((edge) => edge.kind === "mentioned")
+    ? `+${hidden.length} only mentioned`
+    : `+${plural(hidden.length, "weaker link")}`;
+  const selection = shownSelection();
+  const selected = selection?.type === "session" && selection.id === session.id;
   return el(
     "article",
     { class: `card${selected ? " selected" : ""}` },
     el(
       "button",
       { class: "title", onclick: () => select({ type: "session", id: session.id, scope }) },
-      el("span", { class: `dot ${session.activity}`, title: ACTIVITY[session.activity] }),
+      el("span", { class: `dot is-${session.activity}`, title: ACTIVITY[session.activity] }),
       session.title,
     ),
     el("div", { class: "meta" }, sessionMeta(session)),
     session.summary && el("p", { class: "summary" }, session.summary.text),
     session.unsupported &&
       el("p", { class: "muted" }, "Written by a newer omp; only the title is known."),
-    el(
-      "div",
-      { class: "chips" },
-      shown.map((edge) => chip(objects.get(edge.object), edge.kind, scope)),
-      hidden > 0 && el("span", { class: "muted" }, `+${hidden} weaker`),
-    ),
+    (shown.length > 0 || hidden.length > 0) &&
+      el(
+        "div",
+        { class: "chips" },
+        shown.map((edge) => chip(objects.get(edge.object), edge.kind, scope)),
+        hidden.length > 0 && el("span", { class: "muted" }, hiddenWords),
+      ),
+  );
+}
+
+function folderHeading(group) {
+  const folder = group.folders.length === 1 ? group.folders[0] : plural(group.folders.length, "folder");
+  return el(
+    "h2",
+    { class: "folder" },
+    group.repository ?? folder,
+    group.repository && el("span", { class: "muted" }, folder),
+    el("span", { class: "count" }, plural(group.sessions.length, "session")),
   );
 }
 
@@ -141,7 +191,7 @@ function reasonNodes(reason, objects, scope) {
     case "sameBranch":
       return `same branch ${reason.branch}`;
     case "fileOverlap":
-      return el("span", { title: reason.files.join("\n") }, `${reason.shared} files in common`);
+      return el("span", { title: reason.files.join("\n") }, `${plural(reason.shared, "file")} in common`);
     case "initiative":
       return `same initiative: ${reason.name} (inferred)`;
     default:
@@ -151,13 +201,25 @@ function reasonNodes(reason, objects, scope) {
 
 function sessionPanel(session, scope) {
   const objects = new Map(scopeData(scope).objects.map((o) => [o.id, o]));
-  const groups = [...ORDER].reverse().map((kind) => ({
+  const byKind = [...ORDER].reverse().map((kind) => ({
     kind,
     edges: session.objects.filter((edge) => edge.kind === kind),
   }));
   const resume = `omp --resume ${session.id}`;
+  const chips = (edges) =>
+    el(
+      "div",
+      { class: "chips" },
+      edges.map((edge) => chip(objects.get(edge.object), null, scope)),
+    );
   return [
-    el("h2", {}, session.title),
+    el("p", { class: "eyebrow" }, scope === "history" ? "Session, not open" : "Open session"),
+    el(
+      "h2",
+      {},
+      el("span", { class: `dot is-${session.activity}` }),
+      session.title,
+    ),
     el("div", { class: "meta" }, sessionMeta(session)),
     session.summary &&
       el(
@@ -170,13 +232,14 @@ function sessionPanel(session, scope) {
     el(
       "dl",
       {},
-      session.titleOrigin === "model" && [el("dt", {}, "Name"), el("dd", {}, "written by the model")],
-      session.initiative && [el("dt", {}, "Initiative"), el("dd", {}, `${session.initiative} (inferred)`)],
-      el("dt", {}, "Directory"),
-      el("dd", {}, session.cwd),
+      el("dt", {}, "Folder"),
+      el("dd", {}, session.folder),
+      session.repository && [el("dt", {}, "Repository"), el("dd", {}, session.repository)],
       session.branch && [el("dt", {}, "Branch"), el("dd", {}, session.branch)],
+      session.initiative && [el("dt", {}, "Initiative"), el("dd", {}, `${session.initiative} (inferred)`)],
+      session.titleOrigin === "model" && [el("dt", {}, "Name"), el("dd", {}, "written by the model")],
       session.created && [el("dt", {}, "Started"), el("dd", {}, when(session.created))],
-      el("dt", {}, "Resume"),
+      el("dt", {}, "Resume with"),
       el(
         "dd",
         {},
@@ -196,48 +259,51 @@ function sessionPanel(session, scope) {
         ),
       ),
     ),
-    session.related.length > 0 && [
-      el("h3", {}, `related sessions (${session.related.length})`),
-      el(
-        "ul",
-        { class: "plain" },
-        session.related.map((other) =>
+    el("h3", {}, "Linked objects"),
+    session.objects.length === 0 && el("p", { class: "muted" }, "None found in this session."),
+    byKind
+      .filter((group) => group.edges.length > 0)
+      .map((group) =>
+        // Mentions are many and weak; they stay folded until asked for.
+        group.kind === "mentioned"
+          ? el(
+              "details",
+              {},
+              el("summary", {}, `${LINKS.mentioned.heading} (${group.edges.length})`),
+              chips(group.edges),
+            )
+          : [el("h4", {}, LINKS[group.kind].heading), chips(group.edges)],
+      ),
+    el("h3", {}, "Related sessions"),
+    session.related.length === 0 && el("p", { class: "muted" }, "None."),
+    el(
+      "ul",
+      { class: "plain" },
+      session.related.map((other) =>
+        el(
+          "li",
+          {},
           el(
-            "li",
-            {},
-            el(
-              "button",
-              {
-                class: "plain",
-                onclick: () =>
-                  select({ type: "session", id: other.session, scope: other.live ? "live" : "history" }),
-              },
-              other.title,
-            ),
-            !other.live && el("span", { class: "muted" }, " (not open)"),
-            el(
-              "div",
-              { class: "chips" },
-              other.reasons.map((reason) => {
-                const node = reasonNodes(reason, objects, scope);
-                return typeof node === "string" ? el("span", { class: "muted" }, node) : node;
-              }),
-            ),
+            "button",
+            {
+              class: "plain",
+              onclick: () =>
+                select({ type: "session", id: other.session, scope: other.live ? "live" : "history" }),
+            },
+            other.title,
+          ),
+          !other.live && el("span", { class: "muted" }, " (not open)"),
+          el(
+            "div",
+            { class: "chips" },
+            other.reasons.map((reason) => {
+              const node = reasonNodes(reason, objects, scope);
+              return typeof node === "string" ? el("span", { class: "muted" }, node) : node;
+            }),
           ),
         ),
       ),
-    ],
-    groups
-      .filter((group) => group.edges.length > 0)
-      .map((group) => [
-        el("h3", {}, `${group.kind} (${group.edges.length})`),
-        el(
-          "div",
-          { class: "chips" },
-          group.edges.map((edge) => chip(objects.get(edge.object), edge.kind, scope)),
-        ),
-      ]),
-    session.objects.length === 0 && el("p", { class: "muted" }, "No related objects found."),
+    ),
   ];
 }
 
@@ -274,14 +340,20 @@ function sightingItem(objectId, scope, sighting, eager) {
     );
   };
   if (eager) load(false);
-  else body.append(el("button", { class: "plain", onclick: () => load(false) }, "Show excerpt"));
+  else body.append(el("button", { class: "plain", onclick: () => load(false) }, "Show the text"));
   return el(
     "li",
     {},
     el(
       "div",
       { class: "meta" },
-      [sighting.kind, sighting.transcript, sighting.at && when(sighting.at)].filter(Boolean).join(" · "),
+      [
+        LINKS[sighting.kind].tag,
+        sighting.transcript === "session" ? null : `subagent ${sighting.transcript}`,
+        sighting.at && when(sighting.at),
+      ]
+        .filter(Boolean)
+        .join(" · "),
     ),
     body,
   );
@@ -292,7 +364,8 @@ function objectPanel(detail, scope) {
   const source = resolution?.resolved;
   let eager = EAGER_EXCERPTS;
   return [
-    el("h2", {}, detail.label),
+    el("p", { class: "eyebrow" }, `${KIND[detail.kind]}${detail.inferred ? ", inferred" : ""}`),
+    el("h2", {}, el("span", { class: `dot ${detail.state}` }), detail.title),
     el(
       "div",
       { class: "meta" },
@@ -301,35 +374,37 @@ function objectPanel(detail, scope) {
     el(
       "dl",
       {},
-      field("Title", detail.title),
-      field("Kind", KIND[detail.kind]),
-      field("Key", detail.key),
       field("State", detail.state === "unknown" ? null : detail.state),
       field("Author", source?.author),
       field("Created", source?.createdAt && when(source.createdAt)),
       field("Updated", source?.updatedAt && when(source.updatedAt)),
+      field("Key", detail.key),
       field(
         "Title from",
-        { source: "the source system", inferred: "the model", fallback: "the object's key" }[detail.titleSource],
+        { source: "GitHub", inferred: "the model", fallback: "the key; nothing describes it yet" }[
+          detail.titleSource
+        ],
       ),
-      field("Inferred", detail.inference ? detail.inference.fields.join(" and ") : "nothing"),
+      field("Inferred", detail.inference ? detail.inference.fields.join(" and ") : null),
       field("Inferred from", detail.inference?.basis),
       field("Participants", detail.inference?.participants.join(", ")),
       field("Channel", detail.inference?.channel),
       field("Model", detail.inference?.model),
-      field("Looked up", detail.fetchedAt ? when(detail.fetchedAt * 1000) : "never"),
+      field("Looked up", detail.fetchedAt ? when(detail.fetchedAt * 1000) : null),
       field("Lookup result", resolution?.unresolved?.reason),
     ),
+    el("h3", {}, "Sessions that link it"),
     detail.sessions.map((entry) => [
       el(
-        "h3",
+        "h4",
         {},
         el(
           "button",
           { class: "plain", onclick: () => select({ type: "session", id: entry.session, scope }) },
           entry.title,
         ),
-        ` · ${entry.kind}${entry.count ? ` · seen ${entry.count}×` : ""}`,
+        el("span", { class: `tag ${entry.kind}` }, LINKS[entry.kind].tag),
+        entry.count > 1 && el("span", { class: "muted" }, ` seen ${entry.count} times`),
       ),
       entry.note && el("p", {}, entry.note),
       entry.anchors.length > 0 &&
@@ -350,7 +425,7 @@ function objectPanel(detail, scope) {
       el(
         "details",
         {},
-        el("summary", {}, "Source record"),
+        el("summary", {}, "Record from GitHub"),
         el("pre", {}, JSON.stringify(source.record, null, 2)),
       ),
   ];
@@ -358,10 +433,10 @@ function objectPanel(detail, scope) {
 
 async function renderPanel() {
   const panel = $("panel");
-  const selection = state.selection;
+  const selection = shownSelection();
   if (!selection) {
     delete panel.dataset.shown;
-    panel.replaceChildren();
+    panel.replaceChildren(el("p", { class: "muted" }, "No open sessions."));
     return;
   }
   const data = scopeData(selection.scope);
@@ -394,11 +469,12 @@ async function renderPanel() {
   panel.replaceChildren(...objectPanel(detail, selection.scope).flat(3).filter(Boolean));
 }
 
-/** Marks the selected node and its links in the drawn graph. */
+/** Marks the shown node and its links in the map. */
 function markGraph() {
   const svg = $("graph").querySelector("svg");
   if (!svg) return;
-  const selection = state.selection?.scope === "live" ? state.selection : null;
+  const shown = shownSelection();
+  const selection = shown?.scope === "live" ? shown : null;
   const key = selection?.type === "session" ? "session" : "object";
   let any = false;
   for (const node of svg.querySelectorAll("[data-session], [data-object]")) {
@@ -407,18 +483,19 @@ function markGraph() {
       (node.dataset[key] === selection.id ||
         (key === "session" && node.dataset.other === selection.id));
     node.classList.toggle("on", hit);
-    any ||= hit && node.classList.contains("node");
+    any ||= hit && !node.classList.contains("node");
   }
+  // Fade the other links only when the shown node has links of its own.
   svg.classList.toggle("focused", any);
 }
 
 async function loadGraphDrawing() {
-  const query = new URLSearchParams({ min: $("strength").value, repo: repository() });
+  const query = new URLSearchParams({ min: $("strength").value, group: folderFilter() });
   const response = await fetch(`/graph.svg?${query}`);
   if (!response.ok) return;
   const parsed = new DOMParser().parseFromString(await response.text(), "image/svg+xml");
   if (parsed.querySelector("parsererror")) {
-    $("graph").replaceChildren(el("p", { class: "muted" }, "The graph could not be drawn."));
+    $("graph").replaceChildren(el("p", { class: "muted" }, "The map could not be drawn."));
     return;
   }
   $("graph").replaceChildren(document.importNode(parsed.documentElement, true));
@@ -436,22 +513,25 @@ function activateGraphNode(event) {
   else select({ type: "object", id: node.dataset.object, scope: "live" });
 }
 
-function renderRepositories() {
-  const menu = $("repository");
+function renderFolders() {
+  const menu = $("folder");
   const wanted = menu.value;
-  const names = [...new Set(state.graph.sessions.map((s) => s.repository).filter(Boolean))].sort();
+  const keys = groups(state.graph.sessions).map((group) => group.key);
   menu.replaceChildren(
     el("option", { value: "" }, "all"),
-    ...names.map((name) => el("option", { value: name }, name)),
+    ...keys.map((key) => el("option", { value: key }, key)),
   );
-  menu.value = names.includes(wanted) ? wanted : "";
+  menu.value = keys.includes(wanted) ? wanted : "";
 }
 
 function renderList(container, data, scope, empty) {
-  const sessions = data.sessions.filter((s) => !repository() || s.repository === repository());
+  const listed = groups(data.sessions).filter((group) => !folderFilter() || group.key === folderFilter());
   container.replaceChildren(
-    ...(sessions.length > 0
-      ? sessions.map((session) => sessionCard(session, scope))
+    ...(listed.length > 0
+      ? listed.flatMap((group) => [
+          folderHeading(group),
+          ...group.sessions.map((session) => sessionCard(session, scope)),
+        ])
       : [el("p", { class: "empty" }, empty)]),
   );
 }
@@ -459,8 +539,15 @@ function renderList(container, data, scope, empty) {
 function render() {
   const graph = state.graph;
   if (!graph) return;
-  const count = graph.sessions.length;
-  $("status").textContent = `${count} open session${count === 1 ? "" : "s"} · ${graph.objects.length} related objects`;
+  const linked = new Set(
+    graph.sessions.flatMap((session) =>
+      session.objects.filter((edge) => ORDER.indexOf(edge.kind) >= minStrength()).map((edge) => edge.object),
+    ),
+  );
+  $("status").textContent = [
+    `${plural(graph.sessions.length, "open session")} in ${plural(groups(graph.sessions).length, "folder")}`,
+    `${plural(linked.size, "linked object")} shown of ${graph.objects.length}`,
+  ].join(" · ");
   const notice = $("notice");
   notice.hidden = !graph.leaseError;
   notice.textContent = graph.leaseError
@@ -469,8 +556,8 @@ function render() {
   renderList($("sessions"), graph, "live", "No open sessions.");
   $("history").hidden = graph.historyCount === 0;
   $("history-summary").textContent =
-    `Last ${graph.historyDays} days · ${graph.historyCount} session${graph.historyCount === 1 ? "" : "s"} not open`;
-  if (state.history) renderList($("history-sessions"), state.history, "history", "None in this repository.");
+    `Closed in the last ${graph.historyDays} days: ${plural(graph.historyCount, "session")}`;
+  if (state.history) renderList($("history-sessions"), state.history, "history", "None in this folder.");
   // A selection from history needs the fold-down open; opening it loads the list.
   if (state.selection?.scope === "history" && !state.history) $("history").open = true;
   markGraph();
@@ -500,7 +587,7 @@ async function load() {
   state.graph = await response.json();
   // A session that just closed moved into the history list.
   if ($("history").open && before !== undefined && before !== state.graph.historyCount) loadHistory();
-  renderRepositories();
+  renderFolders();
   render();
   loadGraphDrawing();
 }
@@ -515,7 +602,7 @@ function adoptHash() {
   render();
 }
 
-for (const menu of [$("strength"), $("repository")]) {
+for (const menu of [$("strength"), $("folder")]) {
   menu.addEventListener("change", () => {
     render();
     loadGraphDrawing();

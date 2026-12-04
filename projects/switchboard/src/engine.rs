@@ -32,6 +32,8 @@ pub struct Config {
     pub history: Duration,
     /// Model asked for summaries, groupings and Slack inference; none disables them.
     pub model: Option<String>,
+    /// The user's home directory, shown as `~` in folder names.
+    pub home: PathBuf,
 }
 
 /// Seconds before a looked-up object is looked up again.
@@ -157,6 +159,8 @@ pub struct SessionView {
     pub id: String,
     pub root: String,
     pub cwd: String,
+    /// `cwd` as shown on the page, with the home directory written `~`.
+    pub folder: String,
     pub repository: Option<String>,
     /// Git branch last seen while the session was open.
     pub branch: Option<String>,
@@ -1153,6 +1157,11 @@ impl Engine {
             id: session.head.header.id.clone(),
             root: self.cfg.roots[session.file.root].name.clone(),
             cwd: session.head.header.cwd.clone(),
+            folder: match Path::new(&session.head.header.cwd).strip_prefix(&self.cfg.home) {
+                Ok(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
+                Ok(inside) => format!("~/{}", inside.display()),
+                Err(_) => session.head.header.cwd.clone(),
+            },
             repository: parts.repository.clone(),
             branch: parts.branch.clone(),
             title,
