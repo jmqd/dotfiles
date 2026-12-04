@@ -18,7 +18,9 @@ full metadata and original data.
 `switchboard` is a Rust daemon. It reads session state from disk, never writes
 to it, and serves an embedded page at `http://switchboard.localhost:8788`. It
 calls `omp -p` for the few judgments that need a model. Home Manager installs
-it from a Nix derivation and starts it at login.
+it from a Nix derivation and starts it at login. A small omp extension in each
+session is the one part that is not Rust: it is the only way to type into a
+running session.
 
 Reasons for a daemon, in order of weight:
 
@@ -32,9 +34,9 @@ Reasons for a daemon, in order of weight:
    the graph on each refresh. A skill can still consume the graph through
    `switchboard dump` or the HTTP API.
 
-It is separate from `omp-phone` because that daemon knows only connected live
-sessions and guards prompt delivery behind WebAuthn; a read-only index with
-outbound GitHub calls is a different trust boundary.
+It is separate from `omp-phone`: that daemon knows only connected live
+sessions and is reached from other devices behind WebAuthn. Switchboard
+indexes every session from disk, calls GitHub, and stays on loopback.
 
 ## Decisions
 
@@ -54,6 +56,9 @@ Settled with the user on 2026-12-04.
    library and no zoom.
 8. **State lives in a local Turso database.**
 9. **The daemon starts at login** through Home Manager.
+10. **A session opens to its conversation and can be answered from the
+    page** (2026-12-04). This needs the extension and a sign-in. A button
+    that focuses the session's WezTerm pane was considered and dropped.
 
 ## Findings that shape the design
 
@@ -300,21 +305,54 @@ links.
   `viewed`, `acted` and `pasted` kinds, and the filter reads "Links shown".
 - **Narrow screens.** Below 900 px the map is hidden and the sessions are
   cards under folder headings. The history fold-down always uses cards.
+- **Conversation.** A session opens to its conversation, with a reply box
+  under it. The details are a second tab, and the map can be hidden.
 
-About 600 lines of plain JavaScript add selection, the two filters, the
-history fold-down, and live refresh over server-sent events. The first
-version showed a bare diagram above a second list of the same sessions, with
-no headings, legend or grouping, and was hard to read.
+About 1000 lines of plain JavaScript add selection, the two filters, the
+history fold-down, the conversation, and live refresh over server-sent
+events. The first version showed a bare diagram above a second list of the
+same sessions, with no headings, legend or grouping, and was hard to read.
+
+### Conversation and replies
+
+- **Reading.** `GET /api/sessions/{id}/conversation` reads the transcript
+  from its end and follows parent ids from the last entry, so abandoned
+  branches are left out and a long session costs only the turns asked for.
+  An assistant turn is everything up to the next user message; its latest
+  60 steps are sent, tool calls with the start of their output. Thinking is
+  left out. Works for every session, open or not.
+- **Replying.** omp has no way to put a message into a running session from
+  outside. The extension connects each interactive session to a Unix socket
+  in the state directory and speaks JSON lines: `hello {session, working}`,
+  `partial {text}`, `changed`, and `result` one way; `command` (prompt or
+  abort) and `ping` the other. A message sent during a turn is queued as a
+  follow-up.
+- **Outcomes.** The daemon waits 10 s for the session's answer: 204 done,
+  409 no terminal connected, 502 the session refused and why, 504 unknown.
+  It never resends; the page says the outcome is unknown.
+- **Live text.** omp writes a message to the transcript when it is complete.
+  Text in progress comes from the extension (the last 8000 characters, four
+  times a second) and is shown below the turns until the finished message
+  is read.
+- **Limits.** A session started before the extension was installed can be
+  read but not answered until it restarts. A session with no message yet has
+  no transcript and is not listed.
 
 ### Interfaces
 
 - `switchboard serve [--port] [--poll-seconds]`.
 - `switchboard dump [--session <id>] [--history]`: print the graph as JSON
   once. It asks the model's open questions before printing.
+- `switchboard login-url [--port]`: print the address that signs a browser
+  in.
 - Flags for the state directory, session roots, history window, model, and the
   `omp`, `gh`, and `git` binaries, plus `--no-llm` and `--no-network`.
 - `services.switchboard` in Home Manager: `enable`, `package`, `port`,
-  `model`, `ompBin`, `ghBin`, `gitBin`.
+  `model`, `ompBin`, `ghBin`, `gitBin`. Enabling it also installs the
+  extension at `~/.omp/agent/extensions/switchboard`.
+- The extension reads `SWITCHBOARD_STATE_DIR` (default
+  `$XDG_STATE_HOME/switchboard`), skips a session when
+  `SWITCHBOARD_DISABLED=1`, and adds `/switchboard` to show its connection.
 
 ## Security
 
@@ -322,18 +360,29 @@ no headings, legend or grouping, and was hard to read.
   so injected text can at worst corrupt a label or fabricate an object that is
   marked inferred. The page inserts model output and excerpts as text, the SVG
   is escaped by the server, and links come only from the extractor.
-- The object and evidence endpoints return transcript text, which can hold
-  secrets. The server binds loopback only, refuses a request whose `Host` is
-  not its own (DNS rebinding) or whose `Sec-Fetch-Site` is neither
-  `same-origin` nor `none`, serves GET only, and sends no CORS headers and a
-  `default-src 'self'` content security policy.
+- The page returns transcript text, which can hold secrets, and can type into
+  sessions that run tools without asking. Being a process on this machine is
+  therefore not enough: every request but the page's own three files must
+  show a 256-bit token kept in the state directory (mode 0600).
+  `switchboard login-url` prints an address with the token in its fragment;
+  the page trades it for an `HttpOnly`, `SameSite=Strict` cookie named after
+  the port, and removes it from the address. A bearer header also works.
+- The server binds loopback only, refuses a request whose `Host` is not its
+  own (DNS rebinding) or whose `Sec-Fetch-Site` is neither `same-origin` nor
+  `none`, and sends no CORS headers and a `default-src 'self'` content
+  security policy. A request that changes anything must also come from this
+  origin: `Sec-Fetch-Site: none` and a foreign `Origin` are refused.
+- The extension socket is mode 0600, so only the user's own processes can
+  claim to be a session. A claim is a session id; the daemon sends a command
+  only to the connection that claimed that id, and the extension refuses a
+  command for a session its terminal no longer shows.
 - The database holds titles, summaries, lookup records, model replies, file
   paths, and line hashes, but no transcript text. A directory it creates is
   mode 0700, and its files are mode 0600.
 - `gh` reads its token from the keyring; the daemon never sees it.
-- Remote access is out of scope. Because the page serves transcript text, any
-  later exposure through Tailscale Serve needs the full omp-phone
-  authentication pattern, not only an allowlist.
+- Remote access is out of scope. A loopback token is not enough for it: any
+  exposure through Tailscale Serve needs the omp-phone pattern (WebAuthn and
+  a private-tailnet check).
 
 ## Verification
 
@@ -342,14 +391,19 @@ session directories, with `omp`, `gh`, and `git` replaced by stand-ins that
 print fixture files. It covers edge grading, liveness, activity, subagents,
 Slack links, appends and rewrites, unsupported versions, relations, the branch
 edge, history, the drawn graph, object detail and evidence, the request
-guards, the single-process lock, and every model task with usable, unusable,
-and failing replies. Seeded property tests cover the label limit, XML
-escaping, and the law that incremental scans equal one full scan for any split
-of a transcript into appends. The Nix build runs the same tests.
+guards, sign-in, the conversation, replies through a stand-in extension on
+the real socket, the single-process lock, and every model task with usable,
+unusable, and failing replies. Seeded property tests cover the label limit,
+XML escaping, and the law that incremental scans equal one full scan for any
+split of a transcript into appends. The Nix build runs the same tests. The
+extension has its own tests (`node --test`, a flake check) against a
+stand-in daemon and a stand-in omp host.
 
 Checked by hand in a browser against the real sessions: the list, graph,
 panels, filters, history, and related-session navigation, at desktop and phone
-widths, with no console errors. Screenshots were not available.
+widths, with no console errors. Replies were checked against a real omp
+session with the extension loaded: a message typed on the page, the answer
+streaming in, and Stop.
 
 ## Departures from the first plan
 

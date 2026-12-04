@@ -446,28 +446,51 @@ when its inputs change. The default is Opus 5.5 at low reasoning
 The Slack rules are untested against real threads.
 
 Click an object for its metadata, the GitHub record, and the transcript text
-that named it. The page therefore serves transcript text: the server listens
-on loopback only, answers GET only, and refuses requests with a foreign
-`Host` or a cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
+that named it. Click a session for its conversation: your messages, the
+assistant's text, and its tool calls folded to one line each. Type under it
+to answer the session; **Stop** ends the turn under way. A message sent
+during a turn waits for the turn to end. Text appears as the session writes
+it.
+
+Answering needs the session's cooperation. Home Manager installs an omp
+extension (`~/.omp/agent/extensions/switchboard`) that connects each
+interactive session to the daemon over a private Unix socket. A session
+started before the extension was installed can be read but not answered
+until it restarts (`omp --resume <id>`); `/switchboard` in a session shows
+whether it is connected.
+
+The page can read transcripts and type into agents, so it requires a
+sign-in. Sign each browser in once; the cookie lasts a year:
+
+```sh
+open "$(switchboard login-url)"   # xdg-open on Linux
+```
+
+The token lives in the state directory, readable only by you. The server
+listens on loopback only and refuses requests with a foreign `Host` or a
+cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
 
 ```sh
 # Print the graph as JSON once. Without --no-llm a fresh state directory
 # asks the model about every open session again.
 switchboard dump --no-llm --state-dir "$(mktemp -d)"
 switchboard dump --history --state-dir "$(mktemp -d)"   # recent closed sessions
-curl -s http://switchboard.localhost:8788/api/graph   # ask the running daemon
+# Ask the running daemon.
+curl -s -H "Authorization: Bearer $(switchboard login-url | sed 's/.*#token=//')" http://switchboard.localhost:8788/api/graph
 ```
 
 Home Manager runs `switchboard serve` at login when locally packaged CLIs are
 enabled (`services.switchboard.enable`). State lives in a
 [Turso](https://github.com/tursodatabase/turso) database under
-`~/.local/state/switchboard`; deleting that directory only costs a rescan.
+`~/.local/state/switchboard`; moving that directory away costs a rescan and a
+new sign-in.
 Turso lets one process open the file at a time, so `switchboard dump` needs
 its own `--state-dir` while the daemon runs. On macOS the log is
 `~/Library/Logs/switchboard.log`, which launchd does not rotate.
 
 Run the tests with
-`cargo test --manifest-path projects/switchboard/Cargo.toml --locked`.
+`cargo test --manifest-path projects/switchboard/Cargo.toml --locked` and
+`node --test projects/switchboard/extension/index.test.ts`.
 
 ## Thermal logging
 

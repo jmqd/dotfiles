@@ -513,6 +513,23 @@
                 touch $out
               '';
 
+          switchboardExtensionTests =
+            pkgs.runCommand "switchboard-extension-tests"
+              {
+                nativeBuildInputs = [ pkgs.nodejs_26 ];
+              }
+              ''
+                cd ${
+                  checkSource [
+                    "projects/switchboard/package.json"
+                    "projects/switchboard/extension/index.ts"
+                    "projects/switchboard/extension/index.test.ts"
+                  ]
+                }
+                node --test projects/switchboard/extension/index.test.ts
+                touch $out
+              '';
+
           bootstrapRustTests =
             pkgs.runCommand "bootstrap-rust-tests"
               {
@@ -757,6 +774,7 @@
             shellcheck-bin-scripts = shellcheckCheck;
             shfmt-bin-scripts = shfmtCheck;
             switchboard = local.switchboard;
+            switchboard-extension-tests = switchboardExtensionTests;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             voxtype = voxtypePkg;

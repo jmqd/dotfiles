@@ -1,33 +1,65 @@
 {
   lib,
   rustPlatform,
+  runCommandLocal,
+  symlinkJoin,
 }:
-rustPlatform.buildRustPackage {
+let
   pname = "switchboard";
   version = "0.1.0";
 
-  # Scoped to what Cargo compiles, including web/* embedded via include_str!,
-  # so edits to home-module.nix do not rebuild the binary.
-  src = lib.fileset.toSource {
+  bin = rustPlatform.buildRustPackage {
+    inherit pname version;
+
+    # Scoped to what Cargo compiles, including web/* embedded via include_str!,
+    # so edits to extension/ and home-module.nix do not rebuild the binary.
+    src = lib.fileset.toSource {
+      root = ./.;
+      fileset = lib.fileset.unions [
+        ./Cargo.toml
+        ./Cargo.lock
+        ./clippy.toml
+        ./src
+        ./tests
+        ./web
+      ];
+    };
+    cargoLock.lockFile = ./Cargo.lock;
+
+    # The tests start the server on a loopback port.
+    __darwinAllowLocalNetworking = true;
+
+    meta = {
+      description = "Local page that maps live omp sessions to the PRs, issues and threads they touch";
+      mainProgram = "switchboard";
+      license = lib.licenses.mit;
+      platforms = lib.platforms.unix;
+    };
+  };
+
+  # The omp extension. Its tests run as a flake check and are not installed.
+  assetsSrc = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
-      ./Cargo.toml
-      ./Cargo.lock
-      ./clippy.toml
-      ./src
-      ./tests
-      ./web
+      (lib.fileset.fileFilter (file: !(lib.hasSuffix ".test.ts" file.name)) ./extension)
+      ./package.json
     ];
   };
-  cargoLock.lockFile = ./Cargo.lock;
 
-  # The tests start the server on a loopback port.
-  __darwinAllowLocalNetworking = true;
-
-  meta = {
-    description = "Local page that maps live omp sessions to the PRs, issues and threads they touch";
-    mainProgram = "switchboard";
-    license = lib.licenses.mit;
-    platforms = lib.platforms.unix;
+  assets = runCommandLocal "${pname}-assets-${version}" { } ''
+    mkdir -p "$out/share/switchboard"
+    cp -R ${assetsSrc}/. "$out/share/switchboard/"
+  '';
+in
+symlinkJoin {
+  name = "${pname}-${version}";
+  inherit pname version;
+  paths = [
+    bin
+    assets
+  ];
+  passthru = {
+    inherit bin assets;
   };
+  inherit (bin) meta;
 }

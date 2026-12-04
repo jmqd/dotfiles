@@ -79,6 +79,10 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
+    # omp loads this in every session. It connects interactive ones to the
+    # daemon, which is what lets the page type into them.
+    home.file.".omp/agent/extensions/switchboard".source = "${cfg.package}/share/switchboard/extension";
+
     launchd.agents.switchboard = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
       enable = true;
       config = {

@@ -89,6 +89,7 @@ done
 node_tests=(
 	"home/.pi/agent/extensions/review-orchestrator/core.test.ts"
 	"projects/omp-phone/extension/index.test.ts"
+	"projects/switchboard/extension/index.test.ts"
 )
 if command -v node >/dev/null 2>&1; then
 	for test_file in "${node_tests[@]}"; do
