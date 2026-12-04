@@ -29,6 +29,7 @@ use crate::actions::{self, DaemonAction};
 use crate::auth::Token;
 use crate::engine::Snapshot;
 use crate::harness::{self, ControlMode, HarnessKind};
+use crate::keymap::KeymapConfig;
 use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
 use crate::svg;
@@ -95,6 +96,7 @@ pub struct Shared {
     pub acp: Arc<AcpHub>,
     pub open_bin: std::path::PathBuf,
     pub editor_bin: std::path::PathBuf,
+    pub keymap: KeymapConfig,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -606,9 +608,10 @@ async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<()
     Err(failure(StatusCode::NOT_FOUND, "unknown session"))
 }
 
-async fn ui_config() -> Response {
+async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {
     Json(json!({
-        "keymap": "hjkl",
+        "keymap": shared.keymap.preset,
+        "bindings": &shared.keymap,
         "allowedUrlSchemes": ["https", "slack"],
     }))
     .into_response()

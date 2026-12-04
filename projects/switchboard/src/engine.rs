@@ -15,6 +15,7 @@ use crate::actions;
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
+use crate::keymap::KeymapConfig;
 use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
@@ -36,6 +37,7 @@ pub struct Config {
     pub git: PathBuf,
     pub open: PathBuf,
     pub editor: PathBuf,
+    pub keymap: KeymapConfig,
     /// Look objects up on GitHub.
     pub network: bool,
     /// How far back the history list reaches.

@@ -10,6 +10,7 @@ mod engine;
 mod github;
 mod harness;
 mod http;
+mod keymap;
 mod links;
 mod model;
 mod object;
@@ -37,6 +38,7 @@ use crate::actions::DaemonAction;
 use crate::discover::Root;
 use crate::engine::{Config, Engine};
 use crate::harness::HarnessKind;
+use crate::keymap::{BindingOverride, KeymapConfig, KeymapPreset};
 
 /// Name the page is served under; browsers resolve `*.localhost` to loopback.
 const HOST_NAME: &str = "switchboard.localhost";
@@ -121,6 +123,12 @@ struct Common {
     /// Do not call the model
     #[arg(long, global = true)]
     no_llm: bool,
+    /// Modal directional keymap preset (`hjkl` default; `ijkl` binds Shift-I to insert)
+    #[arg(long, global = true, value_enum, default_value_t = KeymapPreset::Hjkl)]
+    keymap: KeymapPreset,
+    /// Override a key binding (`normal:<keys>=<cmd>` or `leader:<keys>=<cmd>`; `=none` unbinds)
+    #[arg(long = "bind", global = true)]
+    bindings: Vec<BindingOverride>,
 }
 
 #[derive(Subcommand)]
@@ -322,6 +330,11 @@ fn config(common: Common) -> Result<Config, String> {
             .open_bin
             .unwrap_or_else(|| PathBuf::from(actions::default_open_bin())),
         editor: common.editor_bin,
+        keymap: {
+            let mut km = KeymapConfig::from_preset(common.keymap);
+            km.apply_overrides(&common.bindings);
+            km
+        },
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
         model: (!common.no_llm).then_some(common.model),
@@ -679,6 +692,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let state_dir = cfg.state_dir.clone();
     let open_bin = cfg.open.clone();
     let editor_bin = cfg.editor.clone();
+    let keymap = cfg.keymap.clone();
     let acp_bins = AcpBinaries {
         omp: cfg.omp.clone(),
         agy: cfg.agy.clone(),
@@ -723,6 +737,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         acp: Arc::clone(&acp),
         open_bin,
         editor_bin,
+        keymap,
     });
 
     let app = http::router(Arc::clone(&shared));

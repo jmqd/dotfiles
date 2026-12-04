@@ -11,11 +11,27 @@ let
     "${cfg.package}/bin/switchboard"
     "--omp-bin"
     cfg.ompBin
+    "--agy-bin"
+    cfg.agyBin
+    "--gemini-bin"
+    cfg.geminiBin
+    "--claude-bin"
+    cfg.claudeBin
     "--gh-bin"
     cfg.ghBin
     "--git-bin"
     cfg.gitBin
+    "--editor-bin"
+    cfg.editorBin
+    "--keymap"
+    cfg.keymap
   ]
+  ++ lib.concatLists (
+    lib.mapAttrsToList (lhs: rhs: [
+      "--bind"
+      "${lhs}=${rhs}"
+    ]) cfg.extraBindings
+  )
   ++ (
     if cfg.model == null then
       [ "--no-llm" ]
@@ -31,8 +47,8 @@ let
     (toString cfg.port)
   ];
   environment = {
-    # omp and gh run helpers of their own.
-    PATH = "${profileBin}:/usr/bin:/bin";
+    # omp, gh and lsof (/usr/sbin on Darwin) run helpers of their own.
+    PATH = "${profileBin}:/usr/bin:/bin:/usr/sbin";
   };
 in
 {
@@ -52,6 +68,42 @@ in
       type = lib.types.str;
       default = "${profileBin}/omp";
       description = "The omp executable, asked which sessions are open and run as the model.";
+    };
+    agyBin = lib.mkOption {
+      type = lib.types.str;
+      default = "${profileBin}/agy";
+      description = "The Antigravity CLI executable used for ACP sessions.";
+    };
+    geminiBin = lib.mkOption {
+      type = lib.types.str;
+      default = "${profileBin}/gemini";
+      description = "The Gemini CLI executable used for ACP sessions.";
+    };
+    claudeBin = lib.mkOption {
+      type = lib.types.str;
+      default = "${profileBin}/claude";
+      description = "The Claude Code executable asked which sessions are open.";
+    };
+    editorBin = lib.mkOption {
+      type = lib.types.str;
+      default = "${profileBin}/emacsclient";
+      description = "Editor client invoked for local file jumps.";
+    };
+    keymap = lib.mkOption {
+      type = lib.types.enum [
+        "hjkl"
+        "ijkl"
+      ];
+      default = "hjkl";
+      description = ''
+        Modal navigation preset. `hjkl` binds `i` to insert; `ijkl` binds
+        `i`/`j`/`k`/`l` to up/left/down/right and `I` (`Shift-I`) to insert.
+      '';
+    };
+    extraBindings = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Per-key overrides (`normal:<keys>` or `leader:<keys>` -> command or `none`).";
     };
     model = lib.mkOption {
       type = lib.types.nullOr lib.types.str;

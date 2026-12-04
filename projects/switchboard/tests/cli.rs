@@ -2932,3 +2932,54 @@ fn bridge_supports_steering_queue_pinning_and_full_entry_loading() {
         assert_eq!(sent.join().unwrap().0, 204);
     });
 }
+
+#[test]
+fn keymap_config_defaults_to_hjkl_and_supports_ijkl_and_overrides() {
+    let world = World::new();
+    let default_srv = world.serve();
+    let cfg = default_srv.get("/api/config");
+    assert_eq!(cfg["keymap"], "hjkl");
+    assert_eq!(cfg["bindings"]["normal"]["j"], "nav.down");
+    assert_eq!(cfg["bindings"]["normal"]["i"], "mode.insert");
+    drop(default_srv);
+
+    let mut child = world
+        .command()
+        .args([
+            "--keymap",
+            "ijkl",
+            "--bind",
+            "normal:h=mode.insert",
+            "serve",
+            "--port",
+            "0",
+            "--poll-seconds",
+            "3600",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().rsplit(':').next().unwrap().parse().unwrap();
+    let printed = world.run(&["login-url", "--port", &format!("{port}")]);
+    let (_, token) = String::from_utf8(printed.stdout)
+        .unwrap()
+        .trim()
+        .split_once("/#token=")
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    let ijkl_srv = Server { child, port, token };
+
+    let cfg2 = ijkl_srv.get("/api/config");
+    assert_eq!(cfg2["keymap"], "ijkl");
+    assert_eq!(cfg2["bindings"]["normal"]["i"], "nav.up");
+    assert_eq!(cfg2["bindings"]["normal"]["j"], "nav.left");
+    assert_eq!(cfg2["bindings"]["normal"]["k"], "nav.down");
+    assert_eq!(cfg2["bindings"]["normal"]["l"], "nav.right");
+    assert_eq!(cfg2["bindings"]["normal"]["I"], "mode.insert");
+    assert_eq!(cfg2["bindings"]["normal"]["h"], "mode.insert");
+    assert_eq!(cfg2["bindings"]["leader"]["w i"], "slot.focusRail");
+}
