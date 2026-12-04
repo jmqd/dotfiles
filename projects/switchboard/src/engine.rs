@@ -10,12 +10,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::actions;
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
-use crate::store::{self, About, Store, StoredResolution, Used};
+use crate::store::{self, About, PinnedEdge, Store, StoredResolution, Used};
 use crate::think::{Ask, Inference, PasteFacts};
 use crate::transcript::{Context, Facts, Last, Sighting, Tail, clip};
 use crate::worktree::{self, Worktree, WorktreeView};
@@ -28,6 +29,8 @@ pub struct Config {
     pub lsof: PathBuf,
     pub gh: PathBuf,
     pub git: PathBuf,
+    pub open: PathBuf,
+    pub editor: PathBuf,
     /// Look objects up on GitHub.
     pub network: bool,
     /// How far back the history list reaches.
@@ -195,10 +198,13 @@ pub struct SessionView {
     pub tty: Option<String>,
     pub subagents: usize,
     pub created: Option<String>,
-    /// Unix milliseconds of the transcript's last write.
+    ///Unix milliseconds of the transcript's last write.
     pub modified: u64,
     /// The session's format is newer than this reader; only the title is known.
     pub unsupported: bool,
+    /// Survivor session id when this session was consolidated into another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub objects: Vec<SessionEdge>,
     pub related: Vec<Related>,
 }
@@ -212,6 +218,7 @@ pub enum ObjectKind {
     IssueOrPullRequest,
     Commit,
     SlackThread,
+    Link,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -387,6 +394,8 @@ pub struct Graph {
     pub workstreams: Vec<WorkstreamView>,
     /// Live session pairs working on overlapping pull requests, branches, worktrees or files.
     pub overlaps: Vec<OverlapView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub muted_overlaps: Vec<[String; 2]>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -486,6 +495,9 @@ pub struct Engine {
     /// The latest grouping, as (name, session ids), shown to the model so
     /// names stay stable.
     pub(crate) last_initiatives: Vec<InitiativeView>,
+    pinned: Vec<PinnedEdge>,
+    muted_overlaps: BTreeSet<[String; 2]>,
+    superseded: BTreeMap<String, String>,
     version: u64,
     fingerprint: String,
     marked: Marked,
@@ -538,6 +550,9 @@ impl Engine {
             model_after: None,
             pastes: HashMap::new(),
             last_initiatives: Vec::new(),
+            pinned: Vec::new(),
+            muted_overlaps: BTreeSet::new(),
+            superseded: BTreeMap::new(),
             version: 0,
             fingerprint: String::new(),
             marked: Marked::default(),
@@ -559,7 +574,120 @@ impl Engine {
             .collect();
         self.branches = self.store.branches().await?.into_iter().collect();
         self.replies = self.store.replies().await?.into_iter().collect();
+        self.pinned = self.store.pinned_edges().await?;
+        self.muted_overlaps = self.store.muted_overlaps().await?.into_iter().collect();
+        self.superseded = self
+            .store
+            .superseded_sessions()
+            .await?
+            .into_iter()
+            .collect();
         Ok(())
+    }
+
+    pub async fn pin_object(
+        &mut self,
+        session_id: &str,
+        target: &str,
+        note: Option<String>,
+    ) -> Result<String, String> {
+        let (key, hint) = actions::parse_pin_target(target)?;
+        let id = key.id();
+        let edge = PinnedEdge {
+            session_id: session_id.to_owned(),
+            key,
+            hint,
+            note: note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()),
+        };
+        self.store
+            .put_pinned_edge(&edge, unix_seconds())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.pinned
+            .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
+        self.pinned.push(edge);
+        Ok(id)
+    }
+
+    pub async fn unpin_object(&mut self, session_id: &str, object: &str) -> Result<bool, String> {
+        let parsed = actions::parse_pin_target(object).ok().map(|(k, _)| k);
+        let found = self
+            .pinned
+            .iter()
+            .find(|p| {
+                p.session_id == session_id
+                    && (p.key.id() == object
+                        || p.key.canonical() == object
+                        || p.key.url().as_deref() == Some(object)
+                        || parsed.as_ref() == Some(&p.key))
+            })
+            .map(|p| p.key.clone());
+        let Some(key) = found else {
+            return Ok(false);
+        };
+        let removed = self
+            .store
+            .delete_pinned_edge(session_id, &key)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.pinned
+            .retain(|p| !(p.session_id == session_id && p.key == key));
+        Ok(removed)
+    }
+
+    pub async fn mute_overlap(&mut self, a: &str, b: &str) -> Result<(), String> {
+        if a == b || a.is_empty() || b.is_empty() {
+            return Err("expected two distinct session ids".into());
+        }
+        let pair = if a <= b {
+            [a.to_owned(), b.to_owned()]
+        } else {
+            [b.to_owned(), a.to_owned()]
+        };
+        self.store
+            .put_muted_overlap(&pair[0], &pair[1], unix_seconds())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.muted_overlaps.insert(pair);
+        Ok(())
+    }
+
+    pub async fn unmute_overlap(&mut self, a: &str, b: &str) -> Result<bool, String> {
+        let pair = if a <= b {
+            [a.to_owned(), b.to_owned()]
+        } else {
+            [b.to_owned(), a.to_owned()]
+        };
+        let removed = self
+            .store
+            .delete_muted_overlap(&pair[0], &pair[1])
+            .await
+            .map_err(|e| e.to_string())?;
+        self.muted_overlaps.remove(&pair);
+        Ok(removed)
+    }
+
+    pub async fn mark_superseded(&mut self, donor: &str, survivor: &str) -> Result<(), String> {
+        if donor == survivor || donor.is_empty() || survivor.is_empty() {
+            return Err("donor and survivor must be distinct session ids".into());
+        }
+        self.store
+            .put_superseded_session(donor, survivor, unix_seconds())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.superseded
+            .insert(donor.to_owned(), survivor.to_owned());
+        Ok(())
+    }
+
+    pub async fn unmark_superseded(&mut self, donor: &str) -> Result<bool, String> {
+        let removed = self
+            .store
+            .delete_superseded_session(donor)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.superseded.remove(donor);
+        Ok(removed)
     }
 
     /// Notes that the build under way needed the reply to `digest`.
@@ -679,6 +807,26 @@ impl Engine {
         let mut assembled = Vec::new();
         for session in participants {
             assembled.push(self.assemble(session).await?);
+        }
+        for (session, parts) in participants.iter().zip(&mut assembled) {
+            for pin in self
+                .pinned
+                .iter()
+                .filter(|p| p.session_id == session.head.header.id)
+            {
+                let edge = parts
+                    .edges
+                    .entry(pin.key.clone())
+                    .or_insert_with(|| MergedEdge::of(EdgeKind::Pinned));
+                edge.kind = EdgeKind::Pinned;
+                edge.hint = edge.hint.max(pin.hint);
+                edge.count = edge.count.max(1);
+                edge.note = Some(
+                    pin.note
+                        .clone()
+                        .unwrap_or_else(|| "Pinned to this session.".to_owned()),
+                );
+            }
         }
         let inferences = self.infer_slack(participants, shown, &mut assembled, thinking);
         let mut wanted: Vec<ObjectKey> = assembled
@@ -949,14 +1097,29 @@ impl Engine {
         let overlaps: Vec<OverlapView> = raw_overlaps
             .iter()
             .filter(|ov| shown[ov.a] && shown[ov.b])
-            .map(|ov| OverlapView {
-                sessions: [
-                    participants[ov.a].head.header.id.clone(),
-                    participants[ov.b].head.header.id.clone(),
-                ],
-                severity: ov.severity,
-                details: ov.details.clone(),
+            .filter_map(|ov| {
+                let a = participants[ov.a].head.header.id.clone();
+                let b = participants[ov.b].head.header.id.clone();
+                let pair = if a <= b {
+                    [a.clone(), b.clone()]
+                } else {
+                    [b.clone(), a.clone()]
+                };
+                (!self.muted_overlaps.contains(&pair)).then_some(OverlapView {
+                    sessions: [a, b],
+                    severity: ov.severity,
+                    details: ov.details.clone(),
+                })
             })
+            .collect();
+        let shown_ids: HashSet<&str> = views.iter().map(|v| v.id.as_str()).collect();
+        let muted_overlaps: Vec<[String; 2]> = self
+            .muted_overlaps
+            .iter()
+            .filter(|pair| {
+                shown_ids.contains(pair[0].as_str()) && shown_ids.contains(pair[1].as_str())
+            })
+            .cloned()
             .collect();
 
         let workstreams = build_workstreams(&views, &details, &initiative_views, &overlaps);
@@ -1037,6 +1200,7 @@ impl Engine {
                 initiatives: initiative_views,
                 workstreams,
                 overlaps,
+                muted_overlaps,
                 sessions: views,
                 objects,
             },
@@ -1625,6 +1789,7 @@ impl Engine {
             created: session.head.header.created.clone(),
             modified: unix_millis(session.file.modified),
             unsupported: facts.unsupported,
+            superseded_by: self.superseded.get(&session.head.header.id).cloned(),
             objects: objects.into_iter().map(|(_, edge)| edge).collect(),
             related,
         }
@@ -1655,6 +1820,7 @@ impl Engine {
             (ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. }, None, _) => {
                 ObjectKind::SlackThread
             }
+            (ObjectKey::Link { .. }, _, _) => ObjectKind::Link,
         };
         let (title, title_source) = match (key, source, inference) {
             (ObjectKey::GitHub { number, .. }, Some(source), _) => {

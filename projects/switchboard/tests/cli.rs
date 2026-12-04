@@ -1041,6 +1041,14 @@ fn an_object_opens_to_its_metadata_source_record_and_the_text_that_named_it() {
 fn a_second_process_on_the_same_state_directory_is_refused_with_a_reason() {
     let world = World::new();
     let _server = world.serve();
+    let second = world.run(&["serve", "--port", "0"]);
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr)
+            .contains("another switchboard process has the database open")
+    );
+    // Without daemon discovery metadata, `dump` reports the database lock too.
+    fs::remove_file(world.path("state/daemon.json")).unwrap();
     let output = world.run(&["dump"]);
     assert!(!output.status.success());
     assert!(
@@ -2555,4 +2563,142 @@ printf '[{"sessionId":"c-live"}]\n'
     assert_eq!(detail["sessions"].as_array().unwrap().len(), 3);
     let sight = server.get(&format!("/api/objects/{pr_id}/sightings/0"));
     assert!(sight["text"].as_str().unwrap().contains("99"));
+}
+
+#[test]
+fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
+    let world = World::new();
+    let open_log = world.path("open.log");
+    let editor_log = world.path("editor.log");
+    world.program(
+        "opener",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\n",
+            open_log.display()
+        ),
+    );
+    world.program(
+        "editor",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\n",
+            editor_log.display()
+        ),
+    );
+    let pr_url = "https://github.com/acme/widgets/pull/55";
+    world.session("s1", "Author", &[user("u1", &format!("work on {pr_url}"))]);
+    world.session("s2", "Reviewer", &[user("u1", &format!("review {pr_url}"))]);
+    world.hold(&["s1", "s2"]);
+
+    let open_bin = world.path("bin/opener");
+    let editor_bin = world.path("bin/editor");
+    let mut child = world
+        .command()
+        .args([
+            "--no-network",
+            "--open-bin",
+            open_bin.to_str().unwrap(),
+            "--editor-bin",
+            editor_bin.to_str().unwrap(),
+            "serve",
+            "--port",
+            "0",
+            "--poll-seconds",
+            "3600",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().rsplit(':').next().unwrap().parse().unwrap();
+    let printed = world.run(&["login-url", "--port", &format!("{port}")]);
+    let (_, token) = String::from_utf8(printed.stdout)
+        .unwrap()
+        .trim()
+        .split_once("/#token=")
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    let server = Server { child, port, token };
+
+    // `switchboard dump` succeeds while `serve` holds the database lock.
+    let before = world.dump_with(&["--no-network"]);
+    assert_eq!(before["overlaps"].as_array().unwrap().len(), 1);
+
+    // Pin an external design doc URL and a GitHub PR via `switchboard act`.
+    let pin = world.run(&[
+        "act",
+        "pin",
+        "s1",
+        "https://linear.app/acme/issue/ENG-99",
+        "--note",
+        "Spec ticket",
+    ]);
+    assert!(pin.status.success(), "{:?}", pin);
+    let after_pin = world.dump_with(&["--session", "s1"]);
+    assert!(
+        edges(&after_pin, "s1").contains(&pair("linear.app/acme/issue/ENG-99", "pinned")),
+        "{after_pin}"
+    );
+
+    // Mute the intentional author+reviewer overlap and mark s2 superseded by s1.
+    assert!(
+        world
+            .run(&["act", "mute-overlap", "s1", "s2"])
+            .status
+            .success()
+    );
+    assert!(
+        world
+            .run(&["act", "supersede", "s2", "s1"])
+            .status
+            .success()
+    );
+    let curated = world.dump();
+    assert_eq!(curated["overlaps"].as_array().unwrap().len(), 0);
+    assert_eq!(curated["mutedOverlaps"], json!([["s1", "s2"]]));
+    assert_eq!(session(&curated, "s2")["supersededBy"], "s1");
+
+    // Host OpenUrl strictly allows https:// and slack:// and rejects file:// / javascript:.
+    let (code_ok, _) = server.post(
+        "/api/actions",
+        json!({"type": "openUrl", "url": "https://github.com/acme/widgets/pull/55"}),
+    );
+    assert_eq!(code_ok, 200);
+    let (code_slack, _) = server.post(
+        "/api/actions",
+        json!({"type": "openUrl", "url": "slack://channel?team=T1&id=C1"}),
+    );
+    assert_eq!(code_slack, 200);
+    for forbidden in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://github.com/acme/widgets/pull/55",
+    ] {
+        let (status, err) =
+            server.post("/api/actions", json!({"type": "openUrl", "url": forbidden}));
+        assert_eq!(status, 400, "{forbidden}: {err}");
+    }
+    let opened = fs::read_to_string(&open_log).unwrap();
+    assert_eq!(
+        opened.lines().collect::<Vec<_>>(),
+        [
+            "https://github.com/acme/widgets/pull/55",
+            "slack://channel?team=T1&id=C1",
+        ]
+    );
+
+    // OpenEditor passes `-n +42 -- /abs/path`.
+    let target_file = world.path("proj/wal.rs");
+    let (ed_status, _) = server.post(
+        "/api/actions",
+        json!({"type": "openEditor", "path": target_file.to_str().unwrap(), "line": 42}),
+    );
+    assert_eq!(ed_status, 200);
+    let edited = fs::read_to_string(&editor_log).unwrap();
+    assert_eq!(
+        edited.trim(),
+        format!("-n +42 -- {}", target_file.display())
+    );
 }

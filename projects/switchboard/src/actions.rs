@@ -1,0 +1,404 @@
+//! Daemon-authoritative control, curation and host actions, plus the loopback
+//! client used by `switchboard dump`, `switchboard act` and `switchboard open`.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::Token;
+use crate::object::{KindHint, ObjectKey};
+use crate::refs;
+use crate::run::run;
+
+const DAEMON_INFO: &str = "daemon.json";
+const MAX_URL_LEN: usize = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum DaemonAction {
+    /// Pins a GitHub PR/issue/commit, Slack thread, or `https://`/`slack://` URL to a session.
+    PinObject {
+        session: String,
+        target: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Removes a pinned object (`object` may be the object id, canonical key, or URL).
+    UnpinObject {
+        session: String,
+        object: String,
+    },
+    /// Mutes overlap warnings between two intentionally paired sessions.
+    MuteOverlap {
+        sessions: [String; 2],
+    },
+    UnmuteOverlap {
+        sessions: [String; 2],
+    },
+    /// Records that `donor` was consolidated into `survivor`.
+    MarkSuperseded {
+        donor: String,
+        survivor: String,
+    },
+    UnmarkSuperseded {
+        donor: String,
+    },
+    /// Opens an allowlisted `https://` or `slack://` URL on the host.
+    OpenUrl {
+        url: String,
+    },
+    /// Opens a local file path in the configured editor (`emacsclient -n`).
+    OpenEditor {
+        path: String,
+        #[serde(default)]
+        line: Option<u32>,
+    },
+    /// Focuses a terminal pane when supported on the host.
+    FocusTerminal {
+        tty: String,
+    },
+    /// Sends a prompt to an open session.
+    SessionPrompt {
+        session: String,
+        text: String,
+        #[serde(default)]
+        id: Option<String>,
+    },
+    /// Aborts the current turn of an open session.
+    SessionAbort {
+        session: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Strictly allowlists `https://` and `slack://` external URLs with a non-empty
+/// host/target and no whitespace or control characters.
+pub fn is_allowed_external_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > MAX_URL_LEN {
+        return false;
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("slack://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.starts_with('-')
+}
+
+/// Parses a user-supplied target (`https://github.com/...`, `owner/repo#12`,
+/// Slack permalink, or `https://`/`slack://` link) into an [`ObjectKey`].
+pub fn parse_pin_target(raw: &str) -> Result<(ObjectKey, Option<KindHint>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target cannot be empty".into());
+    }
+    if let Some(found) = refs::find(trimmed).into_iter().next() {
+        return Ok((found.key, found.hint));
+    }
+    if let Some((repo, num_str)) = trimmed.split_once('#')
+        && let Some((owner, name)) = repo.split_once('/')
+        && !owner.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && let Ok(number) = num_str.parse::<u64>()
+        && number > 0
+    {
+        return Ok((
+            ObjectKey::GitHub {
+                repo: repo.to_ascii_lowercase(),
+                number,
+            },
+            None,
+        ));
+    }
+    if is_allowed_external_url(trimmed) {
+        return Ok((
+            ObjectKey::Link {
+                url: trimmed.to_owned(),
+            },
+            None,
+        ));
+    }
+    Err("expected a GitHub reference, https:// URL, or slack:// URL".into())
+}
+
+/// Opens an allowlisted URL via the configured host opener (`/usr/bin/open` or `xdg-open`).
+pub async fn open_external_url(open_bin: &Path, url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return Err("only https:// and slack:// URLs may be opened".into());
+    }
+    let output = run(open_bin, &[trimmed], None, None, Duration::from_secs(10)).await?;
+    if !output.success {
+        return Err(format!(
+            "{} failed: {}",
+            open_bin.display(),
+            output.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Opens a local absolute file path in `emacsclient -n`.
+pub async fn open_editor(editor_bin: &Path, path: &str, line: Option<u32>) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+        || !Path::new(trimmed).is_absolute()
+    {
+        return Err("editor path must be an absolute file path".into());
+    }
+    let mut owned = vec!["-n".to_owned()];
+    if let Some(line) = line.filter(|l| *l > 0) {
+        owned.push(format!("+{line}"));
+    }
+    owned.push("--".to_owned());
+    owned.push(trimmed.to_owned());
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let output = run(editor_bin, &args, None, None, Duration::from_secs(10)).await?;
+    if !output.success {
+        return Err(format!(
+            "{} failed: {}",
+            editor_bin.display(),
+            output.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Default OS URL opener executable.
+pub fn default_open_bin() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct DaemonInfo {
+    port: u16,
+}
+
+pub fn write_daemon_info(state_dir: &Path, port: u16) -> std::io::Result<()> {
+    let path = state_dir.join(DAEMON_INFO);
+    let body = serde_json::to_string(&DaemonInfo { port }).unwrap_or_default();
+    fs::write(&path, body)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+pub fn remove_daemon_info(state_dir: &Path) {
+    drop(fs::remove_file(state_dir.join(DAEMON_INFO)));
+}
+
+pub fn daemon_port(state_dir: &Path) -> Option<u16> {
+    let raw = fs::read_to_string(state_dir.join(DAEMON_INFO)).ok()?;
+    serde_json::from_str::<DaemonInfo>(&raw)
+        .ok()
+        .map(|info| info.port)
+}
+
+pub struct LoopbackReply {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Sends an authenticated HTTP/1.1 request to the running loopback daemon.
+/// Returns `Ok(None)` if no daemon is listening on the recorded port.
+pub fn daemon_request(
+    state_dir: &Path,
+    host_name: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Option<LoopbackReply>, String> {
+    let Some(port) = daemon_port(state_dir) else {
+        return Ok(None);
+    };
+    let token = Token::load_or_create(state_dir)
+        .map_err(|err| format!("cannot read sign-in token: {err}"))?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return Ok(None);
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {host_name}:{port}\r\n\
+         Origin: http://{host_name}:{port}\r\n\
+         Authorization: Bearer {}\r\n\
+         Connection: close\r\n",
+        token.as_str()
+    );
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response from daemon".into());
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("missing HTTP status from daemon")?;
+    let body = decode_http_body(&head, &raw[split + 4..])?;
+    Ok(Some(LoopbackReply { status, body }))
+}
+
+fn decode_http_body(head: &str, raw_body: &[u8]) -> Result<String, String> {
+    let is_chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    if !is_chunked {
+        return String::from_utf8(raw_body.to_vec()).map_err(|e| e.to_string());
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw_body.len() {
+        let Some(rel_end) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_str = String::from_utf8_lossy(&raw_body[pos..pos + rel_end]);
+        let hex_part = len_str.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid chunk size {hex_part:?}"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw_body.len() {
+            return Err("truncated chunked response".into());
+        }
+        out.extend_from_slice(&raw_body[pos..pos + size]);
+        pos += size + 2;
+    }
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+pub fn error_message(reply: &LoopbackReply) -> String {
+    serde_json::from_str::<Value>(&reply.body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| format!("daemon returned status {}", reply.status))
+}
+
+pub fn ok_response(object_id: Option<String>, detail: Option<String>) -> Value {
+    serde_json::to_value(ActionResponse {
+        ok: true,
+        object_id,
+        detail,
+    })
+    .unwrap_or_else(|_| json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_allowlist_permits_only_https_and_slack_schemes() {
+        assert!(is_allowed_external_url(
+            "https://github.com/acme/widgets/pull/42"
+        ));
+        assert!(is_allowed_external_url(
+            "slack://channel?team=T1&id=C1&message=1773312120.000200"
+        ));
+        for bad in [
+            "",
+            "http://github.com/acme/widgets/pull/42",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https://",
+            "https://-bad-flag",
+            "https://github.com/acme/widgets\n--args",
+            "--args",
+        ] {
+            assert!(!is_allowed_external_url(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_pin_target_recognizes_github_shorthand_urls_and_external_links() {
+        let (key, hint) = parse_pin_target("https://github.com/Acme/Widgets/pull/12").expect("pr");
+        assert_eq!(
+            (key, hint),
+            (
+                ObjectKey::GitHub {
+                    repo: "acme/widgets".into(),
+                    number: 12
+                },
+                Some(KindHint::PullRequest)
+            )
+        );
+        let (key2, _) = parse_pin_target("Acme/Widgets#19").expect("shorthand");
+        assert_eq!(
+            key2,
+            ObjectKey::GitHub {
+                repo: "acme/widgets".into(),
+                number: 19
+            }
+        );
+        let (key3, _) = parse_pin_target("https://linear.app/acme/issue/ENG-42").expect("link");
+        assert_eq!(
+            key3,
+            ObjectKey::Link {
+                url: "https://linear.app/acme/issue/ENG-42".into()
+            }
+        );
+        assert!(parse_pin_target("file:///etc/hosts").is_err());
+    }
+
+    #[test]
+    fn chunked_http_bodies_decode_cleanly() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_http_body(head, raw).expect("decode"), "hello world");
+    }
+}

@@ -53,7 +53,7 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1
 #legend li { display: inline-flex; align-items: center; gap: 6px; }
 #legend li.gap { margin-left: 10px; }
 .line { width: 22px; height: 0; border-top: 2px solid var(--viewed); }
-.line.created { border-color: var(--created); border-top-width: 3px; }
+.line.pinned, .line.created { border-color: var(--created); border-top-width: 3px; }
 .line.branch { border-color: var(--branch); border-top-width: 3px; }
 .line.acted { border-color: var(--acted); border-top-width: 3px; }
 .line.pasted { border-color: var(--pasted); }
@@ -85,7 +85,7 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1
 #graph circle.dot.closed, #graph circle.dot.is-interrupted { fill: var(--bad); }
 #graph circle.dot.is-idle, #graph circle.dot.is-unknown, #graph circle.dot.unknown { fill: none; stroke: var(--muted); stroke-width: 2; }
 #graph .edge, #graph .rel { fill: none; stroke: var(--viewed); stroke-width: 1.5; }
-#graph .edge.created { stroke: var(--created); stroke-width: 2.5; }
+#graph .edge.pinned, #graph .edge.created { stroke: var(--created); stroke-width: 2.5; }
 #graph .edge.branch { stroke: var(--branch); stroke-width: 2.5; }
 #graph .edge.acted { stroke: var(--acted); stroke-width: 2.5; }
 #graph .edge.pasted { stroke: var(--pasted); }
@@ -113,7 +113,7 @@ h2.folder .count { flex: none; margin-left: auto; font-size: 12px; font-weight: 
 .chip.inferred { border-style: dashed; border-color: var(--fg); }
 .chip .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag { font-size: 10px; color: var(--viewed); border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; white-space: nowrap; font-weight: 400; }
-.tag.created { color: var(--created); }
+.tag.pinned, .tag.created { color: var(--created); }
 .tag.branch { color: var(--branch); }
 .tag.acted { color: var(--acted); }
 .tag.pasted { color: var(--pasted); }

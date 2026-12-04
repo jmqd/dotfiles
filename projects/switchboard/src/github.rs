@@ -173,7 +173,7 @@ pub async fn resolve_batch(
                     .or_default()
                     .push(RepoItem::Object(format!("c{sha}"), key));
             }
-            ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } => {}
+            ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } | ObjectKey::Link { .. } => {}
         }
     }
     for (idx, (repo, branch)) in branches.iter().enumerate() {
@@ -208,7 +208,10 @@ pub async fn resolve_batch(
                     " {alias}: object(expression: {}) {{ {COMMIT_FIELDS} }}",
                     Value::from(sha.as_str())
                 )),
-                RepoItem::Object(_, ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. }) => {}
+                RepoItem::Object(
+                    _,
+                    ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } | ObjectKey::Link { .. },
+                ) => {}
                 RepoItem::Branch(alias, branch) => query.push_str(&format!(
                     " {alias}: pullRequests(headRefName: {}, first: 1, \
                      orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {PULL_REQUEST_FIELDS} }} }}",

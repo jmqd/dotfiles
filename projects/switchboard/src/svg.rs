@@ -99,6 +99,7 @@ fn kind_words(kind: EdgeKind) -> (&'static str, &'static str) {
         EdgeKind::Acted => ("acted", "changed by the session"),
         EdgeKind::Branch => ("branch", "the pull request of the session's branch"),
         EdgeKind::Created => ("created", "created by the session"),
+        EdgeKind::Pinned => ("pinned", "pinned to the session"),
     }
 }
 
@@ -110,6 +111,7 @@ fn object_tag(kind: ObjectKind, inferred: bool) -> &'static str {
         (ObjectKind::Commit, _) => "commit",
         (ObjectKind::SlackThread, false) => "Slack",
         (ObjectKind::SlackThread, true) => "Slack · inferred",
+        (ObjectKind::Link, _) => "link",
     }
 }
 

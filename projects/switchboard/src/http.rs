@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
+use crate::actions::{self, DaemonAction};
 use crate::auth::Token;
 use crate::engine::Snapshot;
 use crate::harness;
@@ -35,11 +36,42 @@ use crate::transcript::EvidenceError;
 /// Bytes of an entry shown around the match before the reader asks for more.
 const EXCERPT_BYTES: usize = 4096;
 
+/// Engine state mutations requested over `POST /api/actions`.
+pub enum Mutation {
+    PinObject {
+        session: String,
+        target: String,
+        note: Option<String>,
+    },
+    UnpinObject {
+        session: String,
+        object: String,
+    },
+    MuteOverlap {
+        sessions: [String; 2],
+    },
+    UnmuteOverlap {
+        sessions: [String; 2],
+    },
+    MarkSuperseded {
+        donor: String,
+        survivor: String,
+    },
+    UnmarkSuperseded {
+        donor: String,
+    },
+}
+
 /// Work only the engine's owner can do, asked for by a request handler.
 pub enum Job {
     /// Build the history list.
     History {
         reply: oneshot::Sender<Result<Arc<Snapshot>, String>>,
+    },
+    /// Apply a graph curation action and republish the live snapshot.
+    Mutate {
+        mutation: Mutation,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
 }
 
@@ -58,6 +90,8 @@ pub struct Shared {
     pub cookie: String,
     /// Connections from the sessions themselves.
     pub links: Arc<Links>,
+    pub open_bin: std::path::PathBuf,
+    pub editor_bin: std::path::PathBuf,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -111,6 +145,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))),
         )
         .route("/api/login", post(login))
+        .route("/api/config", get(ui_config))
+        .route("/api/actions", post(dispatch_action))
         .route("/graph.svg", get(graph_svg))
         .route("/api/graph", get(graph))
         .route("/api/history", get(history))
@@ -434,22 +470,176 @@ async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Res
 }
 
 async fn command(shared: &Shared, id: &str, action: Action) -> Response {
+    match command_checked(shared, id, action).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<(), Response> {
     if !shared.live().transcripts.contains_key(id) {
-        return failure(StatusCode::NOT_FOUND, "unknown session");
+        return Err(failure(StatusCode::NOT_FOUND, "unknown session"));
     }
     match shared.links.command(id, action).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(CommandError::NotConnected) => failure(
+        Ok(()) => Ok(()),
+        Err(CommandError::NotConnected) => Err(failure(
             StatusCode::CONFLICT,
             "the session is not connected to switchboard",
-        ),
+        )),
         // Sending again could deliver the message twice, so the caller is
         // told the outcome is unknown rather than that it failed.
-        Err(CommandError::Unanswered) => failure(
+        Err(CommandError::Unanswered) => Err(failure(
             StatusCode::GATEWAY_TIMEOUT,
             "the session did not answer; it may or may not have acted",
-        ),
-        Err(CommandError::Refused(why)) => failure(StatusCode::BAD_GATEWAY, &why),
+        )),
+        Err(CommandError::Refused(why)) => Err(failure(StatusCode::BAD_GATEWAY, &why)),
+    }
+}
+
+async fn ui_config() -> Response {
+    Json(json!({
+        "keymap": "hjkl",
+        "allowedUrlSchemes": ["https", "slack"],
+    }))
+    .into_response()
+}
+
+async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if shared
+        .jobs
+        .send(Job::Mutate { mutation, reply })
+        .await
+        .is_err()
+    {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+    }
+    match answer.await {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(reason)) => failure(StatusCode::BAD_REQUEST, &reason),
+        Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
+    }
+}
+
+/// Unified daemon endpoint for session control, graph curation and host actions.
+async fn dispatch_action(
+    State(shared): State<Arc<Shared>>,
+    Json(action): Json<DaemonAction>,
+) -> Response {
+    match action {
+        DaemonAction::PinObject {
+            session,
+            target,
+            note,
+        } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            if let Err(why) = actions::parse_pin_target(&target) {
+                return failure(StatusCode::BAD_REQUEST, &why);
+            }
+            run_mutation(
+                &shared,
+                Mutation::PinObject {
+                    session,
+                    target,
+                    note,
+                },
+            )
+            .await
+        }
+        DaemonAction::UnpinObject { session, object } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            run_mutation(&shared, Mutation::UnpinObject { session, object }).await
+        }
+        DaemonAction::MuteOverlap { sessions } => {
+            if !sessions.iter().all(|s| links::valid_id(s)) || sessions[0] == sessions[1] {
+                return failure(StatusCode::BAD_REQUEST, "expected two distinct session ids");
+            }
+            run_mutation(&shared, Mutation::MuteOverlap { sessions }).await
+        }
+        DaemonAction::UnmuteOverlap { sessions } => {
+            if !sessions.iter().all(|s| links::valid_id(s)) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            run_mutation(&shared, Mutation::UnmuteOverlap { sessions }).await
+        }
+        DaemonAction::MarkSuperseded { donor, survivor } => {
+            if !links::valid_id(&donor) || !links::valid_id(&survivor) || donor == survivor {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "expected distinct donor and survivor ids",
+                );
+            }
+            run_mutation(&shared, Mutation::MarkSuperseded { donor, survivor }).await
+        }
+        DaemonAction::UnmarkSuperseded { donor } => {
+            if !links::valid_id(&donor) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            run_mutation(&shared, Mutation::UnmarkSuperseded { donor }).await
+        }
+        DaemonAction::OpenUrl { url } => {
+            if !actions::is_allowed_external_url(url.trim()) {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "only https:// and slack:// URLs may be opened",
+                );
+            }
+            match actions::open_external_url(&shared.open_bin, &url).await {
+                Ok(()) => Json(actions::ok_response(None, None)).into_response(),
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        DaemonAction::OpenEditor { path, line } => {
+            if path.trim().is_empty()
+                || path.trim().starts_with('-')
+                || !std::path::Path::new(path.trim()).is_absolute()
+            {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "editor path must be an absolute file path",
+                );
+            }
+            match actions::open_editor(&shared.editor_bin, &path, line).await {
+                Ok(()) => Json(actions::ok_response(None, None)).into_response(),
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        DaemonAction::FocusTerminal { tty } => {
+            if tty.is_empty()
+                || tty.len() > 64
+                || !tty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+            {
+                return failure(StatusCode::BAD_REQUEST, "malformed terminal name");
+            }
+            Json(actions::ok_response(None, Some(format!("terminal {tty}")))).into_response()
+        }
+        DaemonAction::SessionPrompt { session, text, id } => {
+            if text.trim().is_empty() || text.chars().count() > PROMPT_CHARS {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "a message holds 1 to 32000 characters",
+                );
+            }
+            if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+                return failure(StatusCode::BAD_REQUEST, "malformed message id");
+            }
+            match command_checked(&shared, &session, Action::Prompt { text, id }).await {
+                Ok(()) => Json(actions::ok_response(None, None)).into_response(),
+                Err(resp) => resp,
+            }
+        }
+        DaemonAction::SessionAbort { session } => {
+            match command_checked(&shared, &session, Action::Abort).await {
+                Ok(()) => Json(actions::ok_response(None, None)).into_response(),
+                Err(resp) => resp,
+            }
+        }
     }
 }
 

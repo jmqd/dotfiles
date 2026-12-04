@@ -24,12 +24,12 @@ use turso::transaction::TransactionBehavior;
 use turso::{Builder, Connection, Database};
 
 use crate::github::Resolution;
-use crate::object::ObjectKey;
+use crate::object::{KindHint, ObjectKey};
 use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -74,6 +74,27 @@ UPDATE transcripts SET used_at = {now};
 UPDATE objects SET used_at = {now};
 UPDATE branches SET used_at = {now};
 UPDATE model_replies SET used_at = {now};
+",
+    "
+CREATE TABLE pinned_edges (
+    session_id TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    hint       TEXT,
+    note       TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, key)
+);
+CREATE TABLE muted_overlaps (
+    session_a  TEXT NOT NULL,
+    session_b  TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_a, session_b)
+);
+CREATE TABLE superseded_sessions (
+    donor_id    TEXT PRIMARY KEY,
+    survivor_id TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
 ",
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -134,6 +155,15 @@ pub struct StoredResolution {
     pub key: ObjectKey,
     pub fetched_at: i64,
     pub resolution: Resolution,
+}
+
+/// An object explicitly pinned to a session by the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedEdge {
+    pub session_id: String,
+    pub key: ObjectKey,
+    pub hint: Option<KindHint>,
+    pub note: Option<String>,
 }
 
 /// What a model reply answers.
@@ -338,6 +368,144 @@ impl Store {
         Ok(replies)
     }
 
+    pub async fn pinned_edges(&self) -> Result<Vec<PinnedEdge>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT session_id, key, hint, note FROM pinned_edges", ())
+            .await?;
+        let mut pinned = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let session_id: String = row.get(0)?;
+            let key_raw: String = row.get(1)?;
+            let hint_raw: Option<String> = row.get(2)?;
+            let note: Option<String> = row.get(3)?;
+            if let Ok(key) = serde_json::from_str::<ObjectKey>(&key_raw) {
+                let hint = hint_raw
+                    .as_deref()
+                    .and_then(|h| serde_json::from_str::<KindHint>(h).ok());
+                pinned.push(PinnedEdge {
+                    session_id,
+                    key,
+                    hint,
+                    note,
+                });
+            }
+        }
+        Ok(pinned)
+    }
+
+    pub async fn put_pinned_edge(&self, edge: &PinnedEdge, now: i64) -> Result<(), Error> {
+        let hint = edge.hint.as_ref().map(to_json).transpose()?;
+        self.conn
+            .execute(
+                "INSERT INTO pinned_edges (session_id, key, hint, note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (session_id, key) DO UPDATE SET
+                     hint = excluded.hint, note = excluded.note",
+                (
+                    edge.session_id.as_str(),
+                    to_json(&edge.key)?,
+                    hint,
+                    edge.note.as_deref(),
+                    now,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_pinned_edge(
+        &self,
+        session_id: &str,
+        key: &ObjectKey,
+    ) -> Result<bool, Error> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM pinned_edges WHERE session_id = ?1 AND key = ?2",
+                (session_id, to_json(key)?),
+            )
+            .await?;
+        Ok(removed > 0)
+    }
+
+    pub async fn muted_overlaps(&self) -> Result<Vec<[String; 2]>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT session_a, session_b FROM muted_overlaps", ())
+            .await?;
+        let mut pairs = Vec::new();
+        while let Some(row) = rows.next().await? {
+            pairs.push([row.get(0)?, row.get(1)?]);
+        }
+        Ok(pairs)
+    }
+
+    pub async fn put_muted_overlap(&self, a: &str, b: &str, now: i64) -> Result<(), Error> {
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        self.conn
+            .execute(
+                "INSERT INTO muted_overlaps (session_a, session_b, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (session_a, session_b) DO NOTHING",
+                (first, second, now),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_muted_overlap(&self, a: &str, b: &str) -> Result<bool, Error> {
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM muted_overlaps WHERE session_a = ?1 AND session_b = ?2",
+                (first, second),
+            )
+            .await?;
+        Ok(removed > 0)
+    }
+
+    pub async fn superseded_sessions(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT donor_id, survivor_id FROM superseded_sessions", ())
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    pub async fn put_superseded_session(
+        &self,
+        donor_id: &str,
+        survivor_id: &str,
+        now: i64,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO superseded_sessions (donor_id, survivor_id, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (donor_id) DO UPDATE SET survivor_id = excluded.survivor_id",
+                (donor_id, survivor_id, now),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_superseded_session(&self, donor_id: &str) -> Result<bool, Error> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM superseded_sessions WHERE donor_id = ?1",
+                (donor_id,),
+            )
+            .await?;
+        Ok(removed > 0)
+    }
+
     pub async fn put_reply(
         &self,
         digest: &str,
@@ -443,6 +611,26 @@ impl Store {
             )
             .await?;
         let of_deleted = |session: Option<&str>| session.is_some_and(|id| deleted.contains(id));
+        for session_id in &deleted {
+            self.conn
+                .execute(
+                    "DELETE FROM pinned_edges WHERE session_id = ?1",
+                    (session_id.as_str(),),
+                )
+                .await?;
+            self.conn
+                .execute(
+                    "DELETE FROM muted_overlaps WHERE session_a = ?1 OR session_b = ?1",
+                    (session_id.as_str(),),
+                )
+                .await?;
+            self.conn
+                .execute(
+                    "DELETE FROM superseded_sessions WHERE donor_id = ?1 OR survivor_id = ?1",
+                    (session_id.as_str(),),
+                )
+                .await?;
+        }
         Ok(Pruned {
             transcripts,
             objects: self

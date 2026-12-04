@@ -1,6 +1,7 @@
 //! Maps live omp sessions to the pull requests, issues and threads they touch,
 //! and serves the result as a local web page.
 
+mod actions;
 mod auth;
 mod conversation;
 mod discover;
@@ -30,6 +31,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use crate::actions::DaemonAction;
 use crate::discover::Root;
 use crate::engine::{Config, Engine};
 use crate::harness::HarnessKind;
@@ -90,6 +92,12 @@ struct Common {
     gh_bin: PathBuf,
     #[arg(long, global = true, default_value = "git")]
     git_bin: PathBuf,
+    /// Host opener for external URLs [default: /usr/bin/open on macOS, xdg-open on Linux]
+    #[arg(long, global = true)]
+    open_bin: Option<PathBuf>,
+    /// Editor client for local file jumps
+    #[arg(long, global = true, default_value = "emacsclient")]
+    editor_bin: PathBuf,
     /// Do not look objects up on GitHub
     #[arg(long, global = true)]
     no_network: bool,
@@ -129,6 +137,61 @@ enum Command {
         #[arg(long, default_value_t = 8788)]
         port: u16,
     },
+    /// Open Switchboard in a dedicated app window (or browser) signed in via `#token=`.
+    Open {
+        /// Port the daemon serves on [default: running daemon port or 8788]
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Run a session, curation or host action through the daemon.
+    Act {
+        #[command(subcommand)]
+        action: ActCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ActCommand {
+    /// Pin a PR, issue, commit, Slack thread or URL to a session.
+    Pin {
+        session: String,
+        target: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove a pinned object from a session.
+    Unpin { session: String, object: String },
+    /// Mute overlap warnings between two intentionally paired sessions.
+    MuteOverlap {
+        session_a: String,
+        session_b: String,
+    },
+    /// Restore overlap warnings between two sessions.
+    UnmuteOverlap {
+        session_a: String,
+        session_b: String,
+    },
+    /// Record that `donor` was consolidated into `survivor`.
+    Supersede { donor: String, survivor: String },
+    /// Clear a `supersededBy` marker on `donor`.
+    Unsupersede { donor: String },
+    /// Open an allowlisted `https://` or `slack://` URL via the daemon.
+    OpenUrl { url: String },
+    /// Open an absolute local file path in the editor via the daemon.
+    OpenEditor {
+        path: String,
+        #[arg(long)]
+        line: Option<u32>,
+    },
+    /// Send a prompt to an open session.
+    Prompt {
+        session: String,
+        text: String,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Abort the active turn of an open session.
+    Abort { session: String },
 }
 
 fn config(common: Common) -> Result<Config, String> {
@@ -208,6 +271,10 @@ fn config(common: Common) -> Result<Config, String> {
         lsof: common.lsof_bin,
         gh: common.gh_bin,
         git: common.git_bin,
+        open: common
+            .open_bin
+            .unwrap_or_else(|| PathBuf::from(actions::default_open_bin())),
+        editor: common.editor_bin,
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
         model: (!common.no_llm).then_some(common.model),
@@ -225,6 +292,8 @@ async fn main() -> ExitCode {
             }
             Command::Dump { session, history } => dump(cfg, session.as_deref(), history).await,
             Command::LoginUrl { port } => login_url(&cfg, port),
+            Command::Open { port } => open_window(&cfg, port).await,
+            Command::Act { action } => run_act(cfg, action).await,
         },
         Err(err) => Err(err),
     };
@@ -238,7 +307,14 @@ async fn main() -> ExitCode {
 }
 
 async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), String> {
-    let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+    let state_dir = cfg.state_dir.clone();
+    let mut engine = match Engine::open(cfg).await {
+        Ok(engine) => engine,
+        Err(store::Error::Locked) => {
+            return dump_via_daemon(&state_dir, session, history);
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     let mut snapshot = if history {
         engine.history().await
     } else {
@@ -284,6 +360,208 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
     Ok(())
 }
 
+fn dump_via_daemon(state_dir: &Path, session: Option<&str>, history: bool) -> Result<(), String> {
+    let path = if history {
+        "/api/history"
+    } else {
+        "/api/graph"
+    };
+    let Some(reply) = actions::daemon_request(state_dir, HOST_NAME, "GET", path, None)? else {
+        return Err(store::Error::Locked.to_string());
+    };
+    if reply.status != 200 {
+        return Err(actions::error_message(&reply));
+    }
+    let mut graph: serde_json::Value =
+        serde_json::from_str(&reply.body).map_err(|e| e.to_string())?;
+    if let Some(wanted) = session {
+        let scope = if history { "recent" } else { "open" };
+        let sessions = graph
+            .get_mut("sessions")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or("daemon graph missing sessions")?;
+        sessions.retain(|s| {
+            s.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| id.starts_with(wanted))
+        });
+        match sessions.len() {
+            1 => {}
+            0 => return Err(format!("no {scope} session matches {wanted}")),
+            many => return Err(format!("{many} {scope} sessions match {wanted}")),
+        }
+        let kept: std::collections::HashSet<String> = sessions[0]
+            .get("objects")
+            .and_then(serde_json::Value::as_array)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .filter_map(|e| e.get("object").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(objects) = graph
+            .get_mut("objects")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            objects.retain(|o| {
+                o.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| kept.contains(id))
+            });
+        }
+    }
+    let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
+    let port = port
+        .or_else(|| actions::daemon_port(&cfg.state_dir))
+        .unwrap_or(8788);
+    let token = auth::Token::load_or_create(&cfg.state_dir)
+        .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
+    let url = format!("http://{HOST_NAME}:{port}/#token={}", token.as_str());
+    // Prefer a chromeless `--app` window on Linux/Chromium when installed;
+    // otherwise delegate to the configured host URL opener.
+    for candidate in ["chromium", "google-chrome", "brave"] {
+        let app_arg = format!("--app={url}");
+        if let Ok(out) = run::run(
+            Path::new(candidate),
+            &[&app_arg, "--class=switchboard"],
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+            && out.success
+        {
+            return Ok(());
+        }
+    }
+    let out = run::run(&cfg.open, &[&url], None, None, Duration::from_secs(10)).await?;
+    if !out.success {
+        return Err(format!(
+            "{} failed: {}",
+            cfg.open.display(),
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
+    let action = match cmd {
+        ActCommand::Pin {
+            session,
+            target,
+            note,
+        } => DaemonAction::PinObject {
+            session,
+            target,
+            note,
+        },
+        ActCommand::Unpin { session, object } => DaemonAction::UnpinObject { session, object },
+        ActCommand::MuteOverlap {
+            session_a,
+            session_b,
+        } => DaemonAction::MuteOverlap {
+            sessions: [session_a, session_b],
+        },
+        ActCommand::UnmuteOverlap {
+            session_a,
+            session_b,
+        } => DaemonAction::UnmuteOverlap {
+            sessions: [session_a, session_b],
+        },
+        ActCommand::Supersede { donor, survivor } => {
+            DaemonAction::MarkSuperseded { donor, survivor }
+        }
+        ActCommand::Unsupersede { donor } => DaemonAction::UnmarkSuperseded { donor },
+        ActCommand::OpenUrl { url } => DaemonAction::OpenUrl { url },
+        ActCommand::OpenEditor { path, line } => DaemonAction::OpenEditor { path, line },
+        ActCommand::Prompt { session, text, id } => {
+            DaemonAction::SessionPrompt { session, text, id }
+        }
+        ActCommand::Abort { session } => DaemonAction::SessionAbort { session },
+    };
+    let body = serde_json::to_value(&action).map_err(|e| e.to_string())?;
+    if let Some(reply) = actions::daemon_request(
+        &cfg.state_dir,
+        HOST_NAME,
+        "POST",
+        "/api/actions",
+        Some(&body),
+    )? {
+        if (200..300).contains(&reply.status) {
+            println!("{}", reply.body);
+            return Ok(());
+        }
+        return Err(actions::error_message(&reply));
+    }
+    // When the daemon is not running, apply offline-capable curation and host
+    // actions directly against the database or host binaries.
+    match action {
+        DaemonAction::OpenUrl { url } => {
+            actions::open_external_url(&cfg.open, &url).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::OpenEditor { path, line } => {
+            actions::open_editor(&cfg.editor, &path, line).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::PinObject {
+            session,
+            target,
+            note,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let id = engine.pin_object(&session, &target, note).await?;
+            println!("{}", actions::ok_response(Some(id), None));
+            Ok(())
+        }
+        DaemonAction::UnpinObject { session, object } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let _ = engine.unpin_object(&session, &object).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::MuteOverlap { sessions } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            engine.mute_overlap(&sessions[0], &sessions[1]).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::UnmuteOverlap { sessions } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let _ = engine.unmute_overlap(&sessions[0], &sessions[1]).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::MarkSuperseded { donor, survivor } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            engine.mark_superseded(&donor, &survivor).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::UnmarkSuperseded { donor } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let _ = engine.unmark_superseded(&donor).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::FocusTerminal { .. }
+        | DaemonAction::SessionPrompt { .. }
+        | DaemonAction::SessionAbort { .. } => {
+            Err("switchboard serve is not running for this state directory".into())
+        }
+    }
+}
+
 /// The token travels in the fragment, which browsers do not send to servers
 /// or keep in the address after the page has read it.
 fn login_url(cfg: &Config, port: u16) -> Result<(), String> {
@@ -297,6 +575,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let token = auth::Token::load_or_create(&cfg.state_dir)
         .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
     let state_dir = cfg.state_dir.clone();
+    let open_bin = cfg.open.clone();
+    let editor_bin = cfg.editor.clone();
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
     // After the engine: holding the database is what makes this the one
@@ -313,6 +593,9 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         .local_addr()
         .map_err(|err| format!("cannot read the listening address: {err}"))?
         .port();
+    if let Err(err) = actions::write_daemon_info(&state_dir, port) {
+        eprintln!("cannot record daemon port: {err}");
+    }
     let (version, _) = watch::channel(first.graph.version);
     let (jobs, mut pending_jobs) = mpsc::channel(8);
     let shared = Arc::new(http::Shared {
@@ -327,6 +610,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         token,
         cookie: format!("switchboard-{port}"),
         links: Arc::clone(&links),
+        open_bin,
+        editor_bin,
     });
 
     let app = http::router(Arc::clone(&shared));
@@ -379,10 +664,19 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     // The requester may have gone away; nothing is owed then.
                     drop(reply.send(built));
                 }
+                http::Job::Mutate { mutation, reply } => {
+                    let outcome = apply_mutation(&mut engine, mutation).await;
+                    if outcome.is_ok() {
+                        publish(&mut engine, &shared).await;
+                        start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                    }
+                    drop(reply.send(outcome));
+                }
             },
             () = &mut shutdown => break,
         }
     }
+    actions::remove_daemon_info(&state_dir);
     stop.send_replace(true);
     for server in servers {
         if let Err(err) = server.await {
@@ -393,6 +687,45 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
 }
 
 /// Rebuilds the graph and hands it to the page.
+async fn apply_mutation(
+    engine: &mut Engine,
+    mutation: http::Mutation,
+) -> Result<serde_json::Value, String> {
+    match mutation {
+        http::Mutation::PinObject {
+            session,
+            target,
+            note,
+        } => {
+            let id = engine.pin_object(&session, &target, note).await?;
+            Ok(actions::ok_response(Some(id), None))
+        }
+        http::Mutation::UnpinObject { session, object } => {
+            let removed = engine.unpin_object(&session, &object).await?;
+            Ok(actions::ok_response(
+                None,
+                Some(if removed { "unpinned" } else { "absent" }.into()),
+            ))
+        }
+        http::Mutation::MuteOverlap { sessions } => {
+            engine.mute_overlap(&sessions[0], &sessions[1]).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::UnmuteOverlap { sessions } => {
+            let _ = engine.unmute_overlap(&sessions[0], &sessions[1]).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::MarkSuperseded { donor, survivor } => {
+            engine.mark_superseded(&donor, &survivor).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::UnmarkSuperseded { donor } => {
+            let _ = engine.unmark_superseded(&donor).await?;
+            Ok(actions::ok_response(None, None))
+        }
+    }
+}
+
 async fn publish(engine: &mut Engine, shared: &http::Shared) {
     match engine.refresh().await {
         Ok(snapshot) => {

@@ -11,6 +11,7 @@ const LINKS = {
   acted: { tag: "changed", heading: "Changed by the session" },
   branch: { tag: "branch's PR", heading: "Pull request of the session's branch" },
   created: { tag: "created", heading: "Created by the session" },
+  pinned: { tag: "pinned", heading: "Pinned to the session" },
 };
 const ORDER = Object.keys(LINKS);
 const ACTIVITY = {
@@ -27,6 +28,7 @@ const KIND = {
   issueOrPullRequest: "pull request or issue",
   commit: "commit",
   slackThread: "Slack thread",
+  link: "link",
 };
 /** Sightings whose excerpt loads as soon as an object opens. */
 const EAGER_EXCERPTS = 3;

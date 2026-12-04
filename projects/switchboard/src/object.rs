@@ -26,6 +26,8 @@ pub enum ObjectKey {
     /// A Slack thread known only from text pasted into a session. The
     /// fingerprint names the pasted content; there is no URL.
     SlackPaste { fingerprint: String },
+    /// An external URL explicitly pinned to a session.
+    Link { url: String },
 }
 
 impl ObjectKey {
@@ -39,6 +41,7 @@ impl ObjectKey {
                 ts,
             } => format!("slack:{workspace}/{channel}/{ts}"),
             ObjectKey::SlackPaste { fingerprint } => format!("slack-paste:{fingerprint}"),
+            ObjectKey::Link { url } => format!("link:{url}"),
         }
     }
 
@@ -76,6 +79,7 @@ impl ObjectKey {
                 ts.replace('.', "")
             )),
             ObjectKey::SlackPaste { .. } => None,
+            ObjectKey::Link { url } => Some(url.clone()),
         }
     }
 
@@ -94,6 +98,11 @@ impl ObjectKey {
                 }
             }
             ObjectKey::SlackPaste { .. } => "Pasted Slack thread".to_owned(),
+            ObjectKey::Link { url } => url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("slack://"))
+                .unwrap_or(url)
+                .to_owned(),
         }
     }
 }
@@ -144,6 +153,8 @@ pub enum EdgeKind {
     Branch,
     /// The agent created the object.
     Created,
+    /// Explicitly pinned by the user.
+    Pinned,
 }
 
 /// Cuts `text` to [`LABEL_MAX`] grapheme clusters.
