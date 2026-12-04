@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, Resolution, SourceKind, State};
-use crate::object::{EdgeKind, ObjectKey, hex, label};
+use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::refs;
 use crate::relate::{self, Reason, Subject};
 use crate::run::run;
@@ -148,6 +148,10 @@ pub struct SessionEdge {
     pub kind: EdgeKind,
     pub count: u32,
     pub anchors: Vec<String>,
+    pub anchor_details: Vec<ObjectAnchor>,
+    /// Deep link to the latest reply, comment or check this session touched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deep_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -263,6 +267,7 @@ pub struct ObjectSession {
     pub kind: EdgeKind,
     pub count: u32,
     pub anchors: Vec<String>,
+    pub anchor_details: Vec<ObjectAnchor>,
     /// Evidence that is not a transcript entry, such as the checked-out branch.
     pub note: Option<String>,
     pub sightings: Vec<SightingView>,
@@ -358,8 +363,10 @@ pub(crate) struct Discovered {
 
 pub(crate) struct MergedEdge {
     pub(crate) kind: EdgeKind,
+    pub(crate) hint: Option<KindHint>,
     pub(crate) count: u32,
     pub(crate) anchors: Vec<String>,
+    pub(crate) anchor_details: Vec<ObjectAnchor>,
     pub(crate) note: Option<String>,
     pub(crate) sightings: Vec<SightingRef>,
 }
@@ -368,8 +375,10 @@ impl MergedEdge {
     pub(crate) fn of(kind: EdgeKind) -> MergedEdge {
         MergedEdge {
             kind,
+            hint: None,
             count: 0,
             anchors: Vec::new(),
+            anchor_details: Vec::new(),
             note: None,
             sightings: Vec::new(),
         }
@@ -629,6 +638,18 @@ impl Engine {
             .collect();
         self.resolve(wanted).await?;
 
+        let mut hints: BTreeMap<ObjectKey, KindHint> = BTreeMap::new();
+        for parts in &assembled {
+            for (key, edge) in &parts.edges {
+                if let Some(hint) = edge.hint {
+                    hints
+                        .entry(key.clone())
+                        .and_modify(|held| *held = (*held).max(hint))
+                        .or_insert(hint);
+                }
+            }
+        }
+
         // Names and summaries: omp's own where they exist, the model's in the gaps.
         let mut titles = Vec::new();
         let mut summaries = Vec::new();
@@ -637,7 +658,15 @@ impl Engine {
                 .edges
                 .iter()
                 .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-                .map(|(key, _)| self.object_detail(key, inferences.get(key)).view.label)
+                .map(|(key, edge)| {
+                    self.object_detail(
+                        key,
+                        hints.get(key).copied().or(edge.hint),
+                        inferences.get(key),
+                    )
+                    .view
+                    .label
+                })
                 .collect();
             let asking = if shown[index] {
                 thinking
@@ -733,9 +762,10 @@ impl Engine {
             );
             for (key, edge) in parts.edges {
                 let id = key.id();
+                let hint = hints.get(&key).copied().or(edge.hint);
                 let detail = details
                     .entry(id.clone())
-                    .or_insert_with(|| self.object_detail(&key, inferences.get(&key)));
+                    .or_insert_with(|| self.object_detail(&key, hint, inferences.get(&key)));
                 let refs = sightings.entry(id).or_default();
                 detail.sessions.push(ObjectSession {
                     session: view.id.clone(),
@@ -743,6 +773,7 @@ impl Engine {
                     kind: edge.kind,
                     count: edge.count,
                     anchors: edge.anchors,
+                    anchor_details: edge.anchor_details,
                     note: edge.note,
                     sightings: edge
                         .sightings
@@ -912,10 +943,16 @@ impl Engine {
                     .entry(facts.key.clone())
                     .or_insert_with(|| MergedEdge::of(facts.kind));
                 merged.kind = merged.kind.max(facts.kind);
+                merged.hint = merged.hint.max(facts.hint);
                 merged.count += facts.count;
                 for anchor in &facts.anchors {
                     if !merged.anchors.contains(anchor) {
                         merged.anchors.push(anchor.clone());
+                    }
+                }
+                for detail in &facts.anchor_details {
+                    if !merged.anchor_details.iter().any(|d| d.url == detail.url) {
+                        merged.anchor_details.push(detail.clone());
                     }
                 }
                 merged
@@ -944,6 +981,7 @@ impl Engine {
                 .entry(key)
                 .or_insert_with(|| MergedEdge::of(EdgeKind::Branch));
             edge.kind = edge.kind.max(EdgeKind::Branch);
+            edge.hint = Some(KindHint::PullRequest);
             edge.note = Some(format!(
                 "The session works on branch {branch}, the head of this pull request."
             ));
@@ -1261,7 +1299,13 @@ impl Engine {
                         object: key.id(),
                         kind: edge.kind,
                         count: edge.count,
+                        deep_url: edge
+                            .anchor_details
+                            .last()
+                            .map(|anchor| anchor.url.clone())
+                            .or_else(|| edge.anchors.last().cloned()),
                         anchors: edge.anchors.clone(),
+                        anchor_details: edge.anchor_details.clone(),
                     },
                 )
             })
@@ -1303,6 +1347,7 @@ impl Engine {
     pub(crate) fn object_detail(
         &self,
         key: &ObjectKey,
+        hint: Option<KindHint>,
         inference: Option<&Inference>,
     ) -> ObjectDetail {
         let cached = self.resolutions.get(key);
@@ -1310,12 +1355,18 @@ impl Engine {
             Some((_, Resolution::Resolved(source))) => Some(source),
             _ => None,
         };
-        let kind = match (key, source.map(|s| s.kind)) {
-            (_, Some(SourceKind::PullRequest)) => ObjectKind::PullRequest,
-            (_, Some(SourceKind::Issue)) => ObjectKind::Issue,
-            (ObjectKey::Commit { .. }, _) | (_, Some(SourceKind::Commit)) => ObjectKind::Commit,
-            (ObjectKey::GitHub { .. }, None) => ObjectKind::IssueOrPullRequest,
-            (ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. }, None) => {
+        let kind = match (key, source.map(|s| s.kind), hint) {
+            (_, Some(SourceKind::PullRequest), _)
+            | (ObjectKey::GitHub { .. }, None, Some(KindHint::PullRequest)) => {
+                ObjectKind::PullRequest
+            }
+            (_, Some(SourceKind::Issue), _)
+            | (ObjectKey::GitHub { .. }, None, Some(KindHint::Issue)) => ObjectKind::Issue,
+            (ObjectKey::Commit { .. }, _, _) | (_, Some(SourceKind::Commit), _) => {
+                ObjectKind::Commit
+            }
+            (ObjectKey::GitHub { .. }, None, None) => ObjectKind::IssueOrPullRequest,
+            (ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. }, None, _) => {
                 ObjectKind::SlackThread
             }
         };
@@ -1355,7 +1406,9 @@ impl Engine {
                 id: key.id(),
                 kind,
                 label: label(&title),
-                url: source.map(|s| s.url.clone()).or_else(|| key.url()),
+                url: source
+                    .map(|s| s.url.clone())
+                    .or_else(|| key.url_with_hint(hint)),
                 state,
                 inferred: inference.is_some(),
             },

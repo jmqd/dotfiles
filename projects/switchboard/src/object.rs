@@ -49,10 +49,20 @@ impl ObjectKey {
 
     /// Where the object lives; a pasted thread has no address.
     pub fn url(&self) -> Option<String> {
+        self.url_with_hint(None)
+    }
+
+    /// Where the object lives, using `hint` when GitHub has not been asked yet.
+    pub fn url_with_hint(&self, hint: Option<KindHint>) -> Option<String> {
         match self {
-            // GitHub redirects `/issues/N` to the pull request when it is one.
+            // GitHub redirects `/issues/N` to the pull request when it is one;
+            // when a link or command already named `/pull/N`, keep `/pull/N`.
             ObjectKey::GitHub { repo, number } => {
-                Some(format!("https://github.com/{repo}/issues/{number}"))
+                let segment = match hint {
+                    Some(KindHint::PullRequest) => "pull",
+                    Some(KindHint::Issue) | None => "issues",
+                };
+                Some(format!("https://github.com/{repo}/{segment}/{number}"))
             }
             ObjectKey::Commit { repo, sha } => {
                 Some(format!("https://github.com/{repo}/commit/{sha}"))
@@ -86,6 +96,36 @@ impl ObjectKey {
             ObjectKey::SlackPaste { .. } => "Pasted Slack thread".to_owned(),
         }
     }
+}
+
+/// What a GitHub thread URL or command called the object before lookup.
+/// Ordered so `PullRequest` wins when both `/issues/N` and `/pull/N` appear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KindHint {
+    Issue,
+    PullRequest,
+}
+
+/// Sub-item inside an object that a session linked or GitHub reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnchorKind {
+    ReviewComment,
+    Review,
+    IssueComment,
+    CheckRun,
+    SlackReply,
+}
+
+/// Deep link into a comment, review, check or reply inside a parent object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectAnchor {
+    pub kind: AnchorKind,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// How a session relates to an object. Ordered weakest first.
@@ -137,7 +177,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// `12 Mar 10:42` in UTC.
-fn utc_day_minute(unix_seconds: i64) -> String {
+pub(crate) fn utc_day_minute(unix_seconds: i64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];

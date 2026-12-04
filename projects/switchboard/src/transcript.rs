@@ -14,12 +14,12 @@ use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::object::{EdgeKind, ObjectKey, hex};
+use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex};
 use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 4;
+pub const FACTS_VERSION: i64 = 5;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -72,9 +72,13 @@ pub struct Sighting {
 pub struct EdgeFacts {
     pub key: ObjectKey,
     pub kind: EdgeKind,
+    #[serde(default)]
+    pub hint: Option<KindHint>,
     pub count: u32,
     pub sightings: Vec<Sighting>,
     pub anchors: Vec<String>,
+    #[serde(default)]
+    pub anchor_details: Vec<ObjectAnchor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +113,8 @@ pub struct Tail {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingGh {
     intent: Intent,
+    #[serde(default)]
+    hint: Option<KindHint>,
 }
 
 /// A user message that may hold a pasted Slack thread; a model decides.
@@ -291,7 +297,7 @@ impl Facts {
                     }
                 }
                 for found in found {
-                    self.add_edge(found.key, kind, found.needle, found.anchor, at);
+                    self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
                 }
                 self.last_user_at = at.at.map(str::to_owned);
                 self.tail.last = Last::User;
@@ -346,17 +352,19 @@ impl Facts {
                     && matches!(
                         awaited,
                         Some(PendingGh {
-                            intent: Intent::Create
+                            intent: Intent::Create,
+                            ..
                         })
                     );
+                let awaited_hint = awaited.as_ref().and_then(|p| p.hint);
                 for text in message.content.texts() {
                     for found in refs::find(text) {
                         let is_thread = matches!(found.key, ObjectKey::GitHub { .. });
-                        let kind = if is_thread && creating {
+                        let (kind, cmd_hint) = if is_thread && creating {
                             if self.edges.iter().any(|edge| edge.key == found.key) {
-                                EdgeKind::Mentioned
+                                (EdgeKind::Mentioned, None)
                             } else {
-                                EdgeKind::Created
+                                (EdgeKind::Created, awaited_hint)
                             }
                         } else {
                             // Otherwise the first thread printed is the one
@@ -364,12 +372,20 @@ impl Facts {
                             match awaited.take_if(|_| is_thread) {
                                 Some(PendingGh {
                                     intent: Intent::Act,
-                                }) if !message.is_error => EdgeKind::Acted,
-                                Some(_) => EdgeKind::Viewed,
-                                None => EdgeKind::Mentioned,
+                                    hint,
+                                }) if !message.is_error => (EdgeKind::Acted, hint),
+                                Some(PendingGh { hint, .. }) => (EdgeKind::Viewed, hint),
+                                None => (EdgeKind::Mentioned, None),
                             }
                         };
-                        self.add_edge(found.key, kind, found.needle, found.anchor, at);
+                        self.add_edge(
+                            found.key,
+                            kind,
+                            found.hint.or(cmd_hint),
+                            found.needle,
+                            found.anchor,
+                            at,
+                        );
                     }
                 }
                 self.tail.last = Last::ToolResult;
@@ -397,7 +413,7 @@ impl Facts {
                     .get("command")
                     .and_then(|c| c.as_str())
                     .unwrap_or_default();
-                let mut awaited: Option<Intent> = None;
+                let mut awaited: Option<(Intent, Option<KindHint>)> = None;
                 for call in refs::gh_calls(command, ctx.default_repo) {
                     match call.target {
                         Some(key) => {
@@ -405,7 +421,7 @@ impl Facts {
                                 Intent::Act => EdgeKind::Acted,
                                 Intent::View | Intent::Create => EdgeKind::Viewed,
                             };
-                            self.add_edge(key, kind, call.needle, None, at);
+                            self.add_edge(key, kind, call.hint, call.needle, None, at);
                         }
                         None => {
                             let rank = |intent| match intent {
@@ -413,15 +429,15 @@ impl Facts {
                                 Intent::Act => 1,
                                 Intent::Create => 2,
                             };
-                            if awaited.is_none_or(|held| rank(call.intent) > rank(held)) {
-                                awaited = Some(call.intent);
+                            if awaited.is_none_or(|(held, _)| rank(call.intent) > rank(held)) {
+                                awaited = Some((call.intent, call.hint));
                             }
                         }
                     }
                 }
-                if let Some(intent) = awaited {
+                if let Some((intent, hint)) = awaited {
                     self.pending_gh
-                        .insert(call_id.to_owned(), PendingGh { intent });
+                        .insert(call_id.to_owned(), PendingGh { intent, hint });
                 }
                 self.take_text(command, EdgeKind::Mentioned, at);
             }
@@ -430,8 +446,8 @@ impl Facts {
                     .get("path")
                     .and_then(|p| p.as_str())
                     .unwrap_or_default();
-                if let Some(key) = refs::internal_uri(path, ctx.default_repo) {
-                    self.add_edge(key, EdgeKind::Viewed, path.to_owned(), None, at);
+                if let Some((key, hint)) = refs::internal_uri(path, ctx.default_repo) {
+                    self.add_edge(key, EdgeKind::Viewed, Some(hint), path.to_owned(), None, at);
                 }
                 self.take_text(path, EdgeKind::Viewed, at);
             }
@@ -471,16 +487,17 @@ impl Facts {
 
     fn take_text(&mut self, text: &str, kind: EdgeKind, at: &Place<'_>) {
         for found in refs::find(text) {
-            self.add_edge(found.key, kind, found.needle, found.anchor, at);
+            self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
         }
     }
 
-    fn add_edge(
+    pub(crate) fn add_edge(
         &mut self,
         key: ObjectKey,
         kind: EdgeKind,
+        hint: Option<KindHint>,
         needle: String,
-        anchor: Option<String>,
+        anchor: Option<ObjectAnchor>,
         at: &Place<'_>,
     ) {
         let index = match self
@@ -493,14 +510,17 @@ impl Facts {
                 self.edges.push(EdgeFacts {
                     key,
                     kind,
+                    hint: None,
                     count: 0,
                     sightings: Vec::new(),
                     anchors: Vec::new(),
+                    anchor_details: Vec::new(),
                 });
                 self.edges.len() - 1
             }
         };
         let edge = &mut self.edges[index];
+        edge.hint = edge.hint.max(hint);
         edge.count += 1;
         if edge.sightings.len() < MAX_SIGHTINGS {
             edge.sightings.push(Sighting {
@@ -512,17 +532,18 @@ impl Facts {
         }
         if let Some(anchor) = anchor
             && edge.anchors.len() < MAX_ANCHORS
-            && !edge.anchors.contains(&anchor)
+            && !edge.anchors.contains(&anchor.url)
         {
-            edge.anchors.push(anchor);
+            edge.anchors.push(anchor.url.clone());
+            edge.anchor_details.push(anchor);
         }
     }
 }
 
-struct Place<'a> {
-    entry_id: &'a str,
-    offset: u64,
-    at: Option<&'a str>,
+pub(crate) struct Place<'a> {
+    pub(crate) entry_id: &'a str,
+    pub(crate) offset: u64,
+    pub(crate) at: Option<&'a str>,
 }
 
 /// Cuts `text` to at most `max` characters.

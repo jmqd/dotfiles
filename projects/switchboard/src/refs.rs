@@ -6,21 +6,23 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::object::ObjectKey;
+use crate::object::{AnchorKind, KindHint, ObjectAnchor, ObjectKey, utc_day_minute};
 
 /// A reference found in text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub key: ObjectKey,
+    /// Whether the link explicitly named a pull request or an issue.
+    pub hint: Option<KindHint>,
     /// The matched text, used later to locate the excerpt.
     pub needle: String,
-    /// URL of a comment, review or reply inside the object.
-    pub anchor: Option<String>,
+    /// Deep link to a comment, review or reply inside the object.
+    pub anchor: Option<ObjectAnchor>,
 }
 
 static GITHUB_THREAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/([0-9]+)((?:/[A-Za-z0-9_./-]*)?#(?:issuecomment-|discussion_r|pullrequestreview-)[0-9]+)?",
+        r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pull|issues)/([0-9]+)((?:/[A-Za-z0-9_./-]*)?#(issuecomment-|discussion_r|pullrequestreview-)([0-9]+))?",
     )
     .expect("static pattern")
 });
@@ -47,12 +49,12 @@ static THREAD_TS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"thread_ts=([0-9]+\.[0-9]+)").expect("static pattern"));
 
 static API_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pulls|issues)/([0-9]+)(?:/.*)?$")
+    Regex::new(r"^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pulls|issues)/([0-9]+)(?:/.*)?$")
         .expect("static pattern")
 });
 
 static INTERNAL_URI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:pr|issue)://(?:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/)?([0-9]+)(?:/.*)?$")
+    Regex::new(r"^(pr|issue)://(?:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/)?([0-9]+)(?:/.*)?$")
         .expect("static pattern")
 });
 
@@ -81,16 +83,35 @@ pub fn find(text: &str) -> Vec<Found> {
     let mut found: Vec<(usize, Found)> = Vec::new();
     if text.contains("github.com/") {
         for m in GITHUB_THREAD.captures_iter(text) {
-            let Some(key) = github(&m[1], &m[2], &m[3]) else {
+            let Some(key) = github(&m[1], &m[2], &m[4]) else {
                 continue;
             };
+            let hint = Some(if &m[3] == "pull" {
+                KindHint::PullRequest
+            } else {
+                KindHint::Issue
+            });
             let whole = m.get(0).expect("group 0 always matches");
+            let anchor = m.get(5).map(|_| {
+                let id = m.get(7).map_or("", |g| g.as_str());
+                let (kind, word) = match m.get(6).map(|g| g.as_str()) {
+                    Some("discussion_r") => (AnchorKind::ReviewComment, "review comment"),
+                    Some("pullrequestreview-") => (AnchorKind::Review, "review"),
+                    _ => (AnchorKind::IssueComment, "comment"),
+                };
+                ObjectAnchor {
+                    kind,
+                    url: whole.as_str().to_owned(),
+                    label: (!id.is_empty()).then(|| format!("{word} #{id}")),
+                }
+            });
             found.push((
                 whole.start(),
                 Found {
                     key,
+                    hint,
                     needle: whole.as_str().to_owned(),
-                    anchor: m.get(4).map(|_| whole.as_str().to_owned()),
+                    anchor,
                 },
             ));
         }
@@ -103,6 +124,7 @@ pub fn find(text: &str) -> Vec<Found> {
                         repo: format!("{}/{}", &m[1], &m[2]).to_lowercase(),
                         sha: m[3].to_lowercase(),
                     },
+                    hint: None,
                     needle: whole.as_str().to_owned(),
                     anchor: None,
                 },
@@ -112,6 +134,7 @@ pub fn find(text: &str) -> Vec<Found> {
     if text.contains(".slack.com/archives/") {
         for m in SLACK.captures_iter(text) {
             let whole = m.get(0).expect("group 0 always matches");
+            let seconds = m[3][..10].parse::<i64>().ok();
             let message_ts = format!("{}.{}", &m[3][..10], &m[3][10..]);
             let thread_ts = m
                 .get(4)
@@ -126,8 +149,16 @@ pub fn find(text: &str) -> Vec<Found> {
                         channel: m[2].to_owned(),
                         ts: thread_ts.unwrap_or(message_ts),
                     },
+                    hint: None,
                     needle: whole.as_str().to_owned(),
-                    anchor: is_reply.then(|| whole.as_str().to_owned()),
+                    anchor: is_reply.then(|| ObjectAnchor {
+                        kind: AnchorKind::SlackReply,
+                        url: whole.as_str().to_owned(),
+                        label: Some(match seconds {
+                            Some(seconds) => format!("reply · {}", utc_day_minute(seconds)),
+                            None => "reply".to_owned(),
+                        }),
+                    }),
                 },
             ));
         }
@@ -157,15 +188,20 @@ pub fn repo_of_remote(url: &str) -> Option<String> {
     Some(format!("{}/{}", &m[1], &m[2]).to_lowercase())
 }
 
-/// The object named by a `pr://` or `issue://` path.
-pub fn internal_uri(path: &str, default_repo: Option<&str>) -> Option<ObjectKey> {
+/// The object named by a `pr://` or `issue://` path, and which kind it named.
+pub fn internal_uri(path: &str, default_repo: Option<&str>) -> Option<(ObjectKey, KindHint)> {
     let m = INTERNAL_URI.captures(path)?;
-    let number = thread_number(&m[3])?;
-    let repo = match (m.get(1), m.get(2)) {
+    let hint = if &m[1] == "pr" {
+        KindHint::PullRequest
+    } else {
+        KindHint::Issue
+    };
+    let number = thread_number(&m[4])?;
+    let repo = match (m.get(2), m.get(3)) {
         (Some(owner), Some(name)) => format!("{}/{}", owner.as_str(), name.as_str()).to_lowercase(),
         _ => default_repo?.to_owned(),
     };
-    Some(ObjectKey::GitHub { repo, number })
+    Some((ObjectKey::GitHub { repo, number }, hint))
 }
 
 /// What a `gh` command does to its target.
@@ -184,6 +220,7 @@ pub struct GhCall {
     /// The object named on the command line. Absent when the command works on
     /// the current branch or creates the object; the result then names it.
     pub target: Option<ObjectKey>,
+    pub hint: Option<KindHint>,
     /// The command text, used later to locate the excerpt.
     pub needle: String,
 }
@@ -301,10 +338,11 @@ fn collect_gh_calls(
             Some("api") => gh_api_call(&args[1..]),
             _ => None,
         };
-        if let Some((intent, target)) = call {
+        if let Some((intent, target, hint)) = call {
             calls.push(GhCall {
                 intent,
                 target,
+                hint,
                 needle: segment[at..]
                     .iter()
                     .take(4)
@@ -373,9 +411,14 @@ fn gh_thread_call(
     noun: &str,
     args: &[String],
     default_repo: Option<&str>,
-) -> Option<(Intent, Option<ObjectKey>)> {
+) -> Option<(Intent, Option<ObjectKey>, Option<KindHint>)> {
     let verb = args.first()?.as_str();
     let intent = intent_of(noun, verb)?;
+    let noun_hint = if noun == "pr" {
+        KindHint::PullRequest
+    } else {
+        KindHint::Issue
+    };
     let rest = &args[1..];
     // The value is free text from a command line; keep only `owner/name`.
     let repo_flag = rest
@@ -400,6 +443,7 @@ fn gh_thread_call(
         positional = Some(word);
         break;
     }
+    let mut hint = Some(noun_hint);
     let target = positional.and_then(|word| {
         if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
             let repo = repo_flag.as_deref().or(default_repo)?;
@@ -408,10 +452,11 @@ fn gh_thread_call(
                 number: thread_number(word)?,
             })
         } else {
-            find(word)
+            let found = find(word)
                 .into_iter()
-                .map(|found| found.key)
-                .find(|key| matches!(key, ObjectKey::GitHub { .. }))
+                .find(|found| matches!(found.key, ObjectKey::GitHub { .. }))?;
+            hint = found.hint.or(hint);
+            Some(found.key)
         }
     });
     // A created object is named by the result, never by an argument.
@@ -422,13 +467,19 @@ fn gh_thread_call(
         } else {
             target
         },
+        hint,
     ))
 }
 
-fn gh_api_call(args: &[String]) -> Option<(Intent, Option<ObjectKey>)> {
-    let target = args.iter().find_map(|w| {
+fn gh_api_call(args: &[String]) -> Option<(Intent, Option<ObjectKey>, Option<KindHint>)> {
+    let (target, hint) = args.iter().find_map(|w| {
         let m = API_ENDPOINT.captures(w)?;
-        github(&m[1], &m[2], &m[3])
+        let hint = if &m[3] == "pulls" {
+            KindHint::PullRequest
+        } else {
+            KindHint::Issue
+        };
+        Some((github(&m[1], &m[2], &m[4])?, hint))
     })?;
     let method = args
         .windows(2)
@@ -451,7 +502,11 @@ fn gh_api_call(args: &[String]) -> Option<(Intent, Option<ObjectKey>)> {
         Some(method) => method == "GET",
         None => !sends_body,
     };
-    Some((if reads { Intent::View } else { Intent::Act }, Some(target)))
+    Some((
+        if reads { Intent::View } else { Intent::Act },
+        Some(target),
+        Some(hint),
+    ))
 }
 
 #[cfg(test)]
@@ -474,11 +529,17 @@ mod tests {
         let found = find(text);
         assert_eq!(found.len(), 4);
         assert_eq!(found[0].key, gh("acme/widgets", 12));
+        assert_eq!(found[0].hint, Some(KindHint::PullRequest));
         assert_eq!(
-            found[0].anchor.as_deref(),
-            Some("https://github.com/Acme/Widgets/pull/12#discussion_r99")
+            found[0].anchor,
+            Some(ObjectAnchor {
+                kind: AnchorKind::ReviewComment,
+                url: "https://github.com/Acme/Widgets/pull/12#discussion_r99".into(),
+                label: Some("review comment #99".into()),
+            })
         );
         assert_eq!(found[1].key, gh("acme/widgets", 7));
+        assert_eq!(found[1].hint, Some(KindHint::Issue));
         assert_eq!(found[1].anchor, None);
         assert_eq!(
             found[2].key,
@@ -498,8 +559,8 @@ mod tests {
         assert!(
             found[3]
                 .anchor
-                .as_deref()
-                .is_some_and(|a| a.ends_with("cid=C01"))
+                .as_ref()
+                .is_some_and(|a| a.kind == AnchorKind::SlackReply && a.url.ends_with("cid=C01"))
         );
     }
 
@@ -625,9 +686,12 @@ mod tests {
     fn internal_uris_and_remotes_resolve_to_repositories() {
         assert_eq!(
             internal_uri("pr://12/diff", Some("a/b")),
-            Some(gh("a/b", 12))
+            Some((gh("a/b", 12), KindHint::PullRequest))
         );
-        assert_eq!(internal_uri("issue://X/Y/3", None), Some(gh("x/y", 3)));
+        assert_eq!(
+            internal_uri("issue://X/Y/3", None),
+            Some((gh("x/y", 3), KindHint::Issue))
+        );
         assert_eq!(internal_uri("pr://12", None), None);
         // GitHub numbers start at 1.
         assert_eq!(internal_uri("pr://0", Some("a/b")), None);

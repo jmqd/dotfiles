@@ -743,9 +743,55 @@ fn a_slack_reply_link_names_its_thread_and_keeps_the_reply_as_an_anchor() {
         "https://acme.slack.com/archives/C0123ABCD/p1773312120000200"
     );
     assert_eq!(graph["sessions"][0]["objects"][0]["kind"], "pasted");
+    assert_eq!(graph["sessions"][0]["objects"][0]["deepUrl"], reply);
     assert_eq!(
         graph["sessions"][0]["objects"][0]["anchors"],
         json!([reply])
+    );
+    assert_eq!(
+        graph["sessions"][0]["objects"][0]["anchorDetails"][0]["kind"],
+        "slackReply"
+    );
+}
+
+#[test]
+fn thread_links_and_gh_commands_keep_their_kind_and_comment_anchors_offline() {
+    let world = World::new();
+    let comment = "https://github.com/acme/widgets/pull/42#discussion_r99";
+    world.session(
+        "s1",
+        "Review",
+        &[
+            user("u1", &format!("address {comment}")),
+            calls("a1", "c1", "bash", json!({"command": "gh issue view 7"})),
+            result("r1", "c1", "bash", "ok"),
+        ],
+    );
+    world.hold(&["s1"]);
+
+    let graph = world.dump_with(&["--no-network"]);
+    let by_label: std::collections::HashMap<&str, &Value> = graph["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["label"].as_str().unwrap(), o))
+        .collect();
+    let pr = by_label["acme/widgets#42"];
+    assert_eq!(pr["kind"], "pullRequest");
+    assert_eq!(pr["url"], "https://github.com/acme/widgets/pull/42");
+    let issue = by_label["acme/widgets#7"];
+    assert_eq!(issue["kind"], "issue");
+    assert_eq!(issue["url"], "https://github.com/acme/widgets/issues/7");
+
+    let pr_edge = &graph["sessions"][0]["objects"][0];
+    assert_eq!(pr_edge["deepUrl"], comment);
+    assert_eq!(
+        pr_edge["anchorDetails"],
+        json!([{
+            "kind": "reviewComment",
+            "url": comment,
+            "label": "review comment #99",
+        }])
     );
 }
 

@@ -236,7 +236,11 @@ impl Engine {
                     .edges
                     .iter()
                     .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-                    .map(|(key, _)| self.object_detail(key, inferences.get(key)).view.label)
+                    .map(|(key, edge)| {
+                        self.object_detail(key, edge.hint, inferences.get(key))
+                            .view
+                            .label
+                    })
                     .collect()
             })
             .collect();
