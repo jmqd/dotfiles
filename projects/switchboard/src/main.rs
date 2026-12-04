@@ -7,6 +7,7 @@ mod discover;
 mod engine;
 mod github;
 mod http;
+mod links;
 mod model;
 mod object;
 mod refs;
@@ -232,8 +233,15 @@ fn login_url(cfg: &Config, port: u16) -> Result<(), String> {
 async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let token = auth::Token::load_or_create(&cfg.state_dir)
         .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
+    let state_dir = cfg.state_dir.clone();
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
+    // After the engine: holding the database is what makes this the one
+    // daemon of the state directory, and so the owner of its socket.
+    let links = links::Links::new();
+    links
+        .listen(&state_dir)
+        .map_err(|err| format!("cannot listen for sessions: {err}"))?;
 
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         .await
@@ -255,6 +263,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             .collect(),
         token,
         cookie: format!("switchboard-{port}"),
+        links: Arc::clone(&links),
     });
 
     let app = http::router(Arc::clone(&shared));
@@ -285,6 +294,11 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     loop {
         tokio::select! {
             _ = ticks.tick() => {
+                publish(&mut engine, &shared).await;
+                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+            }
+            // A session finished a message: show it now, not at the next look.
+            () = links.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
             }

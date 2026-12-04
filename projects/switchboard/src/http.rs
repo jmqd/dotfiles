@@ -21,12 +21,13 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::wrappers::WatchStream;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
 use crate::auth::Token;
 use crate::conversation;
 use crate::engine::Snapshot;
+use crate::links::{Action, CommandError, Links};
 use crate::object::EdgeKind;
 use crate::svg;
 use crate::transcript::{self, EvidenceError};
@@ -55,6 +56,8 @@ pub struct Shared {
     /// Name of the sign-in cookie. Cookies ignore the port, so the name
     /// carries it: two daemons on one machine keep separate sign-ins.
     pub cookie: String,
+    /// Connections from the sessions themselves.
+    pub links: Arc<Links>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -112,6 +115,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/graph", get(graph))
         .route("/api/history", get(history))
         .route("/api/sessions/{id}/conversation", get(conversation))
+        .route("/api/sessions/{id}/prompt", post(prompt))
+        .route("/api/sessions/{id}/abort", post(abort))
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
         .route("/api/events", get(events))
@@ -385,12 +390,68 @@ fn excerpt(text: &str, needle: &str) -> (String, bool) {
     (text[start..end].to_owned(), true)
 }
 
+/// Characters in one message typed on the page.
+const PROMPT_CHARS: usize = 32_000;
+
+#[derive(Deserialize)]
+struct Prompt {
+    text: String,
+}
+
+/// Types `text` into an open session as its user.
+async fn prompt(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Json(body): Json<Prompt>,
+) -> Response {
+    if body.text.trim().is_empty() || body.text.chars().count() > PROMPT_CHARS {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "a message holds 1 to 32000 characters",
+        );
+    }
+    command(&shared, &id, Action::Prompt(body.text)).await
+}
+
+/// Stops the turn an open session is in.
+async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    command(&shared, &id, Action::Abort).await
+}
+
+async fn command(shared: &Shared, id: &str, action: Action) -> Response {
+    if !shared.live().transcripts.contains_key(id) {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    }
+    match shared.links.command(id, action).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(CommandError::NotConnected) => failure(
+            StatusCode::CONFLICT,
+            "the session is not connected to switchboard",
+        ),
+        // Sending again could deliver the message twice, so the caller is
+        // told the outcome is unknown rather than that it failed.
+        Err(CommandError::Unanswered) => failure(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the session did not answer; it may or may not have acted",
+        ),
+        Err(CommandError::Refused(why)) => failure(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
+/// `version` when the graph changes, `links` when a session connects,
+/// disconnects, or starts or ends a turn, and `partial` as one writes.
 async fn events(
     State(shared): State<Arc<Shared>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let versions = WatchStream::new(shared.version.subscribe())
-        .map(|version| Ok(Event::default().event("version").data(version.to_string())));
-    Sse::new(versions).keep_alive(KeepAlive::default())
+        .map(|version| Event::default().event("version").data(version.to_string()));
+    let links = WatchStream::new(shared.links.views())
+        .filter_map(|views| Event::default().event("links").json_data(&*views).ok());
+    // A reader that fell behind skips to the newer text.
+    let partials = BroadcastStream::new(shared.links.partials())
+        .filter_map(|partial| partial.ok())
+        .filter_map(|partial| Event::default().event("partial").json_data(partial).ok());
+    Sse::new(versions.merge(links).merge(partials).map(Ok)).keep_alive(KeepAlive::default())
 }
 
 #[cfg(test)]

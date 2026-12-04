@@ -1,0 +1,403 @@
+//! Live connections from running omp sessions.
+//!
+//! An extension inside each interactive omp session connects to a Unix socket
+//! in the state directory. Over it the session says which session it is,
+//! shows the text it is writing, and takes what the user types on the page.
+//! Only the extension can put a message into its session, so a session
+//! without one can be read on the page but not answered.
+//!
+//! Frames are JSON, one a line. From the session:
+//! `hello {session, working}`, `partial {text}`, `changed`,
+//! `result {requestId, ok, error}`, `pong`. To the session:
+//! `command {requestId, session, action, text}`, `ping`.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedReadHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+const SOCKET: &str = "extension.sock";
+/// Longest frame a session may send.
+const LINE_BYTES: usize = 256 * 1024;
+/// A quiet session is pinged this often, and dropped when it stays silent.
+const PING: Duration = Duration::from_secs(20);
+const SILENCE: Duration = Duration::from_secs(60);
+/// How long a session has to say what it did with a command.
+const ANSWER: Duration = Duration::from_secs(10);
+
+/// A connected session, as the page sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkView {
+    pub session: String,
+    /// The agent is in the middle of a turn.
+    pub working: bool,
+}
+
+/// The text a session's assistant has written so far in an unfinished message.
+#[derive(Clone, Debug, Serialize)]
+pub struct Partial {
+    pub session: String,
+    pub text: String,
+}
+
+pub enum Action {
+    /// Send this text as the user.
+    Prompt(String),
+    /// Stop the turn under way.
+    Abort,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandError {
+    /// No extension speaks for the session.
+    NotConnected,
+    /// The session did not answer in time; whether it acted is unknown.
+    Unanswered,
+    /// The session answered that it did not act, and why.
+    Refused(String),
+}
+
+pub struct Links {
+    state: Mutex<State>,
+    views: watch::Sender<Arc<Vec<LinkView>>>,
+    partials: broadcast::Sender<Partial>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    /// Source of connection and request ids.
+    counter: u64,
+    /// The connection that speaks for each session.
+    sessions: HashMap<String, Link>,
+    /// Commands sent and not yet answered, by request id.
+    pending: HashMap<String, Pending>,
+}
+
+struct Link {
+    connection: u64,
+    working: bool,
+    commands: mpsc::Sender<String>,
+}
+
+struct Pending {
+    connection: u64,
+    answer: oneshot::Sender<Result<(), String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum Frame {
+    Hello {
+        session: String,
+        working: bool,
+    },
+    Partial {
+        text: String,
+    },
+    Changed,
+    #[serde(rename_all = "camelCase")]
+    Result {
+        request_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
+    Pong,
+}
+
+impl Links {
+    pub fn new() -> Arc<Links> {
+        Arc::new(Links {
+            state: Mutex::default(),
+            views: watch::Sender::new(Arc::default()),
+            partials: broadcast::Sender::new(64),
+            changed: Notify::new(),
+        })
+    }
+
+    /// Accepts sessions on the socket in `state_dir` until the process ends.
+    pub fn listen(self: &Arc<Self>, state_dir: &Path) -> io::Result<()> {
+        let path = state_dir.join(SOCKET);
+        // A socket file outlives the daemon that made it. The caller holds the
+        // database, so no other daemon is listening on this one.
+        match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            Ok(()) | Err(_) => {}
+        }
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let links = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        tokio::spawn(Arc::clone(&links).serve(stream));
+                    }
+                    Err(err) => {
+                        eprintln!("cannot accept a session connection: {err}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// The connected sessions, sorted by id; changes as they come and go.
+    pub fn views(&self) -> watch::Receiver<Arc<Vec<LinkView>>> {
+        self.views.subscribe()
+    }
+
+    /// Text as sessions write it. A slow reader misses updates, and each
+    /// update holds the whole text, so the next one catches it up.
+    pub fn partials(&self) -> broadcast::Receiver<Partial> {
+        self.partials.subscribe()
+    }
+
+    /// Returns once a session has said its transcript changed.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    /// Has the session do `action`, and waits for it to say it did.
+    pub async fn command(&self, session: &str, action: Action) -> Result<(), CommandError> {
+        let (request, commands, answered) = {
+            let mut state = self.lock();
+            let link = state
+                .sessions
+                .get(session)
+                .ok_or(CommandError::NotConnected)?;
+            let (connection, commands) = (link.connection, link.commands.clone());
+            state.counter += 1;
+            let request = format!("r{}", state.counter);
+            let (answer, answered) = oneshot::channel();
+            state
+                .pending
+                .insert(request.clone(), Pending { connection, answer });
+            (request, commands, answered)
+        };
+        let (name, text) = match &action {
+            Action::Prompt(text) => ("prompt", Some(text.as_str())),
+            Action::Abort => ("abort", None),
+        };
+        let frame = json!({
+            "type": "command", "requestId": request, "session": session,
+            "action": name, "text": text,
+        });
+        if commands.send(frame.to_string()).await.is_err() {
+            self.lock().pending.remove(&request);
+            return Err(CommandError::NotConnected);
+        }
+        match tokio::time::timeout(ANSWER, answered).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(why))) => Err(CommandError::Refused(why)),
+            // The connection closed and took the waiting answer with it.
+            Ok(Err(_)) => Err(CommandError::NotConnected),
+            Err(_) => {
+                self.lock().pending.remove(&request);
+                Err(CommandError::Unanswered)
+            }
+        }
+    }
+
+    // A poisoned lock still holds consistent maps: no holder panics midway.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, state: &State) {
+        let mut views: Vec<LinkView> = state
+            .sessions
+            .iter()
+            .map(|(session, link)| LinkView {
+                session: session.clone(),
+                working: link.working,
+            })
+            .collect();
+        views.sort_by(|a, b| a.session.cmp(&b.session));
+        self.views.send_if_modified(|held| {
+            let differs = **held != views;
+            if differs {
+                *held = Arc::new(views);
+            }
+            differs
+        });
+    }
+
+    /// Speaks with one session until it hangs up, misbehaves or goes silent.
+    async fn serve(self: Arc<Self>, stream: UnixStream) {
+        let connection = {
+            let mut state = self.lock();
+            state.counter += 1;
+            state.counter
+        };
+        let (read, mut write) = stream.into_split();
+        let (frames, mut received) = mpsc::channel(16);
+        let reader = tokio::spawn(read_frames(read, frames));
+        let (commands, mut outgoing) = mpsc::channel::<String>(16);
+        // The session this connection speaks for, once it has said.
+        let mut session: Option<String> = None;
+        let mut heard = Instant::now();
+        let mut pings = tokio::time::interval(PING);
+        loop {
+            let line = tokio::select! {
+                frame = received.recv() => {
+                    let Some(frame) = frame else { break };
+                    heard = Instant::now();
+                    if !self.take(connection, &mut session, &commands, frame) {
+                        break;
+                    }
+                    continue;
+                }
+                Some(command) = outgoing.recv() => command,
+                _ = pings.tick() => {
+                    if heard.elapsed() > SILENCE {
+                        break;
+                    }
+                    r#"{"type":"ping"}"#.to_owned()
+                }
+            };
+            if write.write_all(line.as_bytes()).await.is_err()
+                || write.write_all(b"\n").await.is_err()
+            {
+                break;
+            }
+        }
+        reader.abort();
+        let mut state = self.lock();
+        if let Some(session) = session
+            && state
+                .sessions
+                .get(&session)
+                .is_some_and(|link| link.connection == connection)
+        {
+            state.sessions.remove(&session);
+        }
+        // Dropping an answer tells its waiter the session is gone.
+        state
+            .pending
+            .retain(|_, pending| pending.connection != connection);
+        self.publish(&state);
+    }
+
+    /// Acts on one frame; false ends the connection.
+    fn take(
+        &self,
+        connection: u64,
+        bound: &mut Option<String>,
+        commands: &mpsc::Sender<String>,
+        frame: Frame,
+    ) -> bool {
+        match frame {
+            Frame::Hello { session, working } => {
+                if !valid_id(&session) {
+                    return false;
+                }
+                let mut state = self.lock();
+                // A terminal that switched session stops speaking for the
+                // one it left.
+                if let Some(left) = bound.take()
+                    && left != session
+                    && state
+                        .sessions
+                        .get(&left)
+                        .is_some_and(|link| link.connection == connection)
+                {
+                    state.sessions.remove(&left);
+                }
+                state.sessions.insert(
+                    session.clone(),
+                    Link {
+                        connection,
+                        working,
+                        commands: commands.clone(),
+                    },
+                );
+                *bound = Some(session);
+                self.publish(&state);
+            }
+            Frame::Partial { text } => {
+                if let Some(session) = bound.clone() {
+                    // Nobody may be watching; that is not a failure.
+                    drop(self.partials.send(Partial { session, text }));
+                }
+            }
+            Frame::Changed => self.changed.notify_one(),
+            Frame::Result {
+                request_id,
+                ok,
+                error,
+            } => {
+                let mut state = self.lock();
+                let ours = state
+                    .pending
+                    .get(&request_id)
+                    .is_some_and(|pending| pending.connection == connection);
+                if ours && let Some(pending) = state.pending.remove(&request_id) {
+                    let outcome = if ok {
+                        Ok(())
+                    } else {
+                        Err(error.unwrap_or_else(|| "the session gave no reason".to_owned()))
+                    };
+                    // The waiter may have given up; nothing is owed then.
+                    drop(pending.answer.send(outcome));
+                }
+            }
+            Frame::Pong => {}
+        }
+        true
+    }
+}
+
+/// Session ids name files and travel in URLs.
+fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Forwards each frame read from a session; ends, closing `frames`, at the
+/// first line that is too long or is not a frame.
+async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
+    let mut reader = BufReader::new(read);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut limited = (&mut reader).take(LINE_BYTES as u64 + 1);
+        match limited.read_until(b'\n', &mut line).await {
+            Ok(read) if read > 0 && line.ends_with(b"\n") => {}
+            // The end of the stream, an error, or a line past the limit.
+            Ok(_) | Err(_) => return,
+        }
+        let Ok(frame) = serde_json::from_slice::<Frame>(&line) else {
+            return;
+        };
+        if frames.send(frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_id_is_a_short_name_without_path_or_markup_characters() {
+        assert!(valid_id("01a23f91-8379-7408-bf0d-68035ac89916"));
+        for bad in ["", "a/b", "..", "a b", "<x>", &"a".repeat(129)] {
+            assert!(!valid_id(bad), "{bad:?}");
+        }
+    }
+}

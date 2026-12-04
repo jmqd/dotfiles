@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createConnection, createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import switchboard from "./index.ts";
+
+// The daemon's limit on one frame (`LINE_BYTES` in src/links.rs).
+const MAX_LINE_BYTES = 256 * 1024;
+
+function strings(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (value === null || typeof value !== "object") return [];
+  return Object.values(value).flatMap(strings);
+}
+
+/** A fake daemon and a fake omp host around one loaded extension. */
+async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
+  // Undo in reverse: the extension must hang up before the daemon can close.
+  const cleanup: (() => unknown)[] = [];
+  t.after(async () => { for (const step of cleanup.reverse()) await step(); });
+  const stateDir = await mkdtemp(join(tmpdir(), "switchboard-"));
+  cleanup.push(() => rm(stateDir, { recursive: true, force: true }));
+
+  // Fake daemon: collect every frame, after checking the daemon would take it.
+  const frames: Record<string, unknown>[] = [];
+  let wake = (): void => {};
+  let client: Socket | undefined;
+  let connections = 0;
+  const daemon = createServer(socket => {
+    connections++;
+    client = socket;
+    socket.setEncoding("utf8");
+    let buffered = "";
+    socket.on("data", (chunk: string) => {
+      buffered += chunk;
+      let end: number;
+      while ((end = buffered.indexOf("\n")) !== -1) {
+        const line = buffered.slice(0, end);
+        buffered = buffered.slice(end + 1);
+        assert.ok(Buffer.byteLength(line) <= MAX_LINE_BYTES, "frame exceeds the daemon's line limit");
+        const frame = JSON.parse(line);
+        // serde_json refuses a string holding half a surrogate pair.
+        for (const text of strings(frame)) assert.ok(text.isWellFormed(), "lone surrogate in a frame");
+        frames.push(frame);
+      }
+      wake();
+    });
+  });
+  const listening = Promise.withResolvers<void>();
+  daemon.listen(join(stateDir, "extension.sock"), listening.resolve);
+  await listening.promise;
+  cleanup.push(() => {
+    const closed = Promise.withResolvers<void>();
+    daemon.close(() => closed.resolve());
+    return closed.promise;
+  });
+  let received = 0;
+  async function next(type: string): Promise<Record<string, unknown>> {
+    for (;;) {
+      while (frames.length <= received) {
+        const arrived = Promise.withResolvers<void>();
+        wake = arrived.resolve;
+        await arrived.promise;
+      }
+      const frame = frames[received++]!;
+      if (frame.type === type) return frame;
+    }
+  }
+
+  // The extension only shares interactive terminal sessions.
+  const tty = process.stdin.isTTY;
+  process.stdin.isTTY = true;
+  cleanup.push(() => { process.stdin.isTTY = tty; });
+  const env = { ...process.env };
+  process.env.SWITCHBOARD_STATE_DIR = stateDir;
+  delete process.env.SWITCHBOARD_DISABLED;
+  cleanup.push(() => { process.env = env; });
+
+  // Fake omp host: only the events and methods the extension uses.
+  const handlers = new Map<string, (event: unknown, context: unknown) => void>();
+  const ticks: (() => void)[] = [];
+  const host = {
+    sessionId: "session-1",
+    idle: true,
+    sent: [] as { text: string; options: unknown }[],
+    aborts: 0,
+  };
+  const context = {
+    hasUI,
+    sessionManager: { getSessionId: () => host.sessionId },
+    isIdle: () => host.idle,
+    hasPendingMessages: () => false,
+    setInterval: (tick: () => void) => { ticks.push(tick); },
+    abort: async () => { host.aborts++; },
+    ui: { notify: () => {} },
+  };
+  const pi = {
+    on: (event: string, handler: (event: unknown, context: unknown) => void) => { handlers.set(event, handler); },
+    sendUserMessage: (text: string, options: unknown) => { host.sent.push({ text, options }); },
+    registerCommand: () => {},
+  };
+  const emit = (event: string, payload: unknown = {}): void => handlers.get(event)!(payload, context);
+  switchboard(pi as unknown as Parameters<typeof switchboard>[0]);
+  cleanup.push(() => emit("session_shutdown"));
+
+  /** Sends a command as the daemon does and returns the extension's answer. */
+  async function command(fields: Record<string, unknown>): Promise<Record<string, unknown>> {
+    client!.write(JSON.stringify({ type: "command", requestId: "r1", ...fields }) + "\n");
+    return next("result");
+  }
+  return { emit, next, command, host, stateDir, tick: () => { for (const tick of ticks) tick(); }, connections: () => connections };
+}
+
+test("a session says who it is, when it works, and what it is writing", { timeout: 10_000 }, async t => {
+  const { emit, next, tick } = await setup(t);
+  emit("session_start");
+  assert.deepEqual(await next("hello"), { type: "hello", session: "session-1", working: false });
+
+  emit("agent_start");
+  assert.deepEqual(await next("hello"), { type: "hello", session: "session-1", working: true });
+
+  // Unfinished text goes out on the tick, cut to its end without splitting
+  // an emoji: one of these ends puts the cut inside a pair.
+  for (const end of [" end", " end."]) {
+    const text = `start ${"😀".repeat(7000)}${end}`;
+    emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "hm" }, { type: "text", text }] } });
+    tick();
+    const partial = (await next("partial")).text as string;
+    assert.ok(partial.endsWith(`😀${end}`) && partial.startsWith("😀"), "not the end of the text");
+    assert.ok(partial.length <= 8000);
+  }
+
+  // A finished message is in the transcript: the daemon is told to read it,
+  // and the unfinished text is withdrawn.
+  emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
+  assert.equal((await next("partial")).text, "");
+  await next("changed");
+
+  emit("agent_end", { willContinue: false });
+  assert.deepEqual(await next("hello"), { type: "hello", session: "session-1", working: false });
+});
+
+test("a command from the page acts on the session the terminal shows", { timeout: 10_000 }, async t => {
+  const { emit, next, command, host } = await setup(t);
+  emit("session_start");
+  await next("hello");
+
+  assert.deepEqual(await command({ session: "session-1", action: "prompt", text: "run the tests" }), { type: "result", requestId: "r1", ok: true });
+  // During a turn the message waits for the turn to end.
+  host.idle = false;
+  await command({ session: "session-1", action: "prompt", text: "then commit" });
+  assert.deepEqual(host.sent, [
+    { text: "run the tests", options: undefined },
+    { text: "then commit", options: { deliverAs: "followUp" } },
+  ]);
+
+  assert.equal((await command({ session: "session-1", action: "abort" })).ok, true);
+  assert.equal(host.aborts, 1);
+
+  // Refused, with nothing sent: an empty message, an unknown action, and a
+  // command for a session this terminal has since left.
+  assert.equal((await command({ session: "session-1", action: "prompt", text: " " })).ok, false);
+  assert.equal((await command({ session: "session-1", action: "erase" })).ok, false);
+  host.sessionId = "session-2";
+  assert.equal((await command({ session: "session-1", action: "prompt", text: "hello" })).ok, false);
+  assert.equal(host.sent.length, 2);
+  assert.equal(host.aborts, 1);
+
+  // The switch itself tells the daemon which session the terminal now shows.
+  emit("session_switch");
+  assert.equal((await next("hello")).session, "session-2");
+});
+
+test("a run without a terminal user interface is not shared", { timeout: 10_000 }, async t => {
+  const { emit, tick, next, stateDir, connections } = await setup(t, false);
+  emit("session_start");
+  tick();
+  // The daemon accepts in order, so once a later connection has been heard
+  // from, one made by the extension would have been counted.
+  const probe = createConnection(join(stateDir, "extension.sock"));
+  probe.write('{"type":"probe"}\n');
+  await next("probe");
+  probe.destroy();
+  assert.equal(connections(), 1);
+});

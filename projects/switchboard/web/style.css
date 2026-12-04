@@ -140,6 +140,18 @@ body.wide main { grid-template-columns: minmax(0, 900px); justify-content: cente
 .tool .tool-name { color: var(--fg); font-family: ui-monospace, monospace; }
 .tool.failed > summary, .tag.bad { color: var(--bad); }
 .tool pre { max-height: 240px; }
+.turn.partial .text { border-left: 2px solid var(--accent); padding-left: 8px; }
+#composer { border-top: 1px solid var(--border); padding: 10px 14px 12px; }
+#composer[hidden] { display: none; }
+#composer-note { margin: 0 0 8px; }
+#composer textarea { display: block; width: 100%; resize: vertical; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+#composer textarea:disabled { opacity: .5; }
+#composer .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+#composer-status { flex: 1; }
+#composer button { font: inherit; font-size: 12px; padding: 4px 14px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: inherit; cursor: pointer; }
+#composer #composer-send { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+#composer #composer-stop { border-color: var(--bad); color: var(--bad); }
+#composer button:disabled { opacity: .5; cursor: default; }
 #panel .eyebrow { margin: 0 0 4px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 #panel h2 { display: flex; gap: 8px; align-items: baseline; font-size: 16px; margin: 0 0 4px; }
 #panel h3 { font-size: 11px; margin: 18px 0 6px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }

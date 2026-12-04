@@ -54,6 +54,15 @@
   <aside id="panel">
     <div id="panel-head"></div>
     <div id="panel-body"></div>
+    <form id="composer" hidden>
+      <p id="composer-note" class="muted" hidden></p>
+      <textarea id="composer-text" rows="3" maxlength="32000" placeholder="Message this session. Enter sends, Shift+Enter starts a line." aria-label="Message this session"></textarea>
+      <div class="row">
+        <span id="composer-status" class="muted" role="status"></span>
+        <button type="button" id="composer-stop" hidden>Stop</button>
+        <button type="submit" id="composer-send">Send</button>
+      </div>
+    </form>
   </aside>
 </main>
 <script src="/app.js"></script>

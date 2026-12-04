@@ -1,0 +1,239 @@
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { createConnection, type Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+// This module runs in omp's Bun runtime, once per session. The switchboard
+// daemon reads transcripts by itself; only this extension can type into its
+// running session, stop a turn, and show text that is not in the transcript
+// yet. The frames are described in the daemon's src/links.rs.
+
+/** UTF-16 units of unfinished text sent; the page shows the end of a long message. */
+const MAX_PARTIAL = 8000;
+/** The daemon accepts the same length (`PROMPT_CHARS` in src/http.rs). */
+const MAX_PROMPT = 32_000;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+// The daemon parses frames into Rust strings and hangs up on half a surrogate
+// pair, so a cut must not leave one.
+function tail(text: string): string {
+  if (text.length <= MAX_PARTIAL) return text.toWellFormed();
+  const start = text.length - MAX_PARTIAL;
+  const first = text.charCodeAt(start);
+  return text.slice(first >= 0xdc00 && first <= 0xdfff ? start + 1 : start).toWellFormed();
+}
+
+/** What an assistant message says, without its thinking and tool calls. */
+function assistantText(value: unknown): string | undefined {
+  const message = record(value);
+  if (message?.role !== "assistant") return;
+  const content = message.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map(record)
+    .filter(block => block?.type === "text" && typeof block.text === "string")
+    .map(block => block!.text as string)
+    .join("\n");
+}
+
+export default function switchboard(pi: ExtensionAPI): void {
+  const stateDir = process.env.SWITCHBOARD_STATE_DIR ?? join(
+    process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "switchboard",
+  );
+  let ctx: ExtensionContext | undefined;
+  let socket: Socket | undefined;
+  let stopped = true;
+  let connectStarted = 0;
+  let nextConnect = 0;
+  let working = false;
+  let partial = "";
+  let changed = false;
+  // What the daemon was last told over the current connection.
+  let toldHello = "";
+  let toldPartial = "";
+  let lastError = "the switchboard daemon is not running";
+
+  function flush(): void {
+    if (!ctx || socket?.readyState !== "open") return;
+    if (socket.writableLength > 1_000_000) {
+      socket.destroy();
+      return;
+    }
+    const hello = JSON.stringify({ type: "hello", session: ctx.sessionManager.getSessionId(), working });
+    if (hello !== toldHello) {
+      socket.write(hello + "\n");
+      toldHello = hello;
+    }
+    if (partial !== toldPartial) {
+      socket.write(JSON.stringify({ type: "partial", text: partial }) + "\n");
+      toldPartial = partial;
+    }
+    if (changed) {
+      socket.write('{"type":"changed"}\n');
+      changed = false;
+    }
+  }
+
+  function report(error: unknown): void {
+    // Never log a prompt. Network callbacks are outside omp's event-handler
+    // isolation and must not throw into the host process.
+    lastError = error instanceof Error ? error.message : String(error);
+  }
+
+  async function command(raw: unknown, source: Socket): Promise<void> {
+    const message = record(raw);
+    if (!message || message.type !== "command" || typeof message.requestId !== "string") return;
+    const answer = (result: { ok: true } | { ok: false; error: string }): void => {
+      if (source.readyState === "open") {
+        source.write(JSON.stringify({ type: "result", requestId: message.requestId, ...result }) + "\n");
+      }
+    };
+    try {
+      // The terminal may have switched to another session since the page asked.
+      if (stopped || source !== socket || !ctx || message.session !== ctx.sessionManager.getSessionId()) {
+        throw new Error("This terminal no longer shows that session");
+      }
+      if (message.action === "prompt") {
+        if (typeof message.text !== "string" || !message.text.trim() || message.text.length > MAX_PROMPT) {
+          throw new Error("A message holds 1 to 32000 characters");
+        }
+        // A message sent during a turn waits for the turn to end.
+        pi.sendUserMessage(message.text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+      } else if (message.action === "abort") {
+        await ctx.abort();
+      } else {
+        throw new Error("Unknown command");
+      }
+      answer({ ok: true });
+    } catch (error) {
+      answer({ ok: false, error: error instanceof Error ? error.message : "The command failed" });
+    }
+  }
+
+  function connect(): void {
+    if (stopped || socket || Date.now() < nextConnect) return;
+    nextConnect = Date.now() + 5000;
+    try {
+      // The daemon's socket is 0600 in its state directory: only this user's
+      // processes reach it.
+      const client = createConnection(join(stateDir, "extension.sock"));
+      client.setEncoding("utf8");
+      socket = client;
+      connectStarted = Date.now();
+      let incoming = "";
+      client.on("connect", () => {
+        try {
+          if (stopped || socket !== client) { client.destroy(); return; }
+          lastError = "";
+          toldHello = "";
+          toldPartial = "";
+          flush();
+        } catch (error) { report(error); client.destroy(); }
+      });
+      client.on("data", (chunk: string) => {
+        try {
+          if (stopped || socket !== client) return;
+          incoming += chunk;
+          if (incoming.length > 256_000) { client.destroy(); return; }
+          let end: number;
+          while ((end = incoming.indexOf("\n")) !== -1) {
+            const message = JSON.parse(incoming.slice(0, end));
+            incoming = incoming.slice(end + 1);
+            if (record(message)?.type === "ping") {
+              client.write('{"type":"pong"}\n');
+            } else {
+              void command(message, client).catch(report);
+            }
+          }
+        } catch (error) { report(error); client.destroy(); }
+      });
+      client.on("error", error => {
+        if (socket === client) report(error);
+        client.destroy();
+      });
+      client.on("close", () => {
+        if (socket !== client) return;
+        socket = undefined;
+        nextConnect = Date.now() + 5000;
+        if (!lastError) lastError = "the switchboard daemon hung up; reconnecting";
+      });
+    } catch (error) { report(error); }
+  }
+
+  pi.on("session_start", (_event, context) => {
+    // Subagents and print-mode runs are not sessions a person sits in.
+    if (!context.hasUI || !process.stdin.isTTY || process.env.SWITCHBOARD_DISABLED === "1") return;
+    stopped = false;
+    ctx = context;
+    working = !context.isIdle();
+    context.setInterval(() => {
+      if (stopped) return;
+      if (socket?.connecting && Date.now() - connectStarted > 10_000) socket.destroy();
+      connect();
+      flush();
+    }, 250);
+    connect();
+  });
+  const sessionChanged = (_event: unknown, context: ExtensionContext): void => {
+    if (stopped) return;
+    ctx = context;
+    working = !context.isIdle();
+    partial = "";
+    changed = true;
+    flush();
+  };
+  pi.on("session_switch", sessionChanged);
+  pi.on("session_branch", sessionChanged);
+  pi.on("session_tree", sessionChanged);
+  pi.on("session_compact", sessionChanged);
+  pi.on("agent_start", (_event, context) => {
+    if (stopped) return;
+    ctx = context;
+    working = true;
+    flush();
+  });
+  pi.on("agent_end", (event, context) => {
+    if (stopped) return;
+    ctx = context;
+    if (!event.willContinue && !context.hasPendingMessages()) working = false;
+    partial = "";
+    changed = true;
+    flush();
+  });
+  pi.on("message_update", event => {
+    if (stopped) return;
+    const text = assistantText(event.message);
+    // Sent on the next tick: a message updates far more often than that.
+    if (text !== undefined) partial = tail(text);
+  });
+  pi.on("message_end", event => {
+    if (stopped) return;
+    if (assistantText(event.message) !== undefined) partial = "";
+    changed = true;
+    flush();
+  });
+  pi.on("session_shutdown", () => {
+    stopped = true;
+    socket?.destroy();
+    socket = undefined;
+    ctx = undefined;
+  });
+  pi.registerCommand("switchboard", {
+    description: "Show whether this session can be answered from the switchboard page",
+    handler: async (_args, context) => {
+      const connected = socket?.readyState === "open";
+      context.ui.notify(
+        stopped ? "This session is not shared with switchboard"
+          : connected ? "Connected: the switchboard page can type into this session"
+          : `Not connected to switchboard: ${lastError}`,
+        connected ? "info" : "warning",
+      );
+    },
+  });
+}

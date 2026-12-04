@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -233,6 +234,17 @@ impl World {
             token: token.to_owned(),
         }
     }
+
+    /// Connects to a running daemon the way a session's extension does.
+    fn extension(&self) -> Extension {
+        let stream = UnixStream::connect(self.path("state/extension.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        Extension {
+            lines: BufReader::new(stream),
+        }
+    }
 }
 
 struct Server {
@@ -315,6 +327,94 @@ impl Server {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// Sends a signed-in request with a JSON body, as the page does; the
+    /// error text is returned when the server gives one.
+    fn post(&self, path: &str, body: Value) -> (u16, String) {
+        let bearer = format!("Bearer {}", self.token);
+        let headers = [("Authorization", bearer.as_str())];
+        let reply = self.send("POST", path, &headers, &body.to_string());
+        let error = serde_json::from_str::<Value>(&reply.body)
+            .ok()
+            .and_then(|body| body["error"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        (reply.status, error)
+    }
+
+    /// Opens the stream of events the page listens to.
+    fn events(&self) -> Events {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /api/events HTTP/1.1\r\nHost: switchboard.localhost:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+            self.port, self.token
+        )
+        .unwrap();
+        Events {
+            lines: BufReader::new(stream),
+        }
+    }
+}
+
+struct Events {
+    lines: BufReader<TcpStream>,
+}
+
+impl Events {
+    /// The data of the next event named `name` that `wanted` accepts.
+    fn next(&mut self, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let mut line = String::new();
+        let mut named = false;
+        loop {
+            line.clear();
+            assert_ne!(self.lines.read_line(&mut line).unwrap(), 0, "events ended");
+            let line = line.trim_end();
+            if let Some(event) = line.strip_prefix("event: ") {
+                named = event == name;
+            } else if let (true, Some(data)) = (named, line.strip_prefix("data: ")) {
+                let data = serde_json::from_str(data).unwrap();
+                if wanted(&data) {
+                    return data;
+                }
+            }
+        }
+    }
+}
+
+/// A stand-in for the extension that runs inside an omp session.
+struct Extension {
+    lines: BufReader<UnixStream>,
+}
+
+impl Extension {
+    fn say(&mut self, frame: Value) {
+        writeln!(self.lines.get_mut(), "{frame}").unwrap();
+    }
+
+    /// The next frame from the daemon that is not a ping.
+    fn hear(&mut self) -> Value {
+        loop {
+            let mut line = String::new();
+            self.lines.read_line(&mut line).unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] != "ping" {
+                return frame;
+            }
+        }
+    }
+
+    /// Answers the next command with `result` and returns the command.
+    fn answer(&mut self, result: Value) -> Value {
+        let command = self.hear();
+        let mut frame = result;
+        frame["type"] = json!("result");
+        frame["requestId"] = command["requestId"].clone();
+        self.say(frame);
+        command
     }
 }
 
@@ -1325,6 +1425,94 @@ fn a_session_opens_to_its_conversation_a_page_at_a_time() {
             .0,
         404
     );
+}
+
+#[test]
+fn what_is_typed_on_the_page_reaches_the_session_only_through_its_extension() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    let server = world.serve();
+    let prompt = |text: &str| server.post("/api/sessions/s1/prompt", json!({"text": text}));
+
+    // A session without the extension can be read but not answered.
+    assert_eq!(prompt("go").0, 409);
+
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    let mut events = server.events();
+    events.next("links", |links| {
+        *links == json!([{"session": "s1", "working": false}])
+    });
+
+    std::thread::scope(|scope| {
+        // The session says it took the message, and the page is told so.
+        let sent = scope.spawn(|| prompt("run the tests"));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            (&command["action"], &command["session"], &command["text"]),
+            (&json!("prompt"), &json!("s1"), &json!("run the tests"))
+        );
+        assert_eq!(sent.join().unwrap().0, 204);
+
+        // The session's reason for not acting reaches the page.
+        let sent = scope.spawn(|| prompt("again"));
+        extension.answer(json!({"ok": false, "error": "Session no longer connected"}));
+        assert_eq!(
+            sent.join().unwrap(),
+            (502, "Session no longer connected".to_owned())
+        );
+
+        let stopped = scope.spawn(|| server.post("/api/sessions/s1/abort", json!({})));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(command["action"], "abort");
+        assert_eq!(stopped.join().unwrap().0, 204);
+    });
+
+    // Nothing is sent for an empty message, an overlong one, or a session
+    // that is not listed.
+    assert_eq!(prompt("  \n").0, 400);
+    assert_eq!(prompt(&"x".repeat(32_001)).0, 400);
+    let elsewhere = server.post("/api/sessions/nope/prompt", json!({"text": "go"}));
+    assert_eq!(elsewhere.0, 404);
+
+    // A terminal that closes takes its session off the list.
+    drop(extension);
+    events.next("links", |links| *links == json!([]));
+    assert_eq!(prompt("go").0, 409);
+}
+
+#[test]
+fn a_session_shows_its_unfinished_text_and_says_when_its_transcript_changed() {
+    let world = World::new();
+    let path = world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    let server = world.serve();
+    let mut events = server.events();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": true}));
+    events.next("links", |links| {
+        *links == json!([{"session": "s1", "working": true}])
+    });
+
+    extension.say(json!({"type": "partial", "text": "Looking at"}));
+    assert_eq!(
+        events.next("partial", |_| true),
+        json!({"session": "s1", "text": "Looking at"})
+    );
+
+    // The daemon looks at session files once an hour here; the session's
+    // word that it changed is what brings the new entry in.
+    append_lines(
+        &path,
+        &[user("u2", "see https://github.com/acme/widgets/issues/5")],
+    );
+    extension.say(json!({"type": "changed"}));
+    server.wait_for(|graph| graph["objects"].as_array().is_some_and(|o| o.len() == 1));
+
+    // A frame that is not part of the protocol ends the connection.
+    extension.say(json!({"type": "hello", "session": "../x", "working": false}));
+    events.next("links", |links| *links == json!([]));
 }
 
 fn recap(id: &str, at: &str, text: &str) -> Value {

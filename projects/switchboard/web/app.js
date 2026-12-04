@@ -34,8 +34,18 @@ const EAGER_EXCERPTS = 3;
 /**
  * `graph` holds the open sessions and `history` the recent closed ones, once
  * the fold-down has been opened. A selection names the list it came from.
+ * `links` maps each session whose terminal is connected to whether it is in
+ * the middle of a turn; `partial` is the text one of them is writing.
  */
-const state = { graph: null, history: null, selection: null, tab: "chat", wide: false };
+const state = {
+  graph: null,
+  history: null,
+  selection: null,
+  tab: "chat",
+  wide: false,
+  links: new Map(),
+  partial: null,
+};
 
 const $ = (id) => document.getElementById(id);
 
@@ -541,10 +551,96 @@ function drawChat(session, grewAbove) {
     ]
       .flat(3)
       .filter(Boolean),
+    partialNode,
   );
   // Stay at the latest turn when the reader was there; else hold still.
   if (first || atEnd) body.scrollTop = body.scrollHeight;
   else if (grewAbove) body.scrollTop = body.scrollHeight - fromEnd;
+}
+
+/**
+ * What the session's assistant is writing. It sits below the turns as a node
+ * of its own, so that it can change several times a second without the turns
+ * being drawn again.
+ */
+const partialNode = el("div", { class: "turn assistant partial" });
+
+function drawPartial(session) {
+  const body = $("panel-body");
+  const text = state.partial?.session === session.id ? state.partial.text : "";
+  const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+  partialNode.hidden = !text && state.links.get(session.id) !== true;
+  partialNode.replaceChildren(
+    text ? el("div", { class: "text" }, text) : el("p", { class: "muted" }, "Working…"),
+  );
+  if (atEnd) body.scrollTop = body.scrollHeight;
+}
+
+/** Messages being typed, by session: looking at another session loses nothing. */
+const drafts = new Map();
+/** The session the reply box belongs to, and whether a message is on its way. */
+let composing = null;
+let sending = false;
+
+/** Shows the reply box for an open session's conversation, and hides it otherwise. */
+function drawComposer(session, scope) {
+  const id = session && scope === "live" && state.tab === "chat" ? session.id : null;
+  const text = $("composer-text");
+  if (composing !== id) {
+    if (composing) drafts.set(composing, text.value);
+    text.value = (id && drafts.get(id)) || "";
+    $("composer-status").textContent = "";
+    composing = id;
+  }
+  $("composer").hidden = id === null;
+  if (id === null) return;
+  const connected = state.links.has(id);
+  text.disabled = !connected;
+  $("composer-send").disabled = !connected || sending;
+  $("composer-stop").hidden = state.links.get(id) !== true;
+  $("composer-note").hidden = connected;
+  $("composer-note").textContent = connected
+    ? ""
+    : "This session can be read here but not answered: its terminal is not connected to switchboard. A session started before the switchboard extension was installed connects after a restart.";
+}
+
+/** Asks the daemon to act on the reply box's session; says why if it did not. */
+async function act(action, body) {
+  const id = composing;
+  const response = await fetch(`/api/sessions/${id}/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const error = response.ok
+    ? null
+    : ((await response.json().catch(() => null))?.error ?? `error ${response.status}`);
+  if (composing === id) {
+    // No answer is not a refusal: sending again could say it twice.
+    $("composer-status").textContent = !error
+      ? ""
+      : response.status === 504
+        ? `Unsure: ${error}. Read the conversation before trying again.`
+        : `Not done: ${error}.`;
+  }
+  return { id, ok: response.ok };
+}
+
+async function sendMessage() {
+  const text = $("composer-text").value;
+  if (!composing || sending || !text.trim()) return;
+  sending = true;
+  $("composer-send").disabled = true;
+  $("composer-status").textContent = "Sending…";
+  const { id, ok } = await act("prompt", { text });
+  sending = false;
+  if (ok && composing === id) {
+    $("composer-text").value = "";
+    $("panel-body").scrollTop = $("panel-body").scrollHeight;
+  } else if (ok) {
+    drafts.delete(id);
+  }
+  renderPanel();
 }
 
 const chatUrl = (selection) => `/api/sessions/${selection.id}/conversation?scope=${selection.scope}`;
@@ -569,7 +665,10 @@ async function refreshChat(selection, session) {
     current.earlier = page.earlier;
   }
   current.turns ??= [];
+  // The message that was being written is now among the turns.
+  if (page && state.partial?.done && state.partial.session === selection.id) state.partial = null;
   drawChat(session, false);
+  drawPartial(session);
   // The session may have moved on while this read was under way.
   renderPanel();
 }
@@ -592,13 +691,20 @@ async function loadEarlier(session) {
   drawChat(session, true);
 }
 
-async function renderPanel() {
-  const head = $("panel-head");
-  const body = $("panel-body");
+/** The session in the panel and the list it was opened from, if one is shown. */
+function shownSession() {
   const selection = shownSelection();
   const data = selection && scopeData(selection.scope);
   const session =
     selection?.type === "session" ? data?.sessions.find((s) => s.id === selection.id) : null;
+  return { selection, data, session };
+}
+
+async function renderPanel() {
+  const head = $("panel-head");
+  const body = $("panel-body");
+  const { selection, data, session } = shownSession();
+  drawComposer(session, selection?.scope);
   // `mode` names what the body shows, so the same thing is not drawn twice.
   const show = (mode, nodes) => {
     body.dataset.mode = mode;
@@ -622,6 +728,7 @@ async function renderPanel() {
       show(`chat:${key}`, [el("p", { class: "muted" }, "Loading…")]);
     } else if (chat.turns) {
       drawChat(session, false);
+      drawPartial(session);
     }
     refreshChat(selection, session);
   } else {
@@ -843,11 +950,39 @@ window.addEventListener("hashchange", async () => {
   location.reload();
 });
 
+$("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  sendMessage();
+});
+$("composer-text").addEventListener("keydown", (event) => {
+  // Enter sends; Shift+Enter starts a line; Enter that picks a word from an
+  // input method does neither.
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  sendMessage();
+});
+$("composer-stop").addEventListener("click", () => act("abort", {}));
+
 signIn().then(() => {
   const events = new EventSource("/api/events");
   events.addEventListener("version", (event) => {
     if (!state.graph || Number(event.data) !== state.graph.version) load();
     else render();
+  });
+  events.addEventListener("links", (event) => {
+    state.links = new Map(JSON.parse(event.data).map((link) => [link.session, link.working]));
+    // A turn that ended without a message leaves nothing being written.
+    if (state.partial && state.links.get(state.partial.session) !== true) state.partial = null;
+    renderPanel();
+  });
+  events.addEventListener("partial", (event) => {
+    const partial = JSON.parse(event.data);
+    // Empty text says the message is finished. What was shown stays until
+    // the finished message has been read, so the text does not blink.
+    if (partial.text) state.partial = partial;
+    else if (state.partial?.session === partial.session) state.partial.done = true;
+    const { session } = shownSession();
+    if (session && chat?.turns) drawPartial(session);
   });
   events.onerror = () => {
     // A browser that is not signed in is told so when the graph loads.
