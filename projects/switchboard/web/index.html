@@ -10,19 +10,32 @@
 <header>
   <h1>switchboard</h1>
   <p id="status" role="status">Loading…</p>
-  <label>Show links from
+  <label>Links
     <select id="strength">
       <option value="created">created only</option>
+      <option value="branch">branch and up</option>
       <option value="acted">acted and up</option>
       <option value="pasted">pasted and up</option>
       <option value="viewed" selected>viewed and up</option>
       <option value="mentioned">every mention</option>
     </select>
   </label>
+  <label>Repository
+    <select id="repository">
+      <option value="">all</option>
+    </select>
+  </label>
 </header>
 <p id="notice" hidden></p>
 <main>
-  <section id="sessions" aria-label="Open sessions"></section>
+  <div id="content">
+    <section id="graph" aria-label="Graph of open sessions and related objects"></section>
+    <section id="sessions" aria-label="Open sessions"></section>
+    <details id="history" hidden>
+      <summary id="history-summary"></summary>
+      <section id="history-sessions" aria-label="Recent sessions that are not open"></section>
+    </details>
+  </div>
   <aside id="panel" aria-live="polite"></aside>
 </main>
 <script src="/app.js"></script>

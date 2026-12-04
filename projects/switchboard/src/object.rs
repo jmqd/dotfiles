@@ -91,19 +91,27 @@ pub enum EdgeKind {
     Pasted,
     /// The agent changed the object.
     Acted,
+    /// The object is the pull request of the branch the session works on.
+    Branch,
     /// The agent created the object.
     Created,
 }
 
-/// Cuts `text` to [`LABEL_MAX`] grapheme clusters, ending in an ellipsis when cut.
+/// Cuts `text` to [`LABEL_MAX`] grapheme clusters.
 pub fn label(text: &str) -> String {
+    ellipsize(text, LABEL_MAX)
+}
+
+/// Puts `text` on one line of at most `max` grapheme clusters, ending in an
+/// ellipsis when cut.
+pub fn ellipsize(text: &str, max: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut clusters = flat.graphemes(true);
-    let head: Vec<&str> = clusters.by_ref().take(LABEL_MAX).collect();
+    let head: Vec<&str> = clusters.by_ref().take(max).collect();
     if clusters.next().is_none() {
         return head.concat();
     }
-    let mut cut = head[..LABEL_MAX - 1].concat();
+    let mut cut = head[..max.saturating_sub(1)].concat();
     cut.truncate(cut.trim_end().len());
     cut.push('…');
     cut

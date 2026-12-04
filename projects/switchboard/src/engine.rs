@@ -1,7 +1,7 @@
-//! Builds the graph: finds sessions, scans the open ones, and looks up the
-//! objects they touch.
+//! Builds the graph: finds sessions, scans them, looks up the objects they
+//! touch, and relates the sessions to each other.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +13,7 @@ use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, Resolution, SourceKind, State};
 use crate::object::{EdgeKind, ObjectKey, hex, label};
 use crate::refs;
+use crate::relate::{self, Reason, Subject};
 use crate::run::run;
 use crate::store::{self, Store, StoredResolution};
 use crate::transcript::{self, Context, Facts, Last, Sighting, Tail, clip};
@@ -25,6 +26,8 @@ pub struct Config {
     pub git: PathBuf,
     /// Look objects up on GitHub.
     pub network: bool,
+    /// How far back the history list reaches.
+    pub history: Duration,
 }
 
 /// Seconds before a looked-up object is looked up again.
@@ -35,6 +38,9 @@ const UNRESOLVED_TTL: i64 = 30 * 60;
 const RESOLVE_BACKOFF: Duration = Duration::from_secs(120);
 /// Lookup requests per refresh, so one refresh stays short.
 const RESOLVE_BATCHES: usize = 3;
+/// How long a sampled git branch and its pull request are trusted.
+const BRANCH_TTL: Duration = Duration::from_secs(30);
+const BRANCH_PR_TTL: Duration = Duration::from_secs(600);
 const TITLE_CHARS: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -121,11 +127,23 @@ pub struct SessionEdge {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Related {
+    pub session: String,
+    pub title: String,
+    /// The other session is open now.
+    pub live: bool,
+    pub reasons: Vec<Reason>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub id: String,
     pub root: String,
     pub cwd: String,
     pub repository: Option<String>,
+    /// Git branch last seen while the session was open.
+    pub branch: Option<String>,
     pub title: String,
     pub title_origin: TitleOrigin,
     pub summary: Option<Summary>,
@@ -139,6 +157,7 @@ pub struct SessionView {
     /// The session's format is newer than this reader; only the title is known.
     pub unsupported: bool,
     pub objects: Vec<SessionEdge>,
+    pub related: Vec<Related>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -205,6 +224,8 @@ pub struct ObjectSession {
     pub kind: EdgeKind,
     pub count: u32,
     pub anchors: Vec<String>,
+    /// Evidence that is not a transcript entry, such as the checked-out branch.
+    pub note: Option<String>,
     pub sightings: Vec<SightingView>,
 }
 
@@ -234,12 +255,16 @@ pub struct SightingRef {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Graph {
-    /// Grows by one whenever the graph changes.
+    /// Grows by one whenever the graph of open sessions changes.
     pub version: u64,
     /// Unix milliseconds.
     pub generated_at: u64,
     /// Why liveness is unknown, when the lease query failed.
     pub lease_error: Option<String>,
+    /// Sessions that are not open and were written within the history window.
+    pub history_count: usize,
+    /// Days the history window reaches back.
+    pub history_days: u64,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -268,6 +293,23 @@ struct Discovered {
     liveness: Liveness,
 }
 
+struct MergedEdge {
+    kind: EdgeKind,
+    count: u32,
+    anchors: Vec<String>,
+    note: Option<String>,
+    sightings: Vec<SightingRef>,
+}
+
+/// One session's scanned facts, merged across its transcripts.
+struct Assembled {
+    repository: Option<String>,
+    branch: Option<String>,
+    subagents: usize,
+    edges: BTreeMap<ObjectKey, MergedEdge>,
+    files: BTreeSet<String>,
+}
+
 pub struct Engine {
     cfg: Config,
     store: Store,
@@ -276,6 +318,12 @@ pub struct Engine {
     resolutions: HashMap<ObjectKey, (i64, Resolution)>,
     /// GitHub repository of each working directory seen.
     repos: HashMap<String, Option<String>>,
+    /// Branch checked out in each working directory, and when it was sampled.
+    checkouts: HashMap<String, (Instant, Option<String>)>,
+    /// Branch each session was last seen on, by session id.
+    branches: HashMap<String, String>,
+    /// Pull request of each (repository, branch), and when it was looked up.
+    branch_prs: HashMap<(String, String), (Instant, Option<ObjectKey>)>,
     resolve_after: Option<Instant>,
     version: u64,
     fingerprint: String,
@@ -302,6 +350,7 @@ impl Engine {
             .into_iter()
             .map(|stored| (stored.key, (stored.fetched_at, stored.resolution)))
             .collect();
+        let branches = store.branches().await?.into_iter().collect();
         Ok(Engine {
             cfg,
             store,
@@ -309,42 +358,143 @@ impl Engine {
             transcripts: HashMap::new(),
             resolutions,
             repos: HashMap::new(),
+            checkouts: HashMap::new(),
+            branches,
+            branch_prs: HashMap::new(),
             resolve_after: None,
             version: 0,
             fingerprint: String::new(),
         })
     }
 
-    /// Brings the graph up to date with the session files and returns it.
+    /// Brings the graph of open sessions up to date and returns it.
     pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
         let (sessions, lease_error) = self.discover().await;
-        let terminals: Vec<HashMap<PathBuf, String>> =
-            self.cfg.roots.iter().map(discover::terminals).collect();
-
+        let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
         let live: Vec<&Discovered> = sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Live)
             .collect();
+        let shown = vec![true; live.len()];
+        let mut snapshot = self.build(&live, &shown).await?;
+        snapshot.graph.lease_error = lease_error;
+        snapshot.graph.history_count = history_count;
+
+        // A struct of strings, numbers and enums cannot fail to encode.
+        let encoded = serde_json::to_vec(&snapshot.graph).unwrap_or_default();
+        let fingerprint = hex(&Sha256::digest(&encoded));
+        if fingerprint != self.fingerprint {
+            self.fingerprint = fingerprint;
+            self.version += 1;
+        }
+        snapshot.graph.version = self.version;
+        snapshot.graph.generated_at = unix_millis(SystemTime::now());
+        Ok(Arc::new(snapshot))
+    }
+
+    /// Sessions that are not open and were written within the history window,
+    /// newest first. Open sessions take part only as relation targets.
+    pub async fn history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        let (sessions, lease_error) = self.discover().await;
+        let participants: Vec<&Discovered> = sessions
+            .iter()
+            .filter(|s| s.liveness == Liveness::Live || self.in_history(s))
+            .collect();
+        let shown: Vec<bool> = participants
+            .iter()
+            .map(|s| s.liveness != Liveness::Live)
+            .collect();
+        let mut snapshot = self.build(&participants, &shown).await?;
+        snapshot.graph.sessions.sort_by(|a, b| {
+            (std::cmp::Reverse(a.modified), &a.id).cmp(&(std::cmp::Reverse(b.modified), &b.id))
+        });
+        snapshot.graph.lease_error = lease_error;
+        snapshot.graph.history_count = snapshot.graph.sessions.len();
+        snapshot.graph.version = self.version;
+        snapshot.graph.generated_at = unix_millis(SystemTime::now());
+        Ok(Arc::new(snapshot))
+    }
+
+    fn in_history(&self, session: &Discovered) -> bool {
+        session.liveness != Liveness::Live
+            && SystemTime::now()
+                .duration_since(session.file.modified)
+                .is_ok_and(|age| age <= self.cfg.history)
+    }
+
+    /// Scans `participants`, relates them, and renders those marked in `shown`.
+    async fn build(
+        &mut self,
+        participants: &[&Discovered],
+        shown: &[bool],
+    ) -> Result<Snapshot, store::Error> {
+        let terminals: Vec<HashMap<PathBuf, String>> =
+            self.cfg.roots.iter().map(discover::terminals).collect();
         let mut assembled = Vec::new();
-        for session in &live {
+        for session in participants {
             assembled.push(self.assemble(session).await?);
         }
         let wanted: Vec<ObjectKey> = assembled
             .iter()
-            .flat_map(|a| &a.edges)
+            .zip(shown)
+            .filter(|(_, shown)| **shown)
+            .flat_map(|(parts, _)| &parts.edges)
             .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
             .map(|(key, _)| key.clone())
             .collect();
         self.resolve(wanted).await?;
 
+        let titles: Vec<(String, TitleOrigin)> = participants
+            .iter()
+            .map(|session| self.title(session))
+            .collect();
+        let subjects: Vec<Subject<'_>> = participants
+            .iter()
+            .zip(&assembled)
+            .map(|(session, parts)| Subject {
+                id: &session.head.header.id,
+                path: &session.file.path,
+                parent: session.head.header.parent_session.as_deref(),
+                continuation_of: session.head.header.continuation_of.as_deref(),
+                repository: parts.repository.as_deref(),
+                branch: parts.branch.as_deref(),
+                objects: parts
+                    .edges
+                    .iter()
+                    .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+                    .map(|(key, _)| key)
+                    .collect(),
+                files: &parts.files,
+            })
+            .collect();
+        let relations = relate::relate(&subjects);
+        drop(subjects);
+
         let mut views = Vec::new();
         let mut details: BTreeMap<String, ObjectDetail> = BTreeMap::new();
         let mut sightings: BTreeMap<String, Vec<SightingRef>> = BTreeMap::new();
-        for (session, parts) in live.iter().zip(assembled) {
-            let tty = terminals[session.file.root]
-                .get(&session.file.path)
-                .cloned();
-            let view = self.session_view(session, &parts, tty);
+        for (index, (session, parts)) in participants.iter().zip(assembled).enumerate() {
+            if !shown[index] {
+                continue;
+            }
+            let related = relations[index]
+                .iter()
+                .map(|(other, reasons)| Related {
+                    session: participants[*other].head.header.id.clone(),
+                    title: titles[*other].0.clone(),
+                    live: participants[*other].liveness == Liveness::Live,
+                    reasons: reasons.clone(),
+                })
+                .collect();
+            // A breadcrumb outlives its session; only an open one has a terminal.
+            let tty = (session.liveness == Liveness::Live)
+                .then(|| {
+                    terminals[session.file.root]
+                        .get(&session.file.path)
+                        .cloned()
+                })
+                .flatten();
+            let view = self.session_view(session, &parts, titles[index].clone(), tty, related);
             for (key, edge) in parts.edges {
                 let id = key.id();
                 let detail = details
@@ -357,6 +507,7 @@ impl Engine {
                     kind: edge.kind,
                     count: edge.count,
                     anchors: edge.anchors,
+                    note: edge.note,
                     sightings: edge
                         .sightings
                         .iter()
@@ -391,28 +542,19 @@ impl Engine {
         });
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
-
-        let mut graph = Graph {
-            version: 0,
-            generated_at: 0,
-            lease_error,
-            sessions: views,
-            objects,
-        };
-        // A serializable struct of strings, numbers and enums cannot fail to encode.
-        let encoded = serde_json::to_vec(&graph).unwrap_or_default();
-        let fingerprint = hex(&Sha256::digest(&encoded));
-        if fingerprint != self.fingerprint {
-            self.fingerprint = fingerprint;
-            self.version += 1;
-        }
-        graph.version = self.version;
-        graph.generated_at = unix_millis(SystemTime::now());
-        Ok(Arc::new(Snapshot {
-            graph,
+        Ok(Snapshot {
+            graph: Graph {
+                version: 0,
+                generated_at: 0,
+                lease_error: None,
+                history_count: 0,
+                history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
+                sessions: views,
+                objects,
+            },
             details,
             sightings,
-        }))
+        })
     }
 
     /// Lists sessions and asks omp which are open. A failed lease query
@@ -485,26 +627,31 @@ impl Engine {
         (sessions, lease_error)
     }
 
-    /// Scans a session's transcripts and merges their edges per object.
+    /// Scans a session's transcripts and merges their facts.
     async fn assemble(&mut self, session: &Discovered) -> Result<Assembled, store::Error> {
-        let repository = self.repository(&session.head.header.cwd).await;
+        let header = &session.head.header;
+        let repository = self.repository(&header.cwd).await;
         let subagents = discover::subagent_transcripts(&session.file.path);
-        self.scan(&session.file.path, repository.as_deref(), true)
+        self.scan(&session.file.path, repository.as_deref(), &header.cwd, true)
             .await?;
         for path in &subagents {
-            self.scan(path, repository.as_deref(), false).await?;
+            self.scan(path, repository.as_deref(), &header.cwd, false)
+                .await?;
         }
 
         let mut edges: BTreeMap<ObjectKey, MergedEdge> = BTreeMap::new();
+        let mut files = BTreeSet::new();
         for path in std::iter::once(&session.file.path).chain(&subagents) {
             let Some(loaded) = self.transcripts.get(path) else {
                 continue;
             };
+            files.extend(loaded.facts.files_written.iter().cloned());
             for facts in &loaded.facts.edges {
                 let merged = edges.entry(facts.key.clone()).or_insert(MergedEdge {
                     kind: facts.kind,
                     count: 0,
                     anchors: Vec::new(),
+                    note: None,
                     sightings: Vec::new(),
                 });
                 merged.kind = merged.kind.max(facts.kind);
@@ -530,10 +677,29 @@ impl Engine {
                     .cmp(&(std::cmp::Reverse(b.kind), &b.sighting.at))
             });
         }
+
+        let branch = self.branch(session).await?;
+        if let (Some(repository), Some(branch)) = (&repository, &branch)
+            && let Some(key) = self.branch_pull_request(repository, branch).await?
+        {
+            let note =
+                format!("The session works on branch {branch}, the head of this pull request.");
+            let edge = edges.entry(key).or_insert(MergedEdge {
+                kind: EdgeKind::Branch,
+                count: 0,
+                anchors: Vec::new(),
+                note: None,
+                sightings: Vec::new(),
+            });
+            edge.kind = edge.kind.max(EdgeKind::Branch);
+            edge.note = Some(note);
+        }
         Ok(Assembled {
             repository,
+            branch,
             subagents: subagents.len(),
             edges,
+            files,
         })
     }
 
@@ -542,6 +708,7 @@ impl Engine {
         &mut self,
         path: &Path,
         default_repo: Option<&str>,
+        cwd: &str,
         human: bool,
     ) -> Result<(), store::Error> {
         let Ok(meta) = std::fs::metadata(path) else {
@@ -565,14 +732,12 @@ impl Engine {
             },
         };
         let before = previous.as_ref().map(|facts| facts.cursor.clone());
-        let facts = match transcript::scan(
-            path,
-            previous,
-            &Context {
-                default_repo,
-                human,
-            },
-        ) {
+        let context = Context {
+            default_repo,
+            human,
+            cwd,
+        };
+        let facts = match transcript::scan(path, previous, &context) {
             Ok(facts) => facts,
             Err(err) => {
                 eprintln!("cannot scan {}: {err}", path.display());
@@ -595,37 +760,116 @@ impl Engine {
         Ok(())
     }
 
+    async fn git(&self, cwd: &str, args: &[&str]) -> Option<String> {
+        if !Path::new(cwd).is_dir() {
+            return None;
+        }
+        let mut command = vec!["-C", cwd];
+        command.extend_from_slice(args);
+        run(&self.cfg.git, &command, None, None, Duration::from_secs(10))
+            .await
+            .ok()
+            .filter(|output| output.success)
+            .map(|output| output.stdout.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    }
+
     /// The GitHub repository behind a working directory's `origin` remote.
     async fn repository(&mut self, cwd: &str) -> Option<String> {
         if let Some(known) = self.repos.get(cwd) {
             return known.clone();
         }
-        let repository = if Path::new(cwd).is_dir() {
-            run(
-                &self.cfg.git,
-                &["-C", cwd, "remote", "get-url", "origin"],
-                None,
-                None,
-                Duration::from_secs(10),
-            )
+        let repository = self
+            .git(cwd, &["remote", "get-url", "origin"])
             .await
-            .ok()
-            .filter(|output| output.success)
-            .and_then(|output| refs::repo_of_remote(&output.stdout))
-        } else {
-            None
-        };
+            .and_then(|url| refs::repo_of_remote(&url));
         self.repos.insert(cwd.to_owned(), repository.clone());
         repository
     }
 
+    /// The branch a session works on: sampled from its directory while it is
+    /// open, remembered afterwards.
+    async fn branch(&mut self, session: &Discovered) -> Result<Option<String>, store::Error> {
+        let id = &session.head.header.id;
+        if session.liveness != Liveness::Live {
+            return Ok(self.branches.get(id).cloned());
+        }
+        let cwd = &session.head.header.cwd;
+        let sampled = match self.checkouts.get(cwd) {
+            Some((at, branch)) if at.elapsed() < BRANCH_TTL => branch.clone(),
+            _ => {
+                let branch = self.git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+                self.checkouts
+                    .insert(cwd.clone(), (Instant::now(), branch.clone()));
+                branch
+            }
+        };
+        if let Some(branch) = &sampled
+            && self.branches.get(id) != Some(branch)
+        {
+            self.store.put_branch(id, branch).await?;
+            self.branches.insert(id.clone(), branch.clone());
+        }
+        Ok(sampled.or_else(|| self.branches.get(id).cloned()))
+    }
+
+    /// The pull request whose head is `branch`. Trunk branches have none worth
+    /// linking, and a failed lookup pauses lookups rather than guessing.
+    async fn branch_pull_request(
+        &mut self,
+        repository: &str,
+        branch: &str,
+    ) -> Result<Option<ObjectKey>, store::Error> {
+        if relate::TRUNKS.contains(&branch) {
+            return Ok(None);
+        }
+        let cache_key = (repository.to_owned(), branch.to_owned());
+        if let Some((at, key)) = self.branch_prs.get(&cache_key)
+            && (at.elapsed() < BRANCH_PR_TTL || !self.may_resolve())
+        {
+            return Ok(key.clone());
+        }
+        if !self.may_resolve() {
+            return Ok(None);
+        }
+        match github::branch_pull_request(&self.cfg.gh, repository, branch).await {
+            Ok(found) => {
+                let key = match found {
+                    Some((key, source)) => {
+                        let stored = StoredResolution {
+                            key,
+                            fetched_at: unix_seconds(),
+                            resolution: Resolution::Resolved(source),
+                        };
+                        self.store.put_resolution(&stored).await?;
+                        self.resolutions
+                            .insert(stored.key.clone(), (stored.fetched_at, stored.resolution));
+                        Some(stored.key)
+                    }
+                    None => None,
+                };
+                self.branch_prs
+                    .insert(cache_key, (Instant::now(), key.clone()));
+                Ok(key)
+            }
+            Err(err) => {
+                eprintln!("branch lookup failed, pausing lookups: {err}");
+                self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
+                Ok(None)
+            }
+        }
+    }
+
+    fn may_resolve(&self) -> bool {
+        self.cfg.network
+            && self
+                .resolve_after
+                .is_none_or(|until| Instant::now() >= until)
+    }
+
     /// Looks up objects that were never looked up or whose answer has aged.
     async fn resolve(&mut self, wanted: Vec<ObjectKey>) -> Result<(), store::Error> {
-        if !self.cfg.network
-            || self
-                .resolve_after
-                .is_some_and(|until| Instant::now() < until)
-        {
+        if !self.may_resolve() {
             return Ok(());
         }
         let now = unix_seconds();
@@ -672,27 +916,36 @@ impl Engine {
         Ok(())
     }
 
+    fn facts(&self, session: &Discovered) -> Option<&Facts> {
+        self.transcripts
+            .get(&session.file.path)
+            .map(|loaded| &loaded.facts)
+    }
+
+    /// omp's title, or else the first line of the first prompt.
+    fn title(&self, session: &Discovered) -> (String, TitleOrigin) {
+        let prompt_title = self
+            .facts(session)
+            .and_then(|facts| facts.first_prompt.as_deref())
+            .and_then(|prompt| prompt.lines().find(|line| !line.trim().is_empty()))
+            .map(|line| clip(line.trim(), TITLE_CHARS));
+        match (&session.head.title, prompt_title) {
+            (Some(title), _) => (title.clone(), TitleOrigin::Omp),
+            (None, Some(prompt)) => (prompt, TitleOrigin::Prompt),
+            (None, None) => ("Untitled".to_owned(), TitleOrigin::None),
+        }
+    }
+
     fn session_view(
         &self,
         session: &Discovered,
         parts: &Assembled,
+        (title, title_origin): (String, TitleOrigin),
         tty: Option<String>,
+        related: Vec<Related>,
     ) -> SessionView {
         let empty = Facts::default();
-        let facts = self
-            .transcripts
-            .get(&session.file.path)
-            .map_or(&empty, |loaded| &loaded.facts);
-        let prompt_title = facts
-            .first_prompt
-            .as_deref()
-            .and_then(|prompt| prompt.lines().find(|line| !line.trim().is_empty()))
-            .map(|line| clip(line.trim(), TITLE_CHARS));
-        let (title, title_origin) = match (&session.head.title, prompt_title) {
-            (Some(title), _) => (title.clone(), TitleOrigin::Omp),
-            (None, Some(prompt)) => (prompt, TitleOrigin::Prompt),
-            (None, None) => ("Untitled".to_owned(), TitleOrigin::None),
-        };
+        let facts = self.facts(session).unwrap_or(&empty);
         let mut objects: Vec<(&ObjectKey, SessionEdge)> = parts
             .edges
             .iter()
@@ -720,6 +973,7 @@ impl Engine {
             root: self.cfg.roots[session.file.root].name.clone(),
             cwd: session.head.header.cwd.clone(),
             repository: parts.repository.clone(),
+            branch: parts.branch.clone(),
             title,
             title_origin,
             summary: facts.recap.as_ref().map(|recap| Summary {
@@ -735,6 +989,7 @@ impl Engine {
             modified: unix_millis(session.file.modified),
             unsupported: facts.unsupported,
             objects: objects.into_iter().map(|(_, edge)| edge).collect(),
+            related,
         }
     }
 
@@ -785,17 +1040,4 @@ impl Engine {
             sessions: Vec::new(),
         }
     }
-}
-
-struct MergedEdge {
-    kind: EdgeKind,
-    count: u32,
-    anchors: Vec<String>,
-    sightings: Vec<SightingRef>,
-}
-
-struct Assembled {
-    repository: Option<String>,
-    subagents: usize,
-    edges: BTreeMap<ObjectKey, MergedEdge>,
 }

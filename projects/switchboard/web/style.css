@@ -19,8 +19,34 @@ h3 { font-size: 12px; margin: 14px 0 4px; color: var(--muted); text-transform: u
 #status { margin: 0; color: var(--muted); flex: 1; }
 #notice { margin: 0; padding: 8px 16px; background: var(--warn); color: #000; }
 main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 440px); gap: 16px; padding: 16px; align-items: start; }
-@media (max-width: 820px) { main { grid-template-columns: minmax(0, 1fr); } }
-#sessions { display: flex; flex-direction: column; gap: 10px; }
+@media (max-width: 820px) { main { grid-template-columns: minmax(0, 1fr); } #graph { display: none; } }
+#content { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+#sessions, #history-sessions { display: flex; flex-direction: column; gap: 10px; }
+#history > summary { padding: 6px 2px; }
+#history-sessions { margin-top: 8px; }
+#graph { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
+#graph svg { display: block; width: 100%; height: auto; }
+#graph .node { cursor: pointer; }
+#graph .node:focus { outline: none; }
+#graph .node rect { fill: var(--bg); stroke: var(--border); }
+#graph .node.inferred rect { stroke-dasharray: 4 3; }
+#graph .node:hover rect, #graph .node:focus rect, #graph .node.on rect { stroke: var(--accent); stroke-width: 2; }
+#graph .node text { fill: var(--fg); font-size: 12px; }
+#graph .node.session text { font-size: 13px; font-weight: 600; }
+#graph text.empty { fill: var(--muted); font-size: 13px; }
+#graph circle.dot { fill: var(--muted); }
+#graph circle.dot.working, #graph circle.dot.open { fill: var(--ok); }
+#graph circle.dot.waitingOnUser, #graph circle.dot.draft { fill: var(--warn); }
+#graph circle.dot.merged { fill: var(--done); }
+#graph circle.dot.closed, #graph circle.dot.interrupted { fill: var(--bad); }
+#graph .edge, #graph .rel { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+#graph .edge.created, #graph .edge.branch, #graph .edge.acted { stroke: var(--fg); stroke-width: 2; }
+#graph .edge.pasted { stroke: var(--fg); }
+#graph .edge.viewed { stroke-dasharray: 5 4; }
+#graph .edge.mentioned { stroke-dasharray: 1 4; }
+#graph .rel { stroke: var(--accent); stroke-width: 1.5; }
+#graph svg.focused .edge:not(.on), #graph svg.focused .rel:not(.on) { opacity: .15; }
+#graph .edge.on, #graph .rel.on { stroke: var(--accent); stroke-width: 2.5; }
 .card, #panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
 #panel { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
 #panel:empty { display: none; }

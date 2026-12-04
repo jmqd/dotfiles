@@ -418,10 +418,17 @@ Firefox resolve `*.localhost` to loopback without setup. The design is in
 A session is open when a running omp holds its ownership lease
 (`omp session lease`). The daemon reads session transcripts under
 `~/.omp/agent/sessions` and never writes there. It grades each link by its
-evidence: `created` (`gh pr create`), `acted` (`gh pr merge`, a comment),
-`pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or `mentioned`
-(the URL only appears in output). It looks up titles and states with `gh`
-for links graded `viewed` or stronger.
+evidence: `created` (`gh pr create`), `branch` (the pull request of the
+branch checked out in the session's directory), `acted` (`gh pr merge`, a
+comment), `pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or
+`mentioned` (the URL only appears in output). It looks up titles and states
+with `gh` for links graded `viewed` or stronger.
+
+The page draws open sessions on the left and their objects on the right. Two
+sessions are related when they link the same object, work on the same
+non-trunk branch, wrote at least three of the same files making up 30% of the
+smaller session's writes, or one continues the other. Sessions closed within
+the last 7 days load in a fold-down below the open ones.
 
 Click an object for its metadata, the GitHub record, and the transcript text
 that named it. The page therefore serves transcript text: the server listens
@@ -430,6 +437,7 @@ on loopback only, answers GET only, and refuses requests with a foreign
 
 ```sh
 switchboard dump --state-dir "$(mktemp -d)"   # print the graph as JSON once
+switchboard dump --history --state-dir "$(mktemp -d)"   # recent closed sessions
 curl -s http://switchboard.localhost:8788/api/graph   # ask the running daemon
 ```
 

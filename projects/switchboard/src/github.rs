@@ -59,6 +59,69 @@ const THREAD_FIELDS: &str = "__typename \
 const COMMIT_FIELDS: &str = "__typename \
     ... on Commit { oid messageHeadline url committedDate author { name user { login } } }";
 
+const PULL_REQUEST_FIELDS: &str =
+    "__typename number title prState: state isDraft url createdAt updatedAt author { login }";
+
+/// Runs one GraphQL query and returns its `data`.
+async fn graphql(gh: &Path, query: &str) -> Result<Value, String> {
+    let output = run(
+        gh,
+        &["api", "graphql", "-f", &format!("query={query}")],
+        None,
+        None,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // `gh` exits non-zero when any node failed but still prints the partial
+    // data, so the body decides.
+    let mut body: Value = serde_json::from_str(&output.stdout).map_err(|_| {
+        format!(
+            "gh api graphql failed: {}",
+            first_line(if output.stderr.trim().is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            })
+        )
+    })?;
+    match body.get_mut("data").map(Value::take) {
+        Some(data) if data.is_object() => Ok(data),
+        _ => Err(format!(
+            "gh api graphql returned no data: {}",
+            first_line(&body.to_string())
+        )),
+    }
+}
+
+/// The newest pull request whose head branch is `branch`, when there is one.
+pub async fn branch_pull_request(
+    gh: &Path,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<(ObjectKey, Source)>, String> {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    // GraphQL string literals accept JSON escapes.
+    let query = format!(
+        "query {{ repository(owner: {}, name: {}) {{ pullRequests(headRefName: {}, first: 1, \
+         orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {PULL_REQUEST_FIELDS} }} }} }} }}",
+        Value::from(owner),
+        Value::from(name),
+        Value::from(branch)
+    );
+    let data = graphql(gh, &query).await?;
+    let node = &data["repository"]["pullRequests"]["nodes"][0];
+    Ok(source(node).and_then(|source| {
+        let number = node["number"].as_u64()?;
+        Some((
+            ObjectKey::GitHub {
+                repo: repo.to_owned(),
+                number,
+            },
+            source,
+        ))
+    }))
+}
+
 /// Looks up `keys` in one request. Keys that are not GitHub objects are
 /// ignored. `Err` means the whole request failed and nothing was learned.
 pub async fn resolve(
@@ -112,32 +175,7 @@ pub async fn resolve(
     }
     query.push_str(" }");
 
-    let output = run(
-        gh,
-        &["api", "graphql", "-f", &format!("query={query}")],
-        None,
-        None,
-        Duration::from_secs(30),
-    )
-    .await?;
-    // `gh` exits non-zero when any node failed but still prints the partial
-    // data, so the body decides.
-    let body: Value = serde_json::from_str(&output.stdout).map_err(|_| {
-        format!(
-            "gh api graphql failed: {}",
-            first_line(if output.stderr.trim().is_empty() {
-                &output.stdout
-            } else {
-                &output.stderr
-            })
-        )
-    })?;
-    let Some(data) = body.get("data").filter(|d| d.is_object()) else {
-        return Err(format!(
-            "gh api graphql returned no data: {}",
-            first_line(&body.to_string())
-        ));
-    };
+    let data = graphql(gh, &query).await?;
 
     let mut resolved = Vec::new();
     for (index, (_, fields)) in by_repo.iter().enumerate() {

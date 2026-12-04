@@ -7,8 +7,10 @@ mod github;
 mod http;
 mod object;
 mod refs;
+mod relate;
 mod run;
 mod store;
+mod svg;
 mod transcript;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::discover::Root;
 use crate::engine::{Config, Engine};
@@ -60,6 +62,9 @@ struct Common {
     /// Do not look objects up on GitHub
     #[arg(long, global = true)]
     no_network: bool,
+    /// Days the history list reaches back
+    #[arg(long, global = true, default_value_t = 7)]
+    history_days: u64,
 }
 
 #[derive(Subcommand)]
@@ -77,6 +82,9 @@ enum Command {
         /// Only this session (id or unique prefix) and its objects.
         #[arg(long)]
         session: Option<String>,
+        /// Print recent sessions that are not open instead of the open ones.
+        #[arg(long)]
+        history: bool,
     },
 }
 
@@ -86,10 +94,10 @@ fn config(common: Common) -> Result<Config, String> {
         discover::default_roots(&home)
     } else {
         let named = |dir: &PathBuf, leased| {
-            // `~/.omp/agent` is shown as `omp`.
-            let name = dir
-                .parent()
-                .and_then(Path::file_name)
+            // `~/.omp/agent` is shown as `omp`; any other directory by its own name.
+            let own = dir.file_name().filter(|name| *name != "agent");
+            let name = own
+                .or_else(|| dir.parent().and_then(Path::file_name))
                 .map(|n| n.to_string_lossy().trim_start_matches('.').to_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "sessions".to_owned());
@@ -117,6 +125,7 @@ fn config(common: Common) -> Result<Config, String> {
         gh: common.gh_bin,
         git: common.git_bin,
         network: !common.no_network,
+        history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
     })
 }
 
@@ -128,7 +137,7 @@ async fn main() -> ExitCode {
             Command::Serve { port, poll_seconds } => {
                 serve(cfg, port, Duration::from_secs(poll_seconds)).await
             }
-            Command::Dump { session } => dump(cfg, session.as_deref()).await,
+            Command::Dump { session, history } => dump(cfg, session.as_deref(), history).await,
         },
         Err(err) => Err(err),
     };
@@ -141,16 +150,22 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn dump(cfg: Config, session: Option<&str>) -> Result<(), String> {
+async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), String> {
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-    let snapshot = engine.refresh().await.map_err(|e| e.to_string())?;
+    let snapshot = if history {
+        engine.history().await
+    } else {
+        engine.refresh().await
+    }
+    .map_err(|e| e.to_string())?;
     let mut graph = snapshot.graph.clone();
     if let Some(wanted) = session {
+        let scope = if history { "recent" } else { "open" };
         graph.sessions.retain(|s| s.id.starts_with(wanted));
         match graph.sessions.len() {
             1 => {}
-            0 => return Err(format!("no open session matches {wanted}")),
-            many => return Err(format!("{many} open sessions match {wanted}")),
+            0 => return Err(format!("no {scope} session matches {wanted}")),
+            many => return Err(format!("{many} {scope} sessions match {wanted}")),
         }
         graph.objects.retain(|object| {
             graph.sessions[0]
@@ -176,9 +191,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         .map_err(|err| format!("cannot read the listening address: {err}"))?
         .port();
     let (version, _) = watch::channel(first.graph.version);
+    let (jobs, mut pending_jobs) = mpsc::channel(8);
     let shared = Arc::new(http::Shared {
         snapshot: RwLock::new(first),
+        history: RwLock::new(None),
         version,
+        jobs,
         hosts: [HOST_NAME, "localhost", "127.0.0.1", "[::1]"]
             .iter()
             .map(|host| format!("{host}:{port}"))
@@ -203,6 +221,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let mut ticks = tokio::time::interval(poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
+    // Created once: a signal that arrives during a refresh must still be seen.
+    let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
         tokio::select! {
             _ = ticks.tick() => match engine.refresh().await {
@@ -217,7 +237,14 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 }
                 Err(err) => eprintln!("refresh failed: {err}"),
             },
-            () = shutdown_signal() => break,
+            Some(job) = pending_jobs.recv() => match job {
+                http::Job::History { reply } => {
+                    let built = engine.history().await.map_err(|e| e.to_string());
+                    // The requester may have gone away; nothing is owed then.
+                    drop(reply.send(built));
+                }
+            },
+            () = &mut shutdown => break,
         }
     }
     stop.send_replace(true);

@@ -1,8 +1,9 @@
 "use strict";
 
-// Every string from the server is inserted as text, never as markup.
+// Every string from the server is inserted as text, never as markup. The one
+// exception is the graph, which the server draws as escaped SVG.
 
-const ORDER = ["mentioned", "viewed", "pasted", "acted", "created"];
+const ORDER = ["mentioned", "viewed", "pasted", "acted", "branch", "created"];
 const ACTIVITY = {
   waitingOnUser: "waiting on you",
   working: "working",
@@ -21,7 +22,11 @@ const KIND = {
 /** Sightings whose excerpt loads as soon as an object opens. */
 const EAGER_EXCERPTS = 3;
 
-const state = { graph: null, selection: null };
+/**
+ * `graph` holds the open sessions and `history` the recent closed ones, once
+ * the fold-down has been opened. A selection names the list it came from.
+ */
+const state = { graph: null, history: null, selection: null };
 
 const $ = (id) => document.getElementById(id);
 
@@ -33,10 +38,7 @@ function el(tag, props, ...children) {
     else if (name === "onclick") node.addEventListener("click", value);
     else node.setAttribute(name, value === true ? "" : value);
   }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) continue;
-    node.append(child);
-  }
+  node.append(...children.flat(3).filter((child) => child || child === 0));
   return node;
 }
 
@@ -59,28 +61,30 @@ function when(iso) {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
 }
 
-function minStrength() {
-  return ORDER.indexOf($("strength").value);
-}
+const minStrength = () => ORDER.indexOf($("strength").value);
+const repository = () => $("repository").value;
+const scopeData = (scope) => (scope === "history" ? state.history : state.graph);
 
 function select(selection) {
   state.selection = selection;
-  const hash = selection ? `#${selection.type}=${selection.id}` : "";
+  const hash = selection
+    ? `#${selection.type}=${selection.id}${selection.scope === "history" ? "&history" : ""}`
+    : "";
   if (location.hash !== hash) history.replaceState(null, "", hash || location.pathname);
   render();
 }
 
-function chip(object, kind) {
+function chip(object, kind, scope) {
   return el(
     "button",
     {
       class: `chip${object.inferred ? " inferred" : ""}`,
-      title: `${KIND[object.kind]} · ${kind}`,
-      onclick: () => select({ type: "object", id: object.id }),
+      title: `${KIND[object.kind]}${kind ? ` · ${kind}` : ""}`,
+      onclick: () => select({ type: "object", id: object.id, scope }),
     },
     el("span", { class: `dot ${object.state}` }),
     el("span", { class: "label" }, object.label),
-    el("span", { class: `tag ${kind}` }, kind),
+    kind && el("span", { class: `tag ${kind}` }, kind),
     object.inferred && el("span", { class: "tag" }, "inferred"),
   );
 }
@@ -89,7 +93,7 @@ function sessionMeta(session) {
   const place = session.repository ?? session.cwd.split("/").filter(Boolean).pop() ?? session.cwd;
   return [
     ACTIVITY[session.activity],
-    place,
+    session.branch ? `${place} @ ${session.branch}` : place,
     session.tty,
     session.subagents ? `${session.subagents} subagent${session.subagents === 1 ? "" : "s"}` : null,
     session.root === "omp" ? null : session.root,
@@ -99,8 +103,8 @@ function sessionMeta(session) {
     .join(" · ");
 }
 
-function sessionCard(session) {
-  const objects = new Map(state.graph.objects.map((o) => [o.id, o]));
+function sessionCard(session, scope) {
+  const objects = new Map(scopeData(scope).objects.map((o) => [o.id, o]));
   const shown = session.objects.filter((edge) => ORDER.indexOf(edge.kind) >= minStrength());
   const hidden = session.objects.length - shown.length;
   const selected = state.selection?.type === "session" && state.selection.id === session.id;
@@ -109,7 +113,7 @@ function sessionCard(session) {
     { class: `card${selected ? " selected" : ""}` },
     el(
       "button",
-      { class: "title", onclick: () => select({ type: "session", id: session.id }) },
+      { class: "title", onclick: () => select({ type: "session", id: session.id, scope }) },
       el("span", { class: `dot ${session.activity}`, title: ACTIVITY[session.activity] }),
       session.title,
     ),
@@ -120,14 +124,31 @@ function sessionCard(session) {
     el(
       "div",
       { class: "chips" },
-      shown.map((edge) => chip(objects.get(edge.object), edge.kind)),
+      shown.map((edge) => chip(objects.get(edge.object), edge.kind, scope)),
       hidden > 0 && el("span", { class: "muted" }, `+${hidden} weaker`),
     ),
   );
 }
 
-function sessionPanel(session) {
-  const objects = new Map(state.graph.objects.map((o) => [o.id, o]));
+function reasonNodes(reason, objects, scope) {
+  switch (reason.kind) {
+    case "lineage":
+      return reason.relation === "parent" ? "this session continues it" : "it continues this session";
+    case "sharedObject": {
+      const object = objects.get(reason.object);
+      return object ? chip(object, null, scope) : "a shared object";
+    }
+    case "sameBranch":
+      return `same branch ${reason.branch}`;
+    case "fileOverlap":
+      return el("span", { title: reason.files.join("\n") }, `${reason.shared} files in common`);
+    default:
+      return reason.kind;
+  }
+}
+
+function sessionPanel(session, scope) {
+  const objects = new Map(scopeData(scope).objects.map((o) => [o.id, o]));
   const groups = [...ORDER].reverse().map((kind) => ({
     kind,
     edges: session.objects.filter((edge) => edge.kind === kind),
@@ -148,6 +169,7 @@ function sessionPanel(session) {
       {},
       el("dt", {}, "Directory"),
       el("dd", {}, session.cwd),
+      session.branch && [el("dt", {}, "Branch"), el("dd", {}, session.branch)],
       session.created && [el("dt", {}, "Started"), el("dd", {}, when(session.created))],
       el("dt", {}, "Resume"),
       el(
@@ -169,6 +191,37 @@ function sessionPanel(session) {
         ),
       ),
     ),
+    session.related.length > 0 && [
+      el("h3", {}, `related sessions (${session.related.length})`),
+      el(
+        "ul",
+        { class: "plain" },
+        session.related.map((other) =>
+          el(
+            "li",
+            {},
+            el(
+              "button",
+              {
+                class: "plain",
+                onclick: () =>
+                  select({ type: "session", id: other.session, scope: other.live ? "live" : "history" }),
+              },
+              other.title,
+            ),
+            !other.live && el("span", { class: "muted" }, " (not open)"),
+            el(
+              "div",
+              { class: "chips" },
+              other.reasons.map((reason) => {
+                const node = reasonNodes(reason, objects, scope);
+                return typeof node === "string" ? el("span", { class: "muted" }, node) : node;
+              }),
+            ),
+          ),
+        ),
+      ),
+    ],
     groups
       .filter((group) => group.edges.length > 0)
       .map((group) => [
@@ -176,7 +229,7 @@ function sessionPanel(session) {
         el(
           "div",
           { class: "chips" },
-          group.edges.map((edge) => chip(objects.get(edge.object), edge.kind)),
+          group.edges.map((edge) => chip(objects.get(edge.object), edge.kind, scope)),
         ),
       ]),
     session.objects.length === 0 && el("p", { class: "muted" }, "No related objects found."),
@@ -189,12 +242,12 @@ function field(name, value) {
     : [el("dt", {}, name), el("dd", {}, value)];
 }
 
-function sightingItem(objectId, sighting, eager) {
+function sightingItem(objectId, scope, sighting, eager) {
   const body = el("div", {});
   const load = async (full) => {
     body.replaceChildren(el("span", { class: "muted" }, "Loading…"));
     const response = await fetch(
-      `/api/objects/${objectId}/sightings/${sighting.index}${full ? "?full=true" : ""}`,
+      `/api/objects/${objectId}/sightings/${sighting.index}?scope=${scope}${full ? "&full=true" : ""}`,
     );
     if (response.status === 410) {
       body.replaceChildren(
@@ -229,7 +282,7 @@ function sightingItem(objectId, sighting, eager) {
   );
 }
 
-function objectPanel(detail) {
+function objectPanel(detail, scope) {
   const resolution = detail.resolution;
   const source = resolution?.resolved;
   let eager = EAGER_EXCERPTS;
@@ -257,11 +310,12 @@ function objectPanel(detail) {
         {},
         el(
           "button",
-          { class: "plain", onclick: () => select({ type: "session", id: entry.session }) },
+          { class: "plain", onclick: () => select({ type: "session", id: entry.session, scope }) },
           entry.title,
         ),
-        ` · ${entry.kind} · seen ${entry.count}×`,
+        ` · ${entry.kind}${entry.count ? ` · seen ${entry.count}×` : ""}`,
       ),
+      entry.note && el("p", {}, entry.note),
       entry.anchors.length > 0 &&
         el(
           "ul",
@@ -271,7 +325,7 @@ function objectPanel(detail) {
       el(
         "ul",
         { class: "plain" },
-        entry.sightings.map((sighting) => sightingItem(detail.id, sighting, eager-- > 0)),
+        entry.sightings.map((sighting) => sightingItem(detail.id, scope, sighting, eager-- > 0)),
       ),
       entry.count > entry.sightings.length &&
         el("p", { class: "muted" }, `${entry.count - entry.sightings.length} more sightings not kept.`),
@@ -290,13 +344,19 @@ async function renderPanel() {
   const panel = $("panel");
   const selection = state.selection;
   if (!selection) {
+    delete panel.dataset.shown;
     panel.replaceChildren();
     return;
   }
+  const data = scopeData(selection.scope);
   if (selection.type === "session") {
-    const session = state.graph.sessions.find((s) => s.id === selection.id);
+    delete panel.dataset.shown;
+    const session = data?.sessions.find((s) => s.id === selection.id);
     panel.replaceChildren(
-      ...(session ? sessionPanel(session) : [el("p", { class: "muted" }, "This session is no longer open.")])
+      ...(session
+        ? sessionPanel(session, selection.scope)
+        : [el("p", { class: "muted" }, data ? "This session is no longer listed." : "Loading…")]
+      )
         .flat(3)
         .filter(Boolean),
     );
@@ -304,17 +364,80 @@ async function renderPanel() {
   }
   // An open object stays as loaded while the graph refreshes underneath, so
   // its excerpts and scroll position hold still.
-  if (panel.dataset.shown === selection.id) return;
-  const response = await fetch(`/api/objects/${selection.id}`);
+  const shown = `${selection.scope}:${selection.id}`;
+  if (panel.dataset.shown === shown || !data) return;
+  const response = await fetch(`/api/objects/${selection.id}?scope=${selection.scope}`);
   if (state.selection !== selection) return;
   if (!response.ok) {
-    panel.replaceChildren(el("p", { class: "muted" }, "This object is no longer linked to an open session."));
+    panel.replaceChildren(el("p", { class: "muted" }, "This object is no longer linked to a listed session."));
     return;
   }
   const detail = await response.json();
   if (state.selection !== selection) return;
-  panel.dataset.shown = selection.id;
-  panel.replaceChildren(...objectPanel(detail).flat(3).filter(Boolean));
+  panel.dataset.shown = shown;
+  panel.replaceChildren(...objectPanel(detail, selection.scope).flat(3).filter(Boolean));
+}
+
+/** Marks the selected node and its links in the drawn graph. */
+function markGraph() {
+  const svg = $("graph").querySelector("svg");
+  if (!svg) return;
+  const selection = state.selection?.scope === "live" ? state.selection : null;
+  const key = selection?.type === "session" ? "session" : "object";
+  let any = false;
+  for (const node of svg.querySelectorAll("[data-session], [data-object]")) {
+    const hit =
+      selection !== null &&
+      (node.dataset[key] === selection.id ||
+        (key === "session" && node.dataset.other === selection.id));
+    node.classList.toggle("on", hit);
+    any ||= hit && node.classList.contains("node");
+  }
+  svg.classList.toggle("focused", any);
+}
+
+async function loadGraphDrawing() {
+  const query = new URLSearchParams({ min: $("strength").value, repo: repository() });
+  const response = await fetch(`/graph.svg?${query}`);
+  if (!response.ok) return;
+  const parsed = new DOMParser().parseFromString(await response.text(), "image/svg+xml");
+  if (parsed.querySelector("parsererror")) {
+    $("graph").replaceChildren(el("p", { class: "muted" }, "The graph could not be drawn."));
+    return;
+  }
+  $("graph").replaceChildren(document.importNode(parsed.documentElement, true));
+  markGraph();
+}
+
+function activateGraphNode(event) {
+  const node = event.target.closest?.(".node");
+  if (!node) return;
+  if (event.type === "keydown") {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+  }
+  if (node.dataset.session) select({ type: "session", id: node.dataset.session, scope: "live" });
+  else select({ type: "object", id: node.dataset.object, scope: "live" });
+}
+
+function renderRepositories() {
+  const menu = $("repository");
+  const wanted = menu.value;
+  const names = [...new Set(state.graph.sessions.map((s) => s.repository).filter(Boolean))].sort();
+  menu.replaceChildren(
+    el("option", { value: "" }, "all"),
+    ...names.map((name) => el("option", { value: name }, name)),
+  );
+  menu.value = names.includes(wanted) ? wanted : "";
+}
+
+function renderList(container, data, scope, empty) {
+  const sessions = data.sessions.filter((s) => !repository() || s.repository === repository());
+  container.replaceChildren(
+    ...(sessions.length > 0
+      ? sessions.map((session) => sessionCard(session, scope))
+      : [el("p", { class: "empty" }, empty)]),
+  );
 }
 
 function render() {
@@ -327,13 +450,28 @@ function render() {
   notice.textContent = graph.leaseError
     ? `Cannot tell which sessions are open: ${graph.leaseError}`
     : "";
-  $("sessions").replaceChildren(
-    ...(count > 0
-      ? graph.sessions.map(sessionCard)
-      : [el("p", { class: "empty" }, "No open sessions.")]),
-  );
-  if (state.selection?.type !== "object") delete $("panel").dataset.shown;
+  renderList($("sessions"), graph, "live", "No open sessions.");
+  $("history").hidden = graph.historyCount === 0;
+  $("history-summary").textContent =
+    `Last ${graph.historyDays} days · ${graph.historyCount} session${graph.historyCount === 1 ? "" : "s"} not open`;
+  if (state.history) renderList($("history-sessions"), state.history, "history", "None in this repository.");
+  // A selection from history needs the fold-down open; opening it loads the list.
+  if (state.selection?.scope === "history" && !state.history) $("history").open = true;
+  markGraph();
   renderPanel();
+}
+
+async function loadHistory() {
+  $("history-sessions").replaceChildren(el("p", { class: "empty" }, "Loading…"));
+  const response = await fetch("/api/history");
+  if (!response.ok) {
+    $("history-sessions").replaceChildren(
+      el("p", { class: "empty" }, `Could not load history (${response.status}).`),
+    );
+    return;
+  }
+  state.history = await response.json();
+  render();
 }
 
 async function load() {
@@ -342,21 +480,37 @@ async function load() {
     $("status").textContent = `Could not load the graph (${response.status}).`;
     return;
   }
+  const before = state.graph?.historyCount;
   state.graph = await response.json();
+  // A session that just closed moved into the history list.
+  if ($("history").open && before !== undefined && before !== state.graph.historyCount) loadHistory();
+  renderRepositories();
   render();
+  loadGraphDrawing();
 }
 
 function selectionFromHash() {
-  const match = /^#(session|object)=([\w-]+)$/.exec(location.hash);
-  return match ? { type: match[1], id: match[2] } : null;
+  const match = /^#(session|object)=([\w-]+)(&history)?$/.exec(location.hash);
+  return match ? { type: match[1], id: match[2], scope: match[3] ? "history" : "live" } : null;
 }
 
-$("strength").addEventListener("change", render);
-window.addEventListener("hashchange", () => {
+function adoptHash() {
   state.selection = selectionFromHash();
   render();
+}
+
+for (const menu of [$("strength"), $("repository")]) {
+  menu.addEventListener("change", () => {
+    render();
+    loadGraphDrawing();
+  });
+}
+$("graph").addEventListener("click", activateGraphNode);
+$("graph").addEventListener("keydown", activateGraphNode);
+$("history").addEventListener("toggle", () => {
+  if ($("history").open) loadHistory();
 });
-state.selection = selectionFromHash();
+window.addEventListener("hashchange", adoptHash);
 
 const events = new EventSource("/api/events");
 events.addEventListener("version", (event) => {
@@ -366,4 +520,4 @@ events.addEventListener("version", (event) => {
 events.onerror = () => {
   $("status").textContent = "Disconnected from switchboard; retrying…";
 };
-load();
+load().then(adoptHash);

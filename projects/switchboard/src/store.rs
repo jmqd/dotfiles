@@ -13,9 +13,9 @@ use crate::github::Resolution;
 use crate::object::ObjectKey;
 use crate::transcript::{FACTS_VERSION, Facts};
 
-const SCHEMA_VERSION: i64 = 1;
-
-const SCHEMA: &str = "
+/// Schema steps in order; `PRAGMA user_version` counts the ones applied.
+const MIGRATIONS: [&str; 2] = [
+    "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
     facts_version INTEGER NOT NULL,
@@ -26,7 +26,15 @@ CREATE TABLE objects (
     fetched_at INTEGER NOT NULL,
     resolution TEXT NOT NULL
 );
-";
+",
+    "
+CREATE TABLE branches (
+    session_id TEXT PRIMARY KEY,
+    branch     TEXT NOT NULL
+);
+",
+];
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Turso reports a held file lock only as a generic error with this text.
 const LOCKED_MESSAGE: &str = "File is locked by another process";
@@ -200,6 +208,30 @@ impl Store {
             .await?;
         Ok(())
     }
+
+    /// The git branch each session was last seen working on.
+    pub async fn branches(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT session_id, branch FROM branches", ())
+            .await?;
+        let mut branches = Vec::new();
+        while let Some(row) = rows.next().await? {
+            branches.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(branches)
+    }
+
+    pub async fn put_branch(&self, session_id: &str, branch: &str) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO branches (session_id, branch) VALUES (?1, ?2)
+                 ON CONFLICT (session_id) DO UPDATE SET branch = excluded.branch",
+                (session_id, branch),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, Error> {
@@ -217,14 +249,16 @@ async fn migrate(conn: &mut Connection) -> Result<(), Error> {
         None => return Err(Error::Corrupt("PRAGMA user_version returned no row".into())),
     };
     drop(rows);
-    match version {
-        0 => {
-            tx.execute_batch(SCHEMA).await?;
-            tx.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
-                .await?;
-        }
-        SCHEMA_VERSION => {}
-        newer => return Err(Error::UnsupportedSchema(newer)),
+    let applied = usize::try_from(version)
+        .ok()
+        .filter(|applied| *applied <= MIGRATIONS.len())
+        .ok_or(Error::UnsupportedSchema(version))?;
+    for step in &MIGRATIONS[applied..] {
+        tx.execute_batch(step).await?;
+    }
+    if applied < MIGRATIONS.len() {
+        tx.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
+            .await?;
     }
     tx.commit().await?;
     Ok(())

@@ -19,27 +19,60 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::engine::Snapshot;
+use crate::object::EdgeKind;
+use crate::svg;
 use crate::transcript::{self, EvidenceError};
 
 /// Bytes of an entry shown around the match before the reader asks for more.
 const EXCERPT_BYTES: usize = 4096;
 
+/// Work only the engine's owner can do, asked for by a request handler.
+pub enum Job {
+    /// Build the history list.
+    History {
+        reply: oneshot::Sender<Result<Arc<Snapshot>, String>>,
+    },
+}
+
 pub struct Shared {
+    /// Open sessions.
     pub snapshot: RwLock<Arc<Snapshot>>,
+    /// The history list as last built; object lookups in it refer to this.
+    pub history: RwLock<Option<Arc<Snapshot>>>,
     pub version: watch::Sender<u64>,
+    pub jobs: mpsc::Sender<Job>,
     /// `Host` header values that name this server.
     pub hosts: Vec<String>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Scope {
+    #[default]
+    Live,
+    History,
+}
+
 impl Shared {
-    fn snapshot(&self) -> Arc<Snapshot> {
-        // A poisoned lock still holds a complete snapshot: writers only swap the Arc.
+    // A poisoned lock still holds a complete value: writers only swap the Arc.
+    fn live(&self) -> Arc<Snapshot> {
         Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn scoped(&self, scope: Scope) -> Option<Arc<Snapshot>> {
+        match scope {
+            Scope::Live => Some(self.live()),
+            Scope::History => self
+                .history
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
     }
 }
 
@@ -67,7 +100,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/style.css",
             get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))),
         )
+        .route("/graph.svg", get(graph_svg))
         .route("/api/graph", get(graph))
+        .route("/api/history", get(history))
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
         .route("/api/events", get(events))
@@ -106,26 +141,78 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     response
 }
 
+fn failure(status: StatusCode, what: &str) -> Response {
+    (status, Json(json!({ "error": what }))).into_response()
+}
+
 async fn graph(State(shared): State<Arc<Shared>>) -> Response {
-    Json(&shared.snapshot().graph).into_response()
+    Json(&shared.live().graph).into_response()
 }
 
-fn not_found(what: &str) -> Response {
-    (StatusCode::NOT_FOUND, Json(json!({ "error": what }))).into_response()
+fn weakest_drawn() -> EdgeKind {
+    EdgeKind::Viewed
 }
 
-async fn object(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    match shared.snapshot().details.get(&id) {
-        Some(detail) => Json(detail).into_response(),
-        None => not_found("unknown object"),
+#[derive(Deserialize)]
+struct DrawQuery {
+    /// Weakest link drawn.
+    #[serde(default = "weakest_drawn")]
+    min: EdgeKind,
+    /// Only sessions in this repository.
+    repo: Option<String>,
+}
+
+async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQuery>) -> Response {
+    let drawing = svg::render(
+        &shared.live().graph,
+        &svg::Filter {
+            min: query.min,
+            repository: query.repo.as_deref().filter(|repo| !repo.is_empty()),
+        },
+    );
+    ([(CONTENT_TYPE, "image/svg+xml; charset=utf-8")], drawing).into_response()
+}
+
+/// Sessions that are not open and were written within the history window.
+async fn history(State(shared): State<Arc<Shared>>) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if shared.jobs.send(Job::History { reply }).await.is_err() {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+    }
+    match answer.await {
+        Ok(Ok(snapshot)) => {
+            let body = Json(&snapshot.graph).into_response();
+            *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            body
+        }
+        Ok(Err(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
+        Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
     }
 }
 
 #[derive(Deserialize)]
-struct SightingQuery {
+struct ObjectQuery {
+    /// Which list the object was opened from.
+    #[serde(default)]
+    scope: Scope,
     /// Return the whole entry instead of an excerpt.
     #[serde(default)]
     full: bool,
+}
+
+async fn object(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<ObjectQuery>,
+) -> Response {
+    match shared
+        .scoped(query.scope)
+        .as_ref()
+        .and_then(|s| s.details.get(&id))
+    {
+        Some(detail) => Json(detail).into_response(),
+        None => failure(StatusCode::NOT_FOUND, "unknown object"),
+    }
 }
 
 #[derive(Serialize)]
@@ -143,11 +230,15 @@ struct SightingBody {
 async fn sighting(
     State(shared): State<Arc<Shared>>,
     Path((id, index)): Path<(String, usize)>,
-    Query(query): Query<SightingQuery>,
+    Query(query): Query<ObjectQuery>,
 ) -> Response {
-    let snapshot = shared.snapshot();
-    let Some(place) = snapshot.sightings.get(&id).and_then(|all| all.get(index)) else {
-        return not_found("unknown sighting");
+    let snapshot = shared.scoped(query.scope);
+    let Some(place) = snapshot
+        .as_ref()
+        .and_then(|s| s.sightings.get(&id))
+        .and_then(|all| all.get(index))
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown sighting");
     };
     let (path, wanted) = (place.transcript.clone(), place.sighting.clone());
     let needle = wanted.needle.clone();
@@ -168,21 +259,11 @@ async fn sighting(
             })
             .into_response()
         }
-        Ok(Err(EvidenceError::Unavailable)) => (
-            StatusCode::GONE,
-            Json(json!({ "error": "evidenceUnavailable" })),
-        )
-            .into_response(),
-        Ok(Err(EvidenceError::Io(err))) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Err(EvidenceError::Unavailable)) => failure(StatusCode::GONE, "evidenceUnavailable"),
+        Ok(Err(EvidenceError::Io(err))) => {
+            failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 

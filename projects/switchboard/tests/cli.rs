@@ -27,16 +27,27 @@ impl World {
             dir: TempDir::new().unwrap(),
         };
         fs::create_dir_all(world.path("agent/sessions/-proj")).unwrap();
+        fs::create_dir_all(world.path("archive/sessions/--proj--")).unwrap();
         fs::create_dir_all(world.path("proj")).unwrap();
         fs::create_dir_all(world.path("bin")).unwrap();
         world.hold(&[]);
         world.github(json!({ "data": {} }));
+        world.branch("main", json!({ "data": {} }));
         fs::write(world.path("remote"), "git@github.com:Acme/Widgets.git\n").unwrap();
-        for (program, fixture) in [("omp", "lease.json"), ("gh", "gh.json"), ("git", "remote")] {
+        // Each stand-in prints a fixture file, chosen by one word of its arguments.
+        for (program, word, matched, otherwise) in [
+            ("omp", "lease", "lease.json", "lease.json"),
+            ("gh", "headRefName", "gh-branch.json", "gh.json"),
+            ("git", "rev-parse", "branch", "remote"),
+        ] {
             let script = world.path(&format!("bin/{program}"));
             fs::write(
                 &script,
-                format!("#!/bin/sh\nexec cat '{}'\n", world.path(fixture).display()),
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in\n*{word}*) exec cat '{}' ;;\n*) exec cat '{}' ;;\nesac\n",
+                    world.path(matched).display(),
+                    world.path(otherwise).display()
+                ),
             )
             .unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -62,6 +73,13 @@ impl World {
         fs::write(self.path("gh.json"), body.to_string()).unwrap();
     }
 
+    /// Sets the checked-out branch git reports and the body `gh` prints when
+    /// asked for that branch's pull request.
+    fn branch(&self, name: &str, pull_request: Value) {
+        fs::write(self.path("branch"), format!("{name}\n")).unwrap();
+        fs::write(self.path("gh-branch.json"), pull_request.to_string()).unwrap();
+    }
+
     fn session_path(&self, id: &str) -> PathBuf {
         self.path(&format!(
             "agent/sessions/-proj/2026-01-01T00-00-00-000Z_{id}.jsonl"
@@ -70,11 +88,26 @@ impl World {
 
     /// Writes a session file: title slot, header, then `entries`.
     fn session(&self, id: &str, title: &str, entries: &[Value]) -> PathBuf {
+        self.session_with_header(id, title, json!({}), entries)
+    }
+
+    /// As [`World::session`], with extra header fields.
+    fn session_with_header(
+        &self,
+        id: &str,
+        title: &str,
+        extra: Value,
+        entries: &[Value],
+    ) -> PathBuf {
         let path = self.session_path(id);
+        let mut header = json!({"type": "session", "version": 3, "id": id,
+                                "timestamp": "2026-01-01T00:00:00.000Z", "cwd": self.path("proj")});
+        for (name, value) in extra.as_object().unwrap() {
+            header[name] = value.clone();
+        }
         let mut lines = vec![
             json!({"type": "title", "v": 1, "title": title, "source": "auto", "pad": "    "}),
-            json!({"type": "session", "version": 3, "id": id, "timestamp": "2026-01-01T00:00:00.000Z",
-                   "cwd": self.path("proj")}),
+            header,
         ];
         lines.extend_from_slice(entries);
         write_lines(&path, &lines);
@@ -88,6 +121,8 @@ impl World {
             .env_remove("XDG_STATE_HOME")
             .arg("--agent-dir")
             .arg(self.path("agent"))
+            .arg("--archive-dir")
+            .arg(self.path("archive"))
             .arg("--state-dir")
             .arg(self.path("state"))
             .arg("--omp-bin")
@@ -104,7 +139,13 @@ impl World {
     }
 
     fn dump(&self) -> Value {
-        let output = self.run(&["dump"]);
+        self.dump_with(&[])
+    }
+
+    fn dump_with(&self, flags: &[&str]) -> Value {
+        let mut args = vec!["dump"];
+        args.extend_from_slice(flags);
+        let output = self.run(&args);
         assert!(
             output.status.success(),
             "{}",
@@ -668,5 +709,300 @@ fn a_second_process_on_the_same_state_directory_is_refused_with_a_reason() {
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("another switchboard process has the database open")
+    );
+}
+
+/// For one session, each related session id with its reason kinds.
+fn related(graph: &Value, session: &str) -> Vec<(String, Vec<String>)> {
+    let session = graph["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session)
+        .unwrap_or_else(|| panic!("session {session} is not in the graph"));
+    session["related"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["session"].as_str().unwrap().to_owned(),
+                r["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|reason| reason["kind"].as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn writes(id: &str, call: &str, path: &str) -> Value {
+    calls(id, call, "write", json!({"path": path, "content": "x"}))
+}
+
+#[test]
+fn sessions_relate_through_shared_objects_common_files_and_lineage() {
+    let world = World::new();
+    let views = |call: &str| {
+        [
+            calls("a1", call, "bash", json!({"command": "gh pr view 7"})),
+            result("r1", call, "bash", "title: x"),
+        ]
+    };
+    world.session("view1", "V1", &views("c1"));
+    world.session("view2", "V2", &views("c1"));
+    // Ten files against four: three in common is most of the smaller set but
+    // little of the union.
+    let mut big: Vec<Value> = ["a", "b", "c", "e", "f", "g", "h", "i", "j", "k"]
+        .iter()
+        .enumerate()
+        .map(|(n, name)| {
+            writes(
+                &format!("a{n}"),
+                &format!("c{n}"),
+                &format!("src/{name}.rs"),
+            )
+        })
+        .collect();
+    big.push(says("z", "done"));
+    world.session("edit1", "E1", &big);
+    world.session(
+        "edit2",
+        "E2",
+        &[
+            writes("a1", "c1", "./src/a.rs"),
+            calls(
+                "a2",
+                "c2",
+                "edit",
+                json!({"input": "[src/b.rs#1A2B]\nPUT 1.=1:\n+x\n"}),
+            ),
+            writes("a3", "c3", "docs/../src/c.rs"),
+            writes("a4", "c4", "src/d.rs"),
+        ],
+    );
+    // Two common files are too few to mean anything.
+    world.session(
+        "edit3",
+        "E3",
+        &[
+            writes("a1", "c1", "src/a.rs"),
+            writes("a2", "c2", "src/b.rs"),
+        ],
+    );
+    world.session_with_header(
+        "child",
+        "Child",
+        json!({"parentSession": "view1"}),
+        &[user("u1", "go on")],
+    );
+    // A reference that only tool output mentions links nobody.
+    let mentions = [
+        calls("a1", "c1", "bash", json!({"command": "gh pr list"})),
+        result(
+            "r1",
+            "c1",
+            "bash",
+            "https://github.com/acme/widgets/pull/99",
+        ),
+    ];
+    world.session("noise1", "N1", &mentions);
+    world.session("noise2", "N2", &mentions);
+    world.hold(&[
+        "view1", "view2", "edit1", "edit2", "edit3", "child", "noise1", "noise2",
+    ]);
+
+    let graph = world.dump();
+    let reasons = |kinds: &[&str]| kinds.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        related(&graph, "view1"),
+        [
+            ("child".to_owned(), reasons(&["lineage"])),
+            ("view2".to_owned(), reasons(&["sharedObject"]))
+        ]
+    );
+    assert_eq!(
+        related(&graph, "child"),
+        [("view1".to_owned(), reasons(&["lineage"]))]
+    );
+    assert_eq!(
+        related(&graph, "edit1"),
+        [("edit2".to_owned(), reasons(&["fileOverlap"]))]
+    );
+    assert_eq!(related(&graph, "edit3"), []);
+    assert_eq!(related(&graph, "noise1"), []);
+
+    let child = graph["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "child")
+        .unwrap();
+    assert_eq!(child["related"][0]["reasons"][0]["relation"], "parent");
+    assert_eq!(child["related"][0]["title"], "V1");
+    let edit1 = graph["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "edit1")
+        .unwrap();
+    assert_eq!(edit1["related"][0]["reasons"][0]["shared"], 3);
+}
+
+#[test]
+fn a_session_on_a_feature_branch_links_to_that_branch_s_pull_request() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi"), says("a1", "ok")]);
+    world.session("s2", "Two", &[user("u1", "hi"), says("a1", "ok")]);
+    world.hold(&["s1", "s2"]);
+
+    // On the trunk, sharing the branch says nothing.
+    let graph = world.dump();
+    assert_eq!(graph["sessions"][0]["branch"], "main");
+    assert_eq!(related(&graph, "s1"), []);
+    assert_eq!(graph["objects"], json!([]));
+
+    world.branch(
+        "fix-lease",
+        json!({"data": {"repository": {"pullRequests": {"nodes": [{
+            "__typename": "PullRequest", "number": 12, "prState": "OPEN", "isDraft": true,
+            "title": "Fix lease", "url": "https://github.com/acme/widgets/pull/12",
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
+            "author": {"login": "jmq"}}]}}}}),
+    );
+    let graph = world.dump();
+    assert_eq!(edges(&graph, "s1"), [pair("#12 Fix lease", "branch")]);
+    assert_eq!(graph["objects"][0]["state"], "draft");
+    assert_eq!(
+        related(&graph, "s1"),
+        [(
+            "s2".to_owned(),
+            vec!["sharedObject".to_owned(), "sameBranch".to_owned()]
+        )]
+    );
+}
+
+#[test]
+fn history_lists_recent_sessions_that_are_not_open_and_nothing_older() {
+    let world = World::new();
+    let pasted = [user("u1", "https://github.com/acme/widgets/issues/1")];
+    world.session("open", "Open", &pasted);
+    world.session("recent", "Recent", &pasted);
+    let old = world.session("old", "Old", &pasted);
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400))
+        .unwrap();
+    // The archive root has no lease: its sessions are never open.
+    write_lines(
+        &world.path("archive/sessions/--proj--/2026-01-01T00-00-00-000Z_arch.jsonl"),
+        &[
+            json!({"type": "session", "version": 3, "id": "arch", "cwd": world.path("proj")}),
+            user("u1", "\nrefactor the parser\nand more"),
+        ],
+    );
+    world.hold(&["open"]);
+
+    let live = world.dump();
+    let ids = |graph: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = graph["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&live), ["open"]);
+    assert_eq!(live["historyCount"], 2);
+    assert_eq!(live["historyDays"], 7);
+    // Sessions outside the open list are not relation targets of it.
+    assert_eq!(related(&live, "open"), []);
+
+    let history = world.dump_with(&["--history"]);
+    assert_eq!(ids(&history), ["arch", "recent"]);
+    let session = |id: &str| {
+        history["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(session("recent")["liveness"], "notLive");
+    assert_eq!(session("recent")["activity"], "interrupted");
+    assert_eq!(session("recent")["related"][0]["session"], "open");
+    assert_eq!(session("recent")["related"][0]["live"], true);
+    assert_eq!(session("arch")["liveness"], "unknown");
+    assert_eq!(session("arch")["title"], "refactor the parser");
+    assert_eq!(session("arch")["titleOrigin"], "prompt");
+    assert_eq!(session("arch")["root"], "archive");
+
+    let wider = world.dump_with(&["--history", "--history-days", "60"]);
+    assert_eq!(ids(&wider), ["arch", "old", "recent"]);
+}
+
+#[test]
+fn the_drawn_graph_escapes_titles_and_honours_the_strength_filter() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "<script>alert(1)</script> & \"co\"",
+        &[
+            user("u1", "https://github.com/acme/widgets/issues/1"),
+            calls("a1", "c1", "bash", json!({"command": "gh pr view 2"})),
+            result("r1", "c1", "bash", "title: x"),
+        ],
+    );
+    world.hold(&["s1"]);
+    let server = world.serve();
+
+    let (status, drawing) = server.request("GET", "/graph.svg", &[]);
+    assert_eq!(status, 200);
+    assert!(drawing.starts_with("<svg "));
+    assert!(!drawing.contains("<script"));
+    assert!(drawing.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;co&quot;"));
+    assert!(drawing.contains(r#"data-session="s1""#));
+    assert_eq!(drawing.matches(r#"class="node object""#).count(), 2);
+    assert_eq!(drawing.matches(r#"class="edge "#).count(), 2);
+
+    let (_, pasted_only) = server.request("GET", "/graph.svg?min=pasted", &[]);
+    assert_eq!(pasted_only.matches(r#"class="node object""#).count(), 1);
+    assert!(pasted_only.contains("acme/widgets#1"));
+    let (_, other_repo) = server.request("GET", "/graph.svg?repo=other/repo", &[]);
+    assert!(other_repo.contains("No open sessions"));
+    assert_eq!(server.request("GET", "/graph.svg?min=bogus", &[]).0, 400);
+}
+
+#[test]
+fn history_objects_open_to_their_evidence_like_open_ones() {
+    let world = World::new();
+    world.session(
+        "past",
+        "Past",
+        &[user("u1", "see https://github.com/acme/widgets/issues/5")],
+    );
+    let server = world.serve();
+
+    assert_eq!(server.get("/api/graph")["sessions"], json!([]));
+    let history = server.get("/api/history");
+    assert_eq!(history["sessions"][0]["id"], "past");
+    let id = history["objects"][0]["id"].as_str().unwrap();
+    // The open list does not know the object; the history list does.
+    assert_eq!(
+        server.request("GET", &format!("/api/objects/{id}"), &[]).0,
+        404
+    );
+    let detail = server.get(&format!("/api/objects/{id}?scope=history"));
+    assert_eq!(detail["sessions"][0]["session"], "past");
+    let excerpt = server.get(&format!("/api/objects/{id}/sightings/0?scope=history"));
+    assert_eq!(
+        excerpt["text"],
+        "see https://github.com/acme/widgets/issues/5"
     );
 }

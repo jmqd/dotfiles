@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 1;
+pub const FACTS_VERSION: i64 = 2;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -29,6 +29,8 @@ const MAX_ANCHORS: usize = 20;
 /// Bytes before the cursor hashed to detect a rewritten file.
 const TAIL_WINDOW: u64 = 4096;
 const PROMPT_CHARS: usize = 300;
+/// Written files kept per transcript.
+const MAX_FILES: usize = 2000;
 /// Largest entry returned as evidence.
 pub const ENTRY_TEXT_MAX: usize = 256 * 1024;
 
@@ -117,6 +119,8 @@ pub struct Facts {
     pub tail: Tail,
     /// `gh` calls whose result will name their target: call id to intent.
     pending_gh: BTreeMap<String, PendingGh>,
+    /// Files the `edit` and `write` tools changed, as absolute paths.
+    pub files_written: BTreeSet<String>,
     pub skipped_lines: u32,
 }
 
@@ -125,6 +129,8 @@ pub struct Context<'a> {
     pub default_repo: Option<&'a str>,
     /// User messages come from the person, not from a parent agent.
     pub human: bool,
+    /// The session's working directory, which relative paths resolve against.
+    pub cwd: &'a str,
 }
 
 /// Reads `path` from the previous cursor when the file only grew, or from the
@@ -364,6 +370,16 @@ impl Facts {
                 }
                 self.take_text(path, EdgeKind::Viewed, at);
             }
+            "edit" | "write" => {
+                for path in written_paths(arguments) {
+                    if self.files_written.len() < MAX_FILES
+                        && let Some(path) = absolute(path, ctx.cwd)
+                    {
+                        self.files_written.insert(path);
+                    }
+                }
+                self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at);
+            }
             _ => self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at),
         }
     }
@@ -450,6 +466,48 @@ pub fn clip(text: &str, max: usize) -> String {
         Some((end, _)) => text[..end].to_owned(),
         None => text.to_owned(),
     }
+}
+
+/// The file paths an `edit` or `write` call names. `edit` takes either a
+/// `path` or an `input` patch whose sections start with `[PATH#TAG]`.
+fn written_paths(arguments: &serde_json::Value) -> Vec<&str> {
+    let field = |name: &str| arguments.get(name).and_then(|v| v.as_str());
+    let mut paths: Vec<&str> = field("path").or(field("file_path")).into_iter().collect();
+    if let Some(patch) = field("input") {
+        paths.extend(patch.lines().filter_map(|line| {
+            let (path, tag) = line
+                .trim_end()
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .rsplit_once('#')?;
+            (tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(path)
+        }));
+    }
+    paths
+}
+
+/// `raw` as an absolute path with `.` and `..` resolved by name. Internal
+/// URLs such as `local://notes.md` are not files.
+fn absolute(raw: &str, cwd: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains("://") {
+        return None;
+    }
+    let joined = if raw.starts_with('/') || raw.starts_with('~') {
+        PathBuf::from(raw)
+    } else {
+        Path::new(cwd).join(raw)
+    };
+    let mut resolved = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved.to_str().map(str::to_owned)
 }
 
 /// One entry rendered as text, for the evidence view.
@@ -581,6 +639,7 @@ pub fn header(line: &[u8]) -> Option<Header> {
         &Context {
             default_repo: None,
             human: true,
+            cwd: "",
         },
     );
     facts.header
@@ -742,6 +801,7 @@ mod tests {
         let ctx = Context {
             default_repo: Some("acme/widgets"),
             human: true,
+            cwd: "/w",
         };
         let mut rng = Rng(0x5eed_1234_abcd_ef01);
         for _ in 0..40 {
@@ -777,6 +837,7 @@ mod tests {
         let ctx = Context {
             default_repo: None,
             human: true,
+            cwd: "/w",
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
