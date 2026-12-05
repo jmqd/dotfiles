@@ -26,6 +26,10 @@ use crate::store::{
 };
 use crate::think::{Ask, Inference, Narration, PasteFacts};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
+use crate::watch::{
+    self, DueWatchEval, EventTrigger, Watch, WatchEvalFinished, WatchEvent, WatchEventKind,
+    WatchRepeat, WatchStatus,
+};
 use crate::worktree::{self, Worktree, WorktreeNodeView, WorktreeView};
 
 pub struct Config {
@@ -414,6 +418,7 @@ pub enum InboxKind {
     AgentWaiting,
     CriticalOverlap,
     PrAttention,
+    WatchFired,
     TurnUnread,
 }
 
@@ -473,6 +478,12 @@ pub struct Graph {
     /// First-class plans, docs, data files and mockups written by shown sessions.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactView>,
+    /// Scheduled agent-native event watches and reactions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<Watch>,
+    /// Recent fired watch reactions, newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watch_events: Vec<WatchEvent>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -584,6 +595,10 @@ pub struct Engine {
     pub(crate) durable_workstreams: BTreeMap<String, DurableWorkstream>,
     pub(crate) workstream_sessions: BTreeMap<String, String>,
     pub(crate) triage_states: BTreeMap<String, TriageRecord>,
+    pub(crate) watches: BTreeMap<String, Watch>,
+    pub(crate) watch_events: Vec<WatchEvent>,
+    watches_in_flight: HashSet<String>,
+    watched_open_ttl: i64,
     last_workstreams: Vec<WorkstreamView>,
     links: Option<Arc<Links>>,
     acp: Option<Arc<AcpHub>>,
@@ -652,6 +667,10 @@ impl Engine {
             durable_workstreams: BTreeMap::new(),
             workstream_sessions: BTreeMap::new(),
             triage_states: BTreeMap::new(),
+            watches: BTreeMap::new(),
+            watch_events: Vec::new(),
+            watches_in_flight: HashSet::new(),
+            watched_open_ttl: 30,
             last_workstreams: Vec::new(),
             links: None,
             acp: None,
@@ -669,6 +688,10 @@ impl Engine {
     pub fn attach_runtime(&mut self, links: Arc<Links>, acp: Arc<AcpHub>) {
         self.links = Some(links);
         self.acp = Some(acp);
+    }
+
+    pub fn set_watched_open_ttl(&mut self, secs: i64) {
+        self.watched_open_ttl = secs.clamp(1, OPEN_TTL);
     }
 
     /// Reads the stored lookups, branches and replies that builds work from.
@@ -716,6 +739,21 @@ impl Engine {
             .await?
             .into_iter()
             .map(|t| (t.item_key.clone(), t))
+            .collect();
+        self.watches = self
+            .store
+            .raw_watches()
+            .await?
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Watch>(&raw).ok())
+            .map(|w| (w.id.clone(), w))
+            .collect();
+        self.watch_events = self
+            .store
+            .raw_watch_events(50)
+            .await?
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<WatchEvent>(&raw).ok())
             .collect();
         Ok(())
     }
@@ -1056,6 +1094,224 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "watch creation carries compiled trigger and baseline state")]
+    pub async fn create_watch(
+        &mut self,
+        id: Option<String>,
+        target_session: String,
+        raw_text: String,
+        trigger: EventTrigger,
+        repeat: WatchRepeat,
+        baseline_fingerprint: Option<String>,
+        evaluate_now: bool,
+    ) -> Result<Watch, String> {
+        let now = unix_seconds();
+        let wid = id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "watch-{}",
+                    hex(&Sha256::digest(
+                        format!("{target_session}:{raw_text}:{now}:{}", self.watches.len())
+                            .as_bytes()
+                    )[..4])
+                )
+            });
+        let last_eval = if evaluate_now {
+            None
+        } else {
+            baseline_fingerprint.clone()
+        };
+        if evaluate_now {
+            self.invalidate_watched_object(trigger.subject_uri.as_deref());
+        }
+        let watch = Watch {
+            id: wid.clone(),
+            target_session,
+            raw_text,
+            trigger,
+            repeat,
+            status: WatchStatus::Active,
+            created_at: now,
+            updated_at: now,
+            baseline_fingerprint,
+            last_evaluated_fingerprint: last_eval,
+            last_fired_fingerprint: None,
+            last_reason: None,
+            fire_count: 0,
+        };
+        let raw = serde_json::to_string(&watch).map_err(|e| e.to_string())?;
+        self.store
+            .put_raw_watch(&wid, &raw, watch.created_at, watch.updated_at)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.watches.insert(wid, watch.clone());
+        Ok(watch)
+    }
+
+    pub async fn patch_watch(
+        &mut self,
+        id: &str,
+        status: Option<WatchStatus>,
+        repeat: Option<WatchRepeat>,
+        recompiled: Option<(String, EventTrigger)>,
+        current_fingerprint: Option<String>,
+        evaluate_now: bool,
+    ) -> Result<Watch, String> {
+        let Some(mut watch) = self.watches.get(id).cloned() else {
+            return Err(format!("unknown watch {id}"));
+        };
+        let now = unix_seconds();
+        if let Some((raw_text, trigger)) = recompiled {
+            watch.raw_text = raw_text;
+            watch.trigger = trigger;
+        }
+        if let Some(rep) = repeat {
+            watch.repeat = rep;
+        }
+        if let Some(st) = status {
+            if st == WatchStatus::Active && watch.status != WatchStatus::Active && !evaluate_now {
+                watch.last_evaluated_fingerprint = current_fingerprint;
+                watch.last_fired_fingerprint = None;
+            }
+            watch.status = st;
+        }
+        if evaluate_now {
+            watch.status = WatchStatus::Active;
+            watch.last_evaluated_fingerprint = None;
+            watch.last_fired_fingerprint = None;
+            self.invalidate_watched_object(watch.trigger.subject_uri.as_deref());
+        }
+        watch.updated_at = now;
+        let raw = serde_json::to_string(&watch).map_err(|e| e.to_string())?;
+        self.store
+            .put_raw_watch(&watch.id, &raw, watch.created_at, watch.updated_at)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.watches.insert(watch.id.clone(), watch.clone());
+        Ok(watch)
+    }
+
+    pub async fn delete_watch(&mut self, id: &str) -> Result<bool, String> {
+        let removed = self
+            .store
+            .delete_raw_watch(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.watches.remove(id);
+        self.watches_in_flight.remove(id);
+        self.watch_events.retain(|ev| ev.watch_id != id);
+        Ok(removed)
+    }
+
+    fn invalidate_watched_object(&mut self, subject_uri: Option<&str>) {
+        if let Some(oid) = subject_uri.and_then(|u| u.strip_prefix("object:")) {
+            self.resolutions.retain(|k, _| k.id() != oid);
+        } else {
+            // If watching PR state without a specific object id, refresh open PRs.
+            self.resolutions.retain(|_, (_, res)| {
+                !matches!(
+                    res,
+                    Resolution::Resolved(s)
+                        if s.kind == SourceKind::PullRequest
+                            && matches!(s.state, Some(State::Open | State::Draft))
+                )
+            });
+        }
+    }
+
+    pub fn due_watch_evaluations(&mut self, snapshot: &Snapshot) -> Vec<DueWatchEval> {
+        let mut due = Vec::new();
+        for watch in self.watches.values() {
+            if watch.status != WatchStatus::Active || self.watches_in_flight.contains(&watch.id) {
+                continue;
+            }
+            let (state_text, fp) = watch::scope_snapshot_and_fingerprint(watch, snapshot);
+            if watch.last_evaluated_fingerprint.as_deref() == Some(fp.as_str()) {
+                continue;
+            }
+            if watch.repeat == WatchRepeat::Standing
+                && watch.last_fired_fingerprint.as_deref() == Some(fp.as_str())
+            {
+                continue;
+            }
+            self.watches_in_flight.insert(watch.id.clone());
+            due.push(DueWatchEval {
+                watch: watch.clone(),
+                fingerprint: fp,
+                state_text,
+            });
+        }
+        due
+    }
+
+    pub async fn complete_watch_eval(
+        &mut self,
+        finished: WatchEvalFinished,
+    ) -> Result<bool, String> {
+        self.watches_in_flight.remove(&finished.watch_id);
+        let Some(mut watch) = self.watches.get(&finished.watch_id).cloned() else {
+            return Ok(false);
+        };
+        let now = unix_seconds();
+        watch.last_evaluated_fingerprint = Some(finished.fingerprint.clone());
+        watch.last_reason = Some(finished.outcome.reason.clone());
+        watch.updated_at = now;
+
+        if finished.outcome.triggered {
+            watch.fire_count += 1;
+            watch.last_fired_fingerprint = Some(finished.fingerprint);
+            if watch.repeat == WatchRepeat::Once {
+                watch.status = WatchStatus::Triggered;
+            }
+            if let Some(Ok(ref delivered_sid)) = finished.delivery
+                && delivered_sid != &watch.target_session
+            {
+                watch.target_session.clone_from(delivered_sid);
+            }
+            let ev_id = format!(
+                "wev-{}",
+                hex(&Sha256::digest(
+                    format!("{}:{}:{}", watch.id, watch.fire_count, now).as_bytes()
+                )[..4])
+            );
+            let delivery_status = match &finished.delivery {
+                Some(Ok(_)) => "delivered".to_owned(),
+                Some(Err(why)) => format!("failed: {why}"),
+                None => "recorded".to_owned(),
+            };
+            let event = WatchEvent {
+                id: ev_id.clone(),
+                watch_id: watch.id.clone(),
+                target_session: watch.target_session.clone(),
+                delivered_session: finished
+                    .delivery
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok().cloned()),
+                reason: finished.outcome.reason,
+                prompt_sent: finished.outcome.prompt,
+                delivery_status,
+                fired_at: now,
+            };
+            let raw_ev = serde_json::to_string(&event).map_err(|e| e.to_string())?;
+            self.store
+                .put_raw_watch_event(&ev_id, &watch.id, now, &raw_ev)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.watch_events.insert(0, event);
+            self.watch_events.truncate(50);
+        }
+
+        let raw_watch = serde_json::to_string(&watch).map_err(|e| e.to_string())?;
+        self.store
+            .put_raw_watch(&watch.id, &raw_watch, watch.created_at, watch.updated_at)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.watches.insert(watch.id.clone(), watch);
+        Ok(true)
     }
 
     /// Notes that the build under way needed the reply to `digest`.
@@ -1618,12 +1874,23 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let (watches, watch_events) = if thinking == Thinking::Ask {
+            let mut ws: Vec<Watch> = self.watches.values().cloned().collect();
+            ws.sort_by(|a, b| {
+                (std::cmp::Reverse(a.created_at), &a.id)
+                    .cmp(&(std::cmp::Reverse(b.created_at), &b.id))
+            });
+            (ws, self.watch_events.iter().take(30).cloned().collect())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let inbox = if thinking == Thinking::Ask {
             build_inbox(
                 &views,
                 &details,
                 &overlaps,
                 &pending_permissions,
+                &watch_events,
                 &self.triage_states,
             )
         } else {
@@ -1645,6 +1912,8 @@ impl Engine {
                 inbox,
                 worktrees: worktree_list,
                 artifacts: artifact_list,
+                watches,
+                watch_events,
                 sessions: views,
                 objects,
             },
@@ -2095,15 +2364,36 @@ impl Engine {
         if !self.may_resolve() {
             return Ok(());
         }
+        let has_active_pr_watch = self.watches.values().any(|w| {
+            w.status == WatchStatus::Active
+                && (w.trigger.on.contains(&WatchEventKind::PrStateChanged)
+                    || w.trigger.on.contains(&WatchEventKind::AnyGraphChange))
+        });
+        let watched_object_ids: HashSet<String> = self
+            .watches
+            .values()
+            .filter(|w| w.status == WatchStatus::Active)
+            .filter_map(|w| {
+                w.trigger
+                    .subject_uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("object:"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let watched_ttl = self.watched_open_ttl;
         let mut due_keys: Vec<ObjectKey> = wanted
             .into_iter()
             .filter(|key| matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. }))
             .filter(|key| match self.resolutions.get(key) {
                 None => true,
                 Some((fetched_at, resolution)) => {
+                    let is_watched =
+                        watched_object_ids.contains(&key.id()) || has_active_pr_watch;
                     let ttl = match resolution {
                         Resolution::Unresolved { .. } => UNRESOLVED_TTL,
                         Resolution::Resolved(source) => match source.state {
+                            Some(State::Open | State::Draft) if is_watched => watched_ttl,
                             Some(State::Open | State::Draft) => OPEN_TTL,
                             Some(State::Merged | State::Closed) | None => SETTLED_TTL,
                         },
@@ -2660,6 +2950,7 @@ fn build_inbox(
     details: &BTreeMap<String, ObjectDetail>,
     overlaps: &[OverlapView],
     permissions: &[acp::PermissionView],
+    watch_events: &[WatchEvent],
     triage_states: &BTreeMap<String, TriageRecord>,
 ) -> Vec<InboxItemView> {
     let by_id: HashMap<&str, &SessionView> = views.iter().map(|v| (v.id.as_str(), v)).collect();
@@ -2801,6 +3092,34 @@ fn build_inbox(
             at: detail
                 .fetched_at
                 .and_then(|s| u64::try_from(s).ok())
+                .map_or(0, |s| s.saturating_mul(1000)),
+        });
+    }
+
+    // 4b. Fired agent-native watches awaiting acknowledgment
+    for ev in watch_events {
+        let key = format!("watch:{}", ev.id);
+        let digest = ev.id.clone();
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+        let target_sid = ev
+            .delivered_session
+            .clone()
+            .unwrap_or_else(|| ev.target_session.clone());
+        items.push(InboxItemView {
+            key,
+            kind: InboxKind::WatchFired,
+            state_digest: digest,
+            title: format!("Watch fired: {}", clip(&ev.reason, 80)),
+            detail: Some(clip(&ev.prompt_sent, 120)),
+            target_uri: format!("session:{target_sid}"),
+            session_id: Some(target_sid),
+            object_id: None,
+            request_id: None,
+            options: Vec::new(),
+            at: u64::try_from(ev.fired_at)
+                .ok()
                 .map_or(0, |s| s.saturating_mul(1000)),
         });
     }

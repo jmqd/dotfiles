@@ -23,6 +23,7 @@ mod store;
 mod svg;
 mod think;
 mod transcript;
+mod watch;
 mod worktree;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -32,8 +33,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch as tokio_watch};
 
 use crate::acp::{AcpBinaries, AcpHub, DeliveryMode};
 use crate::actions::DaemonAction;
@@ -175,6 +177,39 @@ enum Command {
         #[command(subcommand)]
         action: ActCommand,
     },
+    /// Schedule, list, pause, resume, or remove agent-native event watches.
+    Watch {
+        #[command(subcommand)]
+        action: WatchCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum WatchCommand {
+    /// Schedule a free-flow watch condition + follow-up reaction for a session.
+    Add {
+        /// Free-flow natural-language description of the watch condition and follow-up action.
+        text: String,
+        /// Target session id that receives the follow-up prompt when triggered.
+        #[arg(long)]
+        session: String,
+        /// Keep watching across subsequent transitions instead of firing once.
+        #[arg(long)]
+        standing: bool,
+        /// Evaluate immediately against the current state instead of waiting for the next transition.
+        #[arg(long)]
+        evaluate_now: bool,
+    },
+    /// List scheduled watches and recent fired reactions.
+    List,
+    /// Pause an active watch.
+    Pause { id: String },
+    /// Resume a paused or triggered watch.
+    Resume { id: String },
+    /// Re-poll and evaluate a watch immediately.
+    Check { id: String },
+    /// Delete a watch.
+    Rm { id: String },
 }
 
 #[derive(Subcommand)]
@@ -379,6 +414,7 @@ async fn main() -> ExitCode {
             Command::LoginUrl { port } => login_url(&cfg, port),
             Command::Open { port } => open_window(&cfg, port).await,
             Command::Act { action } => run_act(cfg, action).await,
+            Command::Watch { action } => run_watch(cfg, action).await,
         },
         Err(err) => Err(err),
     };
@@ -732,6 +768,10 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             option_id,
         },
     };
+    run_action(cfg, action).await
+}
+
+async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
     let body = serde_json::to_value(&action).map_err(|e| e.to_string())?;
     if let Some(reply) = actions::daemon_request(
         &cfg.state_dir,
@@ -855,6 +895,95 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
+        DaemonAction::CreateWatch {
+            id,
+            session,
+            text,
+            repeat,
+            evaluate_now,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let runner = engine.runner();
+            let (trigger, resolved_repeat) =
+                watch::compile_watch(&text, &session, repeat, &snap, runner.as_ref()).await?;
+            let probe = watch::Watch {
+                id: "probe".into(),
+                target_session: session.clone(),
+                raw_text: text.clone(),
+                trigger: trigger.clone(),
+                repeat: resolved_repeat,
+                status: watch::WatchStatus::Active,
+                created_at: 0,
+                updated_at: 0,
+                baseline_fingerprint: None,
+                last_evaluated_fingerprint: None,
+                last_fired_fingerprint: None,
+                last_reason: None,
+                fire_count: 0,
+            };
+            let (_, baseline_fp) = watch::scope_snapshot_and_fingerprint(&probe, &snap);
+            let created = engine
+                .create_watch(
+                    id,
+                    session,
+                    text,
+                    trigger,
+                    resolved_repeat,
+                    Some(baseline_fp),
+                    evaluate_now,
+                )
+                .await?;
+            println!("{}", json!({ "ok": true, "watch": created }));
+            Ok(())
+        }
+        DaemonAction::UpdateWatch {
+            id,
+            status,
+            repeat,
+            text,
+            evaluate_now,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let Some(existing) = snap.graph.watches.iter().find(|w| w.id == id).cloned() else {
+                return Err(format!("unknown watch {id}"));
+            };
+            let runner = engine.runner();
+            let recompiled = match text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
+                Some(new_text) => {
+                    let (trig, _) = watch::compile_watch(
+                        &new_text,
+                        &existing.target_session,
+                        repeat.or(Some(existing.repeat)),
+                        &snap,
+                        runner.as_ref(),
+                    )
+                    .await?;
+                    Some((new_text, trig))
+                }
+                None => None,
+            };
+            let (_, current_fp) = watch::scope_snapshot_and_fingerprint(&existing, &snap);
+            let updated = engine
+                .patch_watch(
+                    &id,
+                    status,
+                    repeat,
+                    recompiled,
+                    Some(current_fp),
+                    evaluate_now,
+                )
+                .await?;
+            println!("{}", json!({ "ok": true, "watch": updated }));
+            Ok(())
+        }
+        DaemonAction::DeleteWatch { id } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let _ = engine.delete_watch(&id).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
         DaemonAction::FocusTerminal { .. }
         | DaemonAction::SessionPrompt { .. }
         | DaemonAction::SessionAbort { .. }
@@ -867,6 +996,96 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         | DaemonAction::ResolvePermission { .. } => {
             Err("switchboard serve is not running for this state directory".into())
         }
+    }
+}
+
+async fn run_watch(cfg: Config, cmd: WatchCommand) -> Result<(), String> {
+    match cmd {
+        WatchCommand::List => {
+            if let Some(reply) =
+                actions::daemon_request(&cfg.state_dir, HOST_NAME, "GET", "/api/watches", None)?
+            {
+                if (200..300).contains(&reply.status) {
+                    let val: serde_json::Value =
+                        serde_json::from_str(&reply.body).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                    );
+                    return Ok(());
+                }
+                return Err(actions::error_message(&reply));
+            }
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let payload = json!({
+                "watches": snap.graph.watches,
+                "events": snap.graph.watch_events,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        WatchCommand::Add {
+            text,
+            session,
+            standing,
+            evaluate_now,
+        } => {
+            run_action(
+                cfg,
+                DaemonAction::CreateWatch {
+                    id: None,
+                    session,
+                    text,
+                    repeat: standing.then_some(watch::WatchRepeat::Standing),
+                    evaluate_now,
+                },
+            )
+            .await
+        }
+        WatchCommand::Pause { id } => {
+            run_action(
+                cfg,
+                DaemonAction::UpdateWatch {
+                    id,
+                    status: Some(watch::WatchStatus::Paused),
+                    repeat: None,
+                    text: None,
+                    evaluate_now: false,
+                },
+            )
+            .await
+        }
+        WatchCommand::Resume { id } => {
+            run_action(
+                cfg,
+                DaemonAction::UpdateWatch {
+                    id,
+                    status: Some(watch::WatchStatus::Active),
+                    repeat: None,
+                    text: None,
+                    evaluate_now: false,
+                },
+            )
+            .await
+        }
+        WatchCommand::Check { id } => {
+            run_action(
+                cfg,
+                DaemonAction::UpdateWatch {
+                    id,
+                    status: Some(watch::WatchStatus::Active),
+                    repeat: None,
+                    text: None,
+                    evaluate_now: true,
+                },
+            )
+            .await
+        }
+        WatchCommand::Rm { id } => run_action(cfg, DaemonAction::DeleteWatch { id }).await,
     }
 }
 
@@ -903,6 +1122,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         .map_err(|err| format!("cannot listen for sessions: {err}"))?;
     let acp = AcpHub::new(acp_bins);
     engine.attach_runtime(Arc::clone(&links), Arc::clone(&acp));
+    engine.set_watched_open_ttl((poll.as_secs() as i64).clamp(1, 30));
+    let runner = engine.runner().map(Arc::new);
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
     let (listener, other) = bind_loopback(port).await?;
@@ -913,7 +1134,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     if let Err(err) = actions::write_daemon_info(&state_dir, port) {
         eprintln!("cannot record daemon port: {err}");
     }
-    let (version, _) = watch::channel(first.graph.version);
+    let (version, _) = tokio_watch::channel(first.graph.version);
     let (jobs, mut pending_jobs) = mpsc::channel(8);
     let shared = Arc::new(http::Shared {
         snapshot: RwLock::new(first),
@@ -932,12 +1153,13 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         editor_bin,
         git_bin,
         trueflow_bin,
+        runner: runner.clone(),
         keymap,
         state_dir: state_dir.clone(),
     });
 
     let app = http::router(Arc::clone(&shared));
-    let (stop, stopped) = watch::channel(false);
+    let (stop, stopped) = tokio_watch::channel(false);
     let mut servers = Vec::new();
     servers.push(tokio::spawn(serve_on(
         listener,
@@ -949,10 +1171,11 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     }
     println!("listening on http://{HOST_NAME}:{port}");
 
-    let runner = engine.runner().map(Arc::new);
     let (answers, mut answered) = mpsc::channel(MODEL_CALLS);
+    let (watch_tx, mut watch_rx) = mpsc::channel(16);
     let mut calls = 0;
     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+    start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
 
     let mut pins = links.take_pins();
     let mut ticks = tokio::time::interval(poll);
@@ -965,15 +1188,18 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             _ = ticks.tick() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             // A session finished a message: show it now, not at the next look.
             () = links.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             () = acp.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             Some((session, target)) = async {
                 match pins.as_mut() {
@@ -985,6 +1211,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     Ok(_) => {
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
                     Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
                 }
@@ -996,6 +1223,18 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 }
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+            }
+            Some(done) = watch_rx.recv() => {
+                match engine.complete_watch_eval(done).await {
+                    Ok(true) => {
+                        publish(&mut engine, &shared).await;
+                        start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                    }
+                    Ok(false) => {}
+                    Err(err) => eprintln!("cannot record watch evaluation: {err}"),
+                }
             }
             Some(job) = pending_jobs.recv() => match job {
                 http::Job::History { reply } => {
@@ -1004,10 +1243,11 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     drop(reply.send(built));
                 }
                 http::Job::Mutate { mutation, reply } => {
-                    let outcome = apply_mutation(&mut engine, mutation).await;
+                    let outcome = apply_mutation(&mut engine, *mutation).await;
                     if outcome.is_ok() {
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
                     drop(reply.send(outcome));
                 }
@@ -1100,6 +1340,52 @@ async fn apply_mutation(
             engine.mark_triage(&items, disposition).await?;
             Ok(actions::ok_response(None, None))
         }
+        http::Mutation::CreateWatch {
+            id,
+            target_session,
+            raw_text,
+            trigger,
+            repeat,
+            baseline_fingerprint,
+            evaluate_now,
+        } => {
+            let created = engine
+                .create_watch(
+                    id,
+                    target_session,
+                    raw_text,
+                    trigger,
+                    repeat,
+                    baseline_fingerprint,
+                    evaluate_now,
+                )
+                .await?;
+            Ok(json!({ "ok": true, "watch": created }))
+        }
+        http::Mutation::PatchWatch {
+            id,
+            status,
+            repeat,
+            recompiled,
+            current_fingerprint,
+            evaluate_now,
+        } => {
+            let updated = engine
+                .patch_watch(
+                    &id,
+                    status,
+                    repeat,
+                    recompiled,
+                    current_fingerprint,
+                    evaluate_now,
+                )
+                .await?;
+            Ok(json!({ "ok": true, "watch": updated }))
+        }
+        http::Mutation::DeleteWatch { id } => {
+            let _ = engine.delete_watch(&id).await?;
+            Ok(actions::ok_response(None, None))
+        }
     }
 }
 
@@ -1137,7 +1423,53 @@ fn start_asks(
     }
 }
 
-async fn serve_on(listener: TcpListener, app: axum::Router, mut stopped: watch::Receiver<bool>) {
+/// Starts due edge-triggered watch evaluations on background tasks.
+fn start_watch_evals(
+    engine: &mut Engine,
+    runner: Option<&Arc<model::Runner>>,
+    shared: &Arc<http::Shared>,
+    watch_tx: &mpsc::Sender<watch::WatchEvalFinished>,
+) {
+    let snap = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));
+    for due in engine.due_watch_evaluations(&snap) {
+        let runner = runner.cloned();
+        let shared = Arc::clone(shared);
+        let tx = watch_tx.clone();
+        tokio::spawn(async move {
+            let outcome =
+                watch::evaluate_watch(runner.as_deref(), &due.watch, &due.state_text).await;
+            let delivery = if outcome.triggered {
+                let prompt_id = format!("watch-{}-{}", due.watch.id, due.watch.fire_count + 1);
+                Some(
+                    http::deliver_watch_prompt(
+                        &shared,
+                        &due.watch.target_session,
+                        outcome.prompt.clone(),
+                        prompt_id,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            drop(
+                tx.send(watch::WatchEvalFinished {
+                    watch_id: due.watch.id,
+                    fingerprint: due.fingerprint,
+                    outcome,
+                    delivery,
+                })
+                .await,
+            );
+        });
+    }
+}
+
+async fn serve_on(
+    listener: TcpListener,
+    app: axum::Router,
+    mut stopped: tokio_watch::Receiver<bool>,
+) {
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             // A closed channel means the daemon is gone, which also means stop.

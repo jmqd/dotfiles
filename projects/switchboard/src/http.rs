@@ -37,6 +37,7 @@ use crate::review::{self, Mark, Owner, Review, Reviewed, Tools, Unavailable, Wri
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
 use crate::transcript::EvidenceError;
+use crate::watch::{self as watch_mod, EventTrigger, Watch, WatchRepeat, WatchStatus};
 use crate::worktree;
 
 /// Bytes of an entry shown around the match before the reader asks for more.
@@ -93,6 +94,26 @@ pub enum Mutation {
         items: Vec<(String, String)>,
         disposition: Option<TriageDisposition>,
     },
+    CreateWatch {
+        id: Option<String>,
+        target_session: String,
+        raw_text: String,
+        trigger: EventTrigger,
+        repeat: WatchRepeat,
+        baseline_fingerprint: Option<String>,
+        evaluate_now: bool,
+    },
+    PatchWatch {
+        id: String,
+        status: Option<WatchStatus>,
+        repeat: Option<WatchRepeat>,
+        recompiled: Option<(String, EventTrigger)>,
+        current_fingerprint: Option<String>,
+        evaluate_now: bool,
+    },
+    DeleteWatch {
+        id: String,
+    },
 }
 
 /// Work only the engine's owner can do, asked for by a request handler.
@@ -103,7 +124,7 @@ pub enum Job {
     },
     /// Apply a graph curation action and republish the live snapshot.
     Mutate {
-        mutation: Mutation,
+        mutation: Box<Mutation>,
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
 }
@@ -130,6 +151,7 @@ pub struct Shared {
     /// Asked which commits are a session's and what in them needs review.
     pub git_bin: std::path::PathBuf,
     pub trueflow_bin: std::path::PathBuf,
+    pub runner: Option<Arc<crate::model::Runner>>,
     pub keymap: KeymapConfig,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
@@ -220,6 +242,13 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
         .route("/api/worktrees/{id}/diff", get(worktree_diff))
         .route("/api/artifacts/{id}", get(artifact_detail))
+        .route("/api/watches", get(list_watches).post(post_watch))
+        .route(
+            "/api/watches/{id}",
+            post(patch_watch_http)
+                .patch(patch_watch_http)
+                .delete(delete_watch_http),
+        )
         .route("/api/events", get(events))
         .layer(middleware::from_fn_with_state(Arc::clone(&shared), guard))
         .with_state(shared)
@@ -540,6 +569,193 @@ async fn artifact_detail(
         Ok(Err(why)) => failure(StatusCode::BAD_GATEWAY, &why),
         Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWatchRequest {
+    #[serde(default)]
+    id: Option<String>,
+    session: String,
+    text: String,
+    #[serde(default)]
+    repeat: Option<WatchRepeat>,
+    #[serde(default, alias = "evaluate_now")]
+    evaluate_now: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchWatchRequest {
+    #[serde(default)]
+    status: Option<WatchStatus>,
+    #[serde(default)]
+    repeat: Option<WatchRepeat>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default, alias = "evaluate_now")]
+    evaluate_now: bool,
+}
+
+async fn list_watches(State(shared): State<Arc<Shared>>) -> Response {
+    let snap = shared.live();
+    Json(json!({
+        "watches": snap.graph.watches,
+        "events": snap.graph.watch_events,
+    }))
+    .into_response()
+}
+
+async fn post_watch(
+    State(shared): State<Arc<Shared>>,
+    Json(req): Json<CreateWatchRequest>,
+) -> Response {
+    create_watch_action(
+        &shared,
+        req.id,
+        req.session,
+        req.text,
+        req.repeat,
+        req.evaluate_now,
+    )
+    .await
+}
+
+async fn patch_watch_http(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchWatchRequest>,
+) -> Response {
+    update_watch_action(
+        &shared,
+        id,
+        req.status,
+        req.repeat,
+        req.text,
+        req.evaluate_now,
+    )
+    .await
+}
+
+async fn delete_watch_http(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    if !links::valid_id(&id) {
+        return failure(StatusCode::BAD_REQUEST, "malformed watch id");
+    }
+    run_mutation(&shared, Mutation::DeleteWatch { id }).await
+}
+
+async fn create_watch_action(
+    shared: &Shared,
+    id: Option<String>,
+    session: String,
+    text: String,
+    repeat: Option<WatchRepeat>,
+    evaluate_now: bool,
+) -> Response {
+    if let Some(ref wid) = id
+        && !links::valid_id(wid)
+    {
+        return failure(StatusCode::BAD_REQUEST, "malformed watch id");
+    }
+    if !links::valid_id(&session) {
+        return failure(StatusCode::BAD_REQUEST, "malformed session id");
+    }
+    if text.trim().is_empty() {
+        return failure(StatusCode::BAD_REQUEST, "watch description cannot be empty");
+    }
+    let snap = shared.live();
+    let (trigger, resolved_repeat) = match watch_mod::compile_watch(
+        &text,
+        &session,
+        repeat,
+        &snap,
+        shared.runner.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+    };
+    let probe = Watch {
+        id: "probe".into(),
+        target_session: session.clone(),
+        raw_text: text.clone(),
+        trigger: trigger.clone(),
+        repeat: resolved_repeat,
+        status: WatchStatus::Active,
+        created_at: 0,
+        updated_at: 0,
+        baseline_fingerprint: None,
+        last_evaluated_fingerprint: None,
+        last_fired_fingerprint: None,
+        last_reason: None,
+        fire_count: 0,
+    };
+    let (_, baseline_fp) = watch_mod::scope_snapshot_and_fingerprint(&probe, &snap);
+    run_mutation(
+        shared,
+        Mutation::CreateWatch {
+            id,
+            target_session: session,
+            raw_text: text.trim().to_owned(),
+            trigger,
+            repeat: resolved_repeat,
+            baseline_fingerprint: Some(baseline_fp),
+            evaluate_now,
+        },
+    )
+    .await
+}
+
+async fn update_watch_action(
+    shared: &Shared,
+    id: String,
+    status: Option<WatchStatus>,
+    repeat: Option<WatchRepeat>,
+    text: Option<String>,
+    evaluate_now: bool,
+) -> Response {
+    if !links::valid_id(&id) {
+        return failure(StatusCode::BAD_REQUEST, "malformed watch id");
+    }
+    let snap = shared.live();
+    let Some(existing) = snap.graph.watches.iter().find(|w| w.id == id).cloned() else {
+        return failure(StatusCode::NOT_FOUND, "unknown watch");
+    };
+    let recompiled = match text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
+        Some(new_text) => {
+            match watch_mod::compile_watch(
+                &new_text,
+                &existing.target_session,
+                repeat.or(Some(existing.repeat)),
+                &snap,
+                shared.runner.as_deref(),
+            )
+            .await
+            {
+                Ok((trig, _)) => Some((new_text, trig)),
+                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+            }
+        }
+        None => None,
+    };
+    let mut probe = existing;
+    if let Some((_, ref trig)) = recompiled {
+        probe.trigger = trig.clone();
+    }
+    let (_, current_fp) = watch_mod::scope_snapshot_and_fingerprint(&probe, &snap);
+    run_mutation(
+        shared,
+        Mutation::PatchWatch {
+            id,
+            status,
+            repeat,
+            recompiled,
+            current_fingerprint: Some(current_fp),
+            evaluate_now,
+        },
+    )
+    .await
 }
 
 #[derive(Serialize)]
@@ -898,10 +1114,10 @@ async fn deliver_prompt(
             if shared
                 .jobs
                 .send(Job::Mutate {
-                    mutation: Mutation::MarkSuperseded {
+                    mutation: Box::new(Mutation::MarkSuperseded {
                         donor: session.clone(),
                         survivor: forked.clone(),
-                    },
+                    }),
                     reply,
                 })
                 .await
@@ -932,6 +1148,30 @@ async fn dispatch_session_prompt(
     match deliver_prompt(shared, session, text, id, deliver_as).await {
         Ok(delivered) => Json(delivered.body()).into_response(),
         Err(why) => why.response(),
+    }
+}
+
+/// Delivers a fired watch's follow-up prompt into `target_session` (following
+/// any `superseded_by` chain and waking/forking via ACP if needed).
+pub async fn deliver_watch_prompt(
+    shared: &Shared,
+    target_session: &str,
+    text: String,
+    prompt_id: String,
+) -> Result<String, String> {
+    let recipient = standing_for(shared, target_session.to_owned()).await;
+    match deliver_prompt(
+        shared,
+        recipient,
+        text,
+        Some(prompt_id),
+        DeliveryMode::FollowUp,
+    )
+    .await
+    {
+        Ok(delivered) => Ok(delivered.session),
+        Err(Undelivered::Refused(_, why)) => Err(why),
+        Err(Undelivered::Unanswered) => Err("session did not answer".into()),
     }
 }
 
@@ -1147,7 +1387,10 @@ async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
     let (reply, answer) = oneshot::channel();
     if shared
         .jobs
-        .send(Job::Mutate { mutation, reply })
+        .send(Job::Mutate {
+            mutation: Box::new(mutation),
+            reply,
+        })
         .await
         .is_err()
     {
@@ -1565,6 +1808,26 @@ async fn dispatch_action(
                 },
             )
             .await
+        }
+        DaemonAction::CreateWatch {
+            id,
+            session,
+            text,
+            repeat,
+            evaluate_now,
+        } => create_watch_action(&shared, id, session, text, repeat, evaluate_now).await,
+        DaemonAction::UpdateWatch {
+            id,
+            status,
+            repeat,
+            text,
+            evaluate_now,
+        } => update_watch_action(&shared, id, status, repeat, text, evaluate_now).await,
+        DaemonAction::DeleteWatch { id } => {
+            if !links::valid_id(&id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed watch id");
+            }
+            run_mutation(&shared, Mutation::DeleteWatch { id }).await
         }
     }
 }

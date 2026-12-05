@@ -856,6 +856,85 @@ impl Store {
         Ok(removed > 0)
     }
 
+    pub async fn raw_watches(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, record FROM watches ORDER BY created_at DESC, id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    pub async fn put_raw_watch(
+        &self,
+        id: &str,
+        record_json: &str,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO watches (id, record, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET
+                     record = excluded.record,
+                     updated_at = excluded.updated_at",
+                (id, record_json, created_at, updated_at),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_raw_watch(&self, id: &str) -> Result<bool, Error> {
+        self.conn
+            .execute("DELETE FROM watch_events WHERE watch_id = ?1", (id,))
+            .await?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM watches WHERE id = ?1", (id,))
+            .await?;
+        Ok(removed > 0)
+    }
+
+    pub async fn raw_watch_events(&self, limit: i64) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, record FROM watch_events ORDER BY fired_at DESC, id LIMIT ?1",
+                (limit,),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    pub async fn put_raw_watch_event(
+        &self,
+        id: &str,
+        watch_id: &str,
+        fired_at: i64,
+        record_json: &str,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO watch_events (id, watch_id, fired_at, record)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+                (id, watch_id, fired_at, record_json),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn put_reply(
         &self,
         digest: &str,

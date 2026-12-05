@@ -20,6 +20,7 @@ use crate::refs;
 use crate::review::MarkRequest;
 use crate::run::run;
 use crate::store::{TriageDisposition, WorkstreamStatus};
+use crate::watch::{WatchRepeat, WatchStatus};
 
 const DAEMON_INFO: &str = "daemon.json";
 const LOGIN_PAGE: &str = "login.html";
@@ -203,6 +204,32 @@ pub enum DaemonAction {
         items: Vec<TriageItemInput>,
         #[serde(default)]
         disposition: Option<TriageDisposition>,
+    },
+    /// Compiles and schedules an agent-native free-flow event watch.
+    CreateWatch {
+        #[serde(default)]
+        id: Option<String>,
+        session: String,
+        text: String,
+        #[serde(default)]
+        repeat: Option<WatchRepeat>,
+        #[serde(default, rename = "evaluateNow", alias = "evaluate_now")]
+        evaluate_now: bool,
+    },
+    /// Pauses, resumes, edits, or forces evaluation of an existing watch.
+    UpdateWatch {
+        id: String,
+        #[serde(default)]
+        status: Option<WatchStatus>,
+        #[serde(default)]
+        repeat: Option<WatchRepeat>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default, rename = "evaluateNow", alias = "evaluate_now")]
+        evaluate_now: bool,
+    },
+    DeleteWatch {
+        id: String,
     },
 }
 

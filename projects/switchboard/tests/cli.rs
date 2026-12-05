@@ -25,11 +25,13 @@ struct World {
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 4] = [
+const MODEL_TASKS: [&str; 6] = [
     "session-summary",
     "initiatives",
     "slack-thread",
     "slack-title",
+    "watch-compile",
+    "watch-evaluate",
 ];
 
 impl World {
@@ -79,6 +81,8 @@ impl World {
         world.model("initiatives", r#"{"initiatives": []}"#);
         world.model("slack-thread", r#"{"slackThread": false}"#);
         world.model("slack-title", r#"{"title": null}"#);
+        world.model("watch-compile", "{}");
+        world.model("watch-evaluate", r#"{"triggered": false}"#);
         world.llm.set(false);
         world
     }
@@ -5143,4 +5147,165 @@ fn worktrees_and_artifacts_surface_as_first_class_entities_and_spawn_sibling_wor
     });
     assert_eq!(session(&updated, &new_sid)["cwd"], new_wt_path);
     let _ = logged(&agent.log, "Run benchmark in isolated worktree");
+}
+
+#[test]
+fn agent_native_freeflow_watches_compile_via_llm_evaluate_state_transitions_and_deliver_followup_prompts()
+ {
+    let world = World::new();
+    let pr_json = |ci_state: &str, conclusion: Option<&str>| {
+        let contexts = match conclusion {
+            Some(c) => json!([{
+                "__typename": "CheckRun",
+                "name": "clippy",
+                "conclusion": c,
+                "status": "COMPLETED",
+                "detailsUrl": "https://github.com/acme/widgets/actions/runs/88/job/1"
+            }]),
+            None => json!([]),
+        };
+        json!({"data": {"r0": {"t88": {
+            "__typename": "PullRequest",
+            "number": 88,
+            "prState": "OPEN",
+            "isDraft": false,
+            "title": "Harden WAL lock handoff",
+            "url": "https://github.com/acme/widgets/pull/88",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "author": {"login": "jmq"},
+            "commits": {"nodes": [{"commit": {
+                "statusCheckRollup": {
+                    "state": ci_state,
+                    "contexts": { "nodes": contexts }
+                }
+            }}]}
+        }}}})
+    };
+
+    world.github(pr_json("PENDING", None));
+    world.session(
+        "s1",
+        "WAL Lock PR",
+        &[
+            user("u1", "Open PR"),
+            calls("a1", "c1", "bash", json!({"command": "gh pr create --fill"})),
+            result("r1", "c1", "bash", "https://github.com/acme/widgets/pull/88\n"),
+        ],
+    );
+    world.hold(&["s1"]);
+
+    world.model(
+        "watch-compile",
+        r##"{
+            "on": ["prStateChanged"],
+            "subjectUri": "#88",
+            "condition": "CI checks finish with a failure on PR #88",
+            "promptTemplate": "Inspect the failing check on PR #88 and push a fix",
+            "repeat": "once"
+        }"##,
+    );
+    world.model(
+        "watch-evaluate",
+        r#"{"triggered": false, "reason": "CI is still pending", "prompt": ""}"#,
+    );
+
+    let server = world.serve();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s1", "working": false}])
+    });
+    extension.say(json!({"type": "changed"}));
+    let _ = server.wait_for(|g| session(g, "s1")["controlMode"] == "bridgeAttached");
+
+    // 1. Schedule a free-flow watch over the explicit `/api/watches` HTTP API.
+    let create_reply = server.send(
+        "POST",
+        "/api/watches",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "session": "s1",
+            "text": "When CI finishes on #88, if any check fails, inspect the failure and push a fix"
+        })
+        .to_string(),
+    );
+    assert_eq!(create_reply.status, 200, "{}", create_reply.body);
+    let created_body: Value = serde_json::from_str(&create_reply.body).unwrap();
+    let watch_id = created_body["watch"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_body["watch"]["trigger"]["compiledByModel"], true);
+    assert!(
+        created_body["watch"]["trigger"]["subjectUri"]
+            .as_str()
+            .unwrap()
+            .starts_with("object:")
+    );
+    assert_eq!(world.asked("watch-compile"), 1);
+    assert_eq!(world.asked("watch-evaluate"), 0);
+
+    // `switchboard watch list` routes through the running daemon.
+    let listed_out = world.run(&["watch", "list"]);
+    assert!(listed_out.status.success());
+    let listed_json: Value = serde_json::from_slice(&listed_out.stdout).unwrap();
+    assert_eq!(listed_json["watches"][0]["id"], watch_id);
+    assert_eq!(listed_json["watches"][0]["status"], "active");
+
+    // 2. GitHub CI transitions from PENDING -> FAILURE; the LLM evaluates the
+    // transition and delivers the synthesized follow-up prompt back into `s1`.
+    world.github(pr_json("FAILURE", Some("FAILURE")));
+    world.model(
+        "watch-evaluate",
+        r##"{
+            "triggered": true,
+            "reason": "clippy check failed on #88",
+            "prompt": "CI check clippy failed on #88 (https://github.com/acme/widgets/actions/runs/88/job/1). Inspect and push a fix."
+        }"##,
+    );
+
+    std::thread::scope(|scope| {
+        let check_call = scope.spawn(|| {
+            server.send(
+                "POST",
+                &format!("/api/watches/{watch_id}"),
+                &[("Authorization", &format!("Bearer {}", server.token))],
+                &json!({ "evaluateNow": true }).to_string(),
+            )
+        });
+        let delivered_cmd = extension.answer(json!({"ok": true}));
+        assert_eq!(delivered_cmd["session"], "s1");
+        assert_eq!(delivered_cmd["action"], "prompt");
+        assert!(
+            delivered_cmd["text"]
+                .as_str()
+                .unwrap()
+                .contains("CI check clippy failed on #88"),
+            "{delivered_cmd}"
+        );
+        let reply = check_call.join().unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    });
+
+    let after = server.wait_for(|g| {
+        g["watchEvents"]
+            .as_array()
+            .is_some_and(|evs| !evs.is_empty())
+    });
+    assert_eq!(after["watches"][0]["status"], "triggered");
+    assert_eq!(after["watches"][0]["fireCount"], 1);
+    assert_eq!(after["watchEvents"][0]["deliveryStatus"], "delivered");
+    assert!(
+        after["inbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "watchFired"),
+        "{}",
+        after["inbox"]
+    );
+
+    // 3. `switchboard watch rm <id>` removes the watch cleanly.
+    let rm_out = world.run(&["watch", "rm", &watch_id]);
+    assert!(rm_out.status.success());
+    let final_watches = server.get("/api/watches");
+    assert_eq!(final_watches["watches"], json!([]));
 }
