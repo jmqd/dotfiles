@@ -64,8 +64,38 @@ pub(crate) struct Inference {
 /// Most objects put to the model as what a session may be about. The
 /// strongest evidence comes first, so the ones cut are the least likely.
 const OFFERED_OBJECTS: usize = 12;
+/// Of those, the most that the session only mentions, and how often it must
+/// have mentioned one. An agent that works on a pull request through git
+/// never touches it with a tool: the session only names it, again and again.
+const OFFERED_MENTIONS: usize = 6;
+const MENTIONS_TO_OFFER: u32 = 3;
 /// Longest object title quoted in that question, in characters.
 const OFFERED_TITLE_CHARS: usize = 120;
+
+/// The objects a session only mentions, but often enough that it may be
+/// about them, the most mentioned first. They are pull requests and issues
+/// of the repository the session works in: what it names from elsewhere is
+/// reading matter, such as the addresses in a test it wrote.
+pub(crate) fn often_named(parts: &Assembled) -> Vec<ObjectKey> {
+    let Some(repository) = parts.repository.as_deref() else {
+        return Vec::new();
+    };
+    let mut named: Vec<(&ObjectKey, &MergedEdge)> = parts
+        .edges
+        .iter()
+        .filter(|(key, edge)| {
+            edge.kind == EdgeKind::Mentioned
+                && edge.count >= MENTIONS_TO_OFFER
+                && matches!(key, ObjectKey::GitHub { repo, .. } if repo == repository)
+        })
+        .collect();
+    named.sort_by(|(a_key, a), (b_key, b)| b.count.cmp(&a.count).then_with(|| a_key.cmp(b_key)));
+    named
+        .into_iter()
+        .take(OFFERED_MENTIONS)
+        .map(|(key, _)| key.clone())
+        .collect()
+}
 
 /// An object a session links strongly, as the question of what the session
 /// is about describes it.
@@ -324,44 +354,48 @@ impl Engine {
         }
     }
 
-    /// The objects a session is about, among those it links strongly. A pin
-    /// is the user's word and always counts. For the rest the model's pick
-    /// stands once it has made one. Until then, and when its reply is
-    /// unusable, the objects with the strongest evidence are.
+    /// The objects a session is about, among those it links strongly and
+    /// those it keeps naming. A pin is the user's word and always counts. For
+    /// the rest the model's pick stands once it has made one. Until then, and
+    /// when its reply is unusable, the objects with the strongest evidence
+    /// are; a mention is never evidence enough.
     pub(crate) fn main_objects(
         &mut self,
         session: &Discovered,
         mut linked: Vec<Linked>,
         thinking: Thinking,
     ) -> BTreeSet<ObjectKey> {
-        // Strongest evidence first, then most touched: the order a session
-        // lists its objects in, and the order the model's picks count by.
+        // Strongest evidence first, then most touched.
         linked.sort_by(|a, b| {
             b.evidence
                 .cmp(&a.evidence)
                 .then(b.count.cmp(&a.count))
                 .then_with(|| a.key.cmp(&b.key))
         });
-        let (pinned, offered): (Vec<&Linked>, Vec<&Linked>) = linked
+        let (pinned, mut offered): (Vec<&Linked>, Vec<&Linked>) = linked
             .iter()
             .partition(|object| object.evidence == EdgeKind::Pinned);
-        let offered = &offered[..offered.len().min(OFFERED_OBJECTS)];
+        offered.truncate(OFFERED_OBJECTS);
         let mut main: BTreeSet<ObjectKey> =
             pinned.iter().map(|object| object.key.clone()).collect();
-        match self.picked(session, offered, thinking) {
+        let strongest = offered
+            .first()
+            .map(|object| object.evidence)
+            .filter(|evidence| *evidence >= EdgeKind::Viewed);
+        let by_evidence: Vec<ObjectKey> = offered
+            .iter()
+            .take_while(|object| Some(object.evidence) == strongest)
+            .take(model::MAIN_OBJECTS)
+            .map(|object| object.key.clone())
+            .collect();
+        // The question numbers the objects in an order that stays when one
+        // is touched again, so that it is not put again for that alone.
+        offered.sort_by(|a, b| b.evidence.cmp(&a.evidence).then_with(|| a.key.cmp(&b.key)));
+        match self.picked(session, &offered, thinking) {
             Some(picked) => {
                 main.extend(picked.into_iter().map(|index| offered[index].key.clone()));
             }
-            None => {
-                let strongest = offered.first().map(|object| object.evidence);
-                main.extend(
-                    offered
-                        .iter()
-                        .take_while(|object| Some(object.evidence) == strongest)
-                        .take(model::MAIN_OBJECTS)
-                        .map(|object| object.key.clone()),
-                );
-            }
+            None => main.extend(by_evidence),
         }
         main
     }

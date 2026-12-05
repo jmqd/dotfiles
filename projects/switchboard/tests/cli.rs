@@ -2383,6 +2383,68 @@ fn an_object_the_user_pinned_is_always_what_the_session_is_about() {
     assert!(edges(&graph, "s1").contains(&pair("acme/widgets#4", "pinned")));
 }
 
+/// A session whose agent works on a pull request through git. It never runs
+/// `gh` on it, so the pull request is only named in what the agent says.
+fn git_only_session(world: &World) {
+    world.session(
+        "s1",
+        "Fix the foreign keys",
+        &[
+            user("u1", "rebase the foreign key work and fix the review notes"),
+            calls("a1", "c1", "read", json!({"path": "pr://3"})),
+            result("r1", "c1", "read", "diff"),
+            says(
+                "a2",
+                "Rebased https://github.com/acme/widgets/pull/21 onto main, \
+                 as https://github.com/other/place/pull/9 does.",
+            ),
+            says(
+                "a3",
+                "Pushed the fix to https://github.com/acme/widgets/pull/21. \
+                 https://github.com/other/place/pull/9 has the same fix.",
+            ),
+            says(
+                "a4",
+                "https://github.com/acme/widgets/pull/21 is green; see also \
+                 https://github.com/acme/widgets/pull/22 and \
+                 https://github.com/other/place/pull/9.",
+            ),
+        ],
+    );
+    world.hold(&["s1"]);
+}
+
+#[test]
+fn an_object_a_session_keeps_naming_can_be_what_it_is_about() {
+    let world = World::new();
+    git_only_session(&world);
+    world.github(json!({"data": {"r0": {"t21": {
+        "__typename": "PullRequest", "number": 21, "prState": "OPEN", "isDraft": false,
+        "title": "Enforce foreign keys",
+        "url": "https://github.com/acme/widgets/pull/21",
+        "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
+        "author": {"login": "jmq"}}}}}));
+    world.model("session-objects", r#"{"main": ["o2"]}"#);
+
+    let graph = world.dump();
+    // Named three times, the pull request is put to the model beside the one
+    // the session looked at, and is looked up so that the question can give
+    // its title. One named once is not, and neither is one in a repository
+    // the session does not work in, however often it is named.
+    let log = fs::read_to_string(world.path("model.log")).unwrap();
+    let offered = "o2 | pull request #21 Enforce foreign keys (open) | \
+                   mentioned in the session's output, 3 times";
+    assert!(log.contains(offered), "{log}");
+    assert!(!log.contains("widgets#22"), "{log}");
+    assert!(!log.contains("other/place#9"), "{log}");
+    assert_eq!(mains(&graph, "s1"), ["#21 Enforce foreign keys"]);
+
+    // Only the model can say so: a mention is never evidence enough.
+    let world = World::new();
+    git_only_session(&world);
+    assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#3"]);
+}
+
 const THREAD: &str = "Ana  10:42 AM\n\
     the deploy to staging is failing on the migration step\n\
     Ben  10:43 AM\n\

@@ -24,7 +24,7 @@ use crate::store::{
     self, About, DurableWorkstream, PinnedEdge, ProjectRecord, Store, StoredResolution,
     TriageDisposition, TriageRecord, Used, WorkstreamStatus,
 };
-use crate::think::{Ask, Inference, Linked, Narration, PasteFacts};
+use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
 use crate::watch::{
@@ -1466,13 +1466,23 @@ impl Engine {
             }
         }
         let inferences = self.infer_slack(participants, shown, &mut assembled, thinking);
+        // An object a session keeps naming may be what it is about, so it is
+        // looked up beside the ones the session links strongly.
+        let named: Vec<Vec<ObjectKey>> = assembled.iter().map(often_named).collect();
         let mut wanted: Vec<ObjectKey> = assembled
             .iter()
+            .zip(&named)
             .zip(shown)
             .filter(|(_, shown)| **shown)
-            .flat_map(|(parts, _)| &parts.edges)
-            .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-            .map(|(key, _)| key.clone())
+            .flat_map(|((parts, named), _)| {
+                parts
+                    .edges
+                    .iter()
+                    .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+                    .map(|(key, _)| key)
+                    .chain(named)
+            })
+            .cloned()
             .collect();
         let mut wanted_branches: Vec<(String, String)> = Vec::new();
         for parts in &assembled {
@@ -1531,14 +1541,17 @@ impl Engine {
             let mut strong = Vec::new();
             let mut linked = Vec::new();
             for (key, edge) in &parts.edges {
-                if edge.kind >= EdgeKind::Viewed {
+                let strongly = edge.kind >= EdgeKind::Viewed;
+                if strongly || named[index].contains(key) {
                     let detail = self.object_detail(
                         key,
                         hints.get(key).copied().or(edge.hint),
                         inferences.get(key),
                     );
                     linked.push(Linked::of(key, edge, &detail));
-                    strong.push(detail.view.label);
+                    if strongly {
+                        strong.push(detail.view.label);
+                    }
                 }
             }
             let asking = if shown[index] {
