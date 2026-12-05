@@ -16,27 +16,47 @@
   </div>
   <p id="status" role="status">Loading…</p>
   <div class="toolbar" role="toolbar" aria-label="Workspace controls">
-    <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Session workspace (SPC w o)">Workspace</button>
-    <button type="button" id="btn-view-board" class="tool-btn" aria-pressed="false" title="Workstream summarization board (SPC w b)">Board</button>
-    <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Link topology SVG (SPC w g)">Topology</button>
-    <button type="button" id="btn-split" class="tool-btn" aria-pressed="false" title="Side-by-side 2-slot split (SPC w v)">Split</button>
-    <button type="button" id="btn-picker" class="tool-btn" title="Jump to session or PR (SPC s)">Jump</button>
+    <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Main workspace (SPC v m)">Workspace</button>
+    <button type="button" id="btn-view-board" class="tool-btn" aria-pressed="false" title="Workstream summarization board (SPC v b)">Board</button>
+    <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Link topology SVG (SPC v g)">Topology</button>
+    <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
     <button type="button" id="btn-spawn" class="tool-btn" title="Start ACP session (SPC a n)">+ ACP</button>
     <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
   </div>
 </header>
 <p id="notice" hidden></p>
 <main id="layout">
-  <nav id="rail" aria-label="Triage and workstreams">
-    <div id="rail-filter-bar">
-      <input id="rail-filter" type="search" placeholder="Filter sessions, PRs, branches… (/)" aria-label="Filter rail">
+  <nav id="rail" aria-label="Modal workspace sidebar">
+    <div id="rail-modes" role="tablist" aria-label="Sidebar mode">
+      <button type="button" class="rail-mode-btn is-active" data-rail-mode="sessions" role="tab" aria-selected="true" title="Sessions (SPC s)">
+        <span>Sessions</span>
+        <kbd>s</kbd>
+        <span id="count-sessions" class="mode-count">0</span>
+      </button>
+      <button type="button" class="rail-mode-btn" data-rail-mode="workstreams" role="tab" aria-selected="false" title="Workstreams (SPC w)">
+        <span>Streams</span>
+        <kbd>w</kbd>
+        <span id="count-workstreams" class="mode-count">0</span>
+      </button>
+      <button type="button" class="rail-mode-btn" data-rail-mode="overlaps" role="tab" aria-selected="false" title="Overlaps (SPC o)">
+        <span>Overlaps</span>
+        <kbd>o</kbd>
+        <span id="count-overlaps" class="mode-count">0</span>
+      </button>
+      <button type="button" class="rail-mode-btn" data-rail-mode="objects" role="tab" aria-selected="false" title="PRs &amp; Objects (SPC p)">
+        <span>Objects</span>
+        <kbd>p</kbd>
+        <span id="count-objects" class="mode-count">0</span>
+      </button>
     </div>
-    <div id="rail-list" tabindex="0" role="listbox" aria-label="Sessions and workstreams"></div>
+    <div id="rail-filter-bar">
+      <input id="rail-filter" type="search" placeholder="Filter current list… (/)" aria-label="Filter sidebar">
+    </div>
+    <div id="rail-list" tabindex="0" role="listbox" aria-label="Sidebar items"></div>
   </nav>
   <section id="stage" aria-label="Main workspace">
     <div id="slots">
       <article id="slot-0" class="slot is-focused" data-slot="0"></article>
-      <article id="slot-1" class="slot" data-slot="1" hidden></article>
     </div>
     <div id="board-view" hidden></div>
     <div id="topology-view" hidden>
@@ -80,10 +100,14 @@
   </section>
 </main>
 <aside id="hover-card" role="dialog" aria-label="Entity details" hidden></aside>
-<aside id="which-key" aria-live="polite" hidden></aside>
+<aside id="which-key" role="dialog" aria-label="Leader key menu" aria-live="polite" hidden></aside>
 <div id="picker-backdrop" class="modal-backdrop" hidden>
   <div id="picker-modal" role="dialog" aria-modal="true" aria-label="Jump picker">
-    <input id="picker-input" type="text" autocomplete="off" spellcheck="false" placeholder="Type space-separated tokens to narrow…">
+    <div class="picker-head">
+      <span class="picker-badge">JUMP</span>
+      <input id="picker-input" type="text" autocomplete="off" spellcheck="false" placeholder="Space-separated tokens to jump to session, PR, stream, overlap, or command…">
+      <kbd>Esc</kbd>
+    </div>
     <ul id="picker-results" role="listbox"></ul>
   </div>
 </div>
