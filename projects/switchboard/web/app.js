@@ -882,7 +882,7 @@ function patchRailNode(node, item, active0, active1) {
 function overlapLabel(d) {
   switch (d.kind) {
     case "sameWorktree":
-      return `same worktree (${d.dirty ? "dirty" : "clean"})`;
+      return `same worktree (${d.dirtyCount > 0 ? `${d.dirtyCount} dirty` : "clean"})`;
     case "sharedPullRequest":
       return "same active PR";
     case "sameBranch":
@@ -1614,7 +1614,7 @@ function sessionDetailsNodes(session, scope, data) {
         el(
           "dd",
           {},
-          `${wt.root} (${wt.dirtyCount} uncommitted${wt.ahead || wt.behind ? `, +${wt.ahead}/-${wt.behind}` : ""})`,
+          `${wt.folder} (${wt.dirtyCount} uncommitted${wt.ahead || wt.behind ? `, +${wt.ahead}/-${wt.behind}` : ""})`,
         ),
       ],
       session.resumeCommand && [
@@ -1623,13 +1623,15 @@ function sessionDetailsNodes(session, scope, data) {
       ],
       session.created && [el("dt", {}, "Started"), el("dd", {}, when(session.created))],
     ),
-    wt?.modifiedPaths?.length > 0 && [
+    wt?.modifiedFiles?.length > 0 && [
       el("h3", {}, "Uncommitted files in worktree"),
       el(
         "ul",
         { class: "plain" },
-        wt.modifiedPaths.map((rel) => {
-          const abs = `${session.cwd.replace(/\/$/, "")}/${rel}`;
+        wt.modifiedFiles.map((rel) => {
+          // Named from the worktree's root, which a session started in a
+          // subdirectory is not in.
+          const abs = rel.startsWith("/") ? rel : `${wt.path.replace(/\/$/, "")}/${rel}`;
           return el(
             "li",
             {},
@@ -2003,12 +2005,12 @@ function showHoverCard(uri, pinned) {
         `${s.harness} · ${CONTROL_LABELS[s.controlMode] ?? s.controlMode} · ${s.repository ?? s.folder}${s.branch ? ` · ${s.branch}` : ""}`,
       ),
       s.summary && el("p", {}, s.summary.text),
-      s.worktree?.modifiedPaths?.length > 0 &&
+      s.worktree?.modifiedFiles?.length > 0 &&
         el(
           "div",
           {},
           el("strong", {}, `Dirty files (${s.worktree.dirtyCount}): `),
-          el("span", { class: "mono muted" }, s.worktree.modifiedPaths.slice(0, 8).join(", ")),
+          el("span", { class: "mono muted" }, s.worktree.modifiedFiles.slice(0, 8).join(", ")),
         ),
       s.objects.length > 0 &&
         el(
@@ -2188,8 +2190,8 @@ function buildHandoffBrief(survivor, donors) {
     lines.push(`### Donor: ${d.title} (${d.id})`);
     if (d.branch) lines.push(`- Branch: ${d.branch}`);
     if (d.summary?.text) lines.push(`- Summary: ${d.summary.text}`);
-    if (d.worktree?.modifiedPaths?.length) {
-      lines.push(`- Uncommitted paths: ${d.worktree.modifiedPaths.join(", ")}`);
+    if (d.worktree?.modifiedFiles?.length) {
+      lines.push(`- Uncommitted paths: ${d.worktree.modifiedFiles.join(", ")}`);
     }
     lines.push("");
   }
