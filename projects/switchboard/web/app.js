@@ -77,6 +77,13 @@ const COMMAND_TITLES = {
   "acp.fork": "Fork session via ACP",
   "acp.resume": "Connect session via ACP",
   "acp.abort": "Stop active turn",
+  "review.open": "Review session's commits",
+  "review.next": "Next block in review",
+  "review.prev": "Previous block in review",
+  "review.approve": "Approve block",
+  "review.reject": "Reject block with a note",
+  "review.comment": "Comment on block",
+  "review.edit": "Open block in editor",
   "help.toggle": "Keyboard shortcuts",
 };
 
@@ -85,6 +92,22 @@ const LEADER_GROUPS = {
   a: { title: "Agent Control", hint: "Spawn, fork, stop" },
   v: { title: "Stage Views", hint: "Workspace, board, topology" },
 };
+
+const SLOT_TABS = [
+  ["chat", "Conversation", null],
+  ["review", "Review", "Review this session's commits (SPC r)"],
+  ["details", "Details", null],
+];
+
+/** The review commands, as the Review tab names them beside their keys. */
+const REVIEW_KEYS = [
+  ["review.next", "next"],
+  ["review.prev", "previous"],
+  ["review.approve", "approve"],
+  ["review.reject", "reject"],
+  ["review.comment", "comment"],
+  ["review.edit", "open in editor"],
+];
 
 const DEFAULT_KEYMAP = {
   preset: "hjkl",
@@ -95,6 +118,8 @@ const DEFAULT_KEYMAP = {
     i: "mode.insert", I: "mode.steer", K: "hover.toggle",
     o: "entity.openExternal", gx: "entity.openExternal",
     m: "mark.toggle", u: "mark.clear", "/": "sidebar.filter", "?": "help.toggle",
+    n: "review.next", p: "review.prev", a: "review.approve", x: "review.reject",
+    c: "review.comment", e: "review.edit",
     " ": "mode.leader",
   },
   leader: {
@@ -103,6 +128,7 @@ const DEFAULT_KEYMAP = {
     w: "sidebar.workstreams",
     o: "sidebar.overlaps",
     p: "sidebar.objects",
+    r: "review.open",
     Tab: "slot.alternate",
     "g c": "group.consolidate",
     "g l": "group.pin",
@@ -126,7 +152,7 @@ const state = {
   chord: "",
   view: "workspace", // "workspace" | "board" | "topology"
   railMode: "sessions", // "sessions" | "workstreams" | "overlaps" | "objects"
-  slot: { target: null, tab: "chat" },
+  slot: { target: null, tab: "chat" }, // tab: "chat" | "review" | "details"
   lastTarget: null,
   pointKey: null,
   railItems: [],
@@ -1409,6 +1435,10 @@ function renderMainPane(container) {
     fill(body, renderSessionDetailsTab(session, target.scope, data));
     return;
   }
+  if (state.slot.tab === "review") {
+    renderReviewTab(body, target, session);
+    return;
+  }
 
   const key = `${target.scope}:${session.id}`;
   if (paneChat?.key !== key) {
@@ -1550,19 +1580,18 @@ function patchSessionHead(head, session, scope, data) {
         },
         "+ Link",
       ),
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn",
-          "aria-pressed": String(state.slot.tab === "details"),
-          onclick: () => {
-            state.slot.tab = state.slot.tab === "details" ? "chat" : "details";
-            head.dataset.sig = "";
-            renderWorkspace();
+      SLOT_TABS.map(([tab, label, title]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title,
+            "aria-pressed": String(state.slot.tab === tab),
+            onclick: () => showSlotTab(tab),
           },
-        },
-        state.slot.tab === "details" ? "Conversation" : "Details",
+          label,
+        ),
       ),
     ),
     // Prominent Claude Opus low Short Summary + Full Summary Block
@@ -2008,6 +2037,506 @@ function patchComposerNode(form, session, scope) {
   ) {
     statusEl.textContent = "";
   }
+}
+
+// --- Review Tab (SPC r) ---
+//
+// web/review.js works out what to show; this draws it and sends verdicts.
+// trueflow keeps the review: every verdict goes to the daemon, which records
+// it there and sends a rejection or a comment on to the session.
+
+let paneReview = null;
+
+function reviewBody(review) {
+  const body = $("slot-0")?.querySelector(":scope > .slot-body");
+  return body?.dataset.mode === `review:${review.key}` ? body : null;
+}
+
+function showSlotTab(tab) {
+  state.slot.tab = tab;
+  state.view = "workspace";
+  render();
+}
+
+function renderReviewTab(body, target, session) {
+  const key = `${target.scope}:${session.id}`;
+  if (paneReview?.key !== key) {
+    paneReview = {
+      key,
+      seen: null,
+      loading: false,
+      review: null, // What the daemon last sent, with verdicts given since applied.
+      failed: null, // Why the last request for it failed.
+      cards: [],
+      current: null, // Key of the card the review keys act on.
+      note: null, // `{key, verdict}` of the card whose note is being written.
+      drafts: new Map(), // key -> note text typed so far
+      busy: new Set(), // keys with a verdict or a note on its way to the daemon
+      errors: new Map(), // key -> why a verdict was not recorded
+      outcomes: new Map(), // key -> what became of the note sent to the session
+      version: 0,
+      drawn: null,
+    };
+  }
+  if (body.dataset.mode !== `review:${key}`) {
+    body.dataset.mode = `review:${key}`;
+    paneReview.drawn = null;
+  }
+  drawPaneReview(body, session, target.scope);
+  void refreshPaneReview(target.scope, session, false);
+}
+
+/** Takes `review` as what the tab shows, keeping the reader's place while its card is still there. */
+function adoptReview(current, review) {
+  current.review = review;
+  current.cards = review.state === "ready" ? reviewCards(review) : [];
+  const listed = (key) => current.cards.some((card) => card.key === key);
+  if (!listed(current.current)) current.current = reviewStart(current.cards);
+  if (current.note && !listed(current.note.key)) current.note = null;
+  current.version += 1;
+}
+
+async function refreshPaneReview(scope, session, force) {
+  const current = paneReview;
+  // A commit by the session moves the head, and with it what there is to review.
+  const stamp = `${session.worktree?.headOid ?? ""} ${session.branch ?? ""}`;
+  if (!current || current.loading || (!force && current.seen === stamp)) return;
+  current.loading = true;
+  let review = null;
+  let failed = null;
+  try {
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(session.id)}/review?scope=${scope}`,
+    );
+    if (response.ok) review = await response.json();
+    else failed = `Could not read the review (${response.status}).`;
+  } catch {
+    failed = "Switchboard daemon did not answer.";
+  }
+  current.loading = false;
+  current.seen = stamp;
+  current.failed = failed;
+  if (review) adoptReview(current, review);
+  else current.version += 1;
+  if (paneReview === current) renderWorkspace();
+}
+
+function drawPaneReview(body, session, scope) {
+  const current = paneReview;
+  const drawn = JSON.stringify([
+    current.version,
+    session.controlMode,
+    session.supersededBy,
+    session.worktree?.dirtyCount,
+    session.branch,
+  ]);
+  if (current.drawn === drawn) return;
+  current.drawn = drawn;
+  const typing =
+    body.contains(document.activeElement) &&
+    document.activeElement.classList.contains("review-note-text");
+  const top = body.scrollTop;
+  fill(body, reviewNodes(current, session, scope));
+  body.scrollTop = top;
+  markReviewCurrent(body, current, false);
+  if (typing) body.querySelector(".review-note-text")?.focus();
+}
+
+function reviewNodes(current, session, scope) {
+  const review = current.review;
+  if (!review) {
+    return el("p", { class: "muted" }, current.failed ?? "Asking trueflow what needs review…");
+  }
+  const refresh = el(
+    "button",
+    {
+      type: "button",
+      class: "btn",
+      title: "Ask trueflow again",
+      onclick: () => void refreshPaneReview(scope, session, true),
+    },
+    "Refresh",
+  );
+  const stale = current.failed && el("p", { class: "review-outcome is-bad" }, current.failed);
+  if (review.state === "unavailable") {
+    return el(
+      "div",
+      { class: "review-head" },
+      el("div", { class: "review-scope" }, el("strong", {}, "No review to show"), refresh),
+      el("p", { class: "muted m0" }, reviewUnavailableText(review)),
+      stale,
+    );
+  }
+
+  const covered = review.scope;
+  const dirty = session.worktree?.dirtyCount ?? 0;
+  const notes = [
+    dirty > 0 &&
+      covered.basis !== "newRepository" &&
+      `${plural(dirty, "uncommitted file")} ${dirty === 1 ? "is" : "are"} not in this review, which covers commits only.`,
+    scope === "history" &&
+      session.branch &&
+      covered.branch &&
+      session.branch !== covered.branch &&
+      `The folder is on ${covered.branch} now; this session last worked on ${session.branch}.`,
+  ];
+  const head = (summary) =>
+    el(
+      "div",
+      { class: "review-head" },
+      el(
+        "div",
+        { class: "review-scope" },
+        el("strong", {}, reviewScopeText(covered)),
+        covered.base &&
+          el("span", { class: "mono muted" }, `${covered.base.slice(0, 7)}..${covered.head.slice(0, 7)}`),
+        refresh,
+      ),
+      el("p", { class: "muted m0" }, summary),
+      notes.map((note) => note && el("p", { class: "muted m0" }, note)),
+      stale,
+    );
+  if (review.state === "noChanges") return head("This session has made no commit since it started.");
+  if (current.cards.length === 0) return head("Every block in these commits is approved.");
+
+  const { open, answered } = reviewCounts(current.cards);
+  const summary = [
+    `${open} to review`,
+    answered > 0 && `${answered} waiting on a change`,
+    review.omitted > 0 && `${review.omitted} more after these`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const keys = REVIEW_KEYS.flatMap(([command, label]) => {
+    const key = Object.keys(state.keymap.normal).find((k) => state.keymap.normal[k] === command);
+    return key ? [el("span", {}, el("kbd", {}, formatKeyCap(key)), ` ${label}`)] : [];
+  });
+
+  const root = covered.worktree.replace(/\/$/, "");
+  // Told apart wherever the commits may hold another session's work, even
+  // when a cut queue shows only this session's files.
+  const shared = covered.basis === "sessionStart";
+  const cards = [];
+  let own = null;
+  let path = null;
+  for (const card of current.cards) {
+    if (shared && card.own !== own) {
+      own = card.own;
+      path = null;
+      cards.push(
+        el(
+          "h3",
+          { class: "review-group" },
+          own
+            ? "Files this session edited"
+            : "Also changed since it started, not through this session's edit tools",
+        ),
+      );
+    }
+    const file = `${root}/${card.path}`;
+    if (card.path !== path) {
+      path = card.path;
+      const link = editorLink(file, null, path);
+      link.classList.add("mono");
+      cards.push(el("div", { class: "review-file" }, link, el("span", { class: "badge" }, card.language)));
+    }
+    cards.push(reviewCardNode(current, session, card, file));
+  }
+  return [head(summary), keys.length > 0 && el("div", { class: "review-keys" }, keys), cards];
+}
+
+function reviewCardNode(current, session, card, file) {
+  const { key, block } = card;
+  const busy = current.busy.has(key);
+  const error = current.errors.get(key);
+  const said = block.said;
+  const sent = current.outcomes.has(key) ? reviewOutcome(current.outcomes.get(key), session.id) : null;
+  const verdictButton = (verdict, label, tone) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: `btn ${tone}`,
+        disabled: busy,
+        onclick: (e) => {
+          e.stopPropagation();
+          setReviewCurrent(current, key, false);
+          giveReviewVerdict(verdict);
+        },
+      },
+      label,
+    );
+  // A removed block's lines are those of the file before the change: the
+  // file as it is now has something else there, or nothing.
+  const removed = block.change === "deleted";
+  const place = removed
+    ? el("span", { class: "muted" }, `${reviewLines(block)} before the change`)
+    : editorLink(file, block.startLine + 1, reviewLines(block));
+  return el(
+    "section",
+    {
+      class: `review-card${removed ? " is-deleted" : ""}`,
+      "data-review-key": key,
+      onclick: () => setReviewCurrent(current, key, false),
+    },
+    el(
+      "div",
+      { class: "review-card-head" },
+      el("span", { class: "badge" }, block.kind),
+      place,
+      removed && el("span", { class: "badge bad" }, "removed by these commits"),
+      said &&
+        el(
+          "span",
+          { class: `badge ${said.verdict === "rejected" ? "bad" : "warn"}` },
+          said.verdict === "rejected" ? "rejected" : "commented",
+        ),
+    ),
+    el("pre", { class: "review-code" }, el("code", {}, block.text)),
+    block.cut && el("p", { class: "muted m0" }, "Cut short here. Open the file to read the rest of the block."),
+    said &&
+      el(
+        "div",
+        { class: `review-said${said.verdict === "rejected" ? " is-rejected" : ""}` },
+        el(
+          "div",
+          { class: "who" },
+          `${said.verdict === "rejected" ? "Rejected" : "Comment"} · ${ago(said.at * 1000)}`,
+        ),
+        said.note && renderMarkdown(said.note),
+      ),
+    sent &&
+      el(
+        "p",
+        { class: `review-outcome${sent.again ? " is-bad" : ""}` },
+        sent.text,
+        sent.again &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              disabled: busy,
+              onclick: (e) => {
+                e.stopPropagation();
+                void resendReviewNote(current, session, key);
+              },
+            },
+            "Send again",
+          ),
+      ),
+    error && el("p", { class: "review-outcome is-bad" }, error),
+    current.note?.key === key
+      ? reviewNoteForm(current, session, card)
+      : el(
+          "div",
+          { class: "review-actions" },
+          verdictButton("approved", "Approve", "ok"),
+          verdictButton("rejected", "Reject…", "bad"),
+          verdictButton("comment", "Comment…", ""),
+          busy && el("span", { class: "muted" }, "Recording…"),
+        ),
+  );
+}
+
+function reviewNoteForm(current, session, card) {
+  const { verdict } = current.note;
+  const rejecting = verdict === "rejected";
+  const text = el("textarea", {
+    class: "review-note-text",
+    rows: "3",
+    maxlength: "8000",
+    placeholder: `${rejecting ? "What must change?" : "Comment for the session"} (Enter sends, Shift+Enter newline, Esc cancels)`,
+  });
+  text.value = current.drafts.get(card.key) ?? "";
+  const send = () => {
+    const note = text.value.trim();
+    if (note) void sendReviewVerdict(current, session, card, verdict, note);
+  };
+  const close = () => {
+    current.note = null;
+    current.version += 1;
+    renderWorkspace();
+  };
+  text.addEventListener("input", () => current.drafts.set(card.key, text.value));
+  text.addEventListener("focus", () => setMode("insert"));
+  text.addEventListener("blur", () => {
+    if (state.mode === "insert") setMode("normal");
+  });
+  text.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      send();
+    } else if (e.key === "Escape") {
+      close();
+    }
+  });
+  const told = session.supersededBy
+    ? "The note is recorded and sent to the session that continues this one."
+    : !canDriveSession(session)
+      ? "This session cannot be sent messages, so the note is only recorded."
+      : session.controlMode === "externalLiveTui"
+        ? "Sending continues the session in Switchboard over ACP and supersedes the terminal copy."
+        : "The note is recorded and sent to the session.";
+  return el(
+    "div",
+    { class: "review-note", onclick: (e) => e.stopPropagation() },
+    text,
+    el(
+      "div",
+      { class: "composer-bar" },
+      el("span", { class: "composer-status" }, told),
+      el("button", { type: "button", class: "btn", onclick: close }, "Cancel"),
+      el(
+        "button",
+        {
+          type: "button",
+          class: `btn ${rejecting ? "bad" : "primary"}`,
+          disabled: current.busy.has(card.key),
+          onclick: send,
+        },
+        rejecting ? "Reject" : "Comment",
+      ),
+    ),
+  );
+}
+
+/** Shows which card the review keys act on, scrolling to it when `reveal` is set and it is not all in view. */
+function markReviewCurrent(body, current, reveal) {
+  for (const node of body.querySelectorAll(".review-card.is-current")) {
+    node.classList.remove("is-current");
+  }
+  if (!current.current) return;
+  const node = body.querySelector(`[data-review-key="${CSS.escape(current.current)}"]`);
+  if (!node) return;
+  node.classList.add("is-current");
+  if (!reveal) return;
+  const box = node.getBoundingClientRect();
+  const view = body.getBoundingClientRect();
+  if (box.top < view.top || box.bottom > view.bottom) node.scrollIntoView({ block: "start" });
+}
+
+function setReviewCurrent(current, key, reveal) {
+  current.current = key;
+  const body = reviewBody(current);
+  if (body) markReviewCurrent(body, current, reveal);
+}
+
+/** The review on show and the card its keys act on, when there is one. */
+function shownReview() {
+  const current = paneReview;
+  const session = activeSession();
+  if (state.view !== "workspace" || state.slot.tab !== "review" || !current || !session) return null;
+  const body = reviewBody(current);
+  const card = current.cards.find((c) => c.key === current.current);
+  return body && card ? { current, body, card, session } : null;
+}
+
+function stepReview(step) {
+  const shown = shownReview();
+  if (!shown) return;
+  const { current } = shown;
+  setReviewCurrent(current, reviewStep(current.cards, current.current, step), true);
+}
+
+/** Gives `verdict` on the current card: an approval at once, a rejection or a comment once its note is written. */
+function giveReviewVerdict(verdict) {
+  const shown = shownReview();
+  if (!shown) return;
+  const { current, body, card, session } = shown;
+  if (verdict === "approved") {
+    void sendReviewVerdict(current, session, card, verdict, null);
+    return;
+  }
+  current.note = { key: card.key, verdict };
+  current.version += 1;
+  renderWorkspace();
+  body.querySelector(".review-note-text")?.focus();
+}
+
+async function sendReviewVerdict(current, session, card, verdict, note) {
+  const { key, block } = card;
+  if (current.busy.has(key) || current.review?.state !== "ready") return;
+  current.busy.add(key);
+  current.errors.delete(key);
+  current.version += 1;
+  renderWorkspace();
+  const res = await daemonAction(
+    {
+      type: "reviewMark",
+      session: session.id,
+      fingerprint: block.hash,
+      path: card.path,
+      startLine: block.startLine,
+      endLine: block.endLine,
+      kind: block.kind,
+      change: block.change,
+      head: current.review.scope.head,
+      verdict,
+      note,
+      // Names the message the note becomes, so sending it again cannot say it twice.
+      id: note === null ? null : crypto.randomUUID(),
+    },
+    { quiet: true },
+  );
+  current.busy.delete(key);
+  current.version += 1;
+  if (res.ok) {
+    const next = reviewAfter(current.cards, key);
+    current.outcomes.delete(key);
+    if (res.data.feedback.state !== "none") current.outcomes.set(key, res.data.feedback);
+    current.drafts.delete(key);
+    if (current.note?.key === key) current.note = null;
+    // trueflow may have been asked again meanwhile: the verdict is applied to what is shown now.
+    if (current.review.state === "ready") {
+      adoptReview(current, reviewApplied(current.review, key, verdict, note, Math.floor(Date.now() / 1000)));
+    }
+    if (current.cards.some((c) => c.key === next)) current.current = next;
+  } else {
+    // The daemon refusing says the verdict is not recorded. Its silence does not.
+    current.errors.set(
+      key,
+      res.error === "unreachable"
+        ? "The daemon did not answer, so the verdict may not be recorded."
+        : `Not recorded: ${res.error ?? "the daemon gave no reason"}`,
+    );
+  }
+  if (paneReview !== current) return;
+  renderWorkspace();
+  const body = reviewBody(current);
+  if (body && res.ok) markReviewCurrent(body, current, true);
+}
+
+/** Sends once more a note that did not surely reach the session. */
+async function resendReviewNote(current, session, key) {
+  const outcome = current.outcomes.get(key);
+  if (!outcome?.text || current.busy.has(key)) return;
+  current.busy.add(key);
+  current.version += 1;
+  renderWorkspace();
+  const res = await daemonAction(
+    {
+      type: "sessionPrompt",
+      session: session.supersededBy ?? session.id,
+      text: outcome.text,
+      id: outcome.id,
+    },
+    { quiet: true },
+  );
+  current.busy.delete(key);
+  current.outcomes.set(
+    key,
+    res.ok
+      ? { state: "delivered", sessionId: res.data.sessionId ?? session.id }
+      : {
+          state: "undelivered",
+          reason: res.error ?? "the daemon did not answer",
+          text: outcome.text,
+          id: outcome.id,
+        },
+  );
+  current.version += 1;
+  if (paneReview === current) renderWorkspace();
 }
 
 // --- Session Details, Workstream Detail, Overlap Detail & Full Object Backtrace ---
@@ -3626,7 +4155,7 @@ function executeCommand(cmd) {
     case "mode.insert":
     case "mode.steer": {
       state.view = "workspace";
-      if (state.slot.tab === "details") state.slot.tab = "chat";
+      state.slot.tab = "chat";
       renderWorkspace();
       const slotEl = $("slot-0");
       const ta = slotEl?.querySelector(".composer textarea");
@@ -3755,6 +4284,46 @@ function executeCommand(cmd) {
     case "acp.abort": {
       const s = activeSession();
       if (s) void daemonAction({ type: "sessionAbort", session: s.id });
+      break;
+    }
+    case "review.open": {
+      // The session at point when there is one, else the one on show.
+      const shown = currentTarget();
+      const target =
+        item?.kind === "session"
+          ? { type: "session", id: item.session.id, scope: item.scope }
+          : shown?.type === "session"
+            ? shown
+            : null;
+      if (target) {
+        state.slot.tab = "review";
+        openTarget(target);
+      }
+      break;
+    }
+    case "review.next":
+      stepReview(1);
+      break;
+    case "review.prev":
+      stepReview(-1);
+      break;
+    case "review.approve":
+      giveReviewVerdict("approved");
+      break;
+    case "review.reject":
+      giveReviewVerdict("rejected");
+      break;
+    case "review.comment":
+      giveReviewVerdict("comment");
+      break;
+    case "review.edit": {
+      const shown = shownReview();
+      if (shown) {
+        const { card, current } = shown;
+        const root = current.review.scope.worktree.replace(/\/$/, "");
+        const removed = card.block.change === "deleted";
+        openEditorPath(`${root}/${card.path}`, removed ? null : card.block.startLine + 1);
+      }
       break;
     }
     case "help.toggle":

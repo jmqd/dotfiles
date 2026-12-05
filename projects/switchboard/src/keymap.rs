@@ -41,6 +41,12 @@ impl KeymapConfig {
             ("u".into(), "mark.clear".into()),
             ("/".into(), "sidebar.filter".into()),
             ("?".into(), "help.toggle".into()),
+            ("n".into(), "review.next".into()),
+            ("p".into(), "review.prev".into()),
+            ("a".into(), "review.approve".into()),
+            ("x".into(), "review.reject".into()),
+            ("c".into(), "review.comment".into()),
+            ("e".into(), "review.edit".into()),
             (" ".into(), "mode.leader".into()),
         ]);
         let leader = BTreeMap::from([
@@ -49,6 +55,7 @@ impl KeymapConfig {
             ("w".into(), "sidebar.workstreams".into()),
             ("o".into(), "sidebar.overlaps".into()),
             ("p".into(), "sidebar.objects".into()),
+            ("r".into(), "review.open".into()),
             ("Tab".into(), "slot.alternate".into()),
             ("g c".into(), "group.consolidate".into()),
             ("g l".into(), "group.pin".into()),

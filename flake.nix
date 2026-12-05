@@ -551,10 +551,13 @@
                   checkSource [
                     "projects/switchboard/package.json"
                     "projects/switchboard/web/markdown.js"
+                    "projects/switchboard/web/review.js"
                     "projects/switchboard/tests/markdown.test.ts"
+                    "projects/switchboard/tests/review.test.ts"
                   ]
                 }
-                node --test projects/switchboard/tests/markdown.test.ts
+                node --test projects/switchboard/tests/markdown.test.ts \
+                  projects/switchboard/tests/review.test.ts
                 touch $out
               '';
 

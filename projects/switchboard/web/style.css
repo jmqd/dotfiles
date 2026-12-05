@@ -153,6 +153,11 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   border-color: var(--accent);
   color: #fff;
 }
+.slot-head .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .btn.warn { border-color: var(--warn); color: var(--warn); background: transparent; }
 .btn.ok { border-color: var(--ok); color: var(--ok); background: transparent; }
 .btn.bad { border-color: var(--bad); color: var(--bad); background: transparent; }
@@ -737,7 +742,7 @@ button.grey-pill:hover {
   gap: 6px;
   background: var(--surface);
 }
-.composer textarea {
+.composer textarea, .review-note-text {
   width: 100%;
   font: inherit;
   color: inherit;
@@ -749,9 +754,65 @@ button.grey-pill:hover {
   min-height: 54px;
   max-height: 220px;
 }
-.composer textarea:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+.composer textarea:focus, .review-note-text:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
 .composer-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .composer-status { flex: 1; font-size: 11.5px; color: var(--muted); }
+
+/* Review of a session's commits */
+.review-head { display: flex; flex-direction: column; gap: 3px; margin-bottom: 10px; }
+.review-scope { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.review-scope strong { font-weight: 650; }
+.review-scope .btn { margin-left: auto; }
+.review-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.review-group {
+  margin: 18px 0 2px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.review-file { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; font-size: 12.5px; font-weight: 600; }
+.review-card {
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  /* The card the keys act on is scrolled to its top, a little below the pane's. */
+  scroll-margin-top: 10px;
+}
+.review-card.is-current { border-color: var(--accent); background: var(--active-bg); }
+.review-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; }
+.slot-body .review-code {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre;
+  overflow-wrap: normal;
+  max-height: none;
+}
+.review-card.is-deleted .review-code { color: var(--bad); }
+.review-said {
+  margin-top: 7px;
+  padding: 5px 10px;
+  border-left: 3px solid var(--warn);
+  border-radius: 0 6px 6px 0;
+  background: var(--surface-alt);
+}
+.review-said.is-rejected { border-left-color: var(--bad); }
+.review-said .who { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+.review-outcome { display: flex; align-items: center; gap: 8px; margin: 7px 0 0; font-size: 11.5px; color: var(--muted); }
+.review-outcome.is-bad { color: var(--bad); }
+.review-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.review-note { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 
 /* Workstream Summarization Board */
 #board-view {
