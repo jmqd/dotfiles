@@ -25,8 +25,9 @@ struct World {
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 9] = [
+const MODEL_TASKS: [&str; 10] = [
     "session-summary",
+    "session-objects",
     "initiatives",
     "slack-thread",
     "slack-title",
@@ -85,6 +86,7 @@ impl World {
         world.program("omp", &omp);
         // Replies that decide nothing, so a test states only the one it is about.
         world.model("session-summary", "{}");
+        world.model("session-objects", "{}");
         world.model("initiatives", r#"{"initiatives": []}"#);
         world.model("slack-thread", r#"{"slackThread": false}"#);
         world.model("slack-title", r#"{"title": null}"#);
@@ -2171,6 +2173,208 @@ fn a_grouping_that_names_an_unknown_session_is_discarded_while_duplicates_keep_f
         json!([{"name": "X", "summary": "Shared goal.", "sessions": ["a1", "b1"]}])
     );
     assert_eq!(session(&graph, "a1")["initiative"], "X");
+}
+
+/// The labels of the objects a session is about, in the order it lists them.
+fn mains(graph: &Value, id: &str) -> Vec<String> {
+    session(graph, id)["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["main"] == true)
+        .map(|edge| {
+            let object = graph["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|object| object["id"] == edge["object"])
+                .unwrap();
+            object["label"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// A session that reviews one pull request, looks two others up, and opens
+/// one of its own.
+fn review_session(world: &World, more: &[Value]) {
+    let mut entries = vec![
+        user(
+            "u1",
+            "review https://github.com/acme/widgets/pull/7 against the cache design",
+        ),
+        calls("a1", "c1", "read", json!({"path": "pr://3"})),
+        result("r1", "c1", "read", "diff"),
+        calls("a2", "c2", "read", json!({"path": "pr://4"})),
+        result("r2", "c2", "read", "diff"),
+        calls(
+            "a3",
+            "c3",
+            "bash",
+            json!({"command": "gh pr create --fill"}),
+        ),
+        result(
+            "r3",
+            "c3",
+            "bash",
+            "https://github.com/acme/widgets/pull/12\n",
+        ),
+    ];
+    entries.extend_from_slice(more);
+    world.session("s1", "Review the cache", &entries);
+    world.hold(&["s1"]);
+}
+
+#[test]
+fn the_model_says_which_linked_objects_a_session_is_about() {
+    let world = World::new();
+    review_session(&world, &[]);
+    world.model("session-objects", r#"{"main": [2]}"#);
+
+    let graph = world.dump();
+    // The question numbers the objects strongest evidence first and says
+    // what the evidence is; the reply picks by those numbers.
+    let log = fs::read_to_string(world.path("model.log")).unwrap();
+    for offered in [
+        "1. pull request acme/widgets#12 | created by the session",
+        "2. pull request acme/widgets#7 | pasted by the user",
+        "3. pull request acme/widgets#3 | looked at by the session",
+        "4. pull request acme/widgets#4 | looked at by the session",
+    ] {
+        assert!(log.contains(offered), "{offered} is not in:\n{log}");
+    }
+    assert_eq!(mains(&graph, "s1"), ["acme/widgets#7"]);
+    // Every link is still there as evidence, the main one first.
+    assert_eq!(
+        edges(&graph, "s1"),
+        [
+            pair("acme/widgets#12", "created"),
+            pair("acme/widgets#3", "viewed"),
+            pair("acme/widgets#4", "viewed"),
+            pair("acme/widgets#7", "pasted"),
+        ]
+    );
+    assert_eq!(session(&graph, "s1")["objects"][0]["kind"], "pasted");
+
+    // What a session is about moves with what it links, not with each
+    // prompt: the question is put again only for another set of objects.
+    review_session(&world, &[user("u2", "and check the tests")]);
+    assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#7"]);
+    assert_eq!(world.asked("session-objects"), 1);
+    review_session(
+        &world,
+        &[
+            user("u2", "and check the tests"),
+            calls("a4", "c4", "read", json!({"path": "pr://5"})),
+            result("r4", "c4", "read", "diff"),
+        ],
+    );
+    world.dump();
+    assert_eq!(world.asked("session-objects"), 2);
+}
+
+#[test]
+fn without_the_models_word_the_strongest_evidence_says_what_a_session_is_about() {
+    // No model.
+    let world = World::new();
+    review_session(&world, &[]);
+    assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#12"]);
+    assert_eq!(world.asked("session-objects"), 0);
+
+    // A reply that picks an object that was not offered, or says nothing
+    // about objects, decides nothing.
+    for reply in [r#"{"main": [5]}"#, r#"{"main": "the first"}"#, "none"] {
+        let world = World::new();
+        review_session(&world, &[]);
+        world.model("session-objects", reply);
+        assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#12"], "{reply}");
+    }
+
+    // The model may find that a session is about none of them.
+    let world = World::new();
+    review_session(&world, &[]);
+    world.model("session-objects", r#"{"main": []}"#);
+    assert_eq!(mains(&world.dump(), "s1"), [] as [&str; 0]);
+
+    // One linked object leaves nothing to choose, so nothing is asked.
+    let world = World::new();
+    world.session(
+        "s1",
+        "Look",
+        &[
+            user("u1", "what does it change?"),
+            calls("a1", "c1", "read", json!({"path": "pr://3"})),
+            result("r1", "c1", "read", "diff"),
+            says("a2", "It is like https://github.com/acme/widgets/pull/9."),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.model("session-objects", r#"{"main": []}"#);
+    let graph = world.dump();
+    assert_eq!(mains(&graph, "s1"), ["acme/widgets#3"]);
+    assert_eq!(world.asked("session-objects"), 0);
+    // An object that is only mentioned is never what a session is about.
+    assert_eq!(
+        edges(&graph, "s1"),
+        [
+            pair("acme/widgets#3", "viewed"),
+            pair("acme/widgets#9", "mentioned"),
+        ]
+    );
+}
+
+#[test]
+fn a_workstream_lists_the_objects_its_sessions_are_about() {
+    let world = World::new();
+    review_session(&world, &[]);
+    world.session(
+        "s2",
+        "Cache tests",
+        &[
+            user("u1", "test https://github.com/acme/widgets/pull/12"),
+            calls("a1", "c1", "read", json!({"path": "pr://3"})),
+            result("r1", "c1", "read", "diff"),
+        ],
+    );
+    world.hold(&["s1", "s2"]);
+    world.model(
+        "initiatives",
+        r#"{"initiatives": [{"name": "Cache", "sessions": ["s1", "s2"]}]}"#,
+    );
+
+    let graph = world.dump();
+    let stream = &graph["workstreams"][0];
+    assert_eq!(stream["name"], "Cache");
+    let listed: Vec<&str> = stream["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let object = graph["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|object| object["id"] == *id)
+                .unwrap();
+            object["label"].as_str().unwrap()
+        })
+        .collect();
+    // Both sessions are about #12. The pull requests they only looked at
+    // stay with the sessions.
+    assert_eq!(listed, ["acme/widgets#12"]);
+}
+
+#[test]
+fn an_object_the_user_pinned_is_always_what_the_session_is_about() {
+    let world = World::new();
+    review_session(&world, &[]);
+    // The model finds the session to be about none of the others.
+    world.model("session-objects", r#"{"main": []}"#);
+    let server = world.serve();
+    let pin = world.run(&["act", "pin", "s1", "https://github.com/acme/widgets/pull/4"]);
+    assert!(pin.status.success(), "{pin:?}");
+
+    let graph = server.wait_for(|graph| mains(graph, "s1") == ["acme/widgets#4"]);
+    assert!(edges(&graph, "s1").contains(&pair("acme/widgets#4", "pinned")));
 }
 
 const THREAD: &str = "Ana  10:42 AM\n\

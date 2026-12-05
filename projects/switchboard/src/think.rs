@@ -11,14 +11,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::engine::{
-    Assembled, Discovered, Engine, InitiativeView, MergedEdge, SightingRef, Summary, SummaryOrigin,
-    Thinking, TitleOrigin,
+    Assembled, Discovered, Engine, InitiativeView, MergedEdge, ObjectDetail, ObjectKind,
+    SightingRef, StateView, Summary, SummaryOrigin, Thinking, TitleOrigin,
 };
 use crate::harness::{self, HarnessKind};
-use crate::model::{self, Initiative, Member, PastedThread, Runner, SessionDigest};
+use crate::model::{
+    self, Initiative, Member, Offered, PastedThread, Runner, SessionDigest, SessionObjects,
+};
 use crate::object::{EdgeKind, ObjectKey};
 use crate::store::{self, About};
-use crate::transcript::Sighting;
+use crate::transcript::{Sighting, clip};
 
 /// Pause after a model call fails outright.
 const MODEL_BACKOFF: Duration = Duration::from_secs(300);
@@ -57,6 +59,57 @@ pub(crate) struct Inference {
     pub(crate) basis: &'static str,
     pub(crate) participants: Vec<String>,
     pub(crate) channel: Option<String>,
+}
+
+/// Most objects put to the model as what a session may be about. The
+/// strongest evidence comes first, so the ones cut are the least likely.
+const OFFERED_OBJECTS: usize = 12;
+/// Longest object title quoted in that question, in characters.
+const OFFERED_TITLE_CHARS: usize = 120;
+
+/// An object a session links strongly, as the question of what the session
+/// is about describes it.
+pub(crate) struct Linked {
+    key: ObjectKey,
+    evidence: EdgeKind,
+    count: u32,
+    kind: ObjectKind,
+    title: String,
+    state: StateView,
+}
+
+impl Linked {
+    pub(crate) fn of(key: &ObjectKey, edge: &MergedEdge, detail: &ObjectDetail) -> Linked {
+        Linked {
+            key: key.clone(),
+            evidence: edge.kind,
+            count: edge.count,
+            kind: detail.view.kind,
+            title: clip(&detail.title, OFFERED_TITLE_CHARS),
+            state: detail.view.state,
+        }
+    }
+}
+
+fn kind_words(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::PullRequest => "pull request",
+        ObjectKind::Issue => "issue",
+        ObjectKind::IssueOrPullRequest => "issue or pull request",
+        ObjectKind::Commit => "commit",
+        ObjectKind::SlackThread => "Slack thread",
+        ObjectKind::Link => "link",
+    }
+}
+
+fn state_words(state: StateView) -> Option<&'static str> {
+    match state {
+        StateView::Open => Some("open"),
+        StateView::Draft => Some("draft"),
+        StateView::Merged => Some("merged"),
+        StateView::Closed => Some("closed"),
+        StateView::Unknown => None,
+    }
 }
 
 /// A pasted Slack thread the model recognized in one user message.
@@ -269,6 +322,98 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The objects a session is about, among those it links strongly. A pin
+    /// is the user's word and always counts. For the rest the model's pick
+    /// stands once it has made one. Until then, and when its reply is
+    /// unusable, the objects with the strongest evidence are.
+    pub(crate) fn main_objects(
+        &mut self,
+        session: &Discovered,
+        mut linked: Vec<Linked>,
+        thinking: Thinking,
+    ) -> BTreeSet<ObjectKey> {
+        // Strongest evidence first, then most touched: the order a session
+        // lists its objects in, and the order the model's picks count by.
+        linked.sort_by(|a, b| {
+            b.evidence
+                .cmp(&a.evidence)
+                .then(b.count.cmp(&a.count))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let (pinned, offered): (Vec<&Linked>, Vec<&Linked>) = linked
+            .iter()
+            .partition(|object| object.evidence == EdgeKind::Pinned);
+        let offered = &offered[..offered.len().min(OFFERED_OBJECTS)];
+        let mut main: BTreeSet<ObjectKey> =
+            pinned.iter().map(|object| object.key.clone()).collect();
+        match self.picked(session, offered, thinking) {
+            Some(picked) => {
+                main.extend(picked.into_iter().map(|index| offered[index].key.clone()));
+            }
+            None => {
+                let strongest = offered.first().map(|object| object.evidence);
+                main.extend(
+                    offered
+                        .iter()
+                        .take_while(|object| Some(object.evidence) == strongest)
+                        .take(model::MAIN_OBJECTS)
+                        .map(|object| object.key.clone()),
+                );
+            }
+        }
+        main
+    }
+
+    /// The model's pick among `offered`, by position. `None` when it was not
+    /// asked, has not answered yet, or answered something else.
+    fn picked(
+        &mut self,
+        session: &Discovered,
+        offered: &[&Linked],
+        thinking: Thinking,
+    ) -> Option<Vec<usize>> {
+        // One object leaves nothing to choose.
+        if offered.len() < 2 {
+            return None;
+        }
+        let model = self.cfg.model.as_ref()?;
+        let facts = self.facts(session)?;
+        let names: Vec<String> = offered
+            .iter()
+            .map(|object| object.key.canonical())
+            .collect();
+        let question = SessionObjects {
+            title: facts.title.as_deref().or(session.head.title.as_deref()),
+            first_prompt: facts.first_prompt.as_deref()?,
+            recent_prompts: &facts.recent_prompts,
+            offered: offered
+                .iter()
+                .zip(&names)
+                .map(|(object, name)| Offered {
+                    key: name,
+                    what: kind_words(object.kind),
+                    title: &object.title,
+                    state: state_words(object.state),
+                    evidence: object.evidence,
+                    count: object.count,
+                })
+                .collect(),
+        };
+        let key = question.key(model);
+        let prompt = (!self.replies.contains_key(&key)).then(|| question.prompt());
+        self.uses_reply(&key);
+        if let Some(prompt) = prompt {
+            let about = About {
+                task: "session-objects",
+                session_id: Some(session.head.header.id.clone()),
+            };
+            self.want(key.clone(), about, Ask::Ready(prompt), thinking);
+        }
+        self.replies
+            .get(&key)
+            .and_then(|reply| model::main_objects(reply, offered.len()))
     }
 
     /// Groups of sessions that serve one goal, by position in `participants`.

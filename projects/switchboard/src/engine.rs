@@ -24,7 +24,7 @@ use crate::store::{
     self, About, DurableWorkstream, PinnedEdge, ProjectRecord, Store, StoredResolution,
     TriageDisposition, TriageRecord, Used, WorkstreamStatus,
 };
-use crate::think::{Ask, Inference, Narration, PasteFacts};
+use crate::think::{Ask, Inference, Linked, Narration, PasteFacts};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
 use crate::watch::{
@@ -173,6 +173,8 @@ pub struct SessionEdge {
     /// Object id.
     pub object: String,
     pub kind: EdgeKind,
+    /// The session is about this object, rather than having only come by it.
+    pub main: bool,
     pub count: u32,
     pub anchors: Vec<String>,
     pub anchor_details: Vec<ObjectAnchor>,
@@ -526,6 +528,8 @@ pub(crate) struct Discovered {
 
 pub(crate) struct MergedEdge {
     pub(crate) kind: EdgeKind,
+    /// The session is about the object. Decided once all its edges are known.
+    pub(crate) main: bool,
     pub(crate) hint: Option<KindHint>,
     pub(crate) count: u32,
     pub(crate) anchors: Vec<String>,
@@ -538,6 +542,7 @@ impl MergedEdge {
     pub(crate) fn of(kind: EdgeKind) -> MergedEdge {
         MergedEdge {
             kind,
+            main: false,
             hint: None,
             count: 0,
             anchors: Vec::new(),
@@ -1519,29 +1524,33 @@ impl Engine {
             }
         }
 
-        // Names, topic tags, and Opus-low short summaries.
+        // Names, topic tags, and Opus-low short summaries; and which of the
+        // objects each session links strongly it is about.
         let mut narrations = Vec::new();
-        for (index, (session, parts)) in participants.iter().zip(&assembled).enumerate() {
-            let strong: Vec<String> = parts
-                .edges
-                .iter()
-                .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-                .map(|(key, edge)| {
-                    self.object_detail(
+        for (index, (session, parts)) in participants.iter().zip(&mut assembled).enumerate() {
+            let mut strong = Vec::new();
+            let mut linked = Vec::new();
+            for (key, edge) in &parts.edges {
+                if edge.kind >= EdgeKind::Viewed {
+                    let detail = self.object_detail(
                         key,
                         hints.get(key).copied().or(edge.hint),
                         inferences.get(key),
-                    )
-                    .view
-                    .label
-                })
-                .collect();
+                    );
+                    linked.push(Linked::of(key, edge, &detail));
+                    strong.push(detail.view.label);
+                }
+            }
             let asking = if shown[index] {
                 thinking
             } else {
                 Thinking::StoredOnly
             };
             narrations.push(self.narrate(session, &strong, asking));
+            let main = self.main_objects(session, linked, asking);
+            for (key, edge) in &mut parts.edges {
+                edge.main = main.contains(key);
+            }
         }
 
         let is_active_pr = |key: &ObjectKey, edge_hint: Option<KindHint>| -> bool {
@@ -2535,6 +2544,7 @@ impl Engine {
                     SessionEdge {
                         object: key.id(),
                         kind: edge.kind,
+                        main: edge.main,
                         count: edge.count,
                         deep_url: edge
                             .anchor_details
@@ -2547,12 +2557,21 @@ impl Engine {
                 )
             })
             .collect();
+        // The objects the session is about come first, then the strongest
+        // evidence and the most touched.
         objects.sort_by(|(a_key, a), (b_key, b)| {
-            (std::cmp::Reverse(a.kind), std::cmp::Reverse(a.count), a_key).cmp(&(
-                std::cmp::Reverse(b.kind),
-                std::cmp::Reverse(b.count),
-                b_key,
-            ))
+            (
+                std::cmp::Reverse(a.main),
+                std::cmp::Reverse(a.kind),
+                std::cmp::Reverse(a.count),
+                a_key,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.main),
+                    std::cmp::Reverse(b.kind),
+                    std::cmp::Reverse(b.count),
+                    b_key,
+                ))
         });
         let root = &self.cfg.roots[session.file.root];
         let harness = root.harness;
@@ -2756,7 +2775,7 @@ fn build_workstreams(
         for sid in members {
             if let Some(session) = by_id.get(sid.as_str()) {
                 for edge in &session.objects {
-                    if edge.kind >= EdgeKind::Viewed && seen.insert(edge.object.clone()) {
+                    if edge.main && seen.insert(edge.object.clone()) {
                         out.push(edge.object.clone());
                     }
                 }
