@@ -2445,6 +2445,53 @@ fn an_object_a_session_keeps_naming_can_be_what_it_is_about() {
     assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#3"]);
 }
 
+#[test]
+fn what_a_session_is_about_stands_while_the_model_is_asked_again() {
+    let world = World::new();
+    review_session(&world, &[]);
+    world.model("session-objects", "{}");
+    // The model answers the first question at once. The one that offers
+    // pull request 5 waits until the test lets it go.
+    world.program(
+        "omp",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*lease*) exec cat '{lease}' ;;\nesac\nprompt=$(cat)\n\
+             case \"$prompt\" in\n\
+             *'Task: session-objects'*'widgets#5'*)\n\
+             while [ ! -e '{gate}' ]; do sleep 0.05; done\n\
+             echo '{{\"main\": [\"o1\"]}}' ;;\n\
+             *'Task: session-objects'*) echo '{{\"main\": [\"o2\"]}}' ;;\n\
+             *'Task: initiatives'*) echo '{{\"initiatives\": []}}' ;;\n\
+             *) echo '{{}}' ;;\nesac\n",
+            lease = world.path("lease.json").display(),
+            gate = world.path("gate").display(),
+        ),
+    );
+    let server = world.serve();
+    server.wait_for(|graph| mains(graph, "s1") == ["acme/widgets#7"]);
+
+    // The session looks at another pull request, and its extension tells
+    // the daemon to look again. The question is a new one.
+    review_session(
+        &world,
+        &[
+            calls("a4", "c4", "read", json!({"path": "pr://5"})),
+            result("r4", "c4", "read", "diff"),
+        ],
+    );
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    extension.say(json!({"type": "changed"}));
+    let waiting =
+        server.wait_for(|graph| edges(graph, "s1").contains(&pair("acme/widgets#5", "viewed")));
+    // Until the model answers it, the session is about what it was about,
+    // not about what the evidence alone would say: pull request 12.
+    assert_eq!(mains(&waiting, "s1"), ["acme/widgets#7"]);
+
+    fs::write(world.path("gate"), "").unwrap();
+    server.wait_for(|graph| mains(graph, "s1") == ["acme/widgets#12"]);
+}
+
 const THREAD: &str = "Ana  10:42 AM\n\
     the deploy to staging is failing on the migration step\n\
     Ben  10:43 AM\n\

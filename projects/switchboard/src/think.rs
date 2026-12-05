@@ -121,6 +121,17 @@ impl Linked {
     }
 }
 
+/// What the model has said about which offered objects a session is about.
+enum Pick {
+    /// Its answer to the question as it stands: the objects, by position.
+    Made(Vec<usize>),
+    /// The question has been put and is not answered yet.
+    Awaited,
+    /// Nothing to go by: the question may not be put, or the answer is
+    /// unusable.
+    None,
+}
+
 fn kind_words(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::PullRequest => "pull request",
@@ -356,7 +367,8 @@ impl Engine {
 
     /// The objects a session is about, among those it links strongly and
     /// those it keeps naming. A pin is the user's word and always counts. For
-    /// the rest the model's pick stands once it has made one. Until then, and
+    /// the rest the model's pick stands once it has made one, and stays
+    /// while it is asked again about other links. Before its first pick, and
     /// when its reply is unusable, the objects with the strongest evidence
     /// are; a mention is never evidence enough.
     pub(crate) fn main_objects(
@@ -391,36 +403,59 @@ impl Engine {
         // The question numbers the objects in an order that stays when one
         // is touched again, so that it is not put again for that alone.
         offered.sort_by(|a, b| b.evidence.cmp(&a.evidence).then_with(|| a.key.cmp(&b.key)));
+        let id = &session.head.header.id;
         match self.picked(session, &offered, thinking) {
-            Some(picked) => {
-                main.extend(picked.into_iter().map(|index| offered[index].key.clone()));
+            Pick::Made(picked) => {
+                let keys: Vec<ObjectKey> = picked
+                    .into_iter()
+                    .map(|index| offered[index].key.clone())
+                    .collect();
+                main.extend(keys.iter().cloned());
+                if thinking == Thinking::Ask {
+                    self.last_main.insert(id.clone(), keys);
+                }
             }
-            None => main.extend(by_evidence),
+            // What the model said last stands, for the objects still on
+            // offer, until it answers. Falling back on the evidence would
+            // show other objects for the seconds the answer takes.
+            Pick::Awaited => match self.last_main.get(id) {
+                Some(previous) => main.extend(
+                    previous
+                        .iter()
+                        .filter(|key| offered.iter().any(|object| object.key == **key))
+                        .cloned(),
+                ),
+                None => main.extend(by_evidence),
+            },
+            Pick::None => {
+                if thinking == Thinking::Ask {
+                    self.last_main.remove(id);
+                }
+                main.extend(by_evidence);
+            }
         }
         main
     }
 
-    /// The model's pick among `offered`, by position. `None` when it was not
-    /// asked, has not answered yet, or answered something else.
-    fn picked(
-        &mut self,
-        session: &Discovered,
-        offered: &[&Linked],
-        thinking: Thinking,
-    ) -> Option<Vec<usize>> {
+    /// What the model says about which of `offered` the session is about.
+    fn picked(&mut self, session: &Discovered, offered: &[&Linked], thinking: Thinking) -> Pick {
         // One object leaves nothing to choose.
         if offered.len() < 2 {
-            return None;
+            return Pick::None;
         }
-        let model = self.cfg.model.as_ref()?;
-        let facts = self.facts(session)?;
+        let (Some(model), Some(facts)) = (self.cfg.model.as_ref(), self.facts(session)) else {
+            return Pick::None;
+        };
+        let Some(first_prompt) = facts.first_prompt.as_deref() else {
+            return Pick::None;
+        };
         let names: Vec<String> = offered
             .iter()
             .map(|object| object.key.canonical())
             .collect();
         let question = SessionObjects {
             title: facts.title.as_deref().or(session.head.title.as_deref()),
-            first_prompt: facts.first_prompt.as_deref()?,
+            first_prompt,
             recent_prompts: &facts.recent_prompts,
             offered: offered
                 .iter()
@@ -436,18 +471,26 @@ impl Engine {
                 .collect(),
         };
         let key = question.key(model);
-        let prompt = (!self.replies.contains_key(&key)).then(|| question.prompt());
-        self.uses_reply(&key);
-        if let Some(prompt) = prompt {
-            let about = About {
-                task: "session-objects",
-                session_id: Some(session.head.header.id.clone()),
-            };
-            self.want(key.clone(), about, Ask::Ready(prompt), thinking);
-        }
-        self.replies
+        let answer = self
+            .replies
             .get(&key)
-            .and_then(|reply| model::main_objects(reply, offered.len()))
+            .map(|reply| model::main_objects(reply, offered.len()));
+        // Written only for a question that is going to be put.
+        let prompt = (answer.is_none() && thinking == Thinking::Ask).then(|| question.prompt());
+        self.uses_reply(&key);
+        match (answer, prompt) {
+            (Some(Some(picked)), _) => Pick::Made(picked),
+            (None, Some(prompt)) => {
+                let about = About {
+                    task: "session-objects",
+                    session_id: Some(session.head.header.id.clone()),
+                };
+                self.want(key, about, Ask::Ready(prompt), thinking);
+                Pick::Awaited
+            }
+            // The answer is unusable, or the question may not be put.
+            (Some(None), _) | (None, None) => Pick::None,
+        }
     }
 
     /// Groups of sessions that serve one goal, by position in `participants`.

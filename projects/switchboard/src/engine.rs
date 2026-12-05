@@ -598,6 +598,9 @@ pub struct Engine {
     /// The latest grouping, as (name, session ids), shown to the model so
     /// names stay stable.
     pub(crate) last_initiatives: Vec<InitiativeView>,
+    /// The objects the model last said each session is about, by session id.
+    /// They stand while it is asked again.
+    pub(crate) last_main: HashMap<String, Vec<ObjectKey>>,
     pinned: Vec<PinnedEdge>,
     muted_overlaps: BTreeSet<[String; 2]>,
     superseded: BTreeMap<String, String>,
@@ -673,6 +676,7 @@ impl Engine {
             model_after: None,
             pastes: HashMap::new(),
             last_initiatives: Vec::new(),
+            last_main: HashMap::new(),
             pinned: Vec::new(),
             muted_overlaps: BTreeSet::new(),
             superseded: BTreeMap::new(),
@@ -1564,6 +1568,14 @@ impl Engine {
             for (key, edge) in &mut parts.edges {
                 edge.main = main.contains(key);
             }
+        }
+        if thinking == Thinking::Ask {
+            // Kept for the sessions that are still here.
+            self.last_main.retain(|id, _| {
+                participants
+                    .iter()
+                    .any(|session| session.head.header.id == *id)
+            });
         }
 
         let is_active_pr = |key: &ObjectKey, edge_hint: Option<KindHint>| -> bool {
