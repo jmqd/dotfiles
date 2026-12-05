@@ -100,6 +100,13 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
   --no-tools --no-extensions --no-skills --no-rules --no-context-files
   --no-title --model anthropic/claude-opus-5-5:low` with the prompt on stdin
   creates no session file. A summary took about 7 s.
+- **omp's advisor reads headless calls too.** With `advisor.enabled` in the
+  user's omp settings, a second model reads each `omp -p` turn before the
+  process ends, and its notes can start a second turn. For one question
+  that was 3 s or more of waiting and a second model call. No flag turns it
+  off, so the daemon passes `--config` with a settings overlay that does
+  (`omp-model.yml` in the state directory). A review suggestion then took
+  2.9 s where it had taken 6.6 s.
 - **Turso locks its file per process.** One switchboard process owns a state
   directory at a time.
 

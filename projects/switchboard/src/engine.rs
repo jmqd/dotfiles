@@ -645,6 +645,9 @@ fn unix_millis(time: SystemTime) -> u64 {
 impl Engine {
     pub async fn open(cfg: Config) -> Result<Engine, store::Error> {
         let store = Store::open(&cfg.state_dir.join("switchboard.db"), unix_seconds()).await?;
+        if cfg.model.is_some() {
+            crate::model::settle(&cfg.state_dir)?;
+        }
         let mut engine = Engine {
             cfg,
             store,

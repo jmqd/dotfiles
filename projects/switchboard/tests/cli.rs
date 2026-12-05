@@ -64,12 +64,16 @@ impl World {
             world.program(program, &script);
         }
         // omp answers the lease query from a file. Asked as a model, it logs
-        // the prompt and prints the reply file of the task the prompt names.
+        // the prompt and what it was run with, and prints the reply file of
+        // the task the prompt names.
         let mut omp = format!(
             "#!/bin/sh\ncase \"$*\" in\n*lease*) exec cat '{}' ;;\nesac\nprompt=$(cat)\n\
-             printf '%s\\n=====\\n' \"$prompt\" >>'{}'\ncase \"$prompt\" in\n",
+             printf '%s\\n=====\\n' \"$prompt\" >>'{}'\n\
+             printf '%s\\t%s\\n' \"$(printf '%s\\n' \"$prompt\" | head -n 1)\" \"$*\" >>'{}'\n\
+             case \"$prompt\" in\n",
             world.path("lease.json").display(),
-            world.path("model.log").display()
+            world.path("model.log").display(),
+            world.path("model-runs.log").display()
         );
         for task in MODEL_TASKS {
             omp.push_str(&format!(
@@ -112,6 +116,16 @@ impl World {
             .unwrap_or_default()
             .matches(&format!("Task: {task}"))
             .count()
+    }
+
+    /// What omp was run with each time it was asked to do `task`.
+    fn asked_with(&self, task: &str) -> Vec<Vec<String>> {
+        fs::read_to_string(self.path("model-runs.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("Task: {task}\t")))
+            .map(|args| args.split(' ').map(str::to_owned).collect())
+            .collect()
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -4191,6 +4205,15 @@ fn plan_for(server: &Server, session: &str, words: &str) -> Value {
     body
 }
 
+/// What follows `flag` among the arguments of one run of a program.
+fn flag<'a>(run: &'a [String], flag: &str) -> &'a str {
+    let at = run
+        .iter()
+        .position(|argument| argument == flag)
+        .unwrap_or_else(|| panic!("no {flag} in {run:?}"));
+    &run[at + 1]
+}
+
 /// Sets the files the stand-in git says the session's commits change,
 /// each with the lines added to it and removed from it.
 fn git_counts(world: &World, files: &[(u32, u32, &str)]) {
@@ -5724,6 +5747,27 @@ fn suggestions_come_with_plans_the_working_tree_can_follow_and_are_asked_for_onc
         json!({"state": "failed",
                "why": "the model's reply was not a list of suggestions"})
     );
+}
+
+#[test]
+fn one_question_is_put_to_the_model_without_omps_advisor() {
+    // A user's omp settings can have a second model read every turn and
+    // add notes. For one question that is a second call, seconds more to
+    // wait, and at times a second answer.
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_counts(&world, &[(1, 0, "src/lib.rs")]);
+    world.model("review-plan", r#"{"plan": {}}"#);
+    let server = world.serve();
+
+    assert_eq!(plan_for(&server, "s1", "all of it")["state"], "planned");
+
+    let runs = world.asked_with("review-plan");
+    let [run] = runs.as_slice() else {
+        panic!("asked {runs:?}")
+    };
+    let settings = fs::read_to_string(flag(run, "--config")).unwrap();
+    assert_eq!(settings, "advisor:\n  enabled: false\n");
 }
 
 #[test]

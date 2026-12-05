@@ -5,7 +5,11 @@
 //! is discarded: the caller then has no answer rather than a guessed one.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -36,26 +40,76 @@ const SAME_THREAD_SHARE: f64 = 0.5;
 pub struct Runner {
     pub omp: PathBuf,
     pub model: String,
-    /// Directory the model process runs in; it holds no project files.
+    /// Directory the model process runs in. It holds no project files, only
+    /// the settings [`settle`] puts there.
     pub cwd: PathBuf,
+}
+
+const SETTINGS_FILE: &str = "omp-model.yml";
+/// What omp is told on top of its user's settings when all it does is answer
+/// one question. Those settings can turn on an advisor: a second model that
+/// reads each turn and may add notes. For one question that is a second model
+/// call, seconds more before the answer is handed over, and at times a second
+/// answer written in reply to the notes.
+const SETTINGS: &str = "advisor:\n  enabled: false\n";
+
+/// Puts the settings every question is asked under into `dir`, the directory
+/// the model process runs in.
+pub fn settle(dir: &Path) -> io::Result<()> {
+    let path = dir.join(SETTINGS_FILE);
+    if fs::read(&path).is_ok_and(|held| held == SETTINGS.as_bytes()) {
+        return Ok(());
+    }
+    let fresh = dir.join(format!("{SETTINGS_FILE}.{}", std::process::id()));
+    let write = || {
+        drop(fs::remove_file(&fresh));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fresh)?;
+        file.write_all(SETTINGS.as_bytes())?;
+        drop(file);
+        // Renamed into place, so a model process never reads half of it.
+        fs::rename(&fresh, &path)
+    };
+    write().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot write {}: {err}", path.display()),
+        )
+    })
 }
 
 /// Sends `prompt` and returns the reply text. `Err` means no reply came.
 pub async fn ask(runner: &Runner, prompt: &str) -> Result<String, String> {
+    // Absolute, since the process runs in `cwd` and would look a relative
+    // state directory up from there a second time. omp refuses to start
+    // when the file is gone, with nothing a reader could act on.
+    let settings = runner.cwd.join(SETTINGS_FILE);
+    let settings = fs::canonicalize(&settings).map_err(|err| {
+        format!(
+            "cannot find the model's settings {}: {err}",
+            settings.display()
+        )
+    })?;
+    let args: [&OsStr; 12] = [
+        "-p".as_ref(),
+        "--no-session".as_ref(),
+        "--no-tools".as_ref(),
+        "--no-extensions".as_ref(),
+        "--no-skills".as_ref(),
+        "--no-rules".as_ref(),
+        "--no-context-files".as_ref(),
+        "--no-title".as_ref(),
+        "--config".as_ref(),
+        settings.as_os_str(),
+        "--model".as_ref(),
+        runner.model.as_ref(),
+    ];
     let output = run(
         &runner.omp,
-        &[
-            "-p",
-            "--no-session",
-            "--no-tools",
-            "--no-extensions",
-            "--no-skills",
-            "--no-rules",
-            "--no-context-files",
-            "--no-title",
-            "--model",
-            &runner.model,
-        ],
+        &args,
         Some(prompt),
         Some(&runner.cwd),
         Duration::from_secs(120),
