@@ -432,6 +432,9 @@ impl AcpHub {
             self.publish(&state);
             out
         };
+        // The graph shows a turn from its start, whatever the agent sends
+        // first.
+        self.changed.notify_one();
 
         let mut params = json!({
             "sessionId": raw_id,
@@ -719,7 +722,7 @@ impl AcpHub {
                             text,
                         }));
                     }
-                } else {
+                } else if changes_graph(kind, update) {
                     self.changed.notify_one();
                 }
             }
@@ -874,6 +877,23 @@ async fn withdraw(requests: Vec<PendingPermission>) {
                 )
                 .await,
         );
+    }
+}
+
+/// Whether an update other than streamed text changes what the graph shows,
+/// so that the daemon looks at the sessions again now. Thoughts, usage
+/// counts and the output of a running tool arrive many times a second and
+/// change nothing in it, and each look runs omp, git and gh.
+fn changes_graph(kind: &str, update: Option<&Value>) -> bool {
+    match kind {
+        // A tool starts, or the session is renamed.
+        "tool_call" | "session_info_update" => true,
+        // A tool ends, and its result is in the transcript.
+        "tool_call_update" => update
+            .and_then(|u| u.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|status| status == "completed" || status == "failed"),
+        _ => false,
     }
 }
 

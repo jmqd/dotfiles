@@ -3129,12 +3129,15 @@ struct AcpFiles {
     log: PathBuf,
     /// The process id of each agent started, one to a line.
     pids: PathBuf,
+    /// A line for each time the daemon asked omp which sessions are open,
+    /// which it does whenever it looks at all the sessions again.
+    looks: PathBuf,
 }
 
 /// A POSIX sh agent: one request to a line in, one answer to a line out.
 const ACP_AGENT: &str = r#"#!/bin/sh
 case "$*" in
-*lease*) exec cat '@LEASE@' ;;
+*lease*) echo look >>'@LOOKS@'; exec cat '@LEASE@' ;;
 *acp*) ;;
 *) exit 3 ;;
 esac
@@ -3167,6 +3170,14 @@ while IFS= read -r line; do
       *'"outcome":"cancelled"'*) stop=cancelled ;;
       esac
       ;;
+    *'"think"'*)
+      n=0
+      while [ "$n" -lt 40 ]; do
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hm"}}}}\n' "$sid"
+        sleep 0.02
+        n=$((n + 1))
+      done
+      ;;
     esac
     reply "$id" "{\"stopReason\":\"$stop\"}"
     ;;
@@ -3181,6 +3192,7 @@ impl World {
         let files = AcpFiles {
             log: self.path("acp.log"),
             pids: self.path("acp.pids"),
+            looks: self.path("omp.looks"),
         };
         let new = if agent.refuses_sessions {
             r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"no credentials"}}\n' "$id""#
@@ -3189,6 +3201,7 @@ impl World {
         };
         let script = ACP_AGENT
             .replace("@LEASE@", &self.path("lease.json").display().to_string())
+            .replace("@LOOKS@", &files.looks.display().to_string())
             .replace("@LOG@", &files.log.display().to_string())
             .replace("@PIDS@", &files.pids.display().to_string())
             .replace("@START@", if agent.slow_start { "sleep 0.3" } else { ":" })
@@ -3237,13 +3250,50 @@ fn logged(path: &Path, needle: &str) -> String {
     }
 }
 
-/// Starts the session `acp-new-1` on a stand-in agent.
+/// Starts the session `acp-new-1` on a stand-in agent and waits for it to
+/// be listed.
 fn start_agent_session(world: &World, server: &Server) {
     let (status, why) = server.post(
         "/api/actions",
         json!({"type": "acpSpawn", "harness": "omp", "cwd": world.path("proj")}),
     );
     assert_eq!(status, 200, "{why}");
+    server.wait_for(|graph| {
+        graph["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|listed| listed["id"] == "acp-new-1")
+    });
+}
+
+#[test]
+fn an_agent_that_thinks_does_not_make_the_daemon_look_at_every_session_again() {
+    let world = World::new();
+    // Another session on disk: with one, each look asks omp who holds it.
+    world.session("s1", "One", &[user("u1", "hi")]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    start_agent_session(&world, &server);
+    let looks = || {
+        fs::read_to_string(&agent.looks)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let is = |activity: &'static str| {
+        move |graph: &Value| session(graph, "acp-new-1")["activity"] == activity
+    };
+
+    let before = looks();
+    let prompt = json!({"type": "sessionPrompt", "session": "acp-new-1", "text": "think"});
+    assert_eq!(server.post("/api/actions", prompt).0, 200);
+    server.wait_for(is("working"));
+    server.wait_for(is("idle"));
+    // The turn starts and ends, which the graph shows. The forty thoughts in
+    // between change nothing in it, and a look runs omp, git and gh.
+    let during = looks() - before;
+    assert!(during <= 4, "looked {during} times");
 }
 
 /// Whether a permission request waits for the user.
