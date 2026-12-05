@@ -123,6 +123,8 @@ pub struct ActionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub object_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -442,6 +444,7 @@ pub fn ok_response(object_id: Option<String>, detail: Option<String>) -> Value {
     serde_json::to_value(ActionResponse {
         ok: true,
         session_id: None,
+        superseded_session_id: None,
         object_id,
         detail,
     })
@@ -452,8 +455,20 @@ pub fn ok_session_response(session_id: String, detail: Option<String>) -> Value 
     serde_json::to_value(ActionResponse {
         ok: true,
         session_id: Some(session_id),
+        superseded_session_id: None,
         object_id: None,
         detail,
+    })
+    .unwrap_or_else(|_| json!({ "ok": true }))
+}
+
+pub fn ok_superseded_response(session_id: String, superseded: String) -> Value {
+    serde_json::to_value(ActionResponse {
+        ok: true,
+        session_id: Some(session_id),
+        superseded_session_id: Some(superseded),
+        object_id: None,
+        detail: Some("forked".into()),
     })
     .unwrap_or_else(|_| json!({ "ok": true }))
 }

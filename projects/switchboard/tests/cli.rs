@@ -3840,6 +3840,63 @@ fn acp_drives_spawn_streaming_permissions_fork_and_lazy_resume() {
 }
 
 #[test]
+fn session_prompt_action_auto_resumes_closed_and_auto_forks_unbridged_live_sessions() {
+    let world = World::new();
+    world.session("s-closed", "Closed session", &[user("u1", "start")]);
+    world.session("s-live-ext", "Live terminal TUI", &[user("u1", "working")]);
+    world.hold(&["s-live-ext"]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+
+    // 1. `sessionPrompt` on closed `s-closed` automatically wakes it via ACP in place.
+    let wake_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "sessionPrompt",
+            "session": "s-closed",
+            "text": "resume seamlessly"
+        })
+        .to_string(),
+    );
+    assert_eq!(wake_reply.status, 200, "{}", wake_reply.body);
+    let wake_body: Value = serde_json::from_str(&wake_reply.body).unwrap();
+    assert_eq!(wake_body["sessionId"], "s-closed");
+    assert!(wake_body["supersededSessionId"].is_null());
+
+    // 2. `sessionPrompt` on unbridged live TUI `s-live-ext` automatically forks over ACP,
+    // sends the prompt, and marks `s-live-ext` superseded by the new ACP session.
+    let fork_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "sessionPrompt",
+            "session": "s-live-ext",
+            "text": "take over from switchboard"
+        })
+        .to_string(),
+    );
+    assert_eq!(fork_reply.status, 200, "{}", fork_reply.body);
+    let fork_body: Value = serde_json::from_str(&fork_reply.body).unwrap();
+    assert_eq!(fork_body["sessionId"], "acp-fork-1");
+    assert_eq!(fork_body["supersededSessionId"], "s-live-ext");
+
+    let updated = server.wait_for(|g| {
+        session(g, "s-live-ext")["supersededBy"] == "acp-fork-1"
+            && g["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "acp-fork-1" && s["controlMode"] == "acpHosted")
+    });
+    assert_eq!(session(&updated, "s-closed")["controlMode"], "acpHosted");
+    let log = logged(&agent.log, "take over from switchboard");
+    assert!(log.contains("resume seamlessly"), "{log}");
+}
+
+#[test]
 fn bridge_supports_steering_queue_pinning_and_full_entry_loading() {
     let world = World::new();
     let long_prompt = format!("LONG-START-{}", "x".repeat(18_000));

@@ -657,6 +657,103 @@ async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<()
     Err(failure(StatusCode::NOT_FOUND, "unknown session"))
 }
 
+/// Delivers a prompt through the session's active channel, automatically
+/// resuming unlocked sessions via ACP or forking-and-superseding an external
+/// live TUI whose file lock is held by another terminal process.
+async fn dispatch_session_prompt(
+    shared: &Shared,
+    session: String,
+    text: String,
+    id: Option<String>,
+    deliver_as: DeliveryMode,
+) -> Response {
+    if shared.acp.is_hosted(&session) {
+        return match shared.acp.prompt(&session, text, id, deliver_as).await {
+            Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
+            Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+        };
+    }
+    if shared.links.is_connected(&session) {
+        match shared
+            .links
+            .command(
+                &session,
+                Action::Prompt {
+                    text: text.clone(),
+                    id: id.clone(),
+                    deliver_as,
+                },
+            )
+            .await
+        {
+            Ok(()) => return Json(actions::ok_session_response(session, None)).into_response(),
+            Err(CommandError::Unanswered) => {
+                return failure(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "the session did not answer; it may or may not have acted",
+                );
+            }
+            Err(CommandError::Refused(why)) => return failure(StatusCode::BAD_GATEWAY, &why),
+            Err(CommandError::NotConnected) => {}
+        }
+    }
+    let Some((harness, cwd_raw, control_mode)) = lookup_session_meta(shared, &session).await else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    if !harness.supports_acp_resume() {
+        return failure(
+            StatusCode::CONFLICT,
+            "the session is not connected to switchboard",
+        );
+    }
+    let cwd = match WorkDir::parse(&cwd_raw) {
+        Ok(cwd) => cwd,
+        Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+    };
+    match control_mode {
+        ControlMode::ResumableViaAcp | ControlMode::AcpHosted | ControlMode::BridgeAttached => {
+            let resumed = match shared.acp.resume_session(harness, &session, &cwd).await {
+                Ok(sid) => sid,
+                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
+            };
+            match shared.acp.prompt(&resumed, text, id, deliver_as).await {
+                Ok(()) => Json(actions::ok_session_response(
+                    resumed,
+                    Some("resumed".into()),
+                ))
+                .into_response(),
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        ControlMode::ExternalLiveTui => {
+            let forked = match shared.acp.fork_session(harness, &session, &cwd, None).await {
+                Ok(sid) => sid,
+                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
+            };
+            if let Err(why) = shared.acp.prompt(&forked, text, id, deliver_as).await {
+                return failure(StatusCode::BAD_GATEWAY, &why);
+            }
+            let (reply, answer) = oneshot::channel();
+            if shared
+                .jobs
+                .send(Job::Mutate {
+                    mutation: Mutation::MarkSuperseded {
+                        donor: session.clone(),
+                        survivor: forked.clone(),
+                    },
+                    reply,
+                })
+                .await
+                .is_ok()
+            {
+                drop(answer.await);
+            }
+            Json(actions::ok_superseded_response(forked, session)).into_response()
+        }
+        ControlMode::ReadOnly => failure(StatusCode::CONFLICT, "this session is read-only"),
+    }
+}
+
 async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {
     Json(json!({
         "keymap": shared.keymap.preset,
@@ -776,6 +873,9 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
             if text.trim().is_empty() || text.chars().count() > PROMPT_CHARS {
                 return failure(
                     StatusCode::BAD_REQUEST,
@@ -785,20 +885,14 @@ async fn dispatch_action(
             if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
-            match command_checked(
+            dispatch_session_prompt(
                 &shared,
-                &session,
-                Action::Prompt {
-                    text,
-                    id,
-                    deliver_as: deliver_as.unwrap_or_default(),
-                },
+                session,
+                text,
+                id,
+                deliver_as.unwrap_or_default(),
             )
             .await
-            {
-                Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
-                Err(resp) => resp,
-            }
         }
         DaemonAction::SessionAbort { session } => {
             match command_checked(&shared, &session, Action::Abort).await {
