@@ -242,9 +242,12 @@ For the rest the model picks (see Model use) among the edges of kind
 at least three times and in the repository it works in. An agent that works
 on a pull request through git never touches it with `gh`, so the session
 only names it; what it names from other repositories is reading matter.
-Until the model has picked, and when its reply is unusable, the objects
+Before the model's first pick, and when its reply is unusable, the objects
 with the strongest kind of evidence are main, most touched first, at most
-three, and a `mentioned` object never is. Only main objects show as a
+three, and a `mentioned` object never is. While the model is asked again
+because the links changed, its last pick stands for the objects still
+offered, so the tags do not jump to the evidence and back. A session with
+no known repository is offered no mentions. Only main objects show as a
 session's tags and in its workstream. Every edge stays under Details, in
 the topology and in the relations between sessions.
 
@@ -663,9 +666,12 @@ therefore separates two planes:
      `ControlMode::ResumableViaAcp` and wake lazily into ACP when answered from
      the composer. The daemon first asks omp who holds the session: one that a
      terminal took since the last look would be resumed into a hidden fork
-     (see Findings). A session open in a terminal without the bridge is
-     answered through `session/fork`: the reply goes to the fork and the
-     terminal's copy is marked superseded. A session takes one
+     (see Findings). Resumes of one session take turns, and a reply waits
+     out a resume under way: the agent of that resume may hold the session
+     before the daemon lists it as hosted, and would be taken for a terminal.
+     A session open in a terminal without the bridge is answered through
+     `session/fork`: the reply goes to the fork and the terminal's copy is
+     marked superseded. A session takes one
      `session/prompt` at a time; a second
      one makes `omp` cancel the turn it is in. A message sent during a turn
      therefore goes out as `omp`'s `_session/steering` (`steer`, or
