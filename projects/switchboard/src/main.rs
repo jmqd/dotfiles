@@ -224,10 +224,12 @@ enum ActCommand {
     Spawn {
         #[arg(long, default_value = "omp")]
         harness: String,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         cwd: String,
         #[arg(long)]
         prompt: Option<String>,
+        #[arg(long)]
+        workstream: Option<String>,
     },
     /// Resume a closed session under Switchboard's ACP client.
     Resume {
@@ -634,6 +636,7 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             harness,
             cwd,
             prompt,
+            workstream,
         } => {
             let kind = match harness.as_str() {
                 "omp" => HarnessKind::Omp,
@@ -642,10 +645,16 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
                 "claude" => HarnessKind::Claude,
                 other => return Err(format!("unsupported ACP harness {other:?}")),
             };
+            let resolved_cwd = if cwd.trim().is_empty() && workstream.is_some() {
+                String::new()
+            } else {
+                full_cwd(&cwd)?
+            };
             DaemonAction::AcpSpawn {
                 harness: kind,
-                cwd: full_cwd(&cwd)?,
+                cwd: resolved_cwd,
                 prompt,
+                workstream,
             }
         }
         ActCommand::Resume { session, cwd } => DaemonAction::AcpResume {
@@ -736,6 +745,62 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         DaemonAction::UnmarkSuperseded { donor } => {
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.unmark_superseded(&donor).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::UpsertProject { id, name, hue } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let pid = engine.upsert_project(id, name, hue).await?;
+            println!("{}", actions::ok_response(Some(pid), None));
+            Ok(())
+        }
+        DaemonAction::DeleteProject { id } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let _ = engine.delete_project(&id).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::UpsertWorkstream {
+            id,
+            name,
+            project_id,
+            status,
+            summary,
+            decisions,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let wid = engine
+                .upsert_workstream(id, name, project_id, status, summary, decisions)
+                .await?;
+            println!("{}", actions::ok_response(Some(wid), None));
+            Ok(())
+        }
+        DaemonAction::DeleteWorkstream { id } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let _ = engine.delete_workstream(&id).await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::MoveSession {
+            session,
+            mut sessions,
+            workstream_id,
+        } => {
+            if let Some(s) = session {
+                sessions.push(s);
+            }
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            engine
+                .move_sessions_to_workstream(&sessions, workstream_id)
+                .await?;
+            println!("{}", actions::ok_response(None, None));
+            Ok(())
+        }
+        DaemonAction::TriageMark { items, disposition } => {
+            let pairs: Vec<(String, String)> =
+                items.into_iter().map(|it| (it.key, it.state_digest)).collect();
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            engine.mark_triage(&pairs, disposition).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
@@ -943,6 +1008,44 @@ async fn apply_mutation(
         }
         http::Mutation::UnmarkSuperseded { donor } => {
             let _ = engine.unmark_superseded(&donor).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::UpsertProject { id, name, hue } => {
+            let pid = engine.upsert_project(id, name, hue).await?;
+            Ok(actions::ok_response(Some(pid), None))
+        }
+        http::Mutation::DeleteProject { id } => {
+            let _ = engine.delete_project(&id).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::UpsertWorkstream {
+            id,
+            name,
+            project_id,
+            status,
+            summary,
+            decisions,
+        } => {
+            let wid = engine
+                .upsert_workstream(id, name, project_id, status, summary, decisions)
+                .await?;
+            Ok(actions::ok_response(Some(wid), None))
+        }
+        http::Mutation::DeleteWorkstream { id } => {
+            let _ = engine.delete_workstream(&id).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::MoveSession {
+            sessions,
+            workstream_id,
+        } => {
+            engine
+                .move_sessions_to_workstream(&sessions, workstream_id)
+                .await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::TriageMark { items, disposition } => {
+            engine.mark_triage(&items, disposition).await?;
             Ok(actions::ok_response(None, None))
         }
     }

@@ -33,6 +33,7 @@ use crate::keymap::KeymapConfig;
 use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
 use crate::review::{self, Mark, Owner, Review, Reviewed, Tools, Unavailable, Writer};
+use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
 use crate::transcript::EvidenceError;
 
@@ -62,6 +63,33 @@ pub enum Mutation {
     },
     UnmarkSuperseded {
         donor: String,
+    },
+    UpsertProject {
+        id: Option<String>,
+        name: String,
+        hue: Option<String>,
+    },
+    DeleteProject {
+        id: String,
+    },
+    UpsertWorkstream {
+        id: Option<String>,
+        name: Option<String>,
+        project_id: Option<String>,
+        status: Option<WorkstreamStatus>,
+        summary: Option<String>,
+        decisions: Option<String>,
+    },
+    DeleteWorkstream {
+        id: String,
+    },
+    MoveSession {
+        sessions: Vec<String>,
+        workstream_id: Option<String>,
+    },
+    TriageMark {
+        items: Vec<(String, String)>,
+        disposition: Option<TriageDisposition>,
     },
 }
 
@@ -1216,14 +1244,48 @@ async fn dispatch_action(
             harness,
             cwd,
             prompt,
+            workstream,
         } => {
-            let cwd = match WorkDir::parse(&cwd) {
+            let ws_id = workstream.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
+            let (ws_brief, ws_cwd) = match &ws_id {
+                Some(wid) => {
+                    let Some((brief, fallback_cwd)) = shared.live().workstream_spawn_context(wid)
+                    else {
+                        return failure(StatusCode::BAD_REQUEST, "unknown workstream");
+                    };
+                    (Some(brief), fallback_cwd)
+                }
+                None => (None, None),
+            };
+            let chosen_cwd = if cwd.trim().is_empty() {
+                ws_cwd.unwrap_or_default()
+            } else {
+                cwd
+            };
+            let cwd = match WorkDir::parse(&chosen_cwd) {
                 Ok(cwd) => cwd,
                 Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
             };
-            let init = prompt.filter(|p| !p.trim().is_empty()).map(|p| (p, None));
+            let init = prompt
+                .filter(|p| !p.trim().is_empty())
+                .map(|user_prompt| match &ws_brief {
+                    Some(brief) => (format!("{brief}\n\n---\n\n{user_prompt}"), None),
+                    None => (user_prompt, None),
+                });
             match shared.acp.create_session(harness, &cwd, init).await {
-                Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
+                Ok(sid) => {
+                    if let Some(wid) = ws_id {
+                        let _ = run_mutation(
+                            &shared,
+                            Mutation::MoveSession {
+                                sessions: vec![sid.clone()],
+                                workstream_id: Some(wid),
+                            },
+                        )
+                        .await;
+                    }
+                    Json(actions::ok_session_response(sid, None)).into_response()
+                }
                 Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
             }
         }
@@ -1312,6 +1374,95 @@ async fn dispatch_action(
                 }
                 Err(why) => failure(StatusCode::BAD_REQUEST, why),
             }
+        }
+        DaemonAction::UpsertProject { id, name, hue } => {
+            if let Some(ref pid) = id
+                && !links::valid_id(pid)
+            {
+                return failure(StatusCode::BAD_REQUEST, "malformed project id");
+            }
+            run_mutation(&shared, Mutation::UpsertProject { id, name, hue }).await
+        }
+        DaemonAction::DeleteProject { id } => {
+            if !links::valid_id(&id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed project id");
+            }
+            run_mutation(&shared, Mutation::DeleteProject { id }).await
+        }
+        DaemonAction::UpsertWorkstream {
+            id,
+            name,
+            project_id,
+            status,
+            summary,
+            decisions,
+        } => {
+            if let Some(ref wid) = id
+                && !links::valid_id(wid)
+            {
+                return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
+            }
+            run_mutation(
+                &shared,
+                Mutation::UpsertWorkstream {
+                    id,
+                    name,
+                    project_id,
+                    status,
+                    summary,
+                    decisions,
+                },
+            )
+            .await
+        }
+        DaemonAction::DeleteWorkstream { id } => {
+            if !links::valid_id(&id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
+            }
+            run_mutation(&shared, Mutation::DeleteWorkstream { id }).await
+        }
+        DaemonAction::MoveSession {
+            session,
+            mut sessions,
+            workstream_id,
+        } => {
+            if let Some(s) = session {
+                sessions.push(s);
+            }
+            if sessions.is_empty() || !sessions.iter().all(|s| links::valid_id(s)) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            if let Some(ref wid) = workstream_id
+                && !wid.is_empty()
+                && !links::valid_id(wid)
+            {
+                return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
+            }
+            run_mutation(
+                &shared,
+                Mutation::MoveSession {
+                    sessions,
+                    workstream_id,
+                },
+            )
+            .await
+        }
+        DaemonAction::TriageMark { items, disposition } => {
+            if items.is_empty() || items.len() > 200 {
+                return failure(StatusCode::BAD_REQUEST, "expected 1 to 200 triage items");
+            }
+            let pairs = items
+                .into_iter()
+                .map(|it| (it.key, it.state_digest))
+                .collect();
+            run_mutation(
+                &shared,
+                Mutation::TriageMark {
+                    items: pairs,
+                    disposition,
+                },
+            )
+            .await
         }
     }
 }

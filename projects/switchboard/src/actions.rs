@@ -19,10 +19,19 @@ use crate::object::{KindHint, ObjectKey};
 use crate::refs;
 use crate::review::MarkRequest;
 use crate::run::run;
+use crate::store::{TriageDisposition, WorkstreamStatus};
 
 const DAEMON_INFO: &str = "daemon.json";
 const LOGIN_PAGE: &str = "login.html";
 const MAX_URL_LEN: usize = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageItemInput {
+    pub key: String,
+    #[serde(default, rename = "stateDigest", alias = "state_digest")]
+    pub state_digest: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -82,12 +91,16 @@ pub enum DaemonAction {
     SessionAbort {
         session: String,
     },
-    /// Spawns a fresh ACP-hosted session (`session/new`).
+    /// Spawns a fresh ACP-hosted session (`session/new`), optionally seeded with
+    /// an existing workstream's context and assigned to that workstream.
     AcpSpawn {
         harness: HarnessKind,
+        #[serde(default)]
         cwd: String,
         #[serde(default)]
         prompt: Option<String>,
+        #[serde(default)]
+        workstream: Option<String>,
     },
     /// Resumes an existing session over ACP (`session/resume` / `session/load`).
     AcpResume {
@@ -128,6 +141,50 @@ pub enum DaemonAction {
         id: Option<String>,
         #[serde(default, rename = "deliverAs", alias = "deliver_as")]
         deliver_as: Option<DeliveryMode>,
+    },
+    /// Creates or updates a durable top-level project.
+    UpsertProject {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        #[serde(default)]
+        hue: Option<String>,
+    },
+    DeleteProject {
+        id: String,
+    },
+    /// Creates, promotes, or updates a durable workstream.
+    UpsertWorkstream {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, rename = "projectId", alias = "project_id")]
+        project_id: Option<String>,
+        #[serde(default)]
+        status: Option<WorkstreamStatus>,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        decisions: Option<String>,
+    },
+    DeleteWorkstream {
+        id: String,
+    },
+    /// Assigns one or more sessions to a durable workstream (or clears with `None`).
+    MoveSession {
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        sessions: Vec<String>,
+        #[serde(default, rename = "workstreamId", alias = "workstream_id")]
+        workstream_id: Option<String>,
+    },
+    /// Marks one or more inbox/triage items `seen` or `snoozed` (or clears when `None`).
+    TriageMark {
+        items: Vec<TriageItemInput>,
+        #[serde(default)]
+        disposition: Option<TriageDisposition>,
     },
 }
 

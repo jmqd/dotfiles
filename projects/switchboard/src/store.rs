@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use turso::transaction::TransactionBehavior;
 use turso::{Builder, Connection, Database};
 
@@ -29,7 +30,7 @@ use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -94,6 +95,48 @@ CREATE TABLE superseded_sessions (
     donor_id    TEXT PRIMARY KEY,
     survivor_id TEXT NOT NULL,
     created_at  INTEGER NOT NULL
+);
+",
+    "
+CREATE TABLE projects (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    hue        TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE durable_workstreams (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT,
+    name       TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    summary    TEXT,
+    decisions  TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE workstream_sessions (
+    session_id    TEXT PRIMARY KEY,
+    workstream_id TEXT NOT NULL,
+    created_at    INTEGER NOT NULL
+);
+CREATE TABLE triage_states (
+    item_key     TEXT PRIMARY KEY,
+    disposition  TEXT NOT NULL,
+    state_digest TEXT NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE TABLE watches (
+    id         TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE watch_events (
+    id         TEXT PRIMARY KEY,
+    watch_id   TEXT NOT NULL,
+    fired_at   INTEGER NOT NULL,
+    record     TEXT NOT NULL
 );
 ",
 ];
@@ -164,6 +207,93 @@ pub struct PinnedEdge {
     pub key: ObjectKey,
     pub hint: Option<KindHint>,
     pub note: Option<String>,
+}
+
+/// A durable top-level project grouping workstreams.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hue: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkstreamStatus {
+    #[default]
+    Active,
+    Parked,
+    Done,
+}
+
+impl WorkstreamStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkstreamStatus::Active => "active",
+            WorkstreamStatus::Parked => "parked",
+            WorkstreamStatus::Done => "done",
+        }
+    }
+
+    pub fn parse(raw: &str) -> WorkstreamStatus {
+        match raw {
+            "parked" => WorkstreamStatus::Parked,
+            "done" => WorkstreamStatus::Done,
+            _ => WorkstreamStatus::Active,
+        }
+    }
+}
+
+/// A durable workstream stored across session lifetimes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableWorkstream {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub name: String,
+    pub status: WorkstreamStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TriageDisposition {
+    Seen,
+    Snoozed,
+}
+
+impl TriageDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TriageDisposition::Seen => "seen",
+            TriageDisposition::Snoozed => "snoozed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> TriageDisposition {
+        match raw {
+            "snoozed" => TriageDisposition::Snoozed,
+            _ => TriageDisposition::Seen,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriageRecord {
+    pub item_key: String,
+    pub disposition: TriageDisposition,
+    pub state_digest: String,
+    pub updated_at: i64,
 }
 
 /// What a model reply answers.
@@ -506,6 +636,226 @@ impl Store {
         Ok(removed > 0)
     }
 
+    pub async fn projects(&self) -> Result<Vec<ProjectRecord>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, name, hue, created_at, updated_at FROM projects ORDER BY name, id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                hue: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn put_project(&self, project: &ProjectRecord) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO projects (id, name, hue, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (id) DO UPDATE SET
+                     name = excluded.name,
+                     hue = excluded.hue,
+                     updated_at = excluded.updated_at",
+                (
+                    project.id.as_str(),
+                    project.name.as_str(),
+                    project.hue.as_deref(),
+                    project.created_at,
+                    project.updated_at,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_project(&self, id: &str) -> Result<bool, Error> {
+        self.conn
+            .execute(
+                "UPDATE durable_workstreams SET project_id = NULL WHERE project_id = ?1",
+                (id,),
+            )
+            .await?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM projects WHERE id = ?1", (id,))
+            .await?;
+        Ok(removed > 0)
+    }
+
+    pub async fn durable_workstreams(&self) -> Result<Vec<DurableWorkstream>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, project_id, name, status, summary, decisions, created_at, updated_at
+                 FROM durable_workstreams ORDER BY updated_at DESC, id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let status_raw: String = row.get(3)?;
+            out.push(DurableWorkstream {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                name: row.get(2)?,
+                status: WorkstreamStatus::parse(&status_raw),
+                summary: row.get(4)?,
+                decisions: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn put_durable_workstream(&self, ws: &DurableWorkstream) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO durable_workstreams
+                     (id, project_id, name, status, summary, decisions, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (id) DO UPDATE SET
+                     project_id = excluded.project_id,
+                     name = excluded.name,
+                     status = excluded.status,
+                     summary = excluded.summary,
+                     decisions = excluded.decisions,
+                     updated_at = excluded.updated_at",
+                (
+                    ws.id.as_str(),
+                    ws.project_id.as_deref(),
+                    ws.name.as_str(),
+                    ws.status.as_str(),
+                    ws.summary.as_deref(),
+                    ws.decisions.as_deref(),
+                    ws.created_at,
+                    ws.updated_at,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_durable_workstream(&self, id: &str) -> Result<bool, Error> {
+        self.conn
+            .execute(
+                "DELETE FROM workstream_sessions WHERE workstream_id = ?1",
+                (id,),
+            )
+            .await?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM durable_workstreams WHERE id = ?1", (id,))
+            .await?;
+        Ok(removed > 0)
+    }
+
+    pub async fn workstream_sessions(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT session_id, workstream_id FROM workstream_sessions",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    pub async fn put_workstream_session(
+        &self,
+        session_id: &str,
+        workstream_id: Option<&str>,
+        now: i64,
+    ) -> Result<(), Error> {
+        match workstream_id.filter(|w| !w.trim().is_empty()) {
+            Some(ws_id) => {
+                self.conn
+                    .execute(
+                        "INSERT INTO workstream_sessions (session_id, workstream_id, created_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT (session_id) DO UPDATE SET workstream_id = excluded.workstream_id",
+                        (session_id, ws_id, now),
+                    )
+                    .await?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "DELETE FROM workstream_sessions WHERE session_id = ?1",
+                        (session_id,),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn triage_states(&self) -> Result<Vec<TriageRecord>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT item_key, disposition, state_digest, updated_at FROM triage_states",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let disp: String = row.get(1)?;
+            out.push(TriageRecord {
+                item_key: row.get(0)?,
+                disposition: TriageDisposition::parse(&disp),
+                state_digest: row.get(2)?,
+                updated_at: row.get(3)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn put_triage_state(&self, record: &TriageRecord) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO triage_states (item_key, disposition, state_digest, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (item_key) DO UPDATE SET
+                     disposition = excluded.disposition,
+                     state_digest = excluded.state_digest,
+                     updated_at = excluded.updated_at",
+                (
+                    record.item_key.as_str(),
+                    record.disposition.as_str(),
+                    record.state_digest.as_str(),
+                    record.updated_at,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_triage_state(&self, item_key: &str) -> Result<bool, Error> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM triage_states WHERE item_key = ?1",
+                (item_key,),
+            )
+            .await?;
+        Ok(removed > 0)
+    }
+
     pub async fn put_reply(
         &self,
         digest: &str,
@@ -630,7 +980,16 @@ impl Store {
                     (session_id.as_str(),),
                 )
                 .await?;
+            self.conn
+                .execute(
+                    "DELETE FROM workstream_sessions WHERE session_id = ?1",
+                    (session_id.as_str(),),
+                )
+                .await?;
         }
+        self.conn
+            .execute("DELETE FROM triage_states WHERE updated_at < ?1", (cutoff,))
+            .await?;
         Ok(Pruned {
             transcripts,
             objects: self

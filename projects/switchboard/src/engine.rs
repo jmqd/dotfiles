@@ -19,7 +19,10 @@ use crate::keymap::KeymapConfig;
 use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
-use crate::store::{self, About, PinnedEdge, Store, StoredResolution, Used};
+use crate::store::{
+    self, About, DurableWorkstream, PinnedEdge, ProjectRecord, Store, StoredResolution,
+    TriageDisposition, TriageRecord, Used, WorkstreamStatus,
+};
 use crate::think::{Ask, Inference, Narration, PasteFacts};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
 use crate::worktree::{self, Worktree, WorktreeView};
@@ -207,6 +210,12 @@ pub struct SessionView {
     pub summary: Option<Summary>,
     /// Name of the model-assigned group the session belongs to.
     pub initiative: Option<String>,
+    /// Workstream id this session belongs to, when grouped or explicitly assigned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<String>,
+    /// True when the session's latest finished or waiting state has not been marked seen.
+    #[serde(default)]
+    pub unread: bool,
     pub liveness: Liveness,
     pub activity: Activity,
     pub tty: Option<String>,
@@ -380,13 +389,52 @@ pub struct OverlapView {
 #[serde(rename_all = "camelCase")]
 pub struct WorkstreamView {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub name: String,
+    pub status: WorkstreamStatus,
+    pub durable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<String>,
     pub inferred: bool,
     pub sessions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed_sessions: Vec<String>,
     pub objects: Vec<String>,
     pub overlaps: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InboxKind {
+    Permission,
+    AgentWaiting,
+    CriticalOverlap,
+    PrAttention,
+    TurnUnread,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItemView {
+    pub key: String,
+    pub kind: InboxKind,
+    pub state_digest: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub target_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<acp::PermissionOptionView>,
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -402,9 +450,12 @@ pub struct Graph {
     pub history_count: usize,
     /// Days the history window reaches back.
     pub history_days: u64,
+    /// Durable top-level projects grouping workstreams.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectRecord>,
     /// Model-assigned groups of sessions.
     pub initiatives: Vec<InitiativeView>,
-    /// Groups of related sessions (model initiatives plus deterministic PR/branch clusters).
+    /// Groups of related sessions (durable workstreams merged with model & PR/branch clusters).
     pub workstreams: Vec<WorkstreamView>,
     /// Live session pairs working on overlapping pull requests, branches, worktrees or files.
     pub overlaps: Vec<OverlapView>,
@@ -412,6 +463,9 @@ pub struct Graph {
     pub muted_overlaps: Vec<[String; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_permissions: Vec<acp::PermissionView>,
+    /// Unified actionable triage items awaiting disposition.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inbox: Vec<InboxItemView>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -517,6 +571,11 @@ pub struct Engine {
     pinned: Vec<PinnedEdge>,
     muted_overlaps: BTreeSet<[String; 2]>,
     superseded: BTreeMap<String, String>,
+    pub(crate) projects: BTreeMap<String, ProjectRecord>,
+    pub(crate) durable_workstreams: BTreeMap<String, DurableWorkstream>,
+    pub(crate) workstream_sessions: BTreeMap<String, String>,
+    pub(crate) triage_states: BTreeMap<String, TriageRecord>,
+    last_workstreams: Vec<WorkstreamView>,
     links: Option<Arc<Links>>,
     acp: Option<Arc<AcpHub>>,
     /// What the hub hosted when the refresh under way began. A graph is made
@@ -580,6 +639,11 @@ impl Engine {
             pinned: Vec::new(),
             muted_overlaps: BTreeSet::new(),
             superseded: BTreeMap::new(),
+            projects: BTreeMap::new(),
+            durable_workstreams: BTreeMap::new(),
+            workstream_sessions: BTreeMap::new(),
+            triage_states: BTreeMap::new(),
+            last_workstreams: Vec::new(),
             links: None,
             acp: None,
             hosted: Arc::default(),
@@ -616,6 +680,33 @@ impl Engine {
             .superseded_sessions()
             .await?
             .into_iter()
+            .collect();
+        self.projects = self
+            .store
+            .projects()
+            .await?
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect();
+        self.durable_workstreams = self
+            .store
+            .durable_workstreams()
+            .await?
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect();
+        self.workstream_sessions = self
+            .store
+            .workstream_sessions()
+            .await?
+            .into_iter()
+            .collect();
+        self.triage_states = self
+            .store
+            .triage_states()
+            .await?
+            .into_iter()
+            .map(|t| (t.item_key.clone(), t))
             .collect();
         Ok(())
     }
@@ -723,6 +814,239 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         self.superseded.remove(donor);
         Ok(removed)
+    }
+
+    pub async fn upsert_project(
+        &mut self,
+        id: Option<String>,
+        name: String,
+        hue: Option<String>,
+    ) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("project name cannot be empty".into());
+        }
+        let now = unix_seconds();
+        let pid = id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "proj-{}",
+                    hex(&Sha256::digest(format!("{trimmed}:{now}").as_bytes())[..4])
+                )
+            });
+        let created_at = self.projects.get(&pid).map_or(now, |p| p.created_at);
+        let record = ProjectRecord {
+            id: pid.clone(),
+            name: clip(trimmed, 80),
+            hue: hue
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty()),
+            created_at,
+            updated_at: now,
+        };
+        self.store
+            .put_project(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.projects.insert(pid.clone(), record);
+        Ok(pid)
+    }
+
+    pub async fn delete_project(&mut self, id: &str) -> Result<bool, String> {
+        let removed = self
+            .store
+            .delete_project(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.projects.remove(id);
+        for ws in self.durable_workstreams.values_mut() {
+            if ws.project_id.as_deref() == Some(id) {
+                ws.project_id = None;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Creates or updates a durable workstream. Passing the `id` of an inferred
+    /// workstream promotes it in place and records its current members.
+    pub async fn upsert_workstream(
+        &mut self,
+        id: Option<String>,
+        name: Option<String>,
+        project_id: Option<String>,
+        status: Option<WorkstreamStatus>,
+        summary: Option<String>,
+        decisions: Option<String>,
+    ) -> Result<String, String> {
+        let now = unix_seconds();
+        let clean_opt = |s: &str, max: usize| {
+            let trimmed = clip(s.trim(), max);
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        let requested_id = id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let existing = requested_id
+            .as_deref()
+            .and_then(|wid| self.durable_workstreams.get(wid).cloned());
+        let inferred = requested_id.as_deref().and_then(|wid| {
+            self.last_workstreams
+                .iter()
+                .find(|w| w.id == wid)
+                .cloned()
+        });
+
+        let wid = requested_id.unwrap_or_else(|| {
+            let seed = name.as_deref().unwrap_or("workstream");
+            format!(
+                "ws-{}",
+                hex(&Sha256::digest(format!("{seed}:{now}").as_bytes())[..4])
+            )
+        });
+
+        let final_name = name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .or_else(|| inferred.as_ref().map(|i| i.name.clone()))
+            .ok_or_else(|| "workstream name cannot be empty".to_owned())?;
+
+        let record = DurableWorkstream {
+            id: wid.clone(),
+            project_id: match project_id {
+                Some(pid) => clean_opt(&pid, 64),
+                None => existing.as_ref().and_then(|e| e.project_id.clone()),
+            },
+            name: clip(&final_name, 100),
+            status: status
+                .or_else(|| existing.as_ref().map(|e| e.status))
+                .unwrap_or(WorkstreamStatus::Active),
+            summary: match summary {
+                Some(sum) => clean_opt(&sum, 800),
+                None => existing
+                    .as_ref()
+                    .and_then(|e| e.summary.clone())
+                    .or_else(|| inferred.as_ref().and_then(|i| i.summary.clone())),
+            },
+            decisions: match decisions {
+                Some(dec) => clean_opt(&dec, 4000),
+                None => existing.as_ref().and_then(|e| e.decisions.clone()),
+            },
+            created_at: existing.as_ref().map_or(now, |e| e.created_at),
+            updated_at: now,
+        };
+
+        self.store
+            .put_durable_workstream(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.durable_workstreams.insert(wid.clone(), record);
+
+        // When promoting an inferred workstream for the first time, persist its
+        // current member sessions so they remain attached across restarts.
+        if existing.is_none()
+            && let Some(inf) = inferred
+        {
+            for sid in inf.sessions {
+                if !self.workstream_sessions.contains_key(&sid) {
+                    self.store
+                        .put_workstream_session(&sid, Some(&wid), now)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.workstream_sessions.insert(sid, wid.clone());
+                }
+            }
+        }
+        Ok(wid)
+    }
+
+    pub async fn delete_workstream(&mut self, id: &str) -> Result<bool, String> {
+        let removed = self
+            .store
+            .delete_durable_workstream(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.durable_workstreams.remove(id);
+        self.workstream_sessions.retain(|_, wid| wid != id);
+        Ok(removed)
+    }
+
+    pub async fn move_sessions_to_workstream(
+        &mut self,
+        sessions: &[String],
+        workstream_id: Option<String>,
+    ) -> Result<(), String> {
+        let target = workstream_id
+            .map(|w| w.trim().to_owned())
+            .filter(|w| !w.is_empty());
+        if let Some(ref wid) = target
+            && !self.durable_workstreams.contains_key(wid)
+        {
+            // Promote an inferred workstream if targeted by id, else error cleanly.
+            if self.last_workstreams.iter().any(|w| w.id == *wid) {
+                let _ = self
+                    .upsert_workstream(Some(wid.clone()), None, None, None, None, None)
+                    .await?;
+            } else {
+                return Err(format!("unknown workstream {wid}"));
+            }
+        }
+        let now = unix_seconds();
+        for sid in sessions {
+            let sid = sid.trim();
+            if sid.is_empty() {
+                continue;
+            }
+            self.store
+                .put_workstream_session(sid, target.as_deref(), now)
+                .await
+                .map_err(|e| e.to_string())?;
+            match &target {
+                Some(wid) => {
+                    self.workstream_sessions.insert(sid.to_owned(), wid.clone());
+                }
+                None => {
+                    self.workstream_sessions.remove(sid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn mark_triage(
+        &mut self,
+        items: &[(String, String)],
+        disposition: Option<TriageDisposition>,
+    ) -> Result<(), String> {
+        let now = unix_seconds();
+        for (item_key, state_digest) in items {
+            if item_key.trim().is_empty() {
+                continue;
+            }
+            match disposition {
+                Some(disp) => {
+                    let rec = TriageRecord {
+                        item_key: item_key.clone(),
+                        disposition: disp,
+                        state_digest: state_digest.clone(),
+                        updated_at: now,
+                    };
+                    self.store
+                        .put_triage_state(&rec)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.triage_states.insert(item_key.clone(), rec);
+                }
+                None => {
+                    self.store
+                        .delete_triage_state(item_key)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.triage_states.remove(item_key);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Notes that the build under way needed the reply to `digest`.
@@ -1151,13 +1475,44 @@ impl Engine {
             .cloned()
             .collect();
 
-        let workstreams = build_workstreams(&views, &details, &initiative_views, &overlaps);
+        let workstreams = build_workstreams(
+            &views,
+            &details,
+            &initiative_views,
+            &overlaps,
+            &self.durable_workstreams,
+            &self.workstream_sessions,
+        );
         let mut group_slot: HashMap<String, String> = HashMap::new();
         for ws in &workstreams {
             for sid in &ws.sessions {
                 group_slot.insert(sid.clone(), format!("0:{}", ws.id));
             }
         }
+        // Populate `workstream_id` and `unread` on each session view.
+        let ws_of_session: HashMap<String, String> = workstreams
+            .iter()
+            .flat_map(|ws| ws.sessions.iter().map(move |sid| (sid.clone(), ws.id.clone())))
+            .collect();
+        for v in &mut views {
+            v.workstream_id = ws_of_session
+                .get(&v.id)
+                .cloned()
+                .or_else(|| self.workstream_sessions.get(&v.id).cloned());
+            if v.liveness == Liveness::Live
+                && v.superseded_by.is_none()
+                && matches!(v.activity, Activity::WaitingOnUser | Activity::Idle)
+            {
+                let item_key = format!("session:{}", v.id);
+                let digest = format!("{:?}:{}", v.activity, v.modified);
+                let dismissed = self
+                    .triage_states
+                    .get(&item_key)
+                    .is_some_and(|t| t.state_digest == digest);
+                v.unread = !dismissed;
+            }
+        }
+
         let mut group_urgency: HashMap<String, (Activity, std::cmp::Reverse<u64>)> = HashMap::new();
         for v in &views {
             let slot = group_slot
@@ -1211,15 +1566,41 @@ impl Engine {
                 .sort_by_key(|sid| order.get(sid.as_str()).copied().unwrap_or(usize::MAX));
         }
         workstreams.sort_by_key(|ws| {
-            ws.sessions
+            let status_rank = match ws.status {
+                WorkstreamStatus::Active => 0usize,
+                WorkstreamStatus::Parked => 1,
+                WorkstreamStatus::Done => 2,
+            };
+            let first_order = ws
+                .sessions
                 .first()
                 .and_then(|sid| order.get(sid.as_str()).copied())
-                .unwrap_or(usize::MAX)
+                .unwrap_or(usize::MAX);
+            (status_rank, first_order, ws.name.clone())
         });
+        if thinking == Thinking::Ask {
+            self.last_workstreams.clone_from(&workstreams);
+        }
 
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
         let pending_permissions = self.hosted.permissions.clone();
+        let projects: Vec<ProjectRecord> = if thinking == Thinking::Ask {
+            self.projects.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let inbox = if thinking == Thinking::Ask {
+            build_inbox(
+                &views,
+                &details,
+                &overlaps,
+                &pending_permissions,
+                &self.triage_states,
+            )
+        } else {
+            Vec::new()
+        };
         Ok(Snapshot {
             graph: Graph {
                 version: 0,
@@ -1227,11 +1608,13 @@ impl Engine {
                 lease_error: None,
                 history_count: 0,
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
+                projects,
                 initiatives: initiative_views,
                 workstreams,
                 overlaps,
                 muted_overlaps,
                 pending_permissions,
+                inbox,
                 sessions: views,
                 objects,
             },
@@ -1888,6 +2271,8 @@ impl Engine {
             short_summary: narration.short_summary,
             summary: narration.summary,
             initiative,
+            workstream_id: None,
+            unread: false,
             liveness: session.liveness,
             activity: derived_activity,
             tty,
@@ -1988,14 +2373,51 @@ impl Engine {
     }
 }
 
-/// Combines model-assigned initiatives with deterministic overlap/lineage
-/// clusters of ungrouped sessions so overlapping sessions share a workstream
-/// even when model use is off or has not answered yet.
+impl Snapshot {
+    /// Builds an inherited context prefix and default working directory when
+    /// spawning a new ACP session inside an existing workstream.
+    pub fn workstream_spawn_context(&self, ws_id: &str) -> Option<(String, Option<String>)> {
+        let ws = self.graph.workstreams.iter().find(|w| w.id == ws_id)?;
+        let by_id: HashMap<&str, &SessionView> = self
+            .graph
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        let default_cwd = ws
+            .sessions
+            .iter()
+            .find_map(|sid| by_id.get(sid.as_str()).map(|s| s.cwd.clone()));
+        let mut lines = vec![format!("Workstream context: {}", ws.name)];
+        if let Some(summary) = ws.summary.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("Summary: {summary}"));
+        }
+        if let Some(decisions) = ws.decisions.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("Pinned decisions / invariants:\n{decisions}"));
+        }
+        let mut linked = Vec::new();
+        for oid in ws.objects.iter().take(8) {
+            if let Some(detail) = self.details.get(oid) {
+                let url = detail.view.url.as_deref().unwrap_or(&detail.key);
+                linked.push(format!("- {} ({url})", detail.view.label));
+            }
+        }
+        if !linked.is_empty() {
+            lines.push(format!("Linked objects:\n{}", linked.join("\n")));
+        }
+        Some((lines.join("\n"), default_cwd))
+    }
+}
+
+/// Combines durable stored workstreams, explicit session assignments,
+/// model-assigned initiatives, and deterministic overlap/lineage clusters.
 fn build_workstreams(
     views: &[SessionView],
     details: &BTreeMap<String, ObjectDetail>,
     initiatives: &[InitiativeView],
     overlaps: &[OverlapView],
+    durable: &BTreeMap<String, DurableWorkstream>,
+    explicit_sessions: &BTreeMap<String, String>,
 ) -> Vec<WorkstreamView> {
     let by_id: HashMap<&str, &SessionView> = views.iter().map(|v| (v.id.as_str(), v)).collect();
     let collect_objects = |members: &[String]| -> Vec<String> {
@@ -2019,28 +2441,102 @@ fn build_workstreams(
             .count()
     };
 
-    let mut assigned: HashSet<&str> = HashSet::new();
+    let mut assigned: HashSet<String> = HashSet::new();
     let mut workstreams = Vec::new();
-    for init in initiatives {
-        for sid in &init.sessions {
-            assigned.insert(sid.as_str());
+    let mut claimed_initiatives: HashSet<usize> = HashSet::new();
+
+    // 1. Durable workstreams first (preserving explicit session assignments,
+    // closed session history, lifecycle status, project, and decisions).
+    for (wid, dws) in durable {
+        let mut live_members = Vec::new();
+        let mut closed_members = Vec::new();
+        for (sid, target_wid) in explicit_sessions {
+            if target_wid != wid {
+                continue;
+            }
+            if let Some(sv) = by_id.get(sid.as_str()) {
+                if sv.liveness == Liveness::Live {
+                    live_members.push(sid.clone());
+                } else {
+                    closed_members.push(sid.clone());
+                }
+                assigned.insert(sid.clone());
+            } else {
+                closed_members.push(sid.clone());
+            }
+        }
+        let mut inferred_summary = None;
+        for (idx, init) in initiatives.iter().enumerate() {
+            let init_id = hex(&Sha256::digest(format!("init:{}", init.name).as_bytes())[..6]);
+            if init_id == *wid || init.name.eq_ignore_ascii_case(&dws.name) {
+                claimed_initiatives.insert(idx);
+                inferred_summary = init.summary.clone();
+                for sid in &init.sessions {
+                    if !explicit_sessions.contains_key(sid) && assigned.insert(sid.clone()) {
+                        live_members.push(sid.clone());
+                    }
+                }
+            }
+        }
+        workstreams.push(WorkstreamView {
+            id: wid.clone(),
+            project_id: dws.project_id.clone(),
+            name: dws.name.clone(),
+            status: dws.status,
+            durable: true,
+            summary: dws.summary.clone().or(inferred_summary),
+            decisions: dws.decisions.clone(),
+            inferred: false,
+            objects: collect_objects(&live_members),
+            overlaps: count_overlaps(&live_members),
+            sessions: live_members,
+            closed_sessions: closed_members,
+        });
+    }
+
+    // Reserve any remaining explicit session overrides before inferred grouping.
+    for sid in explicit_sessions.keys() {
+        assigned.insert(sid.clone());
+    }
+
+    // 2. Remaining model-assigned initiatives.
+    for (idx, init) in initiatives.iter().enumerate() {
+        if claimed_initiatives.contains(&idx) {
+            continue;
+        }
+        let members: Vec<String> = init
+            .sessions
+            .iter()
+            .filter(|sid| assigned.insert((*sid).clone()))
+            .cloned()
+            .collect();
+        if members.len() < 2 {
+            for sid in members {
+                assigned.remove(&sid);
+            }
+            continue;
         }
         let id = hex(&Sha256::digest(format!("init:{}", init.name).as_bytes())[..6]);
         workstreams.push(WorkstreamView {
             id,
+            project_id: None,
             name: init.name.clone(),
+            status: WorkstreamStatus::Active,
+            durable: false,
             summary: init.summary.clone(),
+            decisions: None,
             inferred: true,
-            objects: collect_objects(&init.sessions),
-            overlaps: count_overlaps(&init.sessions),
-            sessions: init.sessions.clone(),
+            objects: collect_objects(&members),
+            overlaps: count_overlaps(&members),
+            sessions: members,
+            closed_sessions: Vec::new(),
         });
     }
 
-    // Group remaining live sessions connected by an overlap or lineage.
+    // 3. Group remaining live sessions connected by an overlap or lineage.
     let unassigned: Vec<&SessionView> = views
         .iter()
-        .filter(|v| v.liveness == Liveness::Live && !assigned.contains(v.id.as_str()))
+        .filter(|v| v.liveness == Liveness::Live && !assigned.contains(&v.id))
         .collect();
     if unassigned.len() < 2 {
         return workstreams;
@@ -2109,13 +2605,202 @@ fn build_workstreams(
         let id = hex(&Sha256::digest(format!("det:{}", members.join(",")).as_bytes())[..6]);
         workstreams.push(WorkstreamView {
             id,
+            project_id: None,
             name,
+            status: WorkstreamStatus::Active,
+            durable: false,
             summary: None,
+            decisions: None,
             inferred: false,
             overlaps: count_overlaps(&members),
             objects,
             sessions: members,
+            closed_sessions: Vec::new(),
         });
     }
     workstreams
+}
+
+/// Synthesizes the unified triage / inbox queue sorted by urgency and filtered
+/// against seen/snoozed `triage_states`.
+fn build_inbox(
+    views: &[SessionView],
+    details: &BTreeMap<String, ObjectDetail>,
+    overlaps: &[OverlapView],
+    permissions: &[acp::PermissionView],
+    triage_states: &BTreeMap<String, TriageRecord>,
+) -> Vec<InboxItemView> {
+    let by_id: HashMap<&str, &SessionView> = views.iter().map(|v| (v.id.as_str(), v)).collect();
+    let is_dismissed = |key: &str, digest: &str| {
+        triage_states
+            .get(key)
+            .is_some_and(|rec| rec.state_digest == digest)
+    };
+    let mut items = Vec::new();
+    let mut perm_sessions = HashSet::new();
+
+    // 1. Pending ACP permissions
+    for perm in permissions {
+        perm_sessions.insert(perm.session.as_str());
+        let sess = by_id.get(perm.session.as_str());
+        let key = format!("perm:{}", perm.request_id);
+        let digest = perm.request_id.clone();
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+        items.push(InboxItemView {
+            key,
+            kind: InboxKind::Permission,
+            state_digest: digest,
+            title: perm.title.clone(),
+            detail: sess.map(|s| s.title.clone()),
+            target_uri: format!("session:{}", perm.session),
+            session_id: Some(perm.session.clone()),
+            object_id: None,
+            request_id: Some(perm.request_id.clone()),
+            options: perm.options.clone(),
+            at: sess.map_or(0, |s| s.modified),
+        });
+    }
+
+    // 2. Sessions waiting on user (tool approval or ask)
+    for v in views {
+        if v.liveness != Liveness::Live || v.superseded_by.is_some() {
+            continue;
+        }
+        if v.activity == Activity::WaitingOnUser && !perm_sessions.contains(v.id.as_str()) {
+            let key = format!("session:{}", v.id);
+            let digest = format!("{:?}:{}", v.activity, v.modified);
+            if !is_dismissed(&key, &digest) {
+                items.push(InboxItemView {
+                    key,
+                    kind: InboxKind::AgentWaiting,
+                    state_digest: digest,
+                    title: v.title.clone(),
+                    detail: v
+                        .short_summary
+                        .clone()
+                        .or_else(|| v.summary.as_ref().map(|s| s.text.clone())),
+                    target_uri: format!("session:{}", v.id),
+                    session_id: Some(v.id.clone()),
+                    object_id: None,
+                    request_id: None,
+                    options: Vec::new(),
+                    at: v.modified,
+                });
+            }
+        }
+    }
+
+    // 3. High-severity worktree overlaps
+    for ov in overlaps {
+        if ov.severity != OverlapSeverity::High {
+            continue;
+        }
+        let key = format!("overlap:{}:{}", ov.sessions[0], ov.sessions[1]);
+        let digest = serde_json::to_string(&ov.details).unwrap_or_default();
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+        let a_title = by_id
+            .get(ov.sessions[0].as_str())
+            .map_or(ov.sessions[0].as_str(), |s| s.title.as_str());
+        let b_title = by_id
+            .get(ov.sessions[1].as_str())
+            .map_or(ov.sessions[1].as_str(), |s| s.title.as_str());
+        let at = [ov.sessions[0].as_str(), ov.sessions[1].as_str()]
+            .iter()
+            .filter_map(|id| by_id.get(id).map(|s| s.modified))
+            .max()
+            .unwrap_or(0);
+        items.push(InboxItemView {
+            key,
+            kind: InboxKind::CriticalOverlap,
+            state_digest: digest,
+            title: format!("{a_title} ↔ {b_title}"),
+            detail: Some("High-severity worktree or active PR collision".into()),
+            target_uri: format!("overlap:{}:{}", ov.sessions[0], ov.sessions[1]),
+            session_id: Some(ov.sessions[0].clone()),
+            object_id: None,
+            request_id: None,
+            options: Vec::new(),
+            at,
+        });
+    }
+
+    // 4. Open PRs with failing CI, changes requested, or unresolved review threads
+    for detail in details.values() {
+        let obj = &detail.view;
+        if obj.kind != ObjectKind::PullRequest
+            || !matches!(obj.state, StateView::Open | StateView::Draft)
+        {
+            continue;
+        }
+        let mut reasons = Vec::new();
+        if obj.ci_state == Some(CiState::Failure) {
+            reasons.push("CI failing".to_owned());
+        }
+        if obj.review_decision == Some(ReviewDecision::ChangesRequested) {
+            reasons.push("changes requested".to_owned());
+        }
+        if obj.unresolved_threads > 0 {
+            reasons.push(format!("{} unresolved review threads", obj.unresolved_threads));
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        let key = format!("pr:{}", obj.id);
+        let digest = reasons.join("|");
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+        let owner_session = detail.sessions.first().map(|s| s.session.clone());
+        items.push(InboxItemView {
+            key,
+            kind: InboxKind::PrAttention,
+            state_digest: digest,
+            title: obj.label.clone(),
+            detail: Some(reasons.join(" · ")),
+            target_uri: format!("object:{}", obj.id),
+            session_id: owner_session,
+            object_id: Some(obj.id.clone()),
+            request_id: None,
+            options: Vec::new(),
+            at: detail
+                .fetched_at
+                .and_then(|s| u64::try_from(s).ok())
+                .map_or(0, |s| s.saturating_mul(1000)),
+        });
+    }
+
+    // 5. Unread idle sessions (finished turn not yet marked seen)
+    for v in views {
+        if v.liveness == Liveness::Live
+            && v.superseded_by.is_none()
+            && v.activity == Activity::Idle
+            && v.unread
+        {
+            let key = format!("session:{}", v.id);
+            let digest = format!("{:?}:{}", v.activity, v.modified);
+            items.push(InboxItemView {
+                key,
+                kind: InboxKind::TurnUnread,
+                state_digest: digest,
+                title: v.title.clone(),
+                detail: v
+                    .short_summary
+                    .clone()
+                    .or_else(|| v.summary.as_ref().map(|s| s.text.clone())),
+                target_uri: format!("session:{}", v.id),
+                session_id: Some(v.id.clone()),
+                object_id: None,
+                request_id: None,
+                options: Vec::new(),
+                at: v.modified,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| (a.kind, std::cmp::Reverse(a.at), &a.key).cmp(&(b.kind, std::cmp::Reverse(b.at), &b.key)));
+    items
 }

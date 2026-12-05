@@ -4859,3 +4859,161 @@ fn a_note_goes_to_the_one_session_that_wrote_the_file_and_to_no_one_when_that_is
         );
     });
 }
+
+#[test]
+fn durable_projects_workstreams_and_triage_inbox_persist_and_seed_acp_spawns() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Initial WAL fix",
+        &[
+            user("u1", "fix https://github.com/acme/widgets/pull/77"),
+            says("a1", "Opened PR 77 and waiting for review."),
+        ],
+    );
+    world.hold(&["s1"]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+
+    // 1. `s1` starts with an unread idle turn in `inbox`.
+    let g0 = server.get("/api/graph");
+    assert_eq!(session(&g0, "s1")["unread"], true);
+    let inbox_item = g0["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["key"] == "session:s1")
+        .expect("s1 unread in inbox")
+        .clone();
+    assert_eq!(inbox_item["kind"], "turnUnread");
+
+    // 2. Marking `seen` dismisses `s1` from `inbox` until a new message arrives.
+    let (triage_status, _) = server.post(
+        "/api/actions",
+        json!({
+            "type": "triageMark",
+            "items": [{"key": inbox_item["key"], "stateDigest": inbox_item["stateDigest"]}],
+            "disposition": "seen"
+        }),
+    );
+    assert_eq!(triage_status, 200);
+    let g1 = server.get("/api/graph");
+    assert_eq!(session(&g1, "s1")["unread"], false);
+    assert!(
+        g1["inbox"]
+            .as_array()
+            .is_none_or(|arr| !arr.iter().any(|it| it["key"] == "session:s1"))
+    );
+
+    // 3. Create a durable Project and Workstream with pinned decisions, then move `s1` into it.
+    let proj_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "upsertProject",
+            "id": "proj-turso",
+            "name": "Turso Core",
+            "hue": "#17a673"
+        })
+        .to_string(),
+    );
+    assert_eq!(proj_reply.status, 200);
+
+    let ws_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "upsertWorkstream",
+            "id": "ws-wal",
+            "projectId": "proj-turso",
+            "name": "WAL Handshake",
+            "status": "active",
+            "summary": "Ensuring multi-process WAL safety.",
+            "decisions": "Always fsync header before truncating."
+        })
+        .to_string(),
+    );
+    assert_eq!(ws_reply.status, 200);
+
+    let (mv_status, _) = server.post(
+        "/api/actions",
+        json!({
+            "type": "moveSession",
+            "session": "s1",
+            "workstreamId": "ws-wal"
+        }),
+    );
+    assert_eq!(mv_status, 200);
+
+    let g2 = server.get("/api/graph");
+    assert_eq!(g2["projects"][0]["name"], "Turso Core");
+    assert_eq!(session(&g2, "s1")["workstreamId"], "ws-wal");
+    let ws = g2["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "ws-wal")
+        .unwrap();
+    assert_eq!(ws["durable"], true);
+    assert_eq!(ws["decisions"], "Always fsync header before truncating.");
+    assert_eq!(ws["sessions"], json!(["s1"]));
+
+    // 4. Spawning a new ACP session inside `ws-wal` inherits the workstream's
+    // context, decisions, linked PRs, and `cwd`, and joins `ws-wal`.
+    let spawn_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "acpSpawn",
+            "harness": "omp",
+            "workstream": "ws-wal",
+            "prompt": "Write benchmark suite"
+        })
+        .to_string(),
+    );
+    assert_eq!(spawn_reply.status, 200, "{}", spawn_reply.body);
+    let spawned: Value = serde_json::from_str(&spawn_reply.body).unwrap();
+    let new_sid = spawned["sessionId"].as_str().unwrap().to_owned();
+
+    let g3 = server.wait_for(|g| {
+        g["workstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| {
+                w["id"] == "ws-wal"
+                    && w["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s == &new_sid)
+            })
+    });
+    assert_eq!(session(&g3, &new_sid)["workstreamId"], "ws-wal");
+    let log = logged(&agent.log, "Write benchmark suite");
+    assert!(
+        log.contains("Always fsync header before truncating."),
+        "{log}"
+    );
+    assert!(log.contains("acme/widgets"), "{log}");
+
+    // 5. Even after `s1` closes, `ws-wal` stays durable and remembers `s1` in `closedSessions`.
+    world.hold(&[]);
+    drop(server);
+    let dumped = world.dump();
+    let ws_after = dumped["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "ws-wal")
+        .expect("durable workstream survives closed sessions");
+    assert!(
+        ws_after["closedSessions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("s1"))
+    );
+}
