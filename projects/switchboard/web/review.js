@@ -5,11 +5,14 @@
 // file under Node as the browser loads it, as a classic script whose
 // functions become globals.
 //
-// A ready review is `{scope, pending, omitted, files}`. Each file is
-// `{path, language, written, blocks}` and each block `{hash, kind,
-// startLine, endLine, change, text, cut, said}`, where `change` is
-// `"content"` or `"deleted"` and `said` is null or the last rejection or
-// comment as `{verdict, note, at}`.
+// A ready review is `{scope, plan, asked, mixed, focus, pending, omitted,
+// files}`. `plan` is what the review was narrowed to and `asked` what
+// trueflow was told for it; `focus` is null, or what a focused pass comes
+// to. Each file is `{path, language, owner, blocks}` and each block `{hash,
+// kind, startLine, endLine, change, text, cut, said, reading}`, where
+// `change` is `"content"` or `"deleted"`, `said` is null or the last
+// rejection or comment as `{verdict, note, at}`, and `reading` is null or,
+// in a focused pass, why the block was picked as `{seconds, why}`.
 
 /** Names one block of a review. The same text can stand twice in a file. */
 function reviewKey(path, block) {
@@ -21,14 +24,13 @@ function reviewKey(path, block) {
  * path, language, owner, block, own}`, in the order the daemon sends them,
  * which is the order they are read in.
  *
- * `owner` is who the daemon takes to have written the file. Commits taken
- * only because they were made since the session started may hold another
- * session's work: for those, `own` tells the files that are this session's,
- * which the daemon sends first, from the rest. For any other basis the
- * commits are the session's own and so is every card.
+ * `owner` is who the daemon takes to have written the file. A review that
+ * is `mixed` may hold other sessions' work: there `own` tells the files
+ * that are this session's, which the daemon sends first, from the rest.
+ * In any other review every card is the session's own.
  */
 function reviewCards(review, sessionId) {
-  const shared = review.scope.basis === "sessionStart";
+  const shared = review.mixed;
   return review.files.flatMap((file) =>
     file.blocks.map((block) => ({
       key: reviewKey(file.path, block),
@@ -120,6 +122,78 @@ function reviewScopeText(scope) {
   }
 }
 
+/** Whether `plan` leaves a review as it is: all of the session's commits. */
+function reviewPlain(plan) {
+  const narrowed = [plan.files, plan.dirs, plan.only, plan.exclude].some((names) => names.length > 0);
+  return plan.range.kind === "session" && plan.pass.kind === "full" && !narrowed;
+}
+
+/** What a review reads, in one phrase: the session's commits, or what its plan names in their place. */
+function reviewRangeText(scope, plan) {
+  switch (plan.range.kind) {
+    case "session":
+      return reviewScopeText(scope);
+    case "since":
+      return `Commits${scope.branch ? ` on ${scope.branch}` : ""} since ${plan.range.commit.slice(0, 7)}`;
+    case "uncommitted":
+      return "Files with changes not yet committed";
+    case "everything":
+      return "Everything in the working tree, changed or not";
+    default:
+      throw new Error(`unknown review range ${plan.range.kind}`);
+  }
+}
+
+/** What trueflow was told for a review, as one line, with commit ids cut short. */
+function reviewCommand(asked) {
+  const words = asked.map((word) => (/\s/.test(word) ? JSON.stringify(word) : word));
+  return ["trueflow", "review", ...words]
+    .join(" ")
+    .replace(/\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b/g, (commit) => commit.slice(0, 7));
+}
+
+/** A reading time as a reader says it. */
+function reviewDuration(seconds) {
+  return seconds < 90 ? `${seconds} s` : `${Math.round(seconds / 60)} min`;
+}
+
+/**
+ * A ready review in one line: what is left to read and how long it takes,
+ * what waits on a change, and what is listed nowhere.
+ */
+function reviewSummaryText(review, cards) {
+  const { open, answered } = reviewCounts(cards);
+  const seconds = cards.reduce((sum, card) => sum + (card.block.said ? 0 : (card.block.reading?.seconds ?? 0)), 0);
+  return [
+    `${open} to review`,
+    review.focus && seconds > 0 && `about ${reviewDuration(seconds)} of reading`,
+    answered > 0 && `${answered} waiting on a change`,
+    review.focus?.leftOut > 0 && `${review.focus.leftOut} more outside this pass`,
+    review.omitted > 0 && `${review.omitted} more after these`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** What a review that lists nothing says. */
+function reviewNothingText(review) {
+  if (review.focus?.leftOut > 0) {
+    return `This pass picked nothing. ${review.focus.leftOut} blocks outside it are not approved.`;
+  }
+  return reviewPlain(review.plan)
+    ? "Every block in these commits is approved."
+    : "Nothing this asks for is waiting on a review.";
+}
+
+/**
+ * What decides when a review is asked for again: a commit moves the head,
+ * and a review of what is not committed changes with every edit.
+ */
+function reviewStamp(session, plan) {
+  const edits = plan?.range.kind === "uncommitted" ? session.worktree?.dirtyCount : "";
+  return `${session.worktree?.headOid ?? ""} ${session.branch ?? ""} ${edits ?? ""}`;
+}
+
 /** Why a review cannot be shown. */
 function reviewUnavailableText(review) {
   switch (review.reason) {
@@ -129,8 +203,49 @@ function reviewUnavailableText(review) {
       return "When this session started is not recorded, so nothing says which commits here are its work.";
     case "failed":
       return `${review.program} could not answer: ${review.detail}`;
+    case "plan":
+      return `That cannot be reviewed here: ${review.detail}.`;
     default:
       throw new Error(`unknown review reason ${review.reason}`);
+  }
+}
+
+/** Why a reviewer's words did not become a plan, or null when they did. */
+function reviewPlanningText(answer) {
+  switch (answer.state) {
+    case "planned":
+      return null;
+    case "unclear":
+      return answer.why;
+    case "off":
+      return "This daemon runs without a model, so it cannot read words. Enter with nothing typed reviews all of the session's commits.";
+    case "failed":
+      return `No plan came of that: ${answer.why}.`;
+    case "unavailable":
+      return reviewUnavailableText(answer);
+    default:
+      throw new Error(`unknown planning state ${answer.state}`);
+  }
+}
+
+/**
+ * What the model suggests a reviewer might say, as `{suggestions, note}`:
+ * each suggestion `{words, plan}`, and `note` why there are none when that
+ * is worth saying.
+ */
+function reviewSuggested(answer) {
+  switch (answer.state) {
+    case "ready":
+      return { suggestions: answer.suggestions, note: null };
+    case "off":
+      return { suggestions: [], note: "Suggestions are off: this daemon runs without a model." };
+    case "failed":
+      return { suggestions: [], note: `No suggestions: ${answer.why}.` };
+    // The review itself says why it cannot be shown.
+    case "unavailable":
+      return { suggestions: [], note: null };
+    default:
+      throw new Error(`unknown suggestions state ${answer.state}`);
   }
 }
 

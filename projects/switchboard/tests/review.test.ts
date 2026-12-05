@@ -35,6 +35,14 @@ const reviewLines = fromPage("reviewLines");
 const reviewScopeText = fromPage("reviewScopeText");
 const reviewUnavailableText = fromPage("reviewUnavailableText");
 const reviewOutcome = fromPage("reviewOutcome");
+const reviewPlain = fromPage("reviewPlain");
+const reviewRangeText = fromPage("reviewRangeText");
+const reviewCommand = fromPage("reviewCommand");
+const reviewSummaryText = fromPage("reviewSummaryText");
+const reviewNothingText = fromPage("reviewNothingText");
+const reviewStamp = fromPage("reviewStamp");
+const reviewPlanningText = fromPage("reviewPlanningText");
+const reviewSuggested = fromPage("reviewSuggested");
 
 type Said = { verdict: string; note: string; at: number } | null;
 
@@ -47,6 +55,7 @@ type Block = {
   text: string;
   cut: boolean;
   said: Said;
+  reading: { seconds: number; why: string[] } | null;
 };
 
 type Owner =
@@ -62,16 +71,55 @@ const both: Owner = { kind: "shared", sessions: ["s1", "s2"] };
 const nobody: Owner = { kind: "unknown" };
 
 function block(hash: string, startLine: number, said: Said = null, change = "content"): Block {
-  return { hash, kind: "function", startLine, endLine: startLine + 3, change, text: `fn ${hash}() {}`, cut: false, said };
+  return {
+    hash,
+    kind: "function",
+    startLine,
+    endLine: startLine + 3,
+    change,
+    text: `fn ${hash}() {}`,
+    cut: false,
+    said,
+    reading: null,
+  };
 }
 
 function file(path: string, owner: Owner, blocks: Block[]): File {
   return { path, language: "Rust", owner, blocks };
 }
 
-function review(basis: string, files: File[]) {
+type Plan = {
+  range: { kind: string; commit?: string };
+  files: string[];
+  dirs: string[];
+  only: string[];
+  exclude: string[];
+  pass: { kind: string; budgetSeconds?: number | null };
+};
+
+/** The plan of a review that is not narrowed, with `changes` laid over it. */
+function plan(changes: Partial<Plan> = {}): Plan {
+  return { range: { kind: "session" }, files: [], dirs: [], only: [], exclude: [], pass: { kind: "full" }, ...changes };
+}
+
+/**
+ * A ready review of the session's commits on `basis`, narrowed by
+ * `narrowed`. As the daemon has it, those commits may hold another
+ * session's work when they are told by when the session started.
+ */
+function review(basis: string, files: File[], narrowed: Partial<Plan> = {}) {
   const pending = files.reduce((sum, f) => sum + f.blocks.length, 0);
-  return { state: "ready", scope: { basis, branch: "main", head: "h", base: "b" }, pending, omitted: 0, files };
+  return {
+    state: "ready",
+    scope: { basis, branch: "main", head: "h", base: "b" },
+    plan: plan(narrowed),
+    asked: [],
+    mixed: basis === "sessionStart",
+    focus: null,
+    pending,
+    omitted: 0,
+    files,
+  };
 }
 
 /** The cards' blocks, as `path#hash`. */
@@ -102,6 +150,9 @@ test("on its own branch every block is in the session's commits, whoever wrote t
     assert.deepEqual(cards.map((card: { own: boolean }) => card.own), [true, true]);
     assert.deepEqual(cards.map((card: { owner: Owner }) => card.owner), [theirs, mine]);
   }
+  // A plan that reads more than the session's commits does so on any branch.
+  const all = { ...review("branch", files, { range: { kind: "everything" } }), mixed: true };
+  assert.deepEqual(reviewCards(all).map((card: { own: boolean }) => card.own), [false, true]);
 });
 
 test("the same text twice in a file, or removed and kept, is a card each", () => {
@@ -190,7 +241,119 @@ test("a review that cannot be shown names the tool that failed and what it said"
   );
   assert.match(reviewUnavailableText({ reason: "noStart" }), /started is not recorded/);
   assert.match(reviewUnavailableText({ reason: "noRepository" }), /not in a git repository/);
+  assert.equal(
+    reviewUnavailableText({ reason: "plan", detail: "`src/nope.rs` is not a file in this working tree" }),
+    "That cannot be reviewed here: `src/nope.rs` is not a file in this working tree.",
+  );
   assert.throws(() => reviewUnavailableText({ reason: "asleep" }), /unknown review reason asleep/);
+});
+
+test("a review says what it reads: the session's commits, or what its plan names in their place", () => {
+  const scope = { basis: "sessionStart", branch: "main", trunk: "origin/main" };
+  const since = plan({ range: { kind: "since", commit: "0123456789abcdef0123456789abcdef01234567" } });
+  assert.equal(reviewRangeText(scope, plan()), "Commits on main since this session started");
+  assert.equal(reviewRangeText(scope, since), "Commits on main since 0123456");
+  assert.equal(reviewRangeText({ ...scope, branch: null }, since), "Commits since 0123456");
+  assert.equal(reviewRangeText(scope, plan({ range: { kind: "uncommitted" } })), "Files with changes not yet committed");
+  assert.equal(
+    reviewRangeText(scope, plan({ range: { kind: "everything" } })),
+    "Everything in the working tree, changed or not",
+  );
+  assert.throws(() => reviewRangeText(scope, plan({ range: { kind: "tuesday" } })), /unknown review range tuesday/);
+});
+
+test("only a plan that narrows nothing is the plain review", () => {
+  assert.equal(reviewPlain(plan()), true);
+  const narrowings: Partial<Plan>[] = [
+    { range: { kind: "uncommitted" } },
+    { files: ["a.rs"] },
+    { dirs: ["src"] },
+    { only: ["function"] },
+    { exclude: ["comment"] },
+    { pass: { kind: "focused", budgetSeconds: null } },
+  ];
+  for (const narrowed of narrowings) {
+    assert.equal(reviewPlain(plan(narrowed)), false, JSON.stringify(narrowed));
+  }
+});
+
+test("what trueflow was told reads as the command, with commit ids cut short", () => {
+  const range = `rev:${"1".repeat(40)}..${"2".repeat(40)}`;
+  assert.equal(
+    reviewCommand(["--target", range, "--target", "file:src/my file.rs", "--only", "function"]),
+    'trueflow review --target rev:1111111..2222222 --target "file:src/my file.rs" --only function',
+  );
+  assert.equal(reviewCommand(["--all"]), "trueflow review --all");
+});
+
+test("the summary counts what is left, and in a focused pass how long it reads and what lies outside", () => {
+  const full = review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5, rejected)])]);
+  assert.equal(reviewSummaryText(full, reviewCards(full)), "1 to review · 1 waiting on a change");
+  assert.equal(
+    reviewSummaryText({ ...full, omitted: 12 }, reviewCards(full)),
+    "1 to review · 1 waiting on a change · 12 more after these",
+  );
+
+  const picked = (seconds: number, said: Said = null): Block => ({
+    ...block(`b${seconds}`, seconds, said),
+    reading: { seconds, why: [] },
+  });
+  const focus = { budgetSeconds: 300, estimatedSeconds: 270, leftOut: 8 };
+  const pass = { ...review("branch", [file("a.rs", mine, [picked(40), picked(200), picked(30, rejected)])]), focus };
+  // Only what is still to be read counts toward the time.
+  assert.equal(
+    reviewSummaryText(pass, reviewCards(pass)),
+    "2 to review · about 4 min of reading · 1 waiting on a change · 8 more outside this pass",
+  );
+  const short = { ...pass, files: [file("a.rs", mine, [picked(40)])], focus: { ...focus, leftOut: 0 } };
+  assert.equal(reviewSummaryText(short, reviewCards(short)), "1 to review · about 40 s of reading");
+});
+
+test("a review that lists nothing says whether that means all of it is approved", () => {
+  const none = review("branch", []);
+  assert.equal(reviewNothingText(none), "Every block in these commits is approved.");
+  // Narrowed, an empty list says nothing of the rest.
+  assert.equal(
+    reviewNothingText(review("branch", [], { only: ["struct"] })),
+    "Nothing this asks for is waiting on a review.",
+  );
+  assert.equal(
+    reviewNothingText({ ...none, focus: { budgetSeconds: 5, estimatedSeconds: 0, leftOut: 3 } }),
+    "This pass picked nothing. 3 blocks outside it are not approved.",
+  );
+});
+
+test("a review is asked for again when the head moves, and one of uncommitted work with every edit", () => {
+  const session = (headOid: string, dirtyCount: number) => ({ branch: "main", worktree: { headOid, dirtyCount } });
+  assert.equal(reviewStamp(session("a", 1), plan()), reviewStamp(session("a", 2), plan()));
+  assert.equal(reviewStamp(session("a", 1), null), reviewStamp(session("a", 2), null));
+  assert.notEqual(reviewStamp(session("a", 1), plan()), reviewStamp(session("b", 1), plan()));
+  const uncommitted = plan({ range: { kind: "uncommitted" } });
+  assert.notEqual(reviewStamp(session("a", 1), uncommitted), reviewStamp(session("a", 2), uncommitted));
+});
+
+test("words that did not become a plan say why", () => {
+  assert.equal(reviewPlanningText({ state: "planned", plan: plan() }), null);
+  assert.equal(reviewPlanningText({ state: "unclear", why: "Which parser?" }), "Which parser?");
+  assert.match(reviewPlanningText({ state: "off" }), /runs without a model/);
+  assert.equal(
+    reviewPlanningText({ state: "failed", why: "the model's reply was not a plan" }),
+    "No plan came of that: the model's reply was not a plan.",
+  );
+  assert.match(reviewPlanningText({ state: "unavailable", reason: "noRepository" }), /not in a git repository/);
+  assert.throws(() => reviewPlanningText({ state: "maybe" }), /unknown planning state maybe/);
+});
+
+test("suggestions come as the model offered them, and their absence is explained when that helps", () => {
+  const offered = [{ words: "All of it", plan: plan() }];
+  assert.deepEqual(reviewSuggested({ state: "ready", suggestions: offered }), { suggestions: offered, note: null });
+  assert.match(reviewSuggested({ state: "off" }).note, /runs without a model/);
+  assert.equal(
+    reviewSuggested({ state: "failed", why: "the model did not answer within 45s" }).note,
+    "No suggestions: the model did not answer within 45s.",
+  );
+  assert.deepEqual(reviewSuggested({ state: "unavailable", reason: "noStart" }), { suggestions: [], note: null });
+  assert.throws(() => reviewSuggested({ state: "later" }), /unknown suggestions state later/);
 });
 
 test("a note says who it went to, and can be sent again only when it did not surely arrive", () => {

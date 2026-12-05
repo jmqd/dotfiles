@@ -87,7 +87,7 @@ const COMMAND_TITLES = {
   "batch.prompt": "Prompt all marked sessions",
   "batch.moveWorkstream": "Move marked sessions to stream",
   "batch.closeAcp": "Close marked ACP sessions",
-  "review.open": "Review session's commits",
+  "review.open": "Review a session: say what to read",
   "review.next": "Next block in review",
   "review.prev": "Previous block in review",
   "review.approve": "Approve block",
@@ -106,7 +106,7 @@ const LEADER_GROUPS = {
 
 const SLOT_TABS = [
   ["chat", "Conversation", null],
-  ["review", "Review", "Review this session's commits (SPC r)"],
+  ["review", "Review", "The review of this session's work (SPC r asks what to read)"],
   ["details", "Details", null],
 ];
 
@@ -2695,8 +2695,14 @@ function patchComposerNode(form, session, scope) {
 // web/review.js works out what to show; this draws it and sends verdicts.
 // trueflow keeps the review: every verdict goes to the daemon, which records
 // it there and sends a rejection or a comment on to the session.
+//
+// `SPC r` first asks what to read. The daemon has a model read the answer
+// as a plan, and the review is asked for with that plan from then on.
 
 let paneReview = null;
+
+/** What was last asked to be read of each session, as `{words, plan}`, by `scope:session`. */
+const reviewAsked = new Map();
 
 function reviewBody(review) {
   const body = $("slot-0")?.querySelector(":scope > .slot-body");
@@ -2709,12 +2715,63 @@ function showSlotTab(tab) {
   render();
 }
 
+/** Asks what to read of the work of the session `target` names, then shows the review of that. */
+function askReviewIntent(target) {
+  const session = scopeData(target.scope)?.sessions.find((s) => s.id === target.id);
+  if (!session) return;
+  const key = `${target.scope}:${session.id}`;
+  const base = `/api/sessions/${encodeURIComponent(session.id)}/review`;
+  const show = (asked) => {
+    if (asked) reviewAsked.set(key, asked);
+    else reviewAsked.delete(key);
+    // The tab starts over: its cards and the reader's place are those of
+    // the review it showed.
+    if (paneReview?.key === key) paneReview = null;
+    state.slot.tab = "review";
+    openTarget(target);
+  };
+  openIntentDialog({
+    title: "Review",
+    about: `What do you want to read of “${session.title}”? Enter with nothing typed reads all of its commits.`,
+    placeholder: "All of this session's commits",
+    enter: "review",
+    suggest: async (signal) => {
+      const response = await fetch(`${base}/suggestions?scope=${target.scope}`, { signal });
+      if (!response.ok) return { suggestions: [], note: null };
+      return reviewSuggested(await response.json());
+    },
+    run: async (words, suggestion, signal) => {
+      if (!words) {
+        show(null);
+        return null;
+      }
+      // A suggestion taken as it stands comes with the plan it was read as.
+      if (suggestion) {
+        show({ words, plan: suggestion.plan });
+        return null;
+      }
+      const response = await fetch(`${base}/plan?scope=${target.scope}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ intent: words }),
+        signal,
+      });
+      if (!response.ok) return `The daemon could not read that (${response.status}).`;
+      const answer = await response.json();
+      const why = reviewPlanningText(answer);
+      if (why === null) show({ words, plan: answer.plan });
+      return why;
+    },
+  });
+}
+
 function renderReviewTab(body, target, session) {
   const key = `${target.scope}:${session.id}`;
   if (paneReview?.key !== key) {
     paneReview = {
       key,
       session: session.id,
+      asked: reviewAsked.get(key) ?? null, // What the review is narrowed to; null for all of the session's commits.
       seen: null,
       loading: false,
       review: null, // What the daemon last sent, with verdicts given since applied.
@@ -2750,16 +2807,16 @@ function adoptReview(current, review) {
 
 async function refreshPaneReview(scope, session, force) {
   const current = paneReview;
-  // A commit by the session moves the head, and with it what there is to review.
-  const stamp = `${session.worktree?.headOid ?? ""} ${session.branch ?? ""}`;
+  const plan = current?.asked?.plan ?? null;
+  const stamp = reviewStamp(session, plan);
   if (!current || current.loading || (!force && current.seen === stamp)) return;
   current.loading = true;
   let review = null;
   let failed = null;
   try {
-    const response = await fetch(
-      `/api/sessions/${encodeURIComponent(session.id)}/review?scope=${scope}`,
-    );
+    const query = new URLSearchParams({ scope });
+    if (plan) query.set("plan", JSON.stringify(plan));
+    const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/review?${query}`);
     if (response.ok) review = await response.json();
     else failed = `Could not read the review (${response.status}).`;
   } catch {
@@ -2810,20 +2867,36 @@ function reviewNodes(current, session, scope) {
     "Refresh",
   );
   const stale = current.failed && el("p", { class: "review-outcome is-bad" }, current.failed);
+  // What was asked for in words, and the key that asks again.
+  const again = Object.keys(state.keymap.leader).find((k) => state.keymap.leader[k] === "review.open");
+  const asked =
+    current.asked &&
+    el(
+      "p",
+      { class: "review-asked m0" },
+      "Asked: ",
+      el("q", {}, current.asked.words),
+      again && el("span", { class: "muted" }, " · ", el("kbd", {}, `SPC ${formatKeyCap(again)}`), " asks again"),
+    );
   if (review.state === "unavailable") {
     return el(
       "div",
       { class: "review-head" },
       el("div", { class: "review-scope" }, el("strong", {}, "No review to show"), refresh),
+      asked,
       el("p", { class: "muted m0" }, reviewUnavailableText(review)),
       stale,
     );
   }
 
   const covered = review.scope;
+  // A session that has made no commit is told so before any plan is read.
+  const plan = review.state === "ready" ? review.plan : null;
+  const commits = !plan || plan.range.kind === "session" || plan.range.kind === "since";
   const dirty = session.worktree?.dirtyCount ?? 0;
   const notes = [
     dirty > 0 &&
+      commits &&
       covered.basis !== "newRepository" &&
       `${plural(dirty, "uncommitted file")} ${dirty === 1 ? "is" : "are"} not in this review, which covers commits only.`,
     scope === "history" &&
@@ -2839,45 +2912,40 @@ function reviewNodes(current, session, scope) {
       el(
         "div",
         { class: "review-scope" },
-        el("strong", {}, reviewScopeText(covered)),
-        covered.base &&
+        el("strong", {}, plan ? reviewRangeText(covered, plan) : reviewScopeText(covered)),
+        (!plan || plan.range.kind === "session") &&
+          covered.base &&
           el("span", { class: "mono muted" }, `${covered.base.slice(0, 7)}..${covered.head.slice(0, 7)}`),
         refresh,
       ),
+      asked,
+      plan &&
+        !reviewPlain(plan) &&
+        el("p", { class: "review-command mono muted m0", title: "What trueflow was told" }, reviewCommand(review.asked)),
       el("p", { class: "muted m0" }, summary),
       notes.map((note) => note && el("p", { class: "muted m0" }, note)),
       stale,
     );
   if (review.state === "noChanges") return head("This session has made no commit since it started.");
-  if (current.cards.length === 0) return head("Every block in these commits is approved.");
+  if (current.cards.length === 0) return head(reviewNothingText(review));
 
-  const { open, answered } = reviewCounts(current.cards);
-  const summary = [
-    `${open} to review`,
-    answered > 0 && `${answered} waiting on a change`,
-    review.omitted > 0 && `${review.omitted} more after these`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
   const keys = REVIEW_KEYS.flatMap(([command, label]) => {
     const key = Object.keys(state.keymap.normal).find((k) => state.keymap.normal[k] === command);
     return key ? [el("span", {}, el("kbd", {}, formatKeyCap(key)), ` ${label}`)] : [];
   });
 
   const root = covered.worktree.replace(/\/$/, "");
-  // Told apart wherever the commits may hold another session's work, even
+  // Told apart wherever the review may hold another session's work, even
   // when a cut queue shows only this session's files.
-  const shared = covered.basis === "sessionStart";
+  const others = plan.range.kind === "session" ? "Also changed since it started" : "Other files";
   const cards = [];
   let own = null;
   let path = null;
   for (const card of current.cards) {
-    if (shared && card.own !== own) {
+    if (review.mixed && card.own !== own) {
       own = card.own;
       path = null;
-      cards.push(
-        el("h3", { class: "review-group" }, own ? "Files this session edited" : "Also changed since it started"),
-      );
+      cards.push(el("h3", { class: "review-group" }, own ? "Files this session edited" : others));
     }
     const file = `${root}/${card.path}`;
     if (card.path !== path) {
@@ -2896,7 +2964,11 @@ function reviewNodes(current, session, scope) {
     }
     cards.push(reviewCardNode(current, session, card, file));
   }
-  return [head(summary), keys.length > 0 && el("div", { class: "review-keys" }, keys), cards];
+  return [
+    head(reviewSummaryText(review, current.cards)),
+    keys.length > 0 && el("div", { class: "review-keys" }, keys),
+    cards,
+  ];
 }
 
 /** The session `id` wherever it is listed: among the open ones, else in the history. */
@@ -3064,6 +3136,11 @@ function reviewCardNode(current, session, card, file) {
           { class: `badge ${said.verdict === "rejected" ? "bad" : "warn"}` },
           said.verdict === "rejected" ? "rejected" : "commented",
         ),
+      // A focused pass says why it picked the block and how long it reads.
+      block.reading && [
+        block.reading.why.map((why) => el("span", { class: "review-why", title: why }, why)),
+        el("span", { class: "muted" }, `about ${reviewDuration(block.reading.seconds)}`),
+      ],
     ),
     el("pre", { class: "review-code" }, el("code", {}, block.text)),
     block.cut && el("p", { class: "muted m0" }, "Cut short here. Open the file to read the rest of the block."),
@@ -3212,6 +3289,8 @@ async function sendReviewVerdict(current, session, card, verdict, note) {
       kind: block.kind,
       change: block.change,
       head: current.review.scope.head,
+      // Who a note goes to depends on what the review reads.
+      plan: current.review.plan,
       verdict,
       note,
       // Names the message the note becomes, so sending it again cannot say it twice.
@@ -5141,6 +5220,78 @@ function closeSheet() {
   closed?.();
 }
 
+/**
+ * Asks in a dialog what a command should do, in the user's own words,
+ * before the command acts. A model suggests what the words might be.
+ *
+ *   title, about   what is asked, and of what
+ *   placeholder    what Enter does with nothing typed
+ *   enter          what Enter does, in a word
+ *   suggest(signal)
+ *                  resolves to `{suggestions, note}`: what the model expects
+ *                  to be typed, each as `{words, …}` with the likeliest
+ *                  first, and why there are none when that is worth saying
+ *   run(words, suggestion, signal)
+ *                  acts on what was typed, which may be nothing;
+ *                  `suggestion` is the one typed out as it was offered, if
+ *                  any. Resolves to null once done, which closes the
+ *                  dialog, or to why it could not be done, which is shown
+ *                  so that the words can be changed.
+ *
+ * `signal` aborts when the dialog closes.
+ */
+function openIntentDialog({ title, about, placeholder, enter, suggest, run }) {
+  const leaving = new AbortController();
+  let offered = [];
+  let busy = false;
+  const box = textBox({
+    lines: "many",
+    rows: 2,
+    maxLength: 1000,
+    label: title,
+    placeholder,
+    submit: enter,
+    cancel: "cancel",
+    onSubmit: async (text) => {
+      if (busy) return;
+      const words = text.trim();
+      busy = true;
+      // What is being read stays as it is until it has been.
+      box.input.readOnly = true;
+      if (words) box.status("Reading that…");
+      let why;
+      try {
+        why = await run(words, offered.find((one) => one.words === words) ?? null, leaving.signal);
+      } catch {
+        why = "Switchboard daemon did not answer.";
+      }
+      busy = false;
+      box.input.readOnly = false;
+      if (leaving.signal.aborted) return;
+      if (why === null) closeSheet();
+      else box.status(why, "bad");
+    },
+  });
+  openSheet(
+    [el("h3", { class: "m0" }, title), el("p", { class: "muted m0" }, about), box.node],
+    () => leaving.abort(),
+  );
+  box.focus();
+  box.status("Asking the model what you might want…");
+  const told = (note) => {
+    if (!leaving.signal.aborted && !busy) box.status(note ?? "");
+  };
+  void suggest(leaving.signal).then(
+    ({ suggestions, note }) => {
+      if (leaving.signal.aborted) return;
+      offered = suggestions;
+      box.suggest(suggestions.map((one) => one.words));
+      told(note);
+    },
+    () => told(null),
+  );
+}
+
 function buildHandoffBrief(survivor, donors) {
   const lines = [
     `Consolidating work from ${plural(donors.length, "overlapping session")} into this session:`,
@@ -6240,10 +6391,7 @@ function executeCommand(cmd) {
           : shown?.type === "session"
             ? shown
             : null;
-      if (target) {
-        state.slot.tab = "review";
-        openTarget(target);
-      }
+      if (target) askReviewIntent(target);
       break;
     }
     case "review.next":

@@ -863,6 +863,19 @@ button.grey-pill:hover {
 .review-scope { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .review-scope strong { font-weight: 650; }
 .review-scope .btn { margin-left: auto; }
+.review-asked q { font-weight: 600; }
+.review-command { font-size: 11.5px; overflow-wrap: anywhere; }
+.review-why {
+  max-width: 34ch;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--fg-soft);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .review-keys {
   display: flex;
   flex-wrap: wrap;
