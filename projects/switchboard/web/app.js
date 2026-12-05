@@ -78,7 +78,7 @@ const COMMAND_TITLES = {
   "group.pin": "Pin PR or URL to session",
   "group.muteOverlap": "Mute intentional overlap",
   "workstream.new": "Create or curate durable workstream",
-  "acp.spawn": "New ACP session",
+  "acp.spawn": "New session",
   "acp.spawnWorktree": "New sibling worktree + ACP session",
   "acp.fork": "Fork session via ACP",
   "acp.resume": "Connect session via ACP",
@@ -152,6 +152,7 @@ const DEFAULT_KEYMAP = {
     "a w": "acp.spawnWorktree",
     "a f": "acp.fork",
     "a x": "acp.abort",
+    "s n": "acp.spawn",
     "t w": "watch.add",
     "m p": "batch.prompt",
     "m w": "batch.moveWorkstream",
@@ -179,6 +180,9 @@ const state = {
   // The chord has run its own command and only waits for a key that goes on
   // from it: any other key is an ordinary one.
   chordRan: false,
+  // The harnesses a session can be started on, as the daemon reports them:
+  // each with the command that starts it, and why that cannot run if so.
+  harnesses: ["omp", "claude", "gemini", "agy"].map((harness) => ({ harness, program: null, missing: null })),
   view: "workspace", // "workspace" | "board" | "topology"
   railMode: "sessions", // "inbox" | "sessions" | "workstreams" | "overlaps" | "objects" | "watches"
   slot: { target: null, tab: "chat" }, // tab: "chat" | "review" | "details"
@@ -3520,7 +3524,7 @@ function renderWorkstreamInPane(container, target) {
             type: "button",
             class: "btn primary",
             title: "Spawn a new ACP session seeded with this workstream's decisions & objects",
-            onclick: () => openSpawnSheet({ workstream: ws.id }),
+            onclick: () => newSession({ workstream: ws.id }),
           },
           "+ ACP in Stream",
         ),
@@ -3679,7 +3683,7 @@ async function renderWorktreeInPane(container, target) {
           {
             type: "button",
             class: "btn primary",
-            onclick: () => openSpawnWorktreeSheet(wt.path),
+            onclick: () => newWorktreeSession(wt.path),
           },
           "+ Sibling Worktree ACP",
         ),
@@ -5091,7 +5095,7 @@ function openActOnUri(uri) {
     add("@", "Insert @session Mention in Active Composer", `@session:${s.id}`, () =>
       insertMentionIntoActiveComposer(`@session:${s.id}`),
     );
-    add("b", "Spawn Sibling Worktree + ACP Session", s.cwd, () => openSpawnWorktreeSheet(s.cwd));
+    add("b", "Spawn Sibling Worktree + ACP Session", s.cwd, () => newWorktreeSession(s.cwd));
     add("m", "Move Session to Workstream…", s.workstreamId ?? "unassigned", () =>
       openMoveWorkstreamSheet([s.id]),
     );
@@ -5145,7 +5149,7 @@ function openActOnUri(uri) {
     add("Enter", "Open Worktree Status & Diff Buffer", wt.folder, () =>
       openTarget({ type: "worktree", id: wt.id, scope: "live" }),
     );
-    add("b", "Spawn Sibling Worktree + ACP Session", wt.path, () => openSpawnWorktreeSheet(wt.path));
+    add("b", "Spawn Sibling Worktree + ACP Session", wt.path, () => newWorktreeSession(wt.path));
     add("@", "Insert @worktree Mention in Composer", `@worktree:${wt.id}`, () =>
       insertMentionIntoActiveComposer(`@worktree:${wt.id}`),
     );
@@ -5174,7 +5178,7 @@ function openActOnUri(uri) {
     );
     add("e", "Edit Stream Memory & Decisions…", ws.status, () => openWorkstreamSheet(ws));
     add("n", "Spawn ACP Session in This Stream…", "Inherits decisions & linked PRs", () =>
-      openSpawnSheet({ workstream: ws.id }),
+      newSession({ workstream: ws.id }),
     );
     add("@", "Insert @workstream Mention in Composer", `@workstream:${ws.id}`, () =>
       insertMentionIntoActiveComposer(`@workstream:${ws.id}`),
@@ -5513,13 +5517,88 @@ function openPinSheet(sessionId) {
   targetBox.focus();
 }
 
-function openSpawnSheet(seed = {}) {
-  const current = activeSession();
-  const harnessSelect = el(
-    "select",
-    {},
-    ["omp", "agy", "gemini", "claude"].map((h) => el("option", { value: h }, h)),
+/** Other words a harness is known by, for whoever types one to choose it. */
+const HARNESS_ALSO = { agy: "antigravity" };
+
+/**
+ * Asks which harness a new session runs on, and goes on with the answer.
+ * `what` names what is being started.
+ */
+function chooseHarness(what, then) {
+  const rows = () =>
+    state.harnesses.map(({ harness, program, missing }) => ({
+      label: harness,
+      badge: missing ? "cannot start" : null,
+      sub: missing ?? (program ? `starts ${program}` : null),
+      hay: `${harness} ${HARNESS_ALSO[harness] ?? ""}`,
+      run: () => {
+        if (missing) notifyError(`No ${harness} session can be started: ${missing}`);
+        else then(harness);
+      },
+    }));
+  // Shown at once, so that the keys typed next are the picker's. An agent
+  // may have been installed since the page loaded, so the daemon is asked
+  // again and the rows redrawn if the choice is still open.
+  const shown = rows();
+  showPickerItems("NEW", `${what}: which harness runs it?`, shown);
+  void loadConfig().then(() => {
+    if (state.mode !== "picker" || state.pickerAll !== shown) return;
+    state.pickerAll = rows();
+    filterPicker();
+  });
+}
+
+/**
+ * Starts a session: asks which harness runs it, then where it works and
+ * what it is told first. `seed` may give the directory and the workstream
+ * it joins.
+ */
+function newSession(seed = {}) {
+  chooseHarness("New session", (harness) => openSpawnSheet({ ...seed, harness }));
+}
+
+/** Starts a session in a new worktree beside the repository at `sourceCwd`. */
+function newWorktreeSession(sourceCwd = "") {
+  chooseHarness("New worktree session", (harness) =>
+    openSpawnWorktreeSheet({ harness, sourceCwd }),
   );
+}
+
+/**
+ * Waits for the graph to list the session `id`, which it does a moment
+ * after the daemon starts one, and for no more than a few seconds.
+ */
+async function listed(id) {
+  const patience = Date.now() + 3000;
+  while (!state.graph?.sessions.some((s) => s.id === id)) {
+    if (Date.now() > patience) {
+      // The page is told when the graph changes. It was not this time, so
+      // it asks.
+      await loadGraph();
+      return;
+    }
+    await new Promise((done) => setTimeout(done, 50));
+  }
+}
+
+/**
+ * Shows the session a dialog has just started, once the graph lists it:
+ * until then it has no reply box. One that was told nothing waits to be
+ * told, so its reply box takes the keys.
+ */
+async function showStarted(sessionId, prompt) {
+  await listed(sessionId);
+  closeSheet();
+  openTarget({ type: "session", id: sessionId, scope: "live" });
+  if (!prompt) executeCommand("mode.insert");
+}
+
+/**
+ * Asks where a new session on `seed.harness` works and what it is told
+ * first, and starts it.
+ */
+function openSpawnSheet(seed) {
+  const current = activeSession();
   const workstreams = state.graph?.workstreams ?? [];
   const wsSelect = el(
     "select",
@@ -5527,73 +5606,85 @@ function openSpawnSheet(seed = {}) {
     el("option", { value: "" }, "(none)"),
     workstreams.map((w) => el("option", { value: w.id }, w.name)),
   );
-  if (seed?.workstream) wsSelect.value = seed.workstream;
+  if (seed.workstream) wsSelect.value = seed.workstream;
+  let starting = false;
   const spawn = async () => {
+    if (starting) return;
     const cwd = cwdBox.value().trim();
-    if (!cwd && !wsSelect.value) return;
-    const res = await daemonAction({
-      type: "acpSpawn",
-      harness: harnessSelect.value,
-      cwd,
-      workstream: wsSelect.value || null,
-      prompt: promptBox.value().trim() || null,
-    });
-    if (res.ok && res.data?.sessionId) {
-      closeSheet();
-      openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+    if (!cwd && !wsSelect.value) {
+      cwdBox.status("Say where it works: the full path of a directory.", "bad");
+      cwdBox.focus();
+      return;
     }
+    const prompt = promptBox.value().trim();
+    starting = true;
+    cwdBox.status(`Starting ${seed.harness}…`);
+    // What went wrong is said in the dialog, which covers the page's notice.
+    const res = await daemonAction(
+      {
+        type: "acpSpawn",
+        harness: seed.harness,
+        cwd,
+        workstream: wsSelect.value || null,
+        prompt: prompt || null,
+      },
+      { quiet: true },
+    );
+    if (res.ok && res.data?.sessionId) {
+      await showStarted(res.data.sessionId, prompt);
+      return;
+    }
+    starting = false;
+    cwdBox.status(res.error ?? "The daemon did not start it.", "bad");
   };
-  const field = { submit: "spawn", cancel: "close", onSubmit: spawn };
+  const field = { submit: "start", cancel: "close", onSubmit: spawn };
   const cwdBox = textBox({
     ...field,
     label: "Working directory",
-    value: seed?.cwd ?? current?.cwd ?? "",
-    placeholder: seed?.workstream ? "Leave blank to inherit stream working directory" : "/path/to/repo",
+    value: seed.cwd ?? current?.cwd ?? "",
+    placeholder: seed.workstream ? "Leave blank to inherit stream working directory" : "/path/to/repo",
   });
   const promptBox = textBox({
     ...field,
     lines: "many",
     rows: 3,
-    label: "Initial prompt",
-    placeholder: "Optional initial task prompt…",
+    label: "First prompt",
+    placeholder: "What it should do first. Leave empty to say it in the session.",
   });
   openSheet([
-    el("h3", { class: "m0" }, "Start New ACP Session"),
-    el("label", { class: "field-group" }, "Harness", harnessSelect),
-    el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
+    el("h3", { class: "m0" }, `New ${seed.harness} session`),
     el("label", { class: "field-group" }, "Working directory", cwdBox.node),
-    el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
+    el("label", { class: "field-group" }, "First prompt", promptBox.node),
+    el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
     el(
       "div",
       { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: spawn }, "Spawn"),
+      el("button", { type: "button", class: "btn primary", onclick: spawn }, "Start session"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  cwdBox.focus();
+  // The directory is most often the one already there, so the caret starts
+  // where the typing is.
+  (cwdBox.value() ? promptBox : cwdBox).focus();
 }
 
-function openSpawnWorktreeSheet(sourceCwd = "") {
+function openSpawnWorktreeSheet({ harness, sourceCwd }) {
   const current = activeSession();
-  const harnessSelect = el(
-    "select",
-    {},
-    ["omp", "agy", "gemini", "claude"].map((h) => el("option", { value: h }, h)),
-  );
+  let starting = false;
   const spawn = async () => {
     const branch = branchBox.value().trim();
-    if (!branch) return;
+    if (!branch || starting) return;
+    const prompt = promptBox.value().trim();
+    starting = true;
     const res = await daemonAction({
       type: "spawnWorktreeSession",
       sourceCwd: srcBox.value().trim(),
       branch,
-      harness: harnessSelect.value,
-      prompt: promptBox.value().trim() || null,
+      harness,
+      prompt: prompt || null,
     });
-    if (res.ok && res.data?.sessionId) {
-      closeSheet();
-      openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
-    }
+    if (res.ok && res.data?.sessionId) await showStarted(res.data.sessionId, prompt);
+    else starting = false;
   };
   const field = { submit: "spawn", cancel: "close", onSubmit: spawn };
   const srcBox = textBox({
@@ -5610,11 +5701,10 @@ function openSpawnWorktreeSheet(sourceCwd = "") {
     placeholder: "Optional initial task prompt…",
   });
   openSheet([
-    el("h3", { class: "m0" }, "Spawn Sibling Git Worktree + ACP Session"),
+    el("h3", { class: "m0" }, `New ${harness} session in a sibling worktree`),
     el("p", { class: "muted m0" }, "Creates a sibling git worktree on a new or existing branch so concurrent agents never collide on index.lock or uncommitted files."),
     el("label", { class: "field-group" }, "Source repository path", srcBox.node),
     el("label", { class: "field-group" }, "Branch name", branchBox.node),
-    el("label", { class: "field-group" }, "Harness", harnessSelect),
     el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
     el(
       "div",
@@ -6326,10 +6416,10 @@ function executeCommand(cmd) {
       break;
     }
     case "acp.spawn":
-      openSpawnSheet();
+      newSession();
       break;
     case "acp.spawnWorktree":
-      openSpawnWorktreeSheet();
+      newWorktreeSession();
       break;
     case "watch.add":
       openWatchSheet();
@@ -6620,6 +6710,7 @@ async function loadConfig() {
     }
     if (Array.isArray(cfg.transforms)) state.transforms = cfg.transforms;
     if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
+    if (Array.isArray(cfg.harnesses)) state.harnesses = cfg.harnesses;
     updateModeBar();
   } catch {
     // Keep built-in default keymap until connected.
@@ -6697,7 +6788,7 @@ $("btn-view-board").onclick = () => executeCommand("view.board");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
 $("btn-picker").onclick = () => openPicker("all");
 $("btn-watch").onclick = () => openWatchSheet();
-$("btn-spawn").onclick = () => openSpawnSheet();
+$("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();
 for (const btn of document.querySelectorAll(".rail-mode-btn")) {
   btn.addEventListener("click", () => setRailMode(btn.dataset.railMode));
@@ -6714,11 +6805,14 @@ const railFilterBox = textBox({
   onSubmit: () => $("rail-list").focus(),
 });
 $("rail-filter-bar").append(railFilterBox.node);
+// The one list to choose from: places to jump to, things to do with what is
+// at point, harnesses to start a session on.
 const pickerBox = textBox({
   bare: true,
-  label: "Jump to",
+  label: "Choose from the list",
   placeholder: "Space-separated tokens to jump to session, PR, stream, overlap, or command…",
-  submit: "jump",
+  hints: [["↓ ↑", "choose"]],
+  submit: "take it",
   cancel: "close",
   onInput: filterPicker,
   onSubmit: runPicked,

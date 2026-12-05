@@ -870,6 +870,17 @@ offers three unforced choices:
      `/review/suggestions`). Suggestions can be asked of a model of their
      own (`--suggest-model`, `services.switchboard.suggestModel`), since
      someone waits on them; left out, the one model answers both.
+7. **Phase 7 — Sessions started from the keyboard**:
+   - **New session (`SPC s n`, also `SPC a n`)**: a picker asks which
+     harness runs it, then a dialog asks where it works and what it is told
+     first. `/api/config` lists the harnesses, each with the command that
+     starts its agent and, when that cannot be run, why: a harness whose
+     agent is not installed says so in the picker rather than failing after
+     the dialog. A session that is told nothing opens with the caret in its
+     reply box.
+   - **Before anything is said**: the daemon lists a session from the
+     moment it starts one, and the agent writes nothing down until
+     something is said. Until then its conversation reads as empty.
 
 ## Completed follow-ups
 

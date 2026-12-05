@@ -70,6 +70,7 @@ impl KeymapConfig {
             ("a w".into(), "acp.spawnWorktree".into()),
             ("a f".into(), "acp.fork".into()),
             ("a x".into(), "acp.abort".into()),
+            ("s n".into(), "acp.spawn".into()),
             ("t w".into(), "watch.add".into()),
             ("m p".into(), "batch.prompt".into()),
             ("m w".into(), "batch.moveWorkstream".into()),
@@ -209,6 +210,12 @@ mod tests {
         assert_eq!(
             hjkl.leader.get("s").map(String::as_str),
             Some("sidebar.sessions")
+        );
+        // Bound on its own, and the start of a longer chord: the page runs
+        // the one at once and offers the other.
+        assert_eq!(
+            hjkl.leader.get("s n").map(String::as_str),
+            Some("acp.spawn")
         );
         assert_eq!(
             hjkl.leader.get("w").map(String::as_str),
