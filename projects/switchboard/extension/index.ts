@@ -28,10 +28,10 @@ function tail(text: string): string {
   return text.slice(first >= 0xdc00 && first <= 0xdfff ? start + 1 : start).toWellFormed();
 }
 
-/** What an assistant message says, without its thinking and tool calls. */
-function assistantText(value: unknown): string | undefined {
+/** What a message by `role` says, without its thinking and tool calls. */
+function messageText(value: unknown, role: "assistant" | "user"): string | undefined {
   const message = record(value);
-  if (message?.role !== "assistant") return;
+  if (message?.role !== role) return;
   const content = message.content;
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -40,6 +40,11 @@ function assistantText(value: unknown): string | undefined {
     .filter(block => block?.type === "text" && typeof block.text === "string")
     .map(block => block!.text as string)
     .join("\n");
+}
+
+/** A follow-up as the page lists it while it waits. */
+function listed(text: string): string {
+  return text.trim().slice(0, 120).toWellFormed();
 }
 
 export default function switchboard(pi: ExtensionAPI): void {
@@ -124,7 +129,7 @@ export default function switchboard(pi: ExtensionAPI): void {
           } else {
             pi.sendUserMessage(message.text, { deliverAs: mode as "steer" | "followUp" });
             if (mode === "followUp") {
-              queued.push(message.text.trim().slice(0, 120).toWellFormed());
+              queued.push(listed(message.text));
               if (queued.length > 16) queued.shift();
               flush();
             }
@@ -253,14 +258,19 @@ export default function switchboard(pi: ExtensionAPI): void {
   });
   pi.on("message_update", event => {
     if (stopped) return;
-    const text = assistantText(event.message);
+    const text = messageText(event.message, "assistant");
     // Sent on the next tick: a message updates far more often than that.
     if (text !== undefined) partial = tail(text);
   });
   pi.on("message_end", event => {
     if (stopped) return;
-    if (assistantText(event.message) !== undefined) partial = "";
-    if (record(event.message)?.role === "user" && queued.length > 0) queued.shift();
+    if (messageText(event.message, "assistant") !== undefined) partial = "";
+    // A follow-up leaves the list when the session takes it. A steer, and
+    // what the user types in the terminal, are user messages too, and are
+    // taken while follow-ups still wait.
+    const said = messageText(event.message, "user");
+    const at = said === undefined ? -1 : queued.indexOf(listed(said));
+    if (at !== -1) queued.splice(at, 1);
     changed = true;
     flush();
   });

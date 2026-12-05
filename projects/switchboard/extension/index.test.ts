@@ -192,6 +192,26 @@ test("a command from the page acts on the session the terminal shows", { timeout
   assert.equal((await next("hello")).session, "session-2");
 });
 
+test("a follow-up stays listed until the session takes that message", { timeout: 10_000 }, async t => {
+  const { emit, next, command, host } = await setup(t);
+  emit("session_start");
+  await next("hello");
+  const taken = (text: string): void => emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } });
+
+  host.idle = false;
+  await command({ session: "session-1", action: "prompt", text: "then commit" });
+  assert.deepEqual((await next("hello")).queued, ["then commit"]);
+  // A steer is taken before the follow-up that waits, and is a user message
+  // like it.
+  await command({ session: "session-1", action: "prompt", text: "stop and fix lint", deliverAs: "steer" });
+  taken("stop and fix lint");
+  await command({ session: "session-1", action: "prompt", text: "and push" });
+  assert.deepEqual((await next("hello")).queued, ["then commit", "and push"]);
+
+  taken("then commit");
+  assert.deepEqual((await next("hello")).queued, ["and push"]);
+});
+
 test("tool execution and /link frames reach the daemon", { timeout: 10_000 }, async t => {
   const { emit, slash, next } = await setup(t);
   emit("session_start");
