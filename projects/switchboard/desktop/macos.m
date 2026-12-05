@@ -173,17 +173,30 @@ static NSString *readToken(NSString *stateDir) {
           if (((NSHTTPURLResponse *)response).statusCode != 200) return;
           id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
           if (![json isKindOfClass:[NSDictionary class]]) return;
+          // Sessions that wait, each once. A hosted session that asks for a
+          // permission is waiting on the user and has a request listed; that
+          // is one thing to answer, and was counted as two.
+          NSMutableSet<NSString *> *waitingSessions = [NSMutableSet set];
           NSArray *sessions = json[@"sessions"];
-          NSArray *perms = json[@"pendingPermissions"];
-          NSUInteger waiting = [perms isKindOfClass:[NSArray class]] ? perms.count : 0;
           if ([sessions isKindOfClass:[NSArray class]]) {
             for (id item in sessions) {
               if ([item isKindOfClass:[NSDictionary class]] &&
-                  [item[@"activity"] isEqual:@"waitingOnUser"]) {
-                waiting++;
+                  [item[@"activity"] isEqual:@"waitingOnUser"] &&
+                  [item[@"id"] isKindOfClass:[NSString class]]) {
+                [waitingSessions addObject:item[@"id"]];
               }
             }
           }
+          NSArray *perms = json[@"pendingPermissions"];
+          if ([perms isKindOfClass:[NSArray class]]) {
+            for (id perm in perms) {
+              if ([perm isKindOfClass:[NSDictionary class]] &&
+                  [perm[@"session"] isKindOfClass:[NSString class]]) {
+                [waitingSessions addObject:perm[@"session"]];
+              }
+            }
+          }
+          NSUInteger waiting = waitingSessions.count;
           dispatch_async(dispatch_get_main_queue(), ^{
             self.statusItem.button.title =
                 waiting > 0 ? [NSString stringWithFormat:@"SB · %lu", (unsigned long)waiting]
