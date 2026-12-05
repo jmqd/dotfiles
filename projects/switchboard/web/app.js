@@ -2320,9 +2320,17 @@ function openConsolidateSheet(seedSessionIds) {
             const brief = buildHandoffBrief(survivor, donors);
             draftInto(survivorId, brief);
             for (const d of donors) {
-              await daemonAction({ type: "markSuperseded", donor: d.id, survivor: survivorId });
+              // A donor is closed only once it is recorded as superseded,
+              // and a failure leaves the sheet open to try again.
+              const marked = await daemonAction({
+                type: "markSuperseded",
+                donor: d.id,
+                survivor: survivorId,
+              });
+              if (!marked.ok) return;
               if (closeDonorsCheck.checked && d.controlMode === "acpHosted") {
-                await daemonAction({ type: "acpClose", session: d.id });
+                const closed = await daemonAction({ type: "acpClose", session: d.id });
+                if (!closed.ok) return;
               }
             }
             state.marked.clear();
@@ -2343,18 +2351,25 @@ function openConsolidateSheet(seedSessionIds) {
             const res = await daemonAction({
               type: "acpSpawn",
               harness: ["omp", "agy", "gemini", "claude"].includes(primary.harness) ? primary.harness : "omp",
-              cwd: primary.cwd || ".",
+              cwd: primary.cwd,
               prompt: brief,
             });
             if (res.ok && res.data?.sessionId) {
+              // The new session exists whatever follows, so the sheet closes
+              // on it. Sessions that could not be marked stay marked here.
+              let recorded = true;
               for (const m of members) {
-                await daemonAction({
+                const marked = await daemonAction({
                   type: "markSuperseded",
                   donor: m.id,
                   survivor: res.data.sessionId,
                 });
+                if (!marked.ok) {
+                  recorded = false;
+                  break;
+                }
               }
-              state.marked.clear();
+              if (recorded) state.marked.clear();
               closeSheet();
               openTarget({ type: "session", id: res.data.sessionId, scope: "live" }, 0);
             }
