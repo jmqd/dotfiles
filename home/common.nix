@@ -13,12 +13,11 @@ let
 
   berkleyMono = pkgs.callPackage ../pkgs/berkley-mono { };
   spotifyExport = pkgs.callPackage ../projects/spotify-export { };
-  texliveOrgPdf = pkgs.texlive.combine {
+  texliveOrgPdf = pkgs.texliveSmall.withPackages (
     # Enough for normal Org LaTeX/PDF export, latexmk workflows, and CJK
     # documents via LuaLaTeX/XeLaTeX without pulling in scheme-full's multi-GB
     # closure.
-    inherit (pkgs.texlive)
-      scheme-small
+    ps: with ps; [
       latexmk
       collection-luatex
       collection-xetex
@@ -28,8 +27,8 @@ let
       xecjk
       ctex
       luatexja
-      ;
-  };
+    ]
+  );
   aspellWithDicts = pkgs.aspellWithDicts (dicts: [ dicts.en ]);
   misePackage =
     if pkgs.stdenv.hostPlatform.isDarwin then

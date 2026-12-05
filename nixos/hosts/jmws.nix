@@ -21,12 +21,11 @@ let
       "iptables -w -A nixos-fw -i tailscale0 -p tcp --dport ${toString port} -s ${addr}/32 -j nixos-fw-accept"
     ) addrs;
 
-  texliveOrgPdf = pkgs.texlive.combine {
+  texliveOrgPdf = pkgs.texliveSmall.withPackages (
     # Enough for normal Org LaTeX/PDF export, latexmk workflows, and CJK
     # documents via LuaLaTeX/XeLaTeX without pulling in scheme-full's multi-GB
     # closure.
-    inherit (pkgs.texlive)
-      scheme-small
+    ps: with ps; [
       latexmk
       collection-luatex
       collection-xetex
@@ -36,8 +35,8 @@ let
       xecjk
       ctex
       luatexja
-      ;
-  };
+    ]
+  );
 in
 {
   imports = [
