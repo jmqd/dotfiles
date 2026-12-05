@@ -694,11 +694,11 @@ impl AcpHub {
                 INIT_TIMEOUT,
             )
             .await?;
-        // omp says it beside its capabilities; the protocol's place for an
-        // extension is among them.
-        let supports_steering = [&init, &init["agentCapabilities"]]
-            .iter()
-            .any(|at| at["_meta"]["steering"]["supported"] == true);
+        // Where omp says it: beside its capabilities. `_session/steering` is
+        // omp's own method, so an agent that says the same in another place
+        // is not known to have it, and would refuse every message sent
+        // during a turn.
+        let supports_steering = init["_meta"]["steering"]["supported"] == true;
         Ok((starting, AgentCaps { supports_steering }))
     }
 
