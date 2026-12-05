@@ -25,7 +25,7 @@ mod worktree;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -489,28 +489,42 @@ async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
     let url = format!("http://{HOST_NAME}:{port}/#token={}", token.as_str());
     // Prefer a chromeless `--app` window on Linux/Chromium when installed;
     // otherwise delegate to the configured host URL opener.
+    let app_arg = format!("--app={url}");
     for candidate in ["chromium", "google-chrome", "brave"] {
-        let app_arg = format!("--app={url}");
-        if let Ok(out) = run::run(
-            Path::new(candidate),
-            &[&app_arg, "--class=switchboard"],
-            None,
-            None,
-            Duration::from_secs(5),
-        )
-        .await
-            && out.success
+        if launch(Path::new(candidate), &[&app_arg, "--class=switchboard"])
+            .await
+            .is_ok()
         {
             return Ok(());
         }
     }
-    let out = run::run(&cfg.open, &[&url], None, None, Duration::from_secs(10)).await?;
-    if !out.success {
-        return Err(format!(
-            "{} failed: {}",
-            cfg.open.display(),
-            out.stderr.trim()
-        ));
+    launch(&cfg.open, &[&url]).await
+}
+
+/// Starts `program` and leaves it running. The first instance of a browser
+/// does not exit until its window closes, so waiting for it as for the other
+/// programs this daemon runs meant killing the window at the time limit. A
+/// program that fails within half a second counts as not started.
+async fn launch(program: &Path, args: &[&str]) -> Result<(), String> {
+    let name = program.display();
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own process group: ^C in the terminal that ran
+        // `switchboard open` must not reach the browser.
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("cannot start {name}: {err}"))?;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("{name} failed: {status}")),
+            Ok(None) => {}
+            Err(err) => return Err(format!("{name} failed: {err}")),
+        }
     }
     Ok(())
 }

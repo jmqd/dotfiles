@@ -973,6 +973,72 @@ fn nothing_private_is_served_until_the_token_is_shown() {
     assert_eq!(server.send("POST", "/api/login", &typed, &body).status, 403);
 }
 
+/// Where the test's own `PATH` has `program`.
+fn on_path(program: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+        .unwrap()
+}
+
+/// A stand-in browser named `name`: it records its process id and its
+/// arguments, one to a line, then stays open as the first instance of a real
+/// browser does. Returns the two files.
+fn stand_in_browser(world: &World, name: &str) -> (PathBuf, PathBuf) {
+    let pid = world.path(&format!("{name}.pid"));
+    let args = world.path(&format!("{name}.args"));
+    world.program(
+        name,
+        &format!(
+            "#!/bin/sh\necho $$ >'{}'\nprintf '%s\\n' \"$@\" >'{}'\nexec '{}' 20\n",
+            pid.display(),
+            args.display(),
+            on_path("sleep").display()
+        ),
+    );
+    (pid, args)
+}
+
+/// Whether the process a stand-in recorded is still running; ends it.
+fn end_stand_in(pid: &Path) -> bool {
+    let pid = fs::read_to_string(pid).unwrap();
+    let signal = |args: &[&str]| Command::new("kill").args(args).status().unwrap().success();
+    let alive = signal(&["-0", pid.trim()]);
+    signal(&[pid.trim()]);
+    alive
+}
+
+#[test]
+fn open_leaves_the_browser_it_started_running() {
+    let world = World::new();
+    let (pid, _) = stand_in_browser(&world, "chromium");
+    let called = world.path("opener.called");
+    world.program("opener", &format!("#!/bin/sh\n: >'{}'\n", called.display()));
+
+    let started = std::time::Instant::now();
+    let output = world
+        .command()
+        // Only the stand-ins: a real browser on this machine must not open.
+        .env("PATH", world.path("bin"))
+        .arg("--open-bin")
+        .arg(world.path("bin/opener"))
+        .args(["open", "--port", "1"])
+        .output()
+        .unwrap();
+    let waited = started.elapsed();
+    let alive = end_stand_in(&pid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Waiting for the browser to exit meant killing its window at the time
+    // limit and then opening the page a second time some other way.
+    assert!(waited < std::time::Duration::from_secs(4), "{waited:?}");
+    assert!(alive);
+    assert!(!called.exists());
+}
+
 #[test]
 fn an_object_opens_to_its_metadata_source_record_and_the_text_that_named_it() {
     let world = World::new();
