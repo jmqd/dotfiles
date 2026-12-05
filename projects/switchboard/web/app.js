@@ -1004,6 +1004,7 @@ function renderSlot(slotIdx, container) {
   const target = slotTarget(slotIdx);
   const slotState = state.slots[slotIdx];
   if (!target) {
+    container.dataset.kind = "";
     container.dataset.rendered = "empty";
     container.replaceChildren(
       el("div", { class: "slot-body" }, el("p", { class: "muted" }, "No open sessions.")),
@@ -1014,6 +1015,7 @@ function renderSlot(slotIdx, container) {
   const data = scopeData(target.scope);
   if (!data) {
     if (target.scope === "history" && !state.historyLoading) void loadHistory();
+    container.dataset.kind = "";
     container.replaceChildren(
       el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading…")),
     );
@@ -1027,6 +1029,7 @@ function renderSlot(slotIdx, container) {
 
   const session = data.sessions.find((s) => s.id === target.id);
   if (!session) {
+    container.dataset.kind = "";
     container.replaceChildren(
       el("div", { class: "slot-body" }, el("p", { class: "muted" }, "This session is no longer listed.")),
     );
@@ -1069,13 +1072,28 @@ function renderSlot(slotIdx, container) {
       drawn: null,
       loading: false,
     };
+  }
+  const chat = slotChats[slotIdx];
+  if (body.dataset.mode !== `chat:${key}`) {
+    // A body that does not show this conversation yet: a new one, after an
+    // object was shown in the slot, or one that showed the details. What
+    // was drawn went with the old body, so it is drawn again.
     body.dataset.mode = `chat:${key}`;
-    body.replaceChildren(el("p", { class: "muted" }, "Loading conversation…"));
-  } else if (slotChats[slotIdx].turns) {
+    chat.drawn = null;
+    if (!chat.turns) body.replaceChildren(el("p", { class: "muted" }, "Loading conversation…"));
+  }
+  if (chat.turns) {
     drawSlotChat(slotIdx, body, session, target.scope, false);
     drawSlotPartial(slotIdx, body, session);
   }
-  void refreshSlotChat(slotIdx, body, target, session);
+  void refreshSlotChat(slotIdx, target, session);
+}
+
+/** The body that shows `chat` in the slot now. A slot is rebuilt while a
+ * request for its conversation is out. */
+function chatBody(slotIdx, chat) {
+  const body = $(`slot-${slotIdx}`).querySelector(":scope > .slot-body");
+  return body?.dataset.mode === `chat:${chat.key}` ? body : null;
 }
 
 function patchSessionHead(slotIdx, head, session, scope, data) {
@@ -1247,7 +1265,7 @@ function patchSessionPermissions(permHost, session) {
 
 // --- Conversation & Full-Entry Loading ---
 
-async function refreshSlotChat(slotIdx, body, target, session) {
+async function refreshSlotChat(slotIdx, target, session) {
   const current = slotChats[slotIdx];
   if (!current || current.loading || current.seen === session.modified) return;
   current.loading = true;
@@ -1267,11 +1285,13 @@ async function refreshSlotChat(slotIdx, body, target, session) {
     current.earlier = page.earlier;
   }
   current.turns ??= [];
+  const body = chatBody(slotIdx, current);
+  if (!body) return;
   drawSlotChat(slotIdx, body, session, target.scope, false);
   drawSlotPartial(slotIdx, body, session);
 }
 
-async function loadEarlierTurns(slotIdx, body, target, session) {
+async function loadEarlierTurns(slotIdx, target, session) {
   const current = slotChats[slotIdx];
   if (!current?.earlier || current.loading) return;
   current.loading = true;
@@ -1285,7 +1305,8 @@ async function loadEarlierTurns(slotIdx, body, target, session) {
     current.turns = [...page.turns, ...current.turns];
     current.earlier = page.earlier;
   }
-  drawSlotChat(slotIdx, body, session, target.scope, true);
+  const body = chatBody(slotIdx, current);
+  if (body) drawSlotChat(slotIdx, body, session, target.scope, true);
 }
 
 function drawSlotChat(slotIdx, body, session, scope, grewAbove) {
@@ -1317,7 +1338,7 @@ function drawSlotChat(slotIdx, body, session, scope, grewAbove) {
           {
             type: "button",
             class: "btn",
-            onclick: () => void loadEarlierTurns(slotIdx, body, { scope }, session),
+            onclick: () => void loadEarlierTurns(slotIdx, { scope }, session),
           },
           "Show earlier turns",
         ),
@@ -1331,8 +1352,9 @@ function drawSlotChat(slotIdx, body, session, scope, grewAbove) {
           turn,
           turn === last && session.activity === "working",
            () => {
+            const shown = chatBody(slotIdx, current);
             current.drawn = null;
-            drawSlotChat(slotIdx, body, session, scope, false);
+            if (shown) drawSlotChat(slotIdx, shown, session, scope, false);
           },
         ),
       ),
@@ -1695,6 +1717,8 @@ async function renderObjectInSlot(slotIdx, container, target) {
     el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object details…")),
   );
   const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
+  // The slot may show something else by now; this must not draw over it.
+  if (container.dataset.kind !== key) return;
   if (!resp.ok) {
     container.replaceChildren(
       el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Object no longer linked.")),
@@ -1702,6 +1726,7 @@ async function renderObjectInSlot(slotIdx, container, target) {
     return;
   }
   const detail = await resp.json();
+  if (container.dataset.kind !== key) return;
   const source = detail.resolution?.resolved;
   let eager = 3;
   container.replaceChildren(
