@@ -159,6 +159,9 @@ pub struct Shared {
     pub git_bin: std::path::PathBuf,
     pub trueflow_bin: std::path::PathBuf,
     pub runner: Option<Arc<crate::model::Runner>>,
+    /// The model asked what might be typed into a box: a quicker one, since
+    /// the answer is waited on with the box already open.
+    pub suggester: Option<Arc<crate::model::Runner>>,
     pub keymap: KeymapConfig,
     pub transforms: TransformConfig,
     pub suggested: Suggested,
@@ -1452,7 +1455,7 @@ async fn review_suggestions(
     Path(id): Path<String>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
-    let Some(runner) = shared.runner.as_deref() else {
+    let Some(runner) = shared.suggester.as_deref() else {
         return Json(Suggestions::Off).into_response();
     };
     let (title, brief) = match review_brief(&shared, query.scope, &id).await {

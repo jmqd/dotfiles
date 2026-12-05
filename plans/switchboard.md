@@ -822,7 +822,9 @@ offers three unforced choices:
      tools: the daemon checks the plan against the working tree, makes the
      call, and the tab shows the command that was run
      (`/api/sessions/{id}/review?plan=`, `/review/plan`,
-     `/review/suggestions`).
+     `/review/suggestions`). Suggestions can be asked of a model of their
+     own (`--suggest-model`, `services.switchboard.suggestModel`), since
+     someone waits on them; left out, the one model answers both.
 
 ## Completed follow-ups
 

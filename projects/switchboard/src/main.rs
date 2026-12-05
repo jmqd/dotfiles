@@ -133,6 +133,9 @@ struct Common {
     /// Model that writes summaries, groups sessions and infers Slack threads
     #[arg(long, global = true, default_value = "anthropic/claude-opus-5-5:low")]
     model: String,
+    /// Model that suggests what to type into a box; the one --model names when left out
+    #[arg(long, global = true)]
+    suggest_model: Option<String>,
     /// Do not call the model
     #[arg(long, global = true)]
     no_llm: bool,
@@ -420,6 +423,7 @@ fn config(common: Common) -> Result<Config, String> {
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
         model: (!common.no_llm).then_some(common.model),
+        suggest_model: common.suggest_model,
         home,
     })
 }
@@ -1182,6 +1186,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     engine.attach_runtime(Arc::clone(&links), Arc::clone(&acp));
     engine.set_watched_open_ttl((poll.as_secs() as i64).clamp(1, 30));
     let runner = engine.runner().map(Arc::new);
+    let suggester = engine.suggester().map(Arc::new);
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
     let (listener, other) = bind_loopback(port).await?;
@@ -1212,6 +1217,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         git_bin,
         trueflow_bin,
         runner: runner.clone(),
+        suggester,
         keymap,
         transforms,
         suggested: http::Suggested::default(),

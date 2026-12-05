@@ -233,9 +233,14 @@ impl World {
     }
 
     fn serve(&self) -> Server {
+        self.serve_with(&[])
+    }
+
+    fn serve_with(&self, flags: &[&str]) -> Server {
         let mut child = self
             .command()
             .args(["serve", "--port", "0", "--poll-seconds", "3600"])
+            .args(flags)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -4214,6 +4219,15 @@ fn flag<'a>(run: &'a [String], flag: &str) -> &'a str {
     &run[at + 1]
 }
 
+/// The model each question about `task` was put to.
+fn models_asked(world: &World, task: &str) -> Vec<String> {
+    world
+        .asked_with(task)
+        .iter()
+        .map(|run| flag(run, "--model").to_owned())
+        .collect()
+}
+
 /// Sets the files the stand-in git says the session's commits change,
 /// each with the lines added to it and removed from it.
 fn git_counts(world: &World, files: &[(u32, u32, &str)]) {
@@ -5768,6 +5782,39 @@ fn one_question_is_put_to_the_model_without_omps_advisor() {
     };
     let settings = fs::read_to_string(flag(run, "--config")).unwrap();
     assert_eq!(settings, "advisor:\n  enabled: false\n");
+}
+
+#[test]
+fn suggestions_are_asked_of_their_own_model_when_one_is_named() {
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_counts(&world, &[(1, 0, "src/lib.rs")]);
+    world.model("review-suggestions", r#"{"suggestions": []}"#);
+    world.model("review-plan", r#"{"plan": {}}"#);
+    let server = world.serve_with(&["--model", "slow/reader", "--suggest-model", "quick/guesser"]);
+
+    server.get("/api/sessions/s1/review/suggestions");
+    plan_for(&server, "s1", "all of it");
+
+    assert_eq!(
+        models_asked(&world, "review-suggestions"),
+        ["quick/guesser"]
+    );
+    // The reviewer's own words are still read by the model that does the rest.
+    assert_eq!(models_asked(&world, "review-plan"), ["slow/reader"]);
+}
+
+#[test]
+fn suggestions_are_asked_of_the_one_model_when_no_other_is_named() {
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_counts(&world, &[(1, 0, "src/lib.rs")]);
+    world.model("review-suggestions", r#"{"suggestions": []}"#);
+    let server = world.serve_with(&["--model", "slow/reader"]);
+
+    server.get("/api/sessions/s1/review/suggestions");
+
+    assert_eq!(models_asked(&world, "review-suggestions"), ["slow/reader"]);
 }
 
 #[test]

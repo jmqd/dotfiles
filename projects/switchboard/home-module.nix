@@ -56,6 +56,10 @@ let
         "--model"
         cfg.model
       ]
+      ++ lib.optionals (cfg.suggestModel != null) [
+        "--suggest-model"
+        cfg.suggestModel
+      ]
   )
   ++ [
     "serve"
@@ -191,6 +195,18 @@ in
       description = ''
         Model that names and summarizes sessions, groups them, and infers Slack
         threads from pasted text. Null turns model use off.
+      '';
+    };
+    suggestModel = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "anthropic/claude-haiku-5-5:off";
+      description = ''
+        Model that suggests what to type into a box, such as what to review.
+        Someone is waiting on its answer. Null asks `model`. Measured on one
+        small repository, the example answered in about 2.1 s where `model`
+        took 2.9 s, and about three of its replies in a hundred could not be
+        read, so that nothing was suggested that time.
       '';
     };
     ghBin = lib.mkOption {

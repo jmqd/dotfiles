@@ -72,11 +72,23 @@ pub(crate) struct PasteFacts {
 impl Engine {
     /// How to reach the model; `None` when model use is off.
     pub fn runner(&self) -> Option<Runner> {
-        Some(Runner {
+        self.cfg.model.clone().map(|model| self.reach(model))
+    }
+
+    /// How to reach the model that suggests what might be typed into a box;
+    /// `None` when model use is off.
+    pub fn suggester(&self) -> Option<Runner> {
+        let model = self.cfg.model.as_ref()?;
+        let model = self.cfg.suggest_model.as_ref().unwrap_or(model);
+        Some(self.reach(model.clone()))
+    }
+
+    fn reach(&self, model: String) -> Runner {
+        Runner {
             omp: self.cfg.omp.clone(),
-            model: self.cfg.model.clone()?,
+            model,
             cwd: self.cfg.state_dir.clone(),
-        })
+        }
     }
 
     fn want(&mut self, digest: String, about: About, ask: Ask, thinking: Thinking) {

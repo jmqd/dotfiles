@@ -55,6 +55,9 @@ pub struct Config {
     pub history: Duration,
     /// Model asked for summaries, groupings and Slack inference; none disables them.
     pub model: Option<String>,
+    /// Model asked what might be typed into a box, where someone waits on
+    /// the answer; none asks `model`. Not asked when `model` is none.
+    pub suggest_model: Option<String>,
     /// The user's home directory, shown as `~` in folder names.
     pub home: PathBuf,
 }
