@@ -316,7 +316,7 @@ impl SessionObjects<'_> {
             parts.push(object.key);
             parts.push(evidence(object.evidence));
         }
-        digest(model, "session-objects", &parts)
+        digest(model, "session-objects-v2", &parts)
     }
 
     pub fn prompt(&self) -> String {
@@ -330,13 +330,21 @@ impl SessionObjects<'_> {
              or reviews, the issue it fixes, the thread it answers. Leave out what it only \
              looked up, compared against or passed on the way. Most sessions are about one \
              object. Pick at most three, and none when the session is about none of them.\n\n\
-             Reply with one JSON object and nothing else. `main` lists the numbers of the \
-             picked objects, and is empty when there are none:\n\
-             {\"main\": [<numbers>]}\n\n\
+             Each object below has a name: `o1`, `o2` and so on. Reply with one JSON object \
+             and nothing else. `main` lists the names of the picked objects, and is empty \
+             when there are none:\n\
+             {\"main\": [\"<name>\"]}\n\n\
              Objects:\n",
         );
+        // Named, not numbered: asked for numbers, the model answers with the
+        // numbers of the pull requests.
         for (index, object) in self.offered.iter().enumerate() {
-            text.push_str(&format!("{}. {} {}", index + 1, object.what, object.title));
+            text.push_str(&format!(
+                "o{} | {} {}",
+                index + 1,
+                object.what,
+                object.title
+            ));
             if let Some(state) = object.state {
                 text.push_str(&format!(" ({state})"));
             }
@@ -379,11 +387,12 @@ fn evidence(kind: EdgeKind) -> &'static str {
 pub fn main_objects(reply: &str, offered: usize) -> Option<Vec<usize>> {
     #[derive(Deserialize)]
     struct Reply {
-        main: Vec<usize>,
+        main: Vec<String>,
     }
     let reply: Reply = object(reply)?;
     let mut picked = Vec::new();
-    for number in reply.main {
+    for name in &reply.main {
+        let number: usize = name.strip_prefix('o')?.parse().ok()?;
         let index = number.checked_sub(1).filter(|index| *index < offered)?;
         if !picked.contains(&index) {
             picked.push(index);
@@ -683,17 +692,19 @@ mod tests {
 
     #[test]
     fn a_session_is_about_at_most_three_of_the_objects_it_was_offered() {
-        let fenced = "```json\n{\"main\": [2, 2, 1]}\n```";
+        let fenced = "```json\n{\"main\": [\"o2\", \"o2\", \"o1\"]}\n```";
         assert_eq!(main_objects(fenced, 4), Some(vec![1, 0]));
         assert_eq!(
-            main_objects(r#"{"main": [4, 3, 2, 1]}"#, 4),
+            main_objects(r#"{"main": ["o4", "o3", "o2", "o1"]}"#, 4),
             Some(vec![3, 2, 1])
         );
         assert_eq!(main_objects(r#"{"main": []}"#, 4), Some(vec![]));
-        // Objects are numbered from 1, and only those offered can be picked.
-        assert_eq!(main_objects(r#"{"main": [0]}"#, 4), None);
-        assert_eq!(main_objects(r#"{"main": [1, 5]}"#, 4), None);
-        assert_eq!(main_objects(r#"{"main": [-1]}"#, 4), None);
+        // Objects are named from o1, and only those offered can be picked.
+        assert_eq!(main_objects(r#"{"main": ["o0"]}"#, 4), None);
+        assert_eq!(main_objects(r#"{"main": ["o1", "o5"]}"#, 4), None);
+        // A bare number may be a pull request's own, which names nothing here.
+        assert_eq!(main_objects(r#"{"main": [2]}"#, 4), None);
+        assert_eq!(main_objects(r#"{"main": ["2"]}"#, 4), None);
     }
 
     #[test]

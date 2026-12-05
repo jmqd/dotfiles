@@ -2228,17 +2228,17 @@ fn review_session(world: &World, more: &[Value]) {
 fn the_model_says_which_linked_objects_a_session_is_about() {
     let world = World::new();
     review_session(&world, &[]);
-    world.model("session-objects", r#"{"main": [2]}"#);
+    world.model("session-objects", r#"{"main": ["o2"]}"#);
 
     let graph = world.dump();
-    // The question numbers the objects strongest evidence first and says
-    // what the evidence is; the reply picks by those numbers.
+    // The question names the objects, strongest evidence first, and says
+    // what the evidence is; the reply picks by those names.
     let log = fs::read_to_string(world.path("model.log")).unwrap();
     for offered in [
-        "1. pull request acme/widgets#12 | created by the session",
-        "2. pull request acme/widgets#7 | pasted by the user",
-        "3. pull request acme/widgets#3 | looked at by the session",
-        "4. pull request acme/widgets#4 | looked at by the session",
+        "o1 | pull request acme/widgets#12 | created by the session",
+        "o2 | pull request acme/widgets#7 | pasted by the user",
+        "o3 | pull request acme/widgets#3 | looked at by the session",
+        "o4 | pull request acme/widgets#4 | looked at by the session",
     ] {
         assert!(log.contains(offered), "{offered} is not in:\n{log}");
     }
@@ -2280,9 +2280,15 @@ fn without_the_models_word_the_strongest_evidence_says_what_a_session_is_about()
     assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#12"]);
     assert_eq!(world.asked("session-objects"), 0);
 
-    // A reply that picks an object that was not offered, or says nothing
-    // about objects, decides nothing.
-    for reply in [r#"{"main": [5]}"#, r#"{"main": "the first"}"#, "none"] {
+    // A reply that picks an object that was not offered, gives a number
+    // that may be a pull request's own, or says nothing about objects,
+    // decides nothing.
+    for reply in [
+        r#"{"main": ["o5"]}"#,
+        r#"{"main": [12]}"#,
+        r#"{"main": "the first"}"#,
+        "none",
+    ] {
         let world = World::new();
         review_session(&world, &[]);
         world.model("session-objects", reply);
