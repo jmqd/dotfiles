@@ -23,6 +23,8 @@ let
     cfg.ghBin
     "--git-bin"
     cfg.gitBin
+    "--trueflow-bin"
+    cfg.trueflowBin
     "--editor-bin"
     cfg.editorBin
     "--keymap"
@@ -147,6 +149,15 @@ in
       type = lib.types.str;
       default = "${profileBin}/git";
       description = "The git executable, asked for each session's repository.";
+    };
+    trueflowBin = lib.mkOption {
+      type = lib.types.str;
+      default = "${profileBin}/trueflow";
+      description = ''
+        trueflow, asked which blocks of a session's commits have no approval
+        and given the verdicts. This module does not install it; without it
+        the Review tab says trueflow could not be run.
+      '';
     };
   };
 
