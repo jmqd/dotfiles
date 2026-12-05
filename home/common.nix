@@ -16,7 +16,8 @@ let
   texliveOrgPdf = pkgs.texliveSmall.withPackages (
     # Enough for normal Org LaTeX/PDF export, latexmk workflows, and CJK
     # documents via LuaLaTeX/XeLaTeX without pulling in scheme-full's multi-GB
-    # closure.
+    # closure. The packages after luatexja are what Org's default preamble
+    # and resume.org need beyond texliveSmall.
     ps: with ps; [
       latexmk
       collection-luatex
@@ -27,6 +28,14 @@ let
       xecjk
       ctex
       luatexja
+      capt-of
+      enumitem
+      marvosym
+      preprint
+      sourceserifpro
+      tex-gyre
+      titlesec
+      wrapfig
     ]
   );
   aspellWithDicts = pkgs.aspellWithDicts (dicts: [ dicts.en ]);
