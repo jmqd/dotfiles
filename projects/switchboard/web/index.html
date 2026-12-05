@@ -60,9 +60,7 @@
         <span id="count-watches" class="mode-count">0</span>
       </button>
     </div>
-    <div id="rail-filter-bar">
-      <input id="rail-filter" type="search" placeholder="Filter current list… (/)" aria-label="Filter sidebar">
-    </div>
+    <div id="rail-filter-bar"></div>
     <div id="rail-list" tabindex="0" role="listbox" aria-label="Sidebar items"></div>
   </nav>
   <section id="stage" aria-label="Main workspace">
@@ -116,8 +114,7 @@
   <div id="picker-modal" role="dialog" aria-modal="true" aria-label="Jump picker">
     <div class="picker-head">
       <span class="picker-badge">JUMP</span>
-      <input id="picker-input" type="text" autocomplete="off" spellcheck="false" placeholder="Space-separated tokens to jump to session, PR, stream, overlap, or command…">
-      <kbd>Esc</kbd>
+      <div id="picker-box" class="grow"></div>
     </div>
     <ul id="picker-results" role="listbox"></ul>
   </div>
@@ -128,6 +125,7 @@
 <script src="/markdown.js"></script>
 <script src="/review.js"></script>
 <script src="/entities.js"></script>
+<script src="/textbox.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

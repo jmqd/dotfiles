@@ -208,16 +208,19 @@ const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
 const warmingSessions = new Map(); // sessionId -> Promise
 
+/** The text box of each reply form on the page. */
+const composerBoxes = new WeakMap();
+
 /** Puts `text` in a session's reply box, whether the box is shown or not,
  * after anything already typed there. */
 function draftInto(sessionId, text) {
-  const box = [...document.querySelectorAll(".composer textarea")].find(
-    (shown) => shown.dataset.sessionId === sessionId,
-  );
-  const held = (box ? box.value : drafts.get(sessionId)) ?? "";
+  const box = [...document.querySelectorAll(".composer")]
+    .map((form) => composerBoxes.get(form))
+    .find((shown) => shown?.input.dataset.sessionId === sessionId);
+  const held = (box ? box.value() : drafts.get(sessionId)) ?? "";
   const next = held.includes(text) ? held : held.trim() ? `${held}\n\n${text}` : text;
   drafts.set(sessionId, next);
-  if (box) box.value = next;
+  if (box) box.set(next);
 }
 
 let hoverTimer = null;
@@ -245,6 +248,27 @@ function el(tag, props, ...children) {
  * are flattened, and what is absent is left out. */
 function fill(node, ...children) {
   node.replaceChildren(...children.flat(4).filter((child) => child || child === 0));
+}
+
+/**
+ * A text box of this page: every place where something is typed is one
+ * (web/textbox.js has the keys they share). Typing in a box is the page's
+ * INSERT mode, or the mode `options.mode()` names, unless the box stands
+ * in a dialog, which is a mode of its own.
+ */
+function textBox(options) {
+  const modal = () => state.mode === "picker" || state.mode === "sheet";
+  return createTextBox({
+    ...options,
+    onFocus: () => {
+      if (!modal()) setMode(options.mode?.() ?? "insert");
+      options.onFocus?.();
+    },
+    onBlur: () => {
+      if (!modal()) setMode("normal");
+      options.onBlur?.();
+    },
+  });
 }
 
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -2355,14 +2379,25 @@ function drawPanePartial(body, session) {
 
 // --- Modal Composer with @-Entity Autocomplete, Prompt Transforms & Automatic ACP ---
 
+/**
+ * What completes the @-mention at the caret: the things of the graph it
+ * could name. A box whose text the daemon expands mentions in lists them
+ * as the mention is typed.
+ */
+function mentionsAt(text, caret) {
+  const span = findMentionSpan(text, caret);
+  if (!span || !state.graph) return null;
+  return {
+    items: filterOrderless(buildMentionCandidates(state.graph), span.query).slice(0, 12),
+    take: (item) => {
+      const put = applyMentionInsertion(text, span, item.token);
+      return { text: put.text, caret: put.cursor };
+    },
+  };
+}
+
 function buildComposerNode() {
-  const mentionList = el("ul", { class: "mention-popup", role: "listbox", hidden: true });
   const transformBox = el("div", { class: "transform-preview", hidden: true });
-  const textarea = el("textarea", {
-    rows: "2",
-    maxlength: "32000",
-    placeholder: "Reply (@ to mention PR/worktree/artifact/session, Ctrl+Enter transform, Enter send)…",
-  });
   const modeSelect = el(
     "select",
     { class: "btn composer-mode", title: "Delivery mode during active turns" },
@@ -2377,7 +2412,7 @@ function buildComposerNode() {
     "button",
     {
       type: "button",
-      class: "btn",
+      class: "btn transform-run",
       title: "Run graph-aware prompt transform preview (Ctrl+Enter)",
     },
     "Transform",
@@ -2395,66 +2430,6 @@ function buildComposerNode() {
   const statusEl = el("span", { class: "composer-status", role: "status" });
   const stopBtn = el("button", { type: "button", class: "btn bad", hidden: true }, "Stop");
   const sendBtn = el("button", { type: "submit", class: "btn primary" }, "Send");
-
-  let mentionItems = [];
-  let mentionIdx = 0;
-  let mentionSpan = null;
-
-  const hideMentions = () => {
-    mentionItems = [];
-    mentionIdx = 0;
-    mentionSpan = null;
-    mentionList.hidden = true;
-  };
-
-  const acceptMention = (cand) => {
-    if (!cand || !mentionSpan) return;
-    const applied = applyMentionInsertion(textarea.value, mentionSpan, cand.token);
-    textarea.value = applied.text;
-    textarea.setSelectionRange(applied.cursor, applied.cursor);
-    const sid = textarea.dataset.sessionId;
-    if (sid) drafts.set(sid, textarea.value);
-    hideMentions();
-    textarea.focus();
-  };
-
-  const renderMentions = () => {
-    if (mentionItems.length === 0) {
-      mentionList.hidden = true;
-      return;
-    }
-    mentionList.hidden = false;
-    fill(
-      mentionList,
-      mentionItems.slice(0, 12).map((cand, idx) =>
-        el(
-          "li",
-          {
-            class: idx === mentionIdx ? "is-selected" : "",
-            onmousedown: (e) => {
-              e.preventDefault();
-              acceptMention(cand);
-            },
-          },
-          el("span", { class: "mention-token" }, cand.token),
-          el("strong", { class: "grow" }, cand.label),
-          cand.badge && el("span", { class: "grey-pill" }, cand.badge),
-        ),
-      ),
-    );
-  };
-
-  const updateMentions = () => {
-    const span = findMentionSpan(textarea.value, textarea.selectionStart ?? 0);
-    if (!span || !state.graph) {
-      hideMentions();
-      return;
-    }
-    mentionSpan = span;
-    mentionItems = filterOrderless(buildMentionCandidates(state.graph), span.query);
-    mentionIdx = Math.min(mentionIdx, Math.max(0, mentionItems.length - 1));
-    renderMentions();
-  };
 
   const runTransform = async () => {
     const sid = textarea.dataset.sessionId;
@@ -2482,7 +2457,7 @@ function buildComposerNode() {
           transformed: data.transformed,
           steps: data.steps ?? [],
         });
-        textarea.value = data.transformed;
+        box.set(data.transformed);
         drafts.set(sid, data.transformed);
         statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
         renderTransformPreview(transformBox, revertBtn, sid);
@@ -2494,79 +2469,53 @@ function buildComposerNode() {
     }
   };
 
+  const keepDraft = () => {
+    const sid = textarea.dataset.sessionId;
+    if (sid) drafts.set(sid, textarea.value);
+  };
+  const box = textBox({
+    lines: "many",
+    rows: 2,
+    maxLength: 32000,
+    label: "Reply to the session",
+    placeholder: "Reply…",
+    submit: "send",
+    also: { label: "transform", run: () => void runTransform() },
+    hints: [["@", "mention"]],
+    complete: mentionsAt,
+    // The reply box stands at the foot of the page.
+    over: true,
+    mode: () => (modeSelect.value === "steer" ? "steer" : "insert"),
+    onSubmit: () => form.requestSubmit(),
+    onInput: keepDraft,
+    onBlur: keepDraft,
+    onFocus: () => {
+      const sess = activeSession();
+      if (sess && sess.controlMode === "resumableViaAcp") {
+        statusEl.textContent = "Connecting ACP…";
+        const warm = warmSessionAcp(sess);
+        if (warm) {
+          void warm.then((res) => {
+            if (textarea.dataset.sessionId === sess.id) {
+              statusEl.textContent = res.ok ? "ACP connected." : "";
+            }
+          });
+        }
+      }
+    },
+  });
+  const textarea = box.input;
+
   transformBtn.addEventListener("click", () => void runTransform());
   revertBtn.addEventListener("click", () => {
     const sid = textarea.dataset.sessionId;
     const held = sid ? transformHistory.get(sid) : null;
     if (!sid || !held) return;
-    textarea.value = held.original;
+    box.set(held.original);
     drafts.set(sid, held.original);
     transformHistory.delete(sid);
     statusEl.textContent = "Reverted to original draft.";
     renderTransformPreview(transformBox, revertBtn, sid);
-  });
-
-  textarea.addEventListener("focus", () => {
-    setMode(modeSelect.value === "steer" ? "steer" : "insert");
-    const sess = activeSession();
-    if (sess && sess.controlMode === "resumableViaAcp") {
-      statusEl.textContent = "Connecting ACP…";
-      const warm = warmSessionAcp(sess);
-      if (warm) {
-        void warm.then((res) => {
-          if (textarea.dataset.sessionId === sess.id) {
-            statusEl.textContent = res.ok ? "ACP connected." : "";
-          }
-        });
-      }
-    }
-  });
-  textarea.addEventListener("blur", () => {
-    const sid = textarea.dataset.sessionId;
-    if (sid) drafts.set(sid, textarea.value);
-    hideMentions();
-    if (state.mode === "insert" || state.mode === "steer") setMode("normal");
-  });
-  textarea.addEventListener("input", () => {
-    const sid = textarea.dataset.sessionId;
-    if (sid) drafts.set(sid, textarea.value);
-    updateMentions();
-  });
-  textarea.addEventListener("keydown", (e) => {
-    if (!mentionList.hidden && mentionItems.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        mentionIdx = Math.min(mentionItems.length - 1, mentionIdx + 1);
-        renderMentions();
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        mentionIdx = Math.max(0, mentionIdx - 1);
-        renderMentions();
-        return;
-      }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
-        e.preventDefault();
-        acceptMention(mentionItems[mentionIdx]);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        hideMentions();
-        return;
-      }
-    }
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-      e.preventDefault();
-      void runTransform();
-      return;
-    }
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      form.requestSubmit();
-    }
   });
   modeSelect.addEventListener("change", () => {
     const sid = textarea.dataset.sessionId;
@@ -2616,7 +2565,7 @@ function buildComposerNode() {
           drafts.delete(sid);
           transformHistory.delete(sid);
           if (shown) {
-            textarea.value = "";
+            box.set("");
             statusEl.textContent = "";
             renderTransformPreview(transformBox, revertBtn, sid);
           }
@@ -2630,21 +2579,14 @@ function buildComposerNode() {
         }
       },
     },
-    mentionList,
     transformBox,
-    textarea,
-    el(
-      "div",
-      { class: "composer-bar" },
-      modeSelect,
-      pipeSelect,
-      transformBtn,
-      revertBtn,
-      statusEl,
-      stopBtn,
-      sendBtn,
-    ),
+    box.node,
   );
+  // One line under the box: how the reply is delivered and transformed,
+  // what became of it, the keys, and the buttons.
+  box.foot.prepend(modeSelect, pipeSelect, transformBtn, revertBtn, statusEl);
+  box.foot.append(stopBtn, sendBtn);
+  composerBoxes.set(form, box);
   return form;
 }
 
@@ -2685,10 +2627,11 @@ function patchComposerNode(form, session, scope) {
   form.hidden = !show;
   if (!show) return;
 
-  const textarea = form.querySelector("textarea");
+  const box = composerBoxes.get(form);
+  const textarea = box.input;
   const modeSelect = form.querySelector(".composer-mode");
   const pipeSelect = form.querySelector(".transform-select");
-  const transformBtn = form.querySelector(".composer-bar > .btn:not(.composer-mode):not(.transform-select):not(.warn):not(.bad):not(.primary)");
+  const transformBtn = form.querySelector(".transform-run");
   const revertBtn = form.querySelector(".btn.warn");
   const transformBox = form.querySelector(".transform-preview");
   const statusEl = form.querySelector(".composer-status");
@@ -2711,7 +2654,7 @@ function patchComposerNode(form, session, scope) {
       drafts.set(textarea.dataset.sessionId, textarea.value);
     }
     textarea.dataset.sessionId = session.id;
-    textarea.value = drafts.get(session.id) ?? "";
+    box.set(drafts.get(session.id) ?? "");
     statusEl.textContent = "";
     renderTransformPreview(transformBox, revertBtn, session.id);
   }
@@ -3173,57 +3116,29 @@ function reviewCardNode(current, session, card, file) {
 function reviewNoteForm(current, session, card) {
   const { verdict } = current.note;
   const rejecting = verdict === "rejected";
-  const text = el("textarea", {
-    class: "review-note-text",
-    rows: "3",
-    maxlength: "8000",
-    placeholder: `${rejecting ? "What must change?" : "Comment for the session"} (Enter sends, Shift+Enter newline, Esc cancels)`,
+  const box = textBox({
+    lines: "many",
+    rows: 3,
+    maxLength: 8000,
+    label: rejecting ? "What must change" : "Comment for the session",
+    placeholder: rejecting ? "What must change?" : "Comment for the session",
+    value: current.drafts.get(card.key) ?? "",
+    submit: rejecting ? "reject" : "comment",
+    cancel: "cancel",
+    onSubmit: (text) => {
+      const note = text.trim();
+      if (note) void sendReviewVerdict(current, session, card, verdict, note);
+    },
+    onCancel: () => {
+      current.note = null;
+      current.version += 1;
+      renderWorkspace();
+    },
+    onInput: (text) => current.drafts.set(card.key, text),
   });
-  text.value = current.drafts.get(card.key) ?? "";
-  const send = () => {
-    const note = text.value.trim();
-    if (note) void sendReviewVerdict(current, session, card, verdict, note);
-  };
-  const close = () => {
-    current.note = null;
-    current.version += 1;
-    renderWorkspace();
-  };
-  text.addEventListener("input", () => current.drafts.set(card.key, text.value));
-  text.addEventListener("focus", () => setMode("insert"));
-  text.addEventListener("blur", () => {
-    if (state.mode === "insert") setMode("normal");
-  });
-  text.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      send();
-    } else if (e.key === "Escape") {
-      close();
-    }
-  });
-  const told = reviewNoteHint(card.owner, session);
-  return el(
-    "div",
-    { class: "review-note", onclick: (e) => e.stopPropagation() },
-    text,
-    el(
-      "div",
-      { class: "composer-bar" },
-      el("span", { class: "composer-status" }, told),
-      el("button", { type: "button", class: "btn", onclick: close }, "Cancel"),
-      el(
-        "button",
-        {
-          type: "button",
-          class: `btn ${rejecting ? "bad" : "primary"}`,
-          disabled: current.busy.has(card.key),
-          onclick: send,
-        },
-        rejecting ? "Reject" : "Comment",
-      ),
-    ),
-  );
+  box.input.classList.add("review-note-text");
+  box.status(reviewNoteHint(card.owner, session));
+  return el("div", { class: "review-note", onclick: (e) => e.stopPropagation() }, box.node);
 }
 
 /** Shows which card the review keys act on, scrolling to it when `reveal` is set and it is not all in view. */
@@ -4873,22 +4788,28 @@ function showPickerItems(badgeText, placeholder, items) {
   state.pickerAll = items;
   state.pickerIndex = 0;
   $("picker-backdrop").hidden = false;
-  const input = $("picker-input");
-  input.placeholder = placeholder;
-  input.value = "";
+  pickerBox.placeholder(placeholder);
+  pickerBox.set("");
   setMode("picker");
   filterPicker();
-  input.focus();
+  pickerBox.focus();
 }
 
 function filterPicker() {
-  const q = $("picker-input").value.trim().toLowerCase();
+  const q = pickerBox.value().trim().toLowerCase();
   const tokens = q ? q.split(/\s+/) : [];
   state.pickerItems = (state.pickerAll ?? []).filter((it) =>
     tokens.every((t) => it.hay.includes(t)),
   );
   state.pickerIndex = Math.min(state.pickerIndex, Math.max(0, state.pickerItems.length - 1));
   renderPickerResults();
+}
+
+/** Goes to the row the picker has selected. */
+function runPicked() {
+  const chosen = state.pickerItems[state.pickerIndex];
+  closePicker();
+  if (chosen) chosen.run();
 }
 
 function renderPickerResults() {
@@ -4918,7 +4839,15 @@ function renderPickerResults() {
   );
 }
 
+/** Takes the caret out of `dialog` as it closes: left in a box that is no
+ * longer shown, it would keep the page's keys from the page. */
+function leaveDialog(dialog) {
+  const held = document.activeElement;
+  if (held && dialog.contains(held)) held.blur();
+}
+
 function closePicker() {
+  leaveDialog($("picker-modal"));
   $("picker-backdrop").hidden = true;
   state.pickerBadge = "JUMP";
   if (state.mode === "picker") setMode("normal");
@@ -5191,7 +5120,12 @@ function openActOnUri(uri) {
 
 // --- Sheets: Consolidate, Pin Link, Spawn ACP, Keyboard Help ---
 
-function openSheet(nodes) {
+/** Told when the sheet on show closes, however it does. */
+let sheetClosed = null;
+
+function openSheet(nodes, closed = null) {
+  sheetClosed?.();
+  sheetClosed = closed;
   const modal = $("sheet-modal");
   fill(modal, nodes);
   $("sheet-backdrop").hidden = false;
@@ -5199,8 +5133,12 @@ function openSheet(nodes) {
 }
 
 function closeSheet() {
+  const closed = sheetClosed;
+  sheetClosed = null;
+  leaveDialog($("sheet-modal"));
   $("sheet-backdrop").hidden = true;
   if (state.mode === "sheet") setMode("normal");
+  closed?.();
 }
 
 function buildHandoffBrief(survivor, donors) {
@@ -5366,40 +5304,43 @@ function openConsolidateSheet(seedSessionIds) {
 }
 
 function openPinSheet(sessionId) {
-  const input = el("input", {
-    type: "text",
+  const pin = async () => {
+    const target = targetBox.value().trim();
+    if (!target) return;
+    const res = await daemonAction({
+      type: "pinObject",
+      session: sessionId,
+      target,
+      note: noteBox.value().trim() || null,
+    });
+    if (res.ok) closeSheet();
+  };
+  const targetBox = textBox({
+    label: "Target URL or GitHub reference",
     placeholder: "https://github.com/owner/repo/pull/42, owner/repo#42, or https://…",
+    submit: "pin",
+    cancel: "close",
+    onSubmit: pin,
   });
-  const noteInput = el("input", { type: "text", placeholder: "Optional note" });
+  const noteBox = textBox({
+    label: "Note",
+    placeholder: "Optional note",
+    submit: "pin",
+    cancel: "close",
+    onSubmit: pin,
+  });
   openSheet([
     el("h3", { class: "m0" }, "Pin Object or Link to Session"),
-    el("label", { class: "field-group" }, "Target URL or GitHub reference", input),
-    el("label", { class: "field-group" }, "Note", noteInput),
+    el("label", { class: "field-group" }, "Target URL or GitHub reference", targetBox.node),
+    el("label", { class: "field-group" }, "Note", noteBox.node),
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!input.value.trim()) return;
-            const res = await daemonAction({
-              type: "pinObject",
-              session: sessionId,
-              target: input.value.trim(),
-              note: noteInput.value.trim() || null,
-            });
-            if (res.ok) closeSheet();
-          },
-        },
-        "Pin",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: pin }, "Pin"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  input.focus();
+  targetBox.focus();
 }
 
 function openSpawnSheet(seed = {}) {
@@ -5417,95 +5358,102 @@ function openSpawnSheet(seed = {}) {
     workstreams.map((w) => el("option", { value: w.id }, w.name)),
   );
   if (seed?.workstream) wsSelect.value = seed.workstream;
-  const cwdInput = el("input", {
-    type: "text",
+  const spawn = async () => {
+    const cwd = cwdBox.value().trim();
+    if (!cwd && !wsSelect.value) return;
+    const res = await daemonAction({
+      type: "acpSpawn",
+      harness: harnessSelect.value,
+      cwd,
+      workstream: wsSelect.value || null,
+      prompt: promptBox.value().trim() || null,
+    });
+    if (res.ok && res.data?.sessionId) {
+      closeSheet();
+      openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+    }
+  };
+  const field = { submit: "spawn", cancel: "close", onSubmit: spawn };
+  const cwdBox = textBox({
+    ...field,
+    label: "Working directory",
     value: seed?.cwd ?? current?.cwd ?? "",
     placeholder: seed?.workstream ? "Leave blank to inherit stream working directory" : "/path/to/repo",
   });
-  const promptInput = el("textarea", { rows: "3", placeholder: "Optional initial task prompt…" });
+  const promptBox = textBox({
+    ...field,
+    lines: "many",
+    rows: 3,
+    label: "Initial prompt",
+    placeholder: "Optional initial task prompt…",
+  });
   openSheet([
     el("h3", { class: "m0" }, "Start New ACP Session"),
     el("label", { class: "field-group" }, "Harness", harnessSelect),
     el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
-    el("label", { class: "field-group" }, "Working directory", cwdInput),
-    el("label", { class: "field-group" }, "Initial prompt", promptInput),
+    el("label", { class: "field-group" }, "Working directory", cwdBox.node),
+    el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!cwdInput.value.trim() && !wsSelect.value) return;
-            const res = await daemonAction({
-              type: "acpSpawn",
-              harness: harnessSelect.value,
-              cwd: cwdInput.value.trim(),
-              workstream: wsSelect.value || null,
-              prompt: promptInput.value.trim() || null,
-            });
-            if (res.ok && res.data?.sessionId) {
-              closeSheet();
-              openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
-            }
-          },
-        },
-        "Spawn",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: spawn }, "Spawn"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  cwdInput.focus();
+  cwdBox.focus();
 }
 
 function openSpawnWorktreeSheet(sourceCwd = "") {
   const current = activeSession();
-  const srcInput = el("input", { type: "text", value: sourceCwd || current?.cwd || "" });
-  const branchInput = el("input", { type: "text", placeholder: "feat/isolated-task" });
   const harnessSelect = el(
     "select",
     {},
     ["omp", "agy", "gemini", "claude"].map((h) => el("option", { value: h }, h)),
   );
-  const promptInput = el("textarea", { rows: "3", placeholder: "Optional initial task prompt…" });
+  const spawn = async () => {
+    const branch = branchBox.value().trim();
+    if (!branch) return;
+    const res = await daemonAction({
+      type: "spawnWorktreeSession",
+      sourceCwd: srcBox.value().trim(),
+      branch,
+      harness: harnessSelect.value,
+      prompt: promptBox.value().trim() || null,
+    });
+    if (res.ok && res.data?.sessionId) {
+      closeSheet();
+      openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+    }
+  };
+  const field = { submit: "spawn", cancel: "close", onSubmit: spawn };
+  const srcBox = textBox({
+    ...field,
+    label: "Source repository path",
+    value: sourceCwd || current?.cwd || "",
+  });
+  const branchBox = textBox({ ...field, label: "Branch name", placeholder: "feat/isolated-task" });
+  const promptBox = textBox({
+    ...field,
+    lines: "many",
+    rows: 3,
+    label: "Initial prompt",
+    placeholder: "Optional initial task prompt…",
+  });
   openSheet([
     el("h3", { class: "m0" }, "Spawn Sibling Git Worktree + ACP Session"),
     el("p", { class: "muted m0" }, "Creates a sibling git worktree on a new or existing branch so concurrent agents never collide on index.lock or uncommitted files."),
-    el("label", { class: "field-group" }, "Source repository path", srcInput),
-    el("label", { class: "field-group" }, "Branch name", branchInput),
+    el("label", { class: "field-group" }, "Source repository path", srcBox.node),
+    el("label", { class: "field-group" }, "Branch name", branchBox.node),
     el("label", { class: "field-group" }, "Harness", harnessSelect),
-    el("label", { class: "field-group" }, "Initial prompt", promptInput),
+    el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!branchInput.value.trim()) return;
-            const res = await daemonAction({
-              type: "spawnWorktreeSession",
-              sourceCwd: srcInput.value.trim(),
-              branch: branchInput.value.trim(),
-              harness: harnessSelect.value,
-              prompt: promptInput.value.trim() || null,
-            });
-            if (res.ok && res.data?.sessionId) {
-              closeSheet();
-              openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
-            }
-          },
-        },
-        "Create Worktree & Spawn",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: spawn }, "Create Worktree & Spawn"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  branchInput.focus();
+  branchBox.focus();
 }
 
 function openWatchSheet(seed = {}) {
@@ -5522,12 +5470,33 @@ function openWatchSheet(seed = {}) {
   );
   if (sessions.some((s) => s.id === preferredSession)) sessSelect.value = preferredSession;
 
-  const textInput = el("textarea", {
-    rows: "4",
+  const schedule = async () => {
+    const text = conditionBox.value().trim();
+    if (!text) return;
+    const res = await daemonAction({
+      type: "createWatch",
+      session: sessSelect.value,
+      text,
+      repeat: standingCheck.checked ? "standing" : "once",
+    });
+    if (res.ok) {
+      closeSheet();
+      if (res.data?.watch?.id) {
+        openTarget({ type: "watch", id: res.data.watch.id, scope: "live" });
+      }
+    }
+  };
+  const conditionBox = textBox({
+    lines: "many",
+    rows: 4,
+    label: "Watch condition & follow-up action",
     placeholder:
       "Describe the condition and follow-up in free-flow natural language, e.g.:\n“When CI finishes on #42, if any check fails or someone requests changes, inspect the failures and push a fix.”",
+    value: seed?.text ?? "",
+    submit: "schedule",
+    cancel: "close",
+    onSubmit: schedule,
   });
-  textInput.value = seed?.text ?? "";
   const standingCheck = el("input", { type: "checkbox" });
 
   openSheet([
@@ -5538,7 +5507,7 @@ function openWatchSheet(seed = {}) {
       "Switchboard translates your free-flow description into an EventTrigger, evaluates state changes with an LLM, and delivers the follow-up prompt back into the session.",
     ),
     el("label", { class: "field-group" }, "Target session to prompt when triggered", sessSelect),
-    el("label", { class: "field-group" }, "Watch condition & follow-up action", textInput),
+    el("label", { class: "field-group" }, "Watch condition & follow-up action", conditionBox.node),
     el(
       "label",
       { class: "check-row" },
@@ -5548,38 +5517,15 @@ function openWatchSheet(seed = {}) {
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!textInput.value.trim()) return;
-            const res = await daemonAction({
-              type: "createWatch",
-              session: sessSelect.value,
-              text: textInput.value.trim(),
-              repeat: standingCheck.checked ? "standing" : "once",
-            });
-            if (res.ok) {
-              closeSheet();
-              if (res.data?.watch?.id) {
-                openTarget({ type: "watch", id: res.data.watch.id, scope: "live" });
-              }
-            }
-          },
-        },
-        "Compile & Schedule Watch",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: schedule }, "Compile & Schedule Watch"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  textInput.focus();
+  conditionBox.focus();
 }
 
 function openWorkstreamSheet(ws = null) {
   const projects = state.graph?.projects ?? [];
-  const nameInput = el("input", { type: "text", value: ws?.name ?? "", placeholder: "WAL Handshake" });
   const projSelect = el(
     "select",
     {},
@@ -5593,53 +5539,56 @@ function openWorkstreamSheet(ws = null) {
     ["active", "parked", "done"].map((st) => el("option", { value: st }, st)),
   );
   statusSelect.value = ws?.status ?? "active";
-  const summaryInput = el("input", {
-    type: "text",
+
+  const save = async () => {
+    const name = nameBox.value().trim();
+    if (!name) return;
+    const res = await daemonAction({
+      type: "upsertWorkstream",
+      id: ws?.id ?? null,
+      name,
+      projectId: projSelect.value,
+      status: statusSelect.value,
+      summary: summaryBox.value(),
+      decisions: decisionsBox.value(),
+    });
+    if (res.ok) {
+      closeSheet();
+      if (res.data?.objectId) {
+        openTarget({ type: "workstream", id: res.data.objectId, scope: "live" });
+      }
+    }
+  };
+  const field = { submit: "save", cancel: "close", onSubmit: save };
+  const nameBox = textBox({ ...field, label: "Name", value: ws?.name ?? "", placeholder: "WAL Handshake" });
+  const summaryBox = textBox({
+    ...field,
+    label: "Summary",
     value: ws?.summary ?? "",
     placeholder: "Concise workstream goal & status",
   });
-  const decisionsInput = el("textarea", {
-    rows: "4",
+  // Long text of many lines: Enter is a new line here, and Ctrl+Enter saves.
+  const decisionsBox = textBox({
+    lines: "many",
+    rows: 4,
+    label: "Pinned decisions & invariants (Markdown)",
+    value: ws?.decisions ?? "",
     placeholder: "Pinned architectural decisions & invariants (inherited by new ACP sessions spawned in this stream)…",
+    also: { label: "save", run: () => void save() },
+    cancel: "close",
   });
-  decisionsInput.value = ws?.decisions ?? "";
 
   openSheet([
     el("h3", { class: "m0" }, ws ? `Curate Workstream: ${ws.name}` : "Create Durable Workstream"),
-    el("label", { class: "field-group" }, "Name", nameInput),
+    el("label", { class: "field-group" }, "Name", nameBox.node),
     el("label", { class: "field-group" }, "Project", projSelect),
     el("label", { class: "field-group" }, "Lifecycle status", statusSelect),
-    el("label", { class: "field-group" }, "Summary", summaryInput),
-    el("label", { class: "field-group" }, "Pinned decisions & invariants (Markdown)", decisionsInput),
+    el("label", { class: "field-group" }, "Summary", summaryBox.node),
+    el("label", { class: "field-group" }, "Pinned decisions & invariants (Markdown)", decisionsBox.node),
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!nameInput.value.trim()) return;
-            const res = await daemonAction({
-              type: "upsertWorkstream",
-              id: ws?.id ?? null,
-              name: nameInput.value.trim(),
-              projectId: projSelect.value,
-              status: statusSelect.value,
-              summary: summaryInput.value,
-              decisions: decisionsInput.value,
-            });
-            if (res.ok) {
-              closeSheet();
-              if (res.data?.objectId) {
-                openTarget({ type: "workstream", id: res.data.objectId, scope: "live" });
-              }
-            }
-          },
-        },
-        "Save Durable Stream",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: save }, "Save Durable Stream"),
       ws?.durable &&
         el(
           "button",
@@ -5656,41 +5605,36 @@ function openWorkstreamSheet(ws = null) {
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  nameInput.focus();
+  nameBox.focus();
 }
 
 function openProjectSheet(proj = null) {
-  const nameInput = el("input", { type: "text", value: proj?.name ?? "", placeholder: "Turso Core" });
-  const hueInput = el("input", { type: "text", value: proj?.hue ?? "#17a673", placeholder: "#17a673" });
+  const save = async () => {
+    const name = nameBox.value().trim();
+    if (!name) return;
+    const res = await daemonAction({
+      type: "upsertProject",
+      id: proj?.id ?? null,
+      name,
+      hue: hueBox.value().trim() || null,
+    });
+    if (res.ok) closeSheet();
+  };
+  const field = { submit: "save", cancel: "close", onSubmit: save };
+  const nameBox = textBox({ ...field, label: "Project name", value: proj?.name ?? "", placeholder: "Turso Core" });
+  const hueBox = textBox({ ...field, label: "Accent color", value: proj?.hue ?? "#17a673", placeholder: "#17a673" });
   openSheet([
     el("h3", { class: "m0" }, proj ? "Edit Project" : "Create Durable Project"),
-    el("label", { class: "field-group" }, "Project name", nameInput),
-    el("label", { class: "field-group" }, "Accent color", hueInput),
+    el("label", { class: "field-group" }, "Project name", nameBox.node),
+    el("label", { class: "field-group" }, "Accent color", hueBox.node),
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!nameInput.value.trim()) return;
-            const res = await daemonAction({
-              type: "upsertProject",
-              id: proj?.id ?? null,
-              name: nameInput.value.trim(),
-              hue: hueInput.value.trim() || null,
-            });
-            if (res.ok) closeSheet();
-          },
-        },
-        "Save Project",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: save }, "Save Project"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  nameInput.focus();
+  nameBox.focus();
 }
 
 function openBatchPromptSheet() {
@@ -5699,37 +5643,35 @@ function openBatchPromptSheet() {
     notifyError("Mark one or more sessions with `m` first.");
     return;
   }
-  const textInput = el("textarea", {
-    rows: "4",
+  const send = async () => {
+    const text = messageBox.value().trim();
+    if (!text) return;
+    const res = await daemonAction({ type: "batchPrompt", sessions: ids, text });
+    if (res.ok) closeSheet();
+  };
+  // The daemon expands mentions in a batch prompt as it does in a reply.
+  const messageBox = textBox({
+    lines: "many",
+    rows: 4,
+    label: "Message",
     placeholder: "Prompt to send to all marked sessions (supports @pr#…, @artifact:…, @worktree:…)…",
+    submit: "send",
+    cancel: "close",
+    hints: [["@", "mention"]],
+    complete: mentionsAt,
+    onSubmit: send,
   });
   openSheet([
     el("h3", { class: "m0" }, `Batch Prompt (${plural(ids.length, "marked session")})`),
-    el("label", { class: "field-group" }, "Message", textInput),
+    el("label", { class: "field-group" }, "Message", messageBox.node),
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            if (!textInput.value.trim()) return;
-            const res = await daemonAction({
-              type: "batchPrompt",
-              sessions: ids,
-              text: textInput.value.trim(),
-            });
-            if (res.ok) closeSheet();
-          },
-        },
-        "Send to All Marked",
-      ),
+      el("button", { type: "button", class: "btn primary", onclick: send }, "Send to All Marked"),
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  textInput.focus();
+  messageBox.focus();
 }
 
 function openMoveWorkstreamSheet(sessionIds) {
@@ -6393,23 +6335,16 @@ document.addEventListener("keydown", (e) => {
       state.pickerIndex = Math.max(0, state.pickerIndex - 1);
       renderPickerResults();
     } else if (e.key === "Enter") {
+      // Reached when the picker's box does not hold the caret.
       e.preventDefault();
-      const chosen = state.pickerItems[state.pickerIndex];
-      closePicker();
-      if (chosen) chosen.run();
+      runPicked();
     }
     return;
   }
 
   if (state.mode === "sheet") return;
   const tag = document.activeElement?.tagName;
-  if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") {
-    if (document.activeElement === $("rail-filter") && e.key === "Enter") {
-      e.preventDefault();
-      $("rail-list").focus();
-    }
-    return;
-  }
+  if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
 
   const key = keyToken(e);
@@ -6641,11 +6576,28 @@ $("btn-help").onclick = () => openHelpSheet();
 for (const btn of document.querySelectorAll(".rail-mode-btn")) {
   btn.addEventListener("click", () => setRailMode(btn.dataset.railMode));
 }
-$("rail-filter").addEventListener("input", (e) => {
-  state.filterText = e.target.value;
-  renderRail();
+const railFilterBox = textBox({
+  id: "rail-filter",
+  label: "Filter sidebar",
+  placeholder: "Filter current list… (/)",
+  submit: "to the list",
+  onInput: (text) => {
+    state.filterText = text;
+    renderRail();
+  },
+  onSubmit: () => $("rail-list").focus(),
 });
-$("picker-input").addEventListener("input", filterPicker);
+$("rail-filter-bar").append(railFilterBox.node);
+const pickerBox = textBox({
+  bare: true,
+  label: "Jump to",
+  placeholder: "Space-separated tokens to jump to session, PR, stream, overlap, or command…",
+  submit: "jump",
+  cancel: "close",
+  onInput: filterPicker,
+  onSubmit: runPicked,
+});
+$("picker-box").append(pickerBox.node);
 $("picker-backdrop").addEventListener("click", (e) => {
   if (e.target === $("picker-backdrop")) closePicker();
 });

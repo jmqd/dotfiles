@@ -1,0 +1,448 @@
+// The one text box of the page. Everything that is typed is typed into one
+// of these, so the keys, the look and the hints are the same everywhere:
+//
+//   Enter          does what the box is for (send, filter, review…)
+//   Ctrl+Enter     does the second thing a box is for, when it has one
+//   Shift+Enter    starts a new line, in a box that holds several
+//   Esc            leaves the box
+//   →              takes the suggestion shown in grey after what is typed
+//   ↓ ↑            show another suggestion, when there are several
+//
+// A box may also complete the word at the caret, such as an @-mention. The
+// completions are listed while that word is typed: ↓ and ↑ choose among
+// them, Enter or Tab takes one, and Esc closes the list.
+//
+// The first half is the logic and touches no page: which suggestion shows,
+// and what a key does. The second half draws the box.
+
+/**
+ * The suggestions `text` could still become: those it is the start of, case
+ * aside, in the order they were given. A suggestion is one line, so text
+ * of several lines has none.
+ */
+function textBoxCandidates(suggestions, text) {
+  if (text.includes("\n")) return [];
+  const typed = text.toLowerCase();
+  return suggestions.filter(
+    (suggestion) => suggestion.length > text.length && suggestion.toLowerCase().startsWith(typed),
+  );
+}
+
+/**
+ * The suggestion shown in grey after `text`, or null when none fits.
+ * `picked` is the suggestion last chosen with the arrow keys: it stays for
+ * as long as it still fits, and the likeliest shows otherwise. `rest` is
+ * the part still to be typed and `at` its place among `candidates`.
+ */
+function textBoxGhost(suggestions, text, picked) {
+  const candidates = textBoxCandidates(suggestions, text);
+  if (candidates.length === 0) return null;
+  const at = Math.max(0, candidates.indexOf(picked));
+  return { candidates, at, full: candidates[at], rest: candidates[at].slice(text.length) };
+}
+
+/**
+ * What a key does in a box, or null when the box leaves it to the browser
+ * and to the page.
+ *
+ * `box` is `{submits, also, ghost, menu}`: whether Enter and Ctrl+Enter are
+ * for something, the suggestion on show, which is there only while the
+ * caret stands at the end of the text, and the list of completions on show
+ * as `{count, at}`. `key` is `{key, shift, ctrl, alt, meta, composing}`.
+ *
+ * A list of completions takes the keys that choose from it before anything
+ * else does: Esc closes the list and leaves the box as it is.
+ */
+function textBoxAction(box, key) {
+  // An input method is still putting a character together.
+  if (key.composing) return null;
+  const chord = key.ctrl || key.meta;
+  if (box.menu) {
+    if (key.key === "Escape") return "menuClose";
+    if (!chord && !key.alt && !key.shift) {
+      if (key.key === "ArrowDown") return "menuNext";
+      if (key.key === "ArrowUp") return "menuPrevious";
+      if (key.key === "Enter" || key.key === "Tab") return "menuTake";
+    }
+  }
+  if (key.key === "Escape") return "cancel";
+  if (key.alt) return null;
+  if (chord) return key.key === "Enter" && !key.shift && box.also ? "also" : null;
+  if (key.key === "Enter") return !key.shift && box.submits ? "submit" : null;
+  if (key.shift || !box.ghost) return null;
+  switch (key.key) {
+    case "ArrowRight":
+      return "take";
+    case "ArrowDown":
+      return box.ghost.at < box.ghost.candidates.length - 1 ? "next" : null;
+    case "ArrowUp":
+      return box.ghost.at > 0 ? "previous" : null;
+    default:
+      return null;
+  }
+}
+
+/** The completion `step` places from the one chosen, stopping at the first and the last. */
+function textBoxMenuStep(menu, step) {
+  return Math.min(menu.count - 1, Math.max(0, menu.at + step));
+}
+
+/**
+ * The keys a box answers to now, as `[key, what it does]`, for the line of
+ * hints under it. `box` is `{lines, submit, also, cancel, extra, ghost,
+ * menu}`, where `submit`, `also` and `cancel` say in a word what Enter,
+ * Ctrl+Enter and Esc are for, and `extra` holds hints of the box's own.
+ * While completions are listed, only their keys are named.
+ */
+function textBoxHints(box) {
+  if (box.menu) {
+    return [
+      ["↓ ↑", "choose"],
+      ["Enter", "take it"],
+      ["Esc", "close the list"],
+    ];
+  }
+  const hints = [];
+  if (box.ghost) {
+    hints.push(["→", "take the suggestion"]);
+    if (box.ghost.candidates.length > 1) hints.push(["↓ ↑", "other suggestions"]);
+  }
+  hints.push(...(box.extra ?? []));
+  if (box.submit) hints.push(["Enter", box.submit]);
+  if (box.also) hints.push(["Ctrl+Enter", box.also]);
+  // Where Enter is for nothing it is the new line itself.
+  if (box.lines === "many" && box.submit) hints.push(["Shift+Enter", "new line"]);
+  hints.push(["Esc", box.cancel]);
+  return hints;
+}
+
+/**
+ * How each suggestion is reached from the one on show: `→` for that one,
+ * and as many `↓` or `↑` as it lies below or above it.
+ */
+function textBoxReach(ghost) {
+  return ghost.candidates.map((suggestion, index) => ({
+    suggestion,
+    picked: index === ghost.at,
+    keys: index === ghost.at ? "→" : (index > ghost.at ? "↓" : "↑").repeat(Math.abs(index - ghost.at)),
+  }));
+}
+
+/** Text as one line: what a paste of several lines becomes in a one-line box. */
+function textBoxOneLine(text) {
+  return text.replace(/\s*[\r\n]+\s*/g, " ");
+}
+
+// --- Drawing ---
+
+/**
+ * Makes a text box.
+ *
+ * Options:
+ *   lines        "one" (default) or "many"
+ *   rows         rows a "many" box shows before it scrolls (default 2)
+ *   id           id of the field itself
+ *   label        what is typed here, for a reader that cannot see the box
+ *   placeholder  shown while the box is empty and suggests nothing
+ *   value        what the box holds at first
+ *   maxLength    characters the box takes
+ *   bare         the box has no border of its own: it stands in a bar that has
+ *   submit       what Enter does, in a word; absent when Enter does nothing
+ *   also         a second thing the box does, on Ctrl+Enter, as `{label, run}`
+ *   cancel       what Esc does, in a word (default "leave")
+ *   hints        hints of the box's own, as `[key, what it does]` pairs
+ *   complete(text, caret)
+ *                what could complete the word at the caret, as `{items,
+ *                take}`, or null when nothing there can be completed. Each
+ *                of `items` is `{token, label, badge}`, and `take(item)`
+ *                gives the text with it put in, as `{text, caret}`.
+ *   over         completions are listed over what stands above the box,
+ *                not under it: for a box at the foot of the page
+ *   onSubmit(text), onCancel(), onInput(text), onFocus(), onBlur()
+ *
+ * The box stops a key it acts on from reaching the page, except Esc that
+ * leaves the box, which the page also answers by leaving whatever the box
+ * stands in.
+ *
+ * Returns `{node, input, foot, value, set, focus, suggest, status}`: the
+ * element to place, the field itself, the line under it, where the place
+ * the box stands in may put controls of its own, and what reads and
+ * changes the box.
+ */
+function createTextBox(options) {
+  const lines = options.lines === "many" ? "many" : "one";
+  const make = (tag, className) => {
+    const node = document.createElement(tag);
+    node.className = className;
+    return node;
+  };
+
+  const input = make("textarea", "textbox-input");
+  input.rows = lines === "many" ? (options.rows ?? 2) : 1;
+  input.spellcheck = lines === "many";
+  input.autocapitalize = "off";
+  input.setAttribute("autocomplete", "off");
+  if (lines === "one") input.wrap = "off";
+  if (options.id) input.id = options.id;
+  if (options.label) input.setAttribute("aria-label", options.label);
+  if (options.maxLength) input.maxLength = options.maxLength;
+  input.value = options.value ?? "";
+
+  const typed = make("span", "textbox-typed");
+  const rest = make("span", "textbox-rest");
+  const mirror = make("div", "textbox-mirror");
+  mirror.setAttribute("aria-hidden", "true");
+  mirror.append(typed, rest);
+  const field = make("div", "textbox-field");
+  field.append(mirror, input);
+
+  const listed = make("ul", "textbox-menu");
+  listed.setAttribute("role", "listbox");
+  listed.hidden = true;
+  const offered = make("ul", "textbox-suggestions");
+  const said = make("span", "textbox-status");
+  said.setAttribute("role", "status");
+  const hints = make("span", "textbox-hints");
+  const foot = make("div", "textbox-foot");
+  foot.append(said, hints);
+
+  const classes = ["textbox", `is-${lines}`, options.bare && "is-bare", options.over && "is-over"];
+  const node = make("div", classes.filter(Boolean).join(" "));
+  node.append(field, listed, offered, foot);
+
+  let suggestions = [];
+  let picked = null;
+  let ghost = null;
+  let placeholder = options.placeholder ?? "";
+  // The completions on show, as `{items, take, at}`.
+  let menu = null;
+  // Esc closed the list: it stays closed until something more is typed.
+  let menuShut = false;
+
+  /** The suggestion that fits what the box holds, while the caret stands at the end of it. */
+  const shown = () => {
+    const text = input.value;
+    const atEnd = input.selectionStart === text.length && input.selectionEnd === text.length;
+    const live = document.activeElement === input && atEnd && !input.disabled && !menu;
+    return live ? textBoxGhost(suggestions, text, picked) : null;
+  };
+
+  /** What completes the word at the caret now, keeping the choice made among it. */
+  const completing = () => {
+    const caret = input.selectionStart;
+    const live = document.activeElement === input && caret === input.selectionEnd && !menuShut;
+    const found = live && options.complete ? options.complete(input.value, caret) : null;
+    if (!found || found.items.length === 0) return null;
+    return { ...found, at: menu ? Math.min(menu.at, found.items.length - 1) : 0 };
+  };
+
+  /** Puts in the completion `item`, as the mouse or a key chose it. */
+  const takeFromMenu = (item) => {
+    const put = menu.take(item);
+    menu = null;
+    input.value = put.text;
+    input.setSelectionRange(put.caret, put.caret);
+    input.focus();
+    draw();
+    options.onInput?.(input.value);
+  };
+
+  /** Shows what the box holds now: completions, the grey suggestion, the others, and the hints. */
+  const draw = () => {
+    const text = input.value;
+    ghost = shown();
+    typed.textContent = text;
+    rest.textContent = ghost ? ghost.rest : "";
+    // The placeholder would lie over a suggestion shown in an empty box.
+    input.placeholder = ghost ? "" : placeholder;
+    mirror.scrollTop = input.scrollTop;
+    mirror.scrollLeft = input.scrollLeft;
+
+    listed.replaceChildren(
+      ...(menu ? menu.items : []).map((item, index) => {
+        const row = make("li", index === menu.at ? "is-picked" : "");
+        const token = make("span", "textbox-menu-token");
+        token.textContent = item.token;
+        const label = make("strong", "textbox-menu-label");
+        label.textContent = item.label;
+        row.append(token, label);
+        if (item.badge) {
+          const badge = make("span", "grey-pill");
+          badge.textContent = item.badge;
+          row.append(badge);
+        }
+        // Before the field loses the caret to the press.
+        row.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          takeFromMenu(item);
+        });
+        return row;
+      }),
+    );
+    listed.hidden = !menu;
+    listed.querySelector(".is-picked")?.scrollIntoView({ block: "nearest" });
+
+    offered.replaceChildren(
+      ...(ghost && ghost.candidates.length > 1 ? textBoxReach(ghost) : []).map((row) => {
+        const item = make("li", row.picked ? "is-picked" : "");
+        const keys = make("kbd", "");
+        keys.textContent = row.keys;
+        item.append(keys, row.suggestion);
+        return item;
+      }),
+    );
+    offered.hidden = offered.childElementCount === 0;
+
+    const box = {
+      lines,
+      submit: options.submit,
+      also: options.also?.label,
+      cancel: options.cancel ?? "leave",
+      extra: options.hints,
+      ghost,
+      menu: menu && { count: menu.items.length, at: menu.at },
+    };
+    // Each key stays with what it does when the line breaks.
+    hints.replaceChildren(
+      ...textBoxHints(box).map(([key, does]) => {
+        const hint = make("span", "textbox-hint");
+        const cap = make("kbd", "");
+        cap.textContent = key;
+        hint.append(cap, ` ${does}`);
+        return hint;
+      }),
+    );
+  };
+
+  const set = (text) => {
+    input.value = text;
+    input.setSelectionRange(text.length, text.length);
+    picked = null;
+    menu = null;
+    draw();
+  };
+
+  input.addEventListener("input", () => {
+    if (lines === "one" && /[\r\n]/.test(input.value)) {
+      const caret = input.selectionStart;
+      const before = textBoxOneLine(input.value.slice(0, caret));
+      input.value = before + textBoxOneLine(input.value.slice(caret));
+      input.setSelectionRange(before.length, before.length);
+    }
+    // Completions are listed for a word as it is typed.
+    menuShut = false;
+    menu = completing();
+    draw();
+    options.onInput?.(input.value);
+  });
+  input.addEventListener("keydown", (e) => {
+    const key = {
+      key: e.key,
+      shift: e.shiftKey,
+      ctrl: e.ctrlKey,
+      alt: e.altKey,
+      meta: e.metaKey,
+      composing: e.isComposing,
+    };
+    // Read afresh: a held arrow key moves the caret without a redraw.
+    ghost = shown();
+    const box = {
+      submits: Boolean(options.onSubmit),
+      also: Boolean(options.also),
+      ghost,
+      menu: menu && { count: menu.items.length, at: menu.at },
+    };
+    const action = textBoxAction(box, key);
+    // A one-line box never takes a line break, whatever Enter is for.
+    if (lines === "one" && e.key === "Enter" && !e.isComposing) e.preventDefault();
+    if (action === null) return;
+    if (action === "cancel") {
+      options.onCancel?.();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    switch (action) {
+      case "submit":
+        options.onSubmit(input.value);
+        break;
+      case "also":
+        options.also.run();
+        break;
+      case "take":
+        set(ghost.full);
+        options.onInput?.(input.value);
+        break;
+      case "next":
+        picked = ghost.candidates[ghost.at + 1];
+        draw();
+        break;
+      case "previous":
+        picked = ghost.candidates[ghost.at - 1];
+        draw();
+        break;
+      case "menuNext":
+        menu.at = textBoxMenuStep(box.menu, 1);
+        draw();
+        break;
+      case "menuPrevious":
+        menu.at = textBoxMenuStep(box.menu, -1);
+        draw();
+        break;
+      case "menuTake":
+        takeFromMenu(menu.items[menu.at]);
+        break;
+      case "menuClose":
+        menu = null;
+        menuShut = true;
+        draw();
+        break;
+      default:
+        throw new Error(`unknown text box action ${action}`);
+    }
+  });
+  // The caret moves without the text changing. A suggestion shows only
+  // while the caret stands at the end, and a list of completions only
+  // while it stands in the word they complete.
+  for (const moved of ["keyup", "mouseup", "select", "scroll"]) {
+    input.addEventListener(moved, () => {
+      if (menu) menu = completing();
+      draw();
+    });
+  }
+  input.addEventListener("focus", () => {
+    draw();
+    options.onFocus?.();
+  });
+  input.addEventListener("blur", () => {
+    menu = null;
+    draw();
+    options.onBlur?.();
+  });
+  draw();
+
+  return {
+    node,
+    input,
+    foot,
+    value: () => input.value,
+    set,
+    focus: () => input.focus(),
+    /** Shows `text` while the box is empty, in place of what it showed. */
+    placeholder: (text) => {
+      placeholder = text;
+      draw();
+    },
+    /** Offers `list`, the likeliest first, as what the box might be meant to hold. */
+    suggest: (list) => {
+      suggestions = list;
+      picked = null;
+      draw();
+    },
+    /** Says `text` under the box; `tone` is "bad" for what went wrong. */
+    status: (text, tone) => {
+      said.textContent = text;
+      said.className = `textbox-status${tone ? ` is-${tone}` : ""}`;
+    },
+  };
+}

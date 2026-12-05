@@ -251,20 +251,6 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
 }
-#rail-filter {
-  width: 100%;
-  font: inherit;
-  font-size: 12px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-}
-#rail-filter:focus {
-  outline: 1px solid var(--accent);
-  border-color: var(--accent);
-}
 #rail-list {
   flex: 1;
   overflow-y: auto;
@@ -742,20 +728,134 @@ button.grey-pill:hover {
   gap: 6px;
   background: var(--surface);
 }
-.composer textarea, .review-note-text {
-  width: 100%;
-  font: inherit;
-  color: inherit;
+
+/* Text boxes: everything that is typed into is one of these (web/textbox.js). */
+.textbox { position: relative; display: flex; flex-direction: column; min-width: 0; }
+.textbox-field {
+  position: relative;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 7px;
-  padding: 7px 10px;
-  resize: vertical;
-  min-height: 54px;
-  max-height: 220px;
 }
-.composer textarea:focus, .review-note-text:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
-.composer-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.textbox-field:focus-within { outline: 1px solid var(--accent); border-color: var(--accent); }
+.textbox.is-bare .textbox-field { background: transparent; border: 0; }
+.textbox.is-bare .textbox-field:focus-within { outline: none; }
+/* The field and the copy of its text that the suggestion is drawn after
+   wrap alike only while they are set alike. */
+.textbox-input, .textbox-mirror {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 6px 9px;
+  border: 0;
+  font: inherit;
+  line-height: 1.44;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.textbox.is-one .textbox-input, .textbox.is-one .textbox-mirror {
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow: hidden;
+}
+.textbox.is-many .textbox-input, .textbox.is-many .textbox-mirror { scrollbar-gutter: stable; }
+.textbox-input {
+  position: relative;
+  color: inherit;
+  background: transparent;
+  outline: none;
+  resize: none;
+}
+.textbox.is-many .textbox-input { resize: vertical; max-height: 220px; }
+.textbox-input:disabled { opacity: 0.55; }
+.textbox-mirror {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: transparent;
+}
+.textbox-rest { color: var(--muted); }
+.textbox-suggestions {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+}
+.textbox-suggestions li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 2px 9px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.textbox-suggestions li.is-picked { color: var(--fg); background: var(--accent-soft); }
+.textbox-suggestions kbd { min-width: 2.6em; text-align: center; }
+/* What completes the word at the caret, such as an @-mention. It is
+   listed under the field, or over what stands above the box when the box
+   is at the foot of the page. */
+.textbox-menu {
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 4px 0 0;
+  padding: 4px 0;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+}
+.textbox.is-over .textbox-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 4px);
+  margin: 0;
+  box-shadow: var(--shadow-lg);
+  z-index: 35;
+}
+.textbox-menu li {
+  padding: 6px 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.textbox-menu li.is-picked, .textbox-menu li:hover { background: var(--point-bg); }
+.textbox-menu-token {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.textbox-menu-label { flex: 1; }
+/* The line under a box: what it says, the keys it answers to, and what
+   the place it stands in adds. It takes no room while it shows nothing. */
+.textbox-foot {
+  display: flex;
+  column-gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.textbox-foot > * { margin-top: 5px; }
+.textbox-status { flex: 1; }
+.textbox-status:empty { display: none; }
+.textbox-status.is-bad { color: var(--bad); }
+.textbox-hints {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 8px;
+  margin-left: auto;
+}
+.textbox-hint { white-space: nowrap; }
+.textbox:not(:focus-within) .textbox-hints { display: none; }
 .composer-status { flex: 1; font-size: 11.5px; color: var(--muted); }
 
 /* Review of a session's commits */
@@ -821,7 +921,7 @@ button.grey-pill:hover {
 .review-outcome { display: flex; align-items: center; gap: 8px; margin: 7px 0 0; font-size: 11.5px; color: var(--muted); }
 .review-outcome.is-bad { color: var(--bad); }
 .review-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
-.review-note { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.review-note { margin-top: 8px; }
 
 /* Workstream Summarization Board */
 #board-view {
@@ -1077,16 +1177,6 @@ button.grey-pill:hover {
   background: var(--accent);
   color: #fff;
 }
-#picker-input {
-  flex: 1;
-  font: inherit;
-  font-size: 13.5px;
-  padding: 4px 4px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  outline: none;
-}
 #picker-results {
   margin: 0;
   padding: 5px 0;
@@ -1130,7 +1220,7 @@ ul.plain { list-style: none; padding: 0; margin: 6px 0; }
 ul.plain li { padding: 6px 0; border-top: 1px solid var(--border); }
 ul.plain li:first-child { border-top: 0; }
 .field-group { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-.field-group input, .field-group select, .field-group textarea {
+.field-group select {
   font: inherit;
   padding: 6px 8px;
   border-radius: 6px;
@@ -1158,42 +1248,6 @@ ul.plain li:first-child { border-top: 0; }
   border-radius: 50%;
   background: var(--accent);
   flex-shrink: 0;
-}
-.composer {
-  position: relative;
-}
-.mention-popup {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: calc(100% + 4px);
-  max-height: 220px;
-  overflow-y: auto;
-  margin: 0;
-  padding: 4px 0;
-  list-style: none;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 9px;
-  box-shadow: var(--shadow-lg);
-  z-index: 35;
-}
-.mention-popup li {
-  padding: 6px 11px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  cursor: pointer;
-}
-.mention-popup li.is-selected, .mention-popup li:hover {
-  background: var(--point-bg);
-}
-.mention-token {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--accent);
-  font-weight: 600;
 }
 .transform-preview {
   display: flex;
