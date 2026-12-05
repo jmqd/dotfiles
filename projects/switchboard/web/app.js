@@ -3013,17 +3013,15 @@ addEventListener("hashchange", () => {
   if (!location.hash.startsWith("#token=")) adoptLocationHash();
 });
 
-let knownVersion = null;
 signInFromHash().then(async () => {
   adoptLocationHash();
   await Promise.all([loadConfig(), loadGraph()]);
   const events = new EventSource("/api/events");
   events.addEventListener("version", (event) => {
-    const version = Number(event.data);
-    if (version !== knownVersion) {
-      knownVersion = version;
-      void loadGraph();
-    }
+    // Against the graph that is shown, not the last version announced: a
+    // graph that did not load is asked for again when the stream reconnects
+    // and announces its version again.
+    if (Number(event.data) !== state.graph?.version) void loadGraph();
   });
   events.addEventListener("links", (event) => {
     const list = JSON.parse(event.data);
