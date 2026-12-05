@@ -51,13 +51,17 @@ const COMMAND_TITLES = {
   "nav.top": "First item",
   "nav.bottom": "Last item",
   "entity.open": "Open in main pane",
+  "entity.act": "Act on thing at point",
   "entity.openExternal": "Open URL / editor via daemon",
   "section.toggle": "Fold / unfold section",
   "sidebar.filter": "Filter current sidebar",
+  "sidebar.inbox": "Triage Inbox sidebar",
   "sidebar.sessions": "Sessions sidebar",
   "sidebar.workstreams": "Workstreams sidebar",
   "sidebar.overlaps": "Overlaps sidebar",
-  "sidebar.objects": "PRs & Objects sidebar",
+  "sidebar.objects": "PRs, Worktrees & Artifacts",
+  "sidebar.watches": "Watches & Reactions sidebar",
+  "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
   "mode.steer": "Steer active turn",
   "hover.toggle": "Detail card at point",
@@ -73,10 +77,16 @@ const COMMAND_TITLES = {
   "group.consolidate": "Consolidate overlapping sessions",
   "group.pin": "Pin PR or URL to session",
   "group.muteOverlap": "Mute intentional overlap",
+  "workstream.new": "Create or curate durable workstream",
   "acp.spawn": "New ACP session",
+  "acp.spawnWorktree": "New sibling worktree + ACP session",
   "acp.fork": "Fork session via ACP",
   "acp.resume": "Connect session via ACP",
   "acp.abort": "Stop active turn",
+  "watch.add": "Schedule free-flow watch",
+  "batch.prompt": "Prompt all marked sessions",
+  "batch.moveWorkstream": "Move marked sessions to stream",
+  "batch.closeAcp": "Close marked ACP sessions",
   "review.open": "Review session's commits",
   "review.next": "Next block in review",
   "review.prev": "Previous block in review",
@@ -88,8 +98,9 @@ const COMMAND_TITLES = {
 };
 
 const LEADER_GROUPS = {
-  g: { title: "Groups & Links", hint: "Consolidate, pin, mute" },
-  a: { title: "Agent Control", hint: "Spawn, fork, stop" },
+  g: { title: "Groups & Streams", hint: "Consolidate, pin, streams" },
+  a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
+  m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
   v: { title: "Stage Views", hint: "Workspace, board, topology" },
 };
 
@@ -114,28 +125,37 @@ const DEFAULT_KEYMAP = {
   normal: {
     ArrowUp: "nav.up", ArrowDown: "nav.down", ArrowLeft: "nav.left", ArrowRight: "nav.right",
     h: "nav.left", j: "nav.down", k: "nav.up", l: "nav.right",
-    gg: "nav.top", G: "nav.bottom", Enter: "entity.open", Tab: "section.toggle",
+    gg: "nav.top", G: "nav.bottom", Enter: "entity.open", ".": "entity.act", Tab: "section.toggle",
     i: "mode.insert", I: "mode.steer", K: "hover.toggle",
     o: "entity.openExternal", gx: "entity.openExternal",
-    m: "mark.toggle", u: "mark.clear", "/": "sidebar.filter", "?": "help.toggle",
+    m: "mark.toggle", u: "mark.clear", z: "inbox.snooze", "/": "sidebar.filter", "?": "help.toggle",
     n: "review.next", p: "review.prev", a: "review.approve", x: "review.reject",
     c: "review.comment", e: "review.edit",
     " ": "mode.leader",
   },
   leader: {
     " ": "picker.all",
+    ".": "entity.act",
+    n: "sidebar.inbox",
     s: "sidebar.sessions",
     w: "sidebar.workstreams",
     o: "sidebar.overlaps",
     p: "sidebar.objects",
+    t: "sidebar.watches",
     r: "review.open",
     Tab: "slot.alternate",
     "g c": "group.consolidate",
     "g l": "group.pin",
     "g m": "group.muteOverlap",
+    "g w": "workstream.new",
     "a n": "acp.spawn",
+    "a w": "acp.spawnWorktree",
     "a f": "acp.fork",
     "a x": "acp.abort",
+    "t w": "watch.add",
+    "m p": "batch.prompt",
+    "m w": "batch.moveWorkstream",
+    "m x": "batch.closeAcp",
     "v m": "view.workspace",
     "v b": "view.board",
     "v g": "view.topology",
@@ -148,10 +168,16 @@ const state = {
   history: null,
   historyLoading: false,
   keymap: DEFAULT_KEYMAP,
+  transforms: [],
+  pipelines: [
+    { id: "default", name: "Graph Polish", steps: ["expert", "tighten"] },
+    { id: "safe-dispatch", name: "Safe Dispatch", steps: ["expert", "collision-guard", "tighten"] },
+    { id: "tight", name: "Quick Tighten", steps: ["tighten"] },
+  ],
   mode: "normal", // "normal" | "insert" | "steer" | "leader" | "picker" | "sheet"
   chord: "",
   view: "workspace", // "workspace" | "board" | "topology"
-  railMode: "sessions", // "sessions" | "workstreams" | "overlaps" | "objects"
+  railMode: "sessions", // "inbox" | "sessions" | "workstreams" | "overlaps" | "objects" | "watches"
   slot: { target: null, tab: "chat" }, // tab: "chat" | "review" | "details"
   lastTarget: null,
   pointKey: null,
@@ -168,6 +194,7 @@ const state = {
   pickerAll: [],
   pickerItems: [],
   pickerIndex: 0,
+  pickerBadge: "JUMP",
 };
 
 let paneChat = null;
@@ -176,6 +203,7 @@ partialNode.className = "turn assistant partial";
 const unfoldedTools = new Set();
 const fullEntries = new Map(); // `${scope}:${sessionId}:${entryId}` -> string
 const drafts = new Map();
+const transformHistory = new Map(); // sessionId -> { original, transformed, steps }
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
 const warmingSessions = new Map(); // sessionId -> Promise
@@ -636,6 +664,18 @@ function rebuildEntityIndex() {
     const key = `overlap:${overlapId(ov)}`;
     state.entities.set(key, { kind: "overlap", scope: "live", data: ov });
   }
+  for (const wt of graph.worktrees ?? []) {
+    state.entities.set(`worktree:${wt.id}`, { kind: "worktree", scope: "live", data: wt });
+  }
+  for (const art of graph.artifacts ?? []) {
+    state.entities.set(`artifact:${art.id}`, { kind: "artifact", scope: "live", data: art });
+  }
+  for (const w of graph.watches ?? []) {
+    state.entities.set(`watch:${w.id}`, { kind: "watch", scope: "live", data: w });
+  }
+  for (const it of graph.inbox ?? []) {
+    state.entities.set(`inbox:${it.key}`, { kind: "inbox", scope: "live", data: it });
+  }
   for (const perm of currentPermissions()) {
     state.entities.set(`perm:${perm.requestId}`, { kind: "perm", scope: "live", data: perm });
   }
@@ -682,7 +722,7 @@ function openTarget(target) {
 }
 
 function setRailMode(mode) {
-  if (!["sessions", "workstreams", "overlaps", "objects"].includes(mode)) return;
+  if (!["inbox", "sessions", "workstreams", "overlaps", "objects", "watches"].includes(mode)) return;
   state.railMode = mode;
   state.pointKey = null;
   render();
@@ -704,7 +744,7 @@ function updateModeBar() {
     insert: "INSERT",
     steer: "STEER",
     leader: state.chord ? `SPC ${state.chord}` : "SPC …",
-    picker: "JUMP",
+    picker: state.pickerBadge ?? "JUMP",
     sheet: "DIALOG",
   };
   pill.textContent = labels[state.mode] ?? "NORMAL";
@@ -727,10 +767,18 @@ function updateModeBar() {
   if (graph) {
     const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
     const waiting = activeSessions.filter((s) => s.activity === "waitingOnUser").length + currentPermissions().length;
+    const inboxCount = (graph.inbox ?? []).length;
     const wsCount = (graph.workstreams ?? []).length;
     const ovCount = (graph.overlaps ?? []).length;
-    const objCount = graph.objects.length;
+    const objCount =
+      graph.objects.length + (graph.worktrees?.length ?? 0) + (graph.artifacts?.length ?? 0);
+    const watchCount = (graph.watches ?? []).filter((w) => w.status === "active").length;
 
+    const ci = $("count-inbox");
+    if (ci) {
+      ci.textContent = String(inboxCount);
+      ci.classList.toggle("has-warn", inboxCount > 0);
+    }
     const cs = $("count-sessions");
     cs.textContent = String(activeSessions.length);
     cs.classList.toggle("has-warn", waiting > 0);
@@ -739,6 +787,11 @@ function updateModeBar() {
     co.textContent = String(ovCount);
     co.classList.toggle("has-warn", ovCount > 0);
     $("count-objects").textContent = String(objCount);
+    const cw = $("count-watches");
+    if (cw) {
+      cw.textContent = String((graph.watches ?? []).length);
+      cw.classList.toggle("has-warn", watchCount > 0);
+    }
   }
 }
 
@@ -773,7 +826,68 @@ function buildRailModel() {
   if (!graph) return [];
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
   const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
+  const projectsById = new Map((graph.projects ?? []).map((p) => [p.id, p]));
   const items = [];
+
+  if (state.railMode === "inbox") {
+    for (const entry of graph.inbox ?? []) {
+      const hay = `${entry.kind} ${entry.title} ${entry.detail ?? ""} ${entry.targetUri}`;
+      if (!matchesTokens(hay)) continue;
+      items.push({
+        key: `inbox:${entry.key}`,
+        uri: `inbox:${entry.key}`,
+        kind: "inbox",
+        entry,
+      });
+    }
+    return items;
+  }
+
+  if (state.railMode === "watches") {
+    items.push({
+      key: "bar:watches",
+      kind: "bar",
+      buttons: [
+        { label: "+ Schedule Watch", primary: true, run: () => openWatchSheet() },
+      ],
+    });
+    for (const w of graph.watches ?? []) {
+      const sess = sessionsById.get(w.targetSession);
+      const hay = `${w.rawText} ${w.trigger.condition} ${w.trigger.subjectLabel ?? ""} ${w.status} ${sess?.title ?? w.targetSession}`;
+      if (!matchesTokens(hay)) continue;
+      items.push({
+        key: `watch:${w.id}`,
+        uri: `watch:${w.id}`,
+        kind: "watch",
+        watch: w,
+        session: sess,
+      });
+    }
+    const events = graph.watchEvents ?? [];
+    if (events.length > 0) {
+      const secKey = "sec:watch-events";
+      const folded = state.folded.has(secKey);
+      items.push({
+        key: secKey,
+        kind: "section",
+        title: "Fired Reactions",
+        count: events.length,
+        folded,
+      });
+      if (!folded) {
+        for (const ev of events) {
+          if (!matchesTokens(`${ev.reason} ${ev.promptSent}`)) continue;
+          items.push({
+            key: `wev:${ev.id}`,
+            uri: `session:${ev.deliveredSession ?? ev.targetSession}`,
+            kind: "watchEvent",
+            event: ev,
+          });
+        }
+      }
+    }
+    return items;
+  }
 
   if (state.railMode === "sessions") {
     const perms = currentPermissions();
@@ -860,11 +974,23 @@ function buildRailModel() {
   }
 
   if (state.railMode === "workstreams") {
+    items.push({
+      key: "bar:workstreams",
+      kind: "bar",
+      buttons: [
+        { label: "+ Stream", primary: true, run: () => openWorkstreamSheet(null) },
+        { label: "+ Project", primary: false, run: () => openProjectSheet(null) },
+      ],
+    });
     for (const ws of graph.workstreams ?? []) {
       const members = ws.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
+      const proj = ws.projectId ? projectsById.get(ws.projectId) : null;
       const hay = [
         ws.name,
+        proj?.name ?? "",
+        ws.status ?? "",
         ws.summary ?? "",
+        ws.decisions ?? "",
         ...members.map((m) => `${m.title} ${m.shortSummary ?? ""}`),
       ].join(" ");
       if (!matchesTokens(hay)) continue;
@@ -873,6 +999,7 @@ function buildRailModel() {
         uri: `workstream:${ws.id}`,
         kind: "workstream",
         ws,
+        project: proj,
         members,
         objectsById,
       });
@@ -964,6 +1091,56 @@ function buildRailModel() {
         sessionCount: sessionCounts.get(obj.id) ?? 0,
       });
     }
+
+    const worktrees = (graph.worktrees ?? []).filter((wt) =>
+      matchesTokens(`${wt.folder} ${wt.path} ${wt.branch ?? ""} ${(wt.modifiedFiles ?? []).join(" ")}`),
+    );
+    if (worktrees.length > 0) {
+      const secKey = "sec:worktrees";
+      const folded = state.folded.has(secKey);
+      items.push({
+        key: secKey,
+        kind: "section",
+        title: "Git Worktrees",
+        count: worktrees.length,
+        folded,
+      });
+      if (!folded) {
+        for (const wt of worktrees) {
+          items.push({
+            key: `wt:${wt.id}`,
+            uri: `worktree:${wt.id}`,
+            kind: "worktree",
+            worktree: wt,
+          });
+        }
+      }
+    }
+
+    const artifacts = (graph.artifacts ?? []).filter((art) =>
+      matchesTokens(`${art.title} ${art.kind} ${art.displayPath} ${art.path}`),
+    );
+    if (artifacts.length > 0) {
+      const secKey = "sec:artifacts";
+      const folded = state.folded.has(secKey);
+      items.push({
+        key: secKey,
+        kind: "section",
+        title: "Artifacts & Plans",
+        count: artifacts.length,
+        folded,
+      });
+      if (!folded) {
+        for (const art of artifacts) {
+          items.push({
+            key: `art:${art.id}`,
+            uri: `artifact:${art.id}`,
+            kind: "artifact",
+            artifact: art,
+          });
+        }
+      }
+    }
     return items;
   }
 
@@ -984,17 +1161,22 @@ function renderRail() {
           (active.type === "session" && it.kind === "session" && it.session.id === active.id) ||
           (active.type === "workstream" && it.kind === "workstream" && it.ws.id === active.id) ||
           (active.type === "overlap" && it.kind === "overlap" && it.overlapId === active.id) ||
-          (active.type === "object" && it.kind === "object" && it.object.id === active.id),
+          (active.type === "object" && it.kind === "object" && it.object.id === active.id) ||
+          (active.type === "worktree" && it.kind === "worktree" && it.worktree.id === active.id) ||
+          (active.type === "artifact" && it.kind === "artifact" && it.artifact.id === active.id) ||
+          (active.type === "watch" && it.kind === "watch" && it.watch.id === active.id),
       );
-    state.pointKey = match ? match.key : items[0].key;
+    state.pointKey = match ? match.key : (items.find((it) => it.kind !== "bar")?.key ?? items[0].key);
   }
 
   if (items.length === 0) {
     const emptyMsg = {
+      inbox: state.filterText ? "No matching inbox items." : "Inbox zero — nothing awaiting disposition.",
       sessions: state.filterText ? "No matching sessions." : "No open sessions.",
-      workstreams: state.filterText ? "No matching workstreams." : "No multi-session workstreams yet.",
+      workstreams: state.filterText ? "No matching workstreams." : "No workstreams yet.",
       overlaps: state.filterText ? "No matching overlaps." : "No session overlaps detected.",
-      objects: state.filterText ? "No matching objects." : "No PRs, issues, or links indexed yet.",
+      objects: state.filterText ? "No matching objects." : "No PRs, worktrees, or artifacts indexed yet.",
+      watches: state.filterText ? "No matching watches." : "No scheduled watches yet.",
     };
     fill(container, el("p", { class: "rail-empty" }, emptyMsg[state.railMode] ?? "Nothing here."));
     return;
@@ -1028,6 +1210,230 @@ function patchRailNode(node, item, active) {
   else delete node.dataset.entity;
 
   const isPoint = state.pointKey === item.key;
+
+  if (item.kind === "bar") {
+    node.className = "rail-actions-bar";
+    const sig = item.buttons.map((b) => b.label).join("|");
+    if (node.dataset.sig !== sig) {
+      node.dataset.sig = sig;
+      fill(
+        node,
+        item.buttons.map((b) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: `btn${b.primary ? " primary" : ""}`,
+              onclick: (e) => {
+                e.stopPropagation();
+                b.run();
+              },
+            },
+            b.label,
+          ),
+        ),
+      );
+    }
+    return;
+  }
+
+  if (item.kind === "inbox") {
+    const entry = item.entry;
+    node.className = ["rail-item", isPoint && "is-point"].filter(Boolean).join(" ");
+    const kindBadge = {
+      permission: ["perm", "warn"],
+      agentWaiting: ["waiting", "warn"],
+      criticalOverlap: ["overlap", "bad"],
+      prAttention: ["PR", "bad"],
+      watchFired: ["watch", "ok"],
+      turnUnread: ["unread", ""],
+    }[entry.kind] ?? [entry.kind, ""];
+    const sig = JSON.stringify([entry.key, entry.stateDigest, entry.title, entry.detail]);
+    if (node.dataset.sig !== sig) {
+      node.dataset.sig = sig;
+      fill(
+        node,
+        el(
+          "div",
+          { class: "rail-row" },
+          el("span", { class: `badge ${kindBadge[1]}` }, kindBadge[0]),
+          el("span", { class: "rail-title" }, entry.title),
+        ),
+        entry.detail && el("div", { class: "rail-summary" }, entry.detail),
+        el(
+          "div",
+          { class: "rail-foot" },
+          entry.options?.map((opt, idx) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: `btn ${opt.kind.startsWith("allow") ? "ok" : "bad"}`,
+                title: idx < 3 ? `Shortcut: ${idx + 1}` : null,
+                onclick: (e) => {
+                  e.stopPropagation();
+                  void resolveInboxOption(entry, opt.optionId);
+                },
+              },
+              idx < 3 ? `${idx + 1}:${opt.name}` : opt.name,
+            ),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "Mark seen (x)",
+              onclick: (e) => {
+                e.stopPropagation();
+                void markTriageItem(entry, "seen");
+              },
+            },
+            "Seen (x)",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "Snooze until state changes (z)",
+              onclick: (e) => {
+                e.stopPropagation();
+                void markTriageItem(entry, "snoozed");
+              },
+            },
+            "Snooze (z)",
+          ),
+        ),
+      );
+      node.onclick = () => {
+        state.pointKey = item.key;
+        openEntityUri(entry.targetUri);
+      };
+    }
+    return;
+  }
+
+  if (item.kind === "watch") {
+    const w = item.watch;
+    const isActive = active?.type === "watch" && active.id === w.id;
+    node.className = ["rail-item", isActive && "is-active", isPoint && "is-point"]
+      .filter(Boolean)
+      .join(" ");
+    const tone = w.status === "active" ? "ok" : w.status === "triggered" ? "warn" : "";
+    const sig = JSON.stringify([w.id, w.status, w.fireCount, w.rawText, w.lastReason]);
+    if (node.dataset.sig !== sig) {
+      node.dataset.sig = sig;
+      fill(
+        node,
+        el(
+          "div",
+          { class: "rail-row" },
+          el("span", { class: `badge ${tone}` }, w.status),
+          el("span", { class: "rail-title" }, w.trigger.condition),
+          w.repeat === "standing" && el("span", { class: "grey-pill" }, "standing"),
+        ),
+        el(
+          "div",
+          { class: "rail-summary" },
+          `→ ${item.session?.title ?? w.targetSession}: ${w.trigger.promptTemplate}`,
+        ),
+      );
+      node.onclick = () => {
+        state.pointKey = item.key;
+        openTarget({ type: "watch", id: w.id, scope: "live" });
+      };
+    }
+    return;
+  }
+
+  if (item.kind === "watchEvent") {
+    const ev = item.event;
+    node.className = ["rail-item", isPoint && "is-point"].filter(Boolean).join(" ");
+    const sig = `${ev.id}:${ev.deliveryStatus}`;
+    if (node.dataset.sig !== sig) {
+      node.dataset.sig = sig;
+      fill(
+        node,
+        el(
+          "div",
+          { class: "rail-row" },
+          el("span", { class: "badge ok" }, ev.deliveryStatus),
+          el("span", { class: "rail-title" }, ev.reason),
+        ),
+        el("div", { class: "rail-summary" }, ev.promptSent),
+      );
+      node.onclick = () => {
+        state.pointKey = item.key;
+        openTarget({
+          type: "session",
+          id: ev.deliveredSession ?? ev.targetSession,
+          scope: "live",
+        });
+      };
+    }
+    return;
+  }
+
+  if (item.kind === "worktree") {
+    const wt = item.worktree;
+    const isActive = active?.type === "worktree" && active.id === wt.id;
+    node.className = ["rail-item", isActive && "is-active", isPoint && "is-point"]
+      .filter(Boolean)
+      .join(" ");
+    const sig = JSON.stringify([wt.folder, wt.branch, wt.dirtyCount, wt.sessions.length]);
+    if (node.dataset.sig !== sig) {
+      node.dataset.sig = sig;
+      fill(
+        node,
+        el(
+          "div",
+          { class: "rail-row" },
+          el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
+          el("span", { class: "rail-title mono" }, wt.folder),
+          wt.branch && el("span", { class: "grey-pill" }, wt.branch),
+        ),
+        el(
+          "div",
+          { class: "rail-foot" },
+          wt.dirtyCount > 0 && el("span", { class: "badge warn" }, `${wt.dirtyCount} dirty`),
+          el("span", { class: "grey-pill" }, plural(wt.sessions.length, "session")),
+        ),
+      );
+      node.onclick = () => {
+        state.pointKey = item.key;
+        openTarget({ type: "worktree", id: wt.id, scope: "live" });
+      };
+    }
+    return;
+  }
+
+  if (item.kind === "artifact") {
+    const art = item.artifact;
+    const isActive = active?.type === "artifact" && active.id === art.id;
+    node.className = ["rail-item", isActive && "is-active", isPoint && "is-point"]
+      .filter(Boolean)
+      .join(" ");
+    const sig = JSON.stringify([art.title, art.kind, art.modified]);
+    if (node.dataset.sig !== sig) {
+      node.dataset.sig = sig;
+      fill(
+        node,
+        el(
+          "div",
+          { class: "rail-row" },
+          el("span", { class: "rail-title" }, art.title),
+          el("span", { class: "grey-pill" }, art.kind),
+        ),
+        el("div", { class: "rail-sub mono" }, art.displayPath),
+      );
+      node.onclick = () => {
+        state.pointKey = item.key;
+        openTarget({ type: "artifact", id: art.id, scope: "live" });
+      };
+    }
+    return;
+  }
 
   if (item.kind === "section") {
     node.className = `rail-section-head${isPoint ? " is-point" : ""}`;
@@ -1101,7 +1507,15 @@ function patchRailNode(node, item, active) {
     node.className = ["rail-item", isActive && "is-active", isPoint && "is-point"]
       .filter(Boolean)
       .join(" ");
-    const sig = JSON.stringify([ws.name, ws.summary, ws.sessions.length, ws.overlaps]);
+    const sig = JSON.stringify([
+      ws.name,
+      item.project?.name,
+      ws.status,
+      ws.durable,
+      ws.summary,
+      ws.sessions.length,
+      ws.overlaps,
+    ]);
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
       fill(
@@ -1110,6 +1524,8 @@ function patchRailNode(node, item, active) {
           "div",
           { class: "rail-row" },
           el("span", { class: "rail-title" }, ws.name),
+          item.project && el("span", { class: "grey-pill" }, item.project.name),
+          ws.status && ws.status !== "active" && el("span", { class: "badge" }, ws.status),
           ws.overlaps > 0 && el("span", { class: "badge warn" }, `${ws.overlaps} overlap`),
           el("span", { class: "grey-pill" }, plural(ws.sessions.length, "session")),
         ),
@@ -1239,6 +1655,7 @@ function patchRailNode(node, item, active) {
       s.branch,
       dirtyCount,
       s.modified,
+      s.unread,
       s.supersededBy,
       marked,
       s.objects.map((e) => e.object),
@@ -1259,6 +1676,7 @@ function patchRailNode(node, item, active) {
           "div",
           { class: "rail-row" },
           el("span", { class: `dot is-${s.activity}`, title: ACTIVITY[s.activity] }),
+          s.unread && el("span", { class: "unread-dot", title: "Unread turn" }),
           el("span", { class: "rail-title" }, s.title),
           marked && el("span", { class: "badge mark" }, "m"),
           ...sessionGreyPills(s, item.objectsById, false),
@@ -1402,6 +1820,18 @@ function renderMainPane(container) {
     renderOverlapInPane(container, target);
     return;
   }
+  if (target.type === "worktree") {
+    void renderWorktreeInPane(container, target);
+    return;
+  }
+  if (target.type === "artifact") {
+    void renderArtifactInPane(container, target);
+    return;
+  }
+  if (target.type === "watch") {
+    renderWatchInPane(container, target);
+    return;
+  }
 
   const session = data.sessions.find((s) => s.id === target.id);
   if (!session) {
@@ -1491,6 +1921,8 @@ function patchSessionHead(head, session, scope, data) {
     session.folder,
     session.branch,
     session.worktree,
+    session.unread,
+    session.workstreamId,
     session.supersededBy,
     session.objects,
     sessionOverlaps.length,
@@ -1570,6 +2002,28 @@ function patchSessionHead(head, session, scope, data) {
           },
           `${plural(sessionOverlaps.length, "overlap")} · Inspect`,
         ),
+      session.unread &&
+        scope === "live" &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn ok",
+            title: "Mark latest turn seen",
+            onclick: () => void markSessionSeen(session),
+          },
+          "✓ Seen",
+        ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn",
+          title: "Schedule free-flow watch on this session (SPC t w)",
+          onclick: () => openWatchSheet({ session: session.id }),
+        },
+        "+ Watch",
+      ),
       el(
         "button",
         {
@@ -1579,6 +2033,16 @@ function patchSessionHead(head, session, scope, data) {
           onclick: () => openPinSheet(session.id),
         },
         "+ Link",
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn",
+          title: "Contextual actions (SPC .)",
+          onclick: () => openActOnUri(`session:${session.id}`),
+        },
+        "⋯",
       ),
       SLOT_TABS.map(([tab, label, title]) =>
         el(
@@ -1607,7 +2071,20 @@ function patchSessionHead(head, session, scope, data) {
     el(
       "div",
       { class: "chips" },
-      el("span", { class: "slot-meta" }, wtInfo),
+      wt?.id
+        ? el(
+            "button",
+            {
+              type: "button",
+              class: "chip",
+              "data-entity": `worktree:${wt.id}`,
+              title: "Open worktree status & diff buffer",
+              onclick: () => openTarget({ type: "worktree", id: wt.id, scope: "live" }),
+            },
+            el("span", { class: `dot sm ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
+            el("span", { class: "label mono" }, wtInfo),
+          )
+        : el("span", { class: "slot-meta" }, wtInfo),
       shownEdges.map((edge) => objectChip(objectsById.get(edge.object), edge, scope)),
       deepAnchors.slice(0, 4).map((anchor) =>
         el(
@@ -1615,7 +2092,8 @@ function patchSessionHead(head, session, scope, data) {
           {
             type: "button",
             class: `chip ${anchor.kind === "checkRun" ? "bad" : ""}`,
-            title: `Deep link: ${anchor.url}`,
+            "data-entity": `anchor:${encodeURIComponent(JSON.stringify({ session: session.id, ...anchor }))}`,
+            title: `Deep link: ${anchor.url} (press . for actions)`,
             onclick: () => openExternalUrl(anchor.url),
           },
           el("span", { class: `dot sm ${anchor.kind === "checkRun" ? "ci-failure" : "open"}` }),
@@ -1875,23 +2353,158 @@ function drawPanePartial(body, session) {
   }
 }
 
-// --- Modal Composer with Automatic ACP Connection ---
+// --- Modal Composer with @-Entity Autocomplete, Prompt Transforms & Automatic ACP ---
 
 function buildComposerNode() {
+  const mentionList = el("ul", { class: "mention-popup", role: "listbox", hidden: true });
+  const transformBox = el("div", { class: "transform-preview", hidden: true });
   const textarea = el("textarea", {
     rows: "2",
     maxlength: "32000",
-    placeholder: "Reply (Enter sends, Shift+Enter newline, Esc returns to NORMAL)…",
+    placeholder: "Reply (@ to mention PR/worktree/artifact/session, Ctrl+Enter transform, Enter send)…",
   });
   const modeSelect = el(
     "select",
-    { class: "btn", title: "Delivery mode during active turns" },
+    { class: "btn composer-mode", title: "Delivery mode during active turns" },
     el("option", { value: "followUp" }, "Follow-up"),
     el("option", { value: "steer" }, "Steer now"),
+  );
+  const pipeSelect = el("select", {
+    class: "btn transform-select",
+    title: "Out-of-band graph-aware prompt transform pipeline",
+  });
+  const transformBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn",
+      title: "Run graph-aware prompt transform preview (Ctrl+Enter)",
+    },
+    "Transform",
+  );
+  const revertBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn warn",
+      hidden: true,
+      title: "Revert draft back to text before transform",
+    },
+    "Revert",
   );
   const statusEl = el("span", { class: "composer-status", role: "status" });
   const stopBtn = el("button", { type: "button", class: "btn bad", hidden: true }, "Stop");
   const sendBtn = el("button", { type: "submit", class: "btn primary" }, "Send");
+
+  let mentionItems = [];
+  let mentionIdx = 0;
+  let mentionSpan = null;
+
+  const hideMentions = () => {
+    mentionItems = [];
+    mentionIdx = 0;
+    mentionSpan = null;
+    mentionList.hidden = true;
+  };
+
+  const acceptMention = (cand) => {
+    if (!cand || !mentionSpan) return;
+    const applied = applyMentionInsertion(textarea.value, mentionSpan, cand.token);
+    textarea.value = applied.text;
+    textarea.setSelectionRange(applied.cursor, applied.cursor);
+    const sid = textarea.dataset.sessionId;
+    if (sid) drafts.set(sid, textarea.value);
+    hideMentions();
+    textarea.focus();
+  };
+
+  const renderMentions = () => {
+    if (mentionItems.length === 0) {
+      mentionList.hidden = true;
+      return;
+    }
+    mentionList.hidden = false;
+    fill(
+      mentionList,
+      mentionItems.slice(0, 12).map((cand, idx) =>
+        el(
+          "li",
+          {
+            class: idx === mentionIdx ? "is-selected" : "",
+            onmousedown: (e) => {
+              e.preventDefault();
+              acceptMention(cand);
+            },
+          },
+          el("span", { class: "mention-token" }, cand.token),
+          el("strong", { class: "grow" }, cand.label),
+          cand.badge && el("span", { class: "grey-pill" }, cand.badge),
+        ),
+      ),
+    );
+  };
+
+  const updateMentions = () => {
+    const span = findMentionSpan(textarea.value, textarea.selectionStart ?? 0);
+    if (!span || !state.graph) {
+      hideMentions();
+      return;
+    }
+    mentionSpan = span;
+    mentionItems = filterOrderless(buildMentionCandidates(state.graph), span.query);
+    mentionIdx = Math.min(mentionIdx, Math.max(0, mentionItems.length - 1));
+    renderMentions();
+  };
+
+  const runTransform = async () => {
+    const sid = textarea.dataset.sessionId;
+    const draft = textarea.value.trim();
+    if (!sid || !draft || transformBtn.disabled) return;
+    transformBtn.disabled = true;
+    statusEl.textContent = "Transforming draft with graph context…";
+    try {
+      const resp = await fetch("/api/transform", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session: sid,
+          draft,
+          pipeline: pipeSelect.value || "default",
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        statusEl.textContent = data.error ?? `Transform failed (${resp.status})`;
+      } else {
+        const prevOriginal = transformHistory.get(sid)?.original ?? draft;
+        transformHistory.set(sid, {
+          original: prevOriginal,
+          transformed: data.transformed,
+          steps: data.steps ?? [],
+        });
+        textarea.value = data.transformed;
+        drafts.set(sid, data.transformed);
+        statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
+        renderTransformPreview(transformBox, revertBtn, sid);
+      }
+    } catch {
+      statusEl.textContent = "Transform failed: daemon unreachable.";
+    } finally {
+      transformBtn.disabled = false;
+    }
+  };
+
+  transformBtn.addEventListener("click", () => void runTransform());
+  revertBtn.addEventListener("click", () => {
+    const sid = textarea.dataset.sessionId;
+    const held = sid ? transformHistory.get(sid) : null;
+    if (!sid || !held) return;
+    textarea.value = held.original;
+    drafts.set(sid, held.original);
+    transformHistory.delete(sid);
+    statusEl.textContent = "Reverted to original draft.";
+    renderTransformPreview(transformBox, revertBtn, sid);
+  });
 
   textarea.addEventListener("focus", () => {
     setMode(modeSelect.value === "steer" ? "steer" : "insert");
@@ -1911,13 +2524,45 @@ function buildComposerNode() {
   textarea.addEventListener("blur", () => {
     const sid = textarea.dataset.sessionId;
     if (sid) drafts.set(sid, textarea.value);
+    hideMentions();
     if (state.mode === "insert" || state.mode === "steer") setMode("normal");
   });
   textarea.addEventListener("input", () => {
     const sid = textarea.dataset.sessionId;
     if (sid) drafts.set(sid, textarea.value);
+    updateMentions();
   });
   textarea.addEventListener("keydown", (e) => {
+    if (!mentionList.hidden && mentionItems.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        mentionIdx = Math.min(mentionItems.length - 1, mentionIdx + 1);
+        renderMentions();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        mentionIdx = Math.max(0, mentionIdx - 1);
+        renderMentions();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        acceptMention(mentionItems[mentionIdx]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        hideMentions();
+        return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void runTransform();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       form.requestSubmit();
@@ -1969,9 +2614,11 @@ function buildComposerNode() {
         if (res.ok) {
           attempts.delete(sid);
           drafts.delete(sid);
+          transformHistory.delete(sid);
           if (shown) {
             textarea.value = "";
             statusEl.textContent = "";
+            renderTransformPreview(transformBox, revertBtn, sid);
           }
           // When an unbridged terminal TUI was automatically forked & superseded
           // over ACP, follow the newly hosted session immediately.
@@ -1983,10 +2630,54 @@ function buildComposerNode() {
         }
       },
     },
+    mentionList,
+    transformBox,
     textarea,
-    el("div", { class: "composer-bar" }, modeSelect, statusEl, stopBtn, sendBtn),
+    el(
+      "div",
+      { class: "composer-bar" },
+      modeSelect,
+      pipeSelect,
+      transformBtn,
+      revertBtn,
+      statusEl,
+      stopBtn,
+      sendBtn,
+    ),
   );
   return form;
+}
+
+function renderTransformPreview(transformBox, revertBtn, sid) {
+  const held = sid ? transformHistory.get(sid) : null;
+  if (!held) {
+    transformBox.hidden = true;
+    revertBtn.hidden = true;
+    fill(transformBox);
+    return;
+  }
+  revertBtn.hidden = false;
+  transformBox.hidden = false;
+  const lines = diffTransformLines(held.original, held.transformed);
+  fill(
+    transformBox,
+    el(
+      "div",
+      { class: "rail-row" },
+      el("strong", {}, "Prompt Transform Preview"),
+      el("span", { class: "muted" }, held.steps.map((s) => s.name).join(" → ")),
+    ),
+    el(
+      "pre",
+      { class: "transform-diff" },
+      lines.map((ln, idx) => {
+        const prefix = ln.kind === "add" ? "+ " : ln.kind === "del" ? "- " : "  ";
+        const text = `${prefix}${ln.text}${idx < lines.length - 1 ? "\n" : ""}`;
+        if (ln.kind === "same") return text;
+        return el("span", { class: `diff-${ln.kind}` }, text);
+      }),
+    ),
+  );
 }
 
 function patchComposerNode(form, session, scope) {
@@ -1995,10 +2686,25 @@ function patchComposerNode(form, session, scope) {
   if (!show) return;
 
   const textarea = form.querySelector("textarea");
-  const modeSelect = form.querySelector("select");
+  const modeSelect = form.querySelector(".composer-mode");
+  const pipeSelect = form.querySelector(".transform-select");
+  const transformBtn = form.querySelector(".composer-bar > .btn:not(.composer-mode):not(.transform-select):not(.warn):not(.bad):not(.primary)");
+  const revertBtn = form.querySelector(".btn.warn");
+  const transformBox = form.querySelector(".transform-preview");
   const statusEl = form.querySelector(".composer-status");
   const stopBtn = form.querySelector(".btn.bad");
   const sendBtn = form.querySelector(".btn.primary");
+
+  const pipeSig = state.pipelines.map((p) => `${p.id}:${p.name}`).join("|");
+  if (pipeSelect.dataset.sig !== pipeSig) {
+    const prevVal = pipeSelect.value;
+    pipeSelect.dataset.sig = pipeSig;
+    fill(
+      pipeSelect,
+      state.pipelines.map((p) => el("option", { value: p.id }, p.name)),
+    );
+    if (state.pipelines.some((p) => p.id === prevVal)) pipeSelect.value = prevVal;
+  }
 
   if (textarea.dataset.sessionId !== session.id) {
     if (textarea.dataset.sessionId) {
@@ -2007,6 +2713,7 @@ function patchComposerNode(form, session, scope) {
     textarea.dataset.sessionId = session.id;
     textarea.value = drafts.get(session.id) ?? "";
     statusEl.textContent = "";
+    renderTransformPreview(transformBox, revertBtn, session.id);
   }
   const desiredMode = deliveryModes.get(session.id) ?? "followUp";
   modeSelect.value = desiredMode;
@@ -2014,6 +2721,7 @@ function patchComposerNode(form, session, scope) {
   const replyable = canDriveSession(session);
   textarea.disabled = !replyable;
   sendBtn.disabled = !replyable;
+  if (transformBtn) transformBtn.disabled = !replyable;
   sendBtn.textContent = desiredMode === "steer" ? "Steer" : "Send";
 
   const working =
@@ -2774,6 +3482,7 @@ function renderWorkstreamInPane(container, target) {
   }
   const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
+  const project = ws.projectId ? (graph.projects ?? []).find((p) => p.id === ws.projectId) : null;
   const members = ws.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
   const wsOverlaps = (graph.overlaps ?? []).filter(
     (ov) => ws.sessions.includes(ov.sessions[0]) && ws.sessions.includes(ov.sessions[1]),
@@ -2789,9 +3498,31 @@ function renderWorkstreamInPane(container, target) {
         { class: "slot-head-top" },
         state.lastTarget &&
           el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
-        el("h2", {}, ws.name),
-        el("span", { class: "grey-pill" }, plural(members.length, "session")),
+        el("h2", { "data-entity": `workstream:${ws.id}` }, ws.name),
+        project && el("span", { class: "grey-pill" }, project.name),
+        el("span", { class: "badge" }, ws.status ?? "active"),
+        ws.durable && el("span", { class: "grey-pill" }, "durable"),
         ws.inferred && el("span", { class: "grey-pill" }, "model grouped"),
+        el("span", { class: "grey-pill" }, plural(members.length, "session")),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn primary",
+            title: "Spawn a new ACP session seeded with this workstream's decisions & objects",
+            onclick: () => openSpawnSheet({ workstream: ws.id }),
+          },
+          "+ ACP in Stream",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () => openWorkstreamSheet(ws),
+          },
+          ws.durable ? "Edit Memory…" : "Promote & Pin Memory…",
+        ),
         wsOverlaps.length > 0 &&
           el(
             "button",
@@ -2813,6 +3544,13 @@ function renderWorkstreamInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
+      ws.decisions &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, "Pinned Decisions & Invariants"),
+          el("div", { class: "decisions-box" }, renderMarkdown(ws.decisions)),
+        ),
       ws.objects.length > 0 &&
         el(
           "div",
@@ -2857,12 +3595,373 @@ function renderWorkstreamInPane(container, target) {
       el(
         "div",
         { class: "detail-section" },
-        el("h3", {}, "Sessions in Workstream"),
+        el("h3", {}, "Active Sessions in Workstream"),
+        members.length === 0
+          ? el("p", { class: "muted" }, "No live sessions currently running in this workstream.")
+          : el(
+              "div",
+              { class: "entity-grid" },
+              members.map((s) => renderSessionSummaryCard(s, objectsById, "live")),
+            ),
+      ),
+      (ws.closedSessions?.length ?? 0) > 0 &&
         el(
           "div",
-          { class: "entity-grid" },
-          members.map((s) => renderSessionSummaryCard(s, objectsById, "live")),
+          { class: "detail-section" },
+          el("h3", {}, `Remembered Closed Sessions (${ws.closedSessions.length})`),
+          el(
+            "div",
+            { class: "chips" },
+            ws.closedSessions.map((sid) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  class: "chip",
+                  onclick: () => openTarget({ type: "session", id: sid, scope: "history" }),
+                },
+                el("span", { class: "label mono" }, sid),
+              ),
+            ),
+          ),
         ),
+    ),
+  );
+}
+
+async function renderWorktreeInPane(container, target) {
+  const graph = state.graph;
+  const wt = (graph?.worktrees ?? []).find((w) => w.id === target.id);
+  const key = `worktree:${target.id}:${graph?.version ?? 0}`;
+  if (container.dataset.kind === key) return;
+  container.dataset.kind = key;
+  if (!wt) {
+    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Worktree is no longer active.")));
+    return;
+  }
+  fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Reading uncommitted diff hunks…")));
+  const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`);
+  if (container.dataset.kind !== key) return;
+  const diff = resp.ok ? await resp.json() : null;
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
+  const wtSessions = (wt.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
+  const rootClean = wt.path.replace(/\/$/, "");
+
+  fill(
+    container,
+    el(
+      "div",
+      { class: "slot-head" },
+      el(
+        "div",
+        { class: "slot-head-top" },
+        state.lastTarget &&
+          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
+        el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
+        el("h2", { class: "mono", "data-entity": `worktree:${wt.id}` }, wt.folder),
+        wt.branch && el("span", { class: "grey-pill" }, wt.branch),
+        wt.headOid && el("span", { class: "grey-pill mono" }, wt.headOid),
+        wt.ahead > 0 && el("span", { class: "badge ok" }, `↑${wt.ahead}`),
+        wt.behind > 0 && el("span", { class: "badge warn" }, `↓${wt.behind}`),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn primary",
+            onclick: () => openSpawnWorktreeSheet(wt.path),
+          },
+          "+ Sibling Worktree ACP",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () => openEditorPath(wt.path, null),
+          },
+          "Open in Emacs",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () => insertMentionIntoActiveComposer(`@worktree:${wt.id}`),
+          },
+          "@ Mention",
+        ),
+      ),
+    ),
+    el(
+      "div",
+      { class: "slot-body" },
+      wtSessions.length > 0 &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, `Sessions in This Worktree (${wtSessions.length})`),
+          el(
+            "div",
+            { class: "entity-grid" },
+            wtSessions.map((s) => renderSessionSummaryCard(s, objectsById, "live")),
+          ),
+        ),
+      el(
+        "div",
+        { class: "detail-section" },
+        el("h3", {}, `Uncommitted Changes (${diff?.files?.length ?? wt.dirtyCount})`),
+        !diff
+          ? el("p", { class: "muted" }, "Could not read git diff for this worktree.")
+          : diff.files.length === 0
+            ? el("p", { class: "muted" }, "Working tree is clean.")
+            : diff.files.map((file) => {
+                const abs = `${rootClean}/${file.path}`;
+                return el(
+                  "section",
+                  { class: "wt-file-card" },
+                  el(
+                    "div",
+                    { class: "rail-row" },
+                    editorLink(abs, file.hunks[0]?.startLine ?? null, el("strong", { class: "mono" }, file.path)),
+                    (file.writers ?? []).map((sid) =>
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          class: "grey-pill",
+                          onclick: () => openTarget({ type: "session", id: sid, scope: "live" }),
+                        },
+                        `edited by ${sessionsById.get(sid)?.title ?? sid}`,
+                      ),
+                    ),
+                  ),
+                  file.hunks.map((hunk) =>
+                    el(
+                      "div",
+                      { class: "wt-hunk" },
+                      el(
+                        "div",
+                        { class: "rail-row" },
+                        el("span", { class: "mono muted grow" }, hunk.header),
+                        editorLink(abs, hunk.startLine, `Open line ${hunk.startLine}`),
+                      ),
+                      el("pre", {}, el("code", {}, mdDiffLines(hunk.text))),
+                    ),
+                  ),
+                );
+              }),
+      ),
+    ),
+  );
+}
+
+async function renderArtifactInPane(container, target) {
+  const graph = state.graph;
+  const art = (graph?.artifacts ?? []).find((a) => a.id === target.id);
+  const key = `artifact:${target.id}:${art?.modified ?? 0}`;
+  if (container.dataset.kind === key) return;
+  container.dataset.kind = key;
+  if (!art) {
+    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Artifact no longer listed.")));
+    return;
+  }
+  fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading artifact…")));
+  const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
+  if (container.dataset.kind !== key) return;
+  const detail = resp.ok ? await resp.json() : null;
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
+  const writers = (art.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
+
+  fill(
+    container,
+    el(
+      "div",
+      { class: "slot-head" },
+      el(
+        "div",
+        { class: "slot-head-top" },
+        state.lastTarget &&
+          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
+        el("h2", { "data-entity": `artifact:${art.id}` }, art.title),
+        el("span", { class: "grey-pill" }, art.kind),
+        el(
+          "button",
+          { type: "button", class: "btn primary", onclick: () => openEditorPath(art.path, null) },
+          "Open in Emacs",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () => insertMentionIntoActiveComposer(`@artifact:${art.id}`),
+          },
+          "@ Mention",
+        ),
+      ),
+      el("div", { class: "slot-meta mono" }, art.displayPath),
+    ),
+    el(
+      "div",
+      { class: "slot-body" },
+      writers.length > 0 &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, "Backtraced Sessions"),
+          el(
+            "div",
+            { class: "entity-grid" },
+            writers.map((s) => renderSessionSummaryCard(s, objectsById, "live")),
+          ),
+        ),
+      el(
+        "div",
+        { class: "detail-section" },
+        !detail
+          ? el("p", { class: "muted" }, "Could not read artifact file.")
+          : art.kind === "plan" || art.kind === "doc"
+            ? renderMarkdown(detail.content)
+            : el("pre", {}, detail.content),
+      ),
+    ),
+  );
+}
+
+function renderWatchInPane(container, target) {
+  const graph = state.graph;
+  const w = (graph?.watches ?? []).find((x) => x.id === target.id);
+  container.dataset.kind = `watch:${target.id}:${graph?.version ?? 0}`;
+  if (!w) {
+    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Watch has been removed.")));
+    return;
+  }
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
+  const targetSess = sessionsById.get(w.targetSession);
+  const firedEvents = (graph?.watchEvents ?? []).filter((ev) => ev.watchId === w.id);
+  const tone = w.status === "active" ? "ok" : w.status === "triggered" ? "warn" : "";
+
+  fill(
+    container,
+    el(
+      "div",
+      { class: "slot-head" },
+      el(
+        "div",
+        { class: "slot-head-top" },
+        state.lastTarget &&
+          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
+        el("span", { class: `badge ${tone}` }, w.status),
+        el("h2", { "data-entity": `watch:${w.id}` }, w.trigger.condition),
+        el("span", { class: "grey-pill" }, w.repeat),
+        w.trigger.compiledByModel && el("span", { class: "grey-pill" }, "LLM compiled"),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn primary",
+            onclick: () =>
+              void daemonAction({ type: "updateWatch", id: w.id, evaluateNow: true }),
+          },
+          "Check & Evaluate Now",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () =>
+              void daemonAction({
+                type: "updateWatch",
+                id: w.id,
+                status: w.status === "active" ? "paused" : "active",
+              }),
+          },
+          w.status === "active" ? "Pause" : "Resume",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn bad",
+            onclick: async () => {
+              const res = await daemonAction({ type: "deleteWatch", id: w.id });
+              if (res.ok) setRailMode("watches");
+            },
+          },
+          "Delete",
+        ),
+      ),
+      el(
+        "div",
+        { class: "session-summary-card" },
+        el("p", { class: "session-short-summary" }, `Free-flow watch: “${w.rawText}”`),
+        el("p", { class: "session-full-summary" }, `Action prompt template: ${w.trigger.promptTemplate}`),
+      ),
+    ),
+    el(
+      "div",
+      { class: "slot-body" },
+      el(
+        "div",
+        { class: "detail-section meta-card" },
+        el("h3", {}, "Compiled EventTrigger"),
+        el(
+          "dl",
+          { class: "kv m0" },
+          el("dt", {}, "Events"),
+          el("dd", {}, w.trigger.on.join(", ")),
+          w.trigger.subjectUri && [
+            el("dt", {}, "Watched Subject"),
+            el(
+              "dd",
+              {},
+              el(
+                "button",
+                {
+                  type: "button",
+                  class: "inline-link",
+                  onclick: () => openEntityUri(w.trigger.subjectUri),
+                },
+                w.trigger.subjectLabel ?? w.trigger.subjectUri,
+              ),
+            ),
+          ],
+          el("dt", {}, "Times Fired"),
+          el("dd", {}, String(w.fireCount)),
+          w.lastReason && [el("dt", {}, "Latest Evaluation"), el("dd", {}, w.lastReason)],
+        ),
+      ),
+      targetSess &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, "Target Session"),
+          renderSessionSummaryCard(targetSess, objectsById, "live"),
+        ),
+      el(
+        "div",
+        { class: "detail-section" },
+        el("h3", {}, `Fired Reactions (${firedEvents.length})`),
+        firedEvents.length === 0
+          ? el("p", { class: "muted" }, "No reactions fired yet.")
+          : firedEvents.map((ev) =>
+              el(
+                "div",
+                { class: "watch-card" },
+                el(
+                  "div",
+                  { class: "rail-row" },
+                  el("span", { class: "badge ok" }, ev.deliveryStatus),
+                  el("strong", {}, ev.reason),
+                  el("span", { class: "muted" }, ago(ev.firedAt * 1000)),
+                ),
+                renderMarkdown(ev.promptSent),
+              ),
+            ),
       ),
     ),
   );
@@ -3061,6 +4160,35 @@ async function renderObjectInPane(container, target) {
             `CI: ${detail.ciState}`,
           ),
         detail.reviewDecision && el("span", { class: "badge" }, detail.reviewDecision),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () =>
+              openWatchSheet({
+                session: detail.sessions[0]?.session ?? activeSession()?.id ?? null,
+                text: `When CI finishes or review changes on ${shortObjectRef(detail) || detail.label}, then inspect the update and follow up`,
+              }),
+          },
+          "+ Watch",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () => {
+              const num = /^#(\d+)\b/.exec(detail.label);
+              const tok =
+                num && (detail.kind === "pullRequest" || detail.kind === "issueOrPullRequest")
+                  ? `@pr#${num[1]}`
+                  : `@object:${detail.id}`;
+              insertMentionIntoActiveComposer(tok);
+            },
+          },
+          "@ Mention",
+        ),
         detail.url &&
           el(
             "button",
@@ -3599,6 +4727,38 @@ function showHoverCard(uri, pinned) {
     return;
   }
 
+  if (entity.kind === "worktree") {
+    const wt = entity.data;
+    fill(
+      card,
+      el("div", { class: "rail-row" }, el("h3", { class: "grow m0 mono" }, wt.folder), closeBtn),
+      el("div", { class: "slot-meta mt6" }, `${wt.branch ?? "HEAD"} · ${wt.dirtyCount} uncommitted`),
+      (wt.modifiedFiles?.length ?? 0) > 0 &&
+        el("p", { class: "mono muted mt6 m0" }, wt.modifiedFiles.slice(0, 8).join(", ")),
+    );
+    return;
+  }
+
+  if (entity.kind === "artifact") {
+    const art = entity.data;
+    fill(
+      card,
+      el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, art.title), el("span", { class: "grey-pill" }, art.kind), closeBtn),
+      el("div", { class: "slot-meta mono mt6" }, art.displayPath),
+    );
+    return;
+  }
+
+  if (entity.kind === "watch") {
+    const w = entity.data;
+    fill(
+      card,
+      el("div", { class: "rail-row" }, el("span", { class: "badge" }, w.status), el("h3", { class: "grow m0" }, w.trigger.condition), closeBtn),
+      el("p", { class: "mt6 m0" }, w.rawText),
+    );
+    return;
+  }
+
   // A permission request has no card: its row says all there is. The card
   // of what was pointed at before must not stay.
   hideHoverCard(true);
@@ -3666,6 +4826,33 @@ function openPicker(kind = "all") {
         run: () => openTarget({ type: "overlap", id, scope: "live" }),
       });
     }
+    for (const wt of graph.worktrees ?? []) {
+      items.push({
+        badge: "worktree",
+        label: wt.folder,
+        sub: `${wt.branch ?? "HEAD"} · ${wt.dirtyCount} dirty`,
+        hay: `worktree ${wt.folder} ${wt.path} ${wt.branch ?? ""}`.toLowerCase(),
+        run: () => openTarget({ type: "worktree", id: wt.id, scope: "live" }),
+      });
+    }
+    for (const art of graph.artifacts ?? []) {
+      items.push({
+        badge: art.kind,
+        label: art.title,
+        sub: art.displayPath,
+        hay: `artifact ${art.kind} ${art.title} ${art.displayPath}`.toLowerCase(),
+        run: () => openTarget({ type: "artifact", id: art.id, scope: "live" }),
+      });
+    }
+    for (const w of graph.watches ?? []) {
+      items.push({
+        badge: `watch:${w.status}`,
+        label: w.trigger.condition,
+        sub: w.rawText,
+        hay: `watch ${w.status} ${w.trigger.condition} ${w.rawText}`.toLowerCase(),
+        run: () => openTarget({ type: "watch", id: w.id, scope: "live" }),
+      });
+    }
     for (const [keys, cmd] of Object.entries(state.keymap.leader)) {
       items.push({
         badge: `SPC ${keys === " " ? "SPC" : keys}`,
@@ -3676,10 +4863,18 @@ function openPicker(kind = "all") {
       });
     }
   }
+  showPickerItems("JUMP", "Space-separated tokens to jump to session, PR, worktree, artifact, watch, stream, or command…", items);
+}
+
+function showPickerItems(badgeText, placeholder, items) {
+  state.pickerBadge = badgeText;
+  const badgeNode = document.querySelector("#picker-modal .picker-badge");
+  if (badgeNode) badgeNode.textContent = badgeText;
   state.pickerAll = items;
   state.pickerIndex = 0;
   $("picker-backdrop").hidden = false;
   const input = $("picker-input");
+  input.placeholder = placeholder;
   input.value = "";
   setMode("picker");
   filterPicker();
@@ -3725,7 +4920,273 @@ function renderPickerResults() {
 
 function closePicker() {
   $("picker-backdrop").hidden = true;
+  state.pickerBadge = "JUMP";
   if (state.mode === "picker") setMode("normal");
+}
+
+// --- Triage Inbox Disposition, @-Mentions & Embark Act-at-Point (`.` / `SPC .`) ---
+
+function openEntityUri(uri) {
+  if (!uri || typeof uri !== "string") return;
+  const [kind, ...rest] = uri.split(":");
+  const id = rest.join(":");
+  if (kind === "session") openTarget({ type: "session", id, scope: "live" });
+  else if (kind === "history") openTarget({ type: "session", id, scope: "history" });
+  else if (kind === "object") openTarget({ type: "object", id, scope: "live" });
+  else if (kind === "workstream") openTarget({ type: "workstream", id, scope: "live" });
+  else if (kind === "overlap") openTarget({ type: "overlap", id, scope: "live" });
+  else if (kind === "worktree") openTarget({ type: "worktree", id, scope: "live" });
+  else if (kind === "artifact") openTarget({ type: "artifact", id, scope: "live" });
+  else if (kind === "watch") openTarget({ type: "watch", id, scope: "live" });
+}
+
+function insertMentionIntoActiveComposer(token) {
+  const s = activeSession() ?? state.graph?.sessions.find((x) => !x.supersededBy);
+  if (!s) {
+    notifyError("Open a session first to insert an @-mention.");
+    return;
+  }
+  const existing = drafts.get(s.id) ?? "";
+  const sep = existing && !existing.endsWith(" ") && !existing.endsWith("\n") ? " " : "";
+  draftInto(s.id, `${sep}${token} `);
+  state.slot.tab = "chat";
+  openTarget({ type: "session", id: s.id, scope: "live" });
+  const ta = $("slot-0")?.querySelector(".composer textarea");
+  if (ta && !ta.disabled) ta.focus();
+}
+
+async function markTriageItem(entry, disposition) {
+  if (!entry) return;
+  await daemonAction({
+    type: "triageMark",
+    items: [{ key: entry.key, stateDigest: entry.stateDigest }],
+    disposition,
+  });
+}
+
+async function markSessionSeen(session) {
+  if (!session) return;
+  const inboxHit = (state.graph?.inbox ?? []).find((it) => it.key === `session:${session.id}`);
+  const digest =
+    inboxHit?.stateDigest ??
+    `${session.activity === "waitingOnUser" ? "WaitingOnUser" : "Idle"}:${session.modified}`;
+  await daemonAction({
+    type: "triageMark",
+    items: [{ key: `session:${session.id}`, stateDigest: digest }],
+    disposition: "seen",
+  });
+}
+
+async function resolveInboxOption(entry, optionId) {
+  if (!entry?.sessionId || !entry?.requestId || !optionId) return;
+  await daemonAction({
+    type: "resolvePermission",
+    session: entry.sessionId,
+    requestId: entry.requestId,
+    optionId,
+  });
+}
+
+function resolveUriAtPoint() {
+  if (state.hoverUri) return state.hoverUri;
+  const item = pointItem();
+  if (item?.uri) return item.uri;
+  const t = currentTarget();
+  if (!t) return null;
+  if (t.type === "session") return `${t.scope === "history" ? "history" : "session"}:${t.id}`;
+  return `${t.type}:${t.id}`;
+}
+
+function openActAtPoint() {
+  const uri = resolveUriAtPoint();
+  if (!uri) return;
+  openActOnUri(uri);
+}
+
+function openActOnUri(uri) {
+  if (!uri) return;
+  const actions = [];
+  const add = (key, label, sub, run) => {
+    actions.push({
+      key,
+      badge: key,
+      label,
+      sub,
+      hay: `${key} ${label} ${sub ?? ""}`.toLowerCase(),
+      run,
+    });
+  };
+
+  if (uri.startsWith("anchor:")) {
+    let anchor = null;
+    try {
+      anchor = JSON.parse(decodeURIComponent(uri.slice(7)));
+    } catch {
+      return;
+    }
+    add("o", "Open Check / Comment in Browser", anchor.url, () => openExternalUrl(anchor.url));
+    if (anchor.session) {
+      add("f", "Ask Session to Inspect & Fix This", anchor.label ?? anchor.url, () => {
+        draftInto(anchor.session, `Inspect ${anchor.label ?? anchor.kind} (${anchor.url}) and push a fix.`);
+        state.slot.tab = "chat";
+        openTarget({ type: "session", id: anchor.session, scope: "live" });
+      });
+      add("w", "Schedule Watch Around This Check", anchor.label ?? anchor.kind, () =>
+        openWatchSheet({
+          session: anchor.session,
+          text: `When ${anchor.label ?? "CI"} changes state, inspect the result and follow up`,
+        }),
+      );
+    }
+    showPickerItems("ACT", `Actions on ${anchor.label ?? "anchor"}…`, actions);
+    return;
+  }
+
+  const entity = state.entities.get(uri);
+  if (!entity) return;
+
+  if (entity.kind === "session") {
+    const s = entity.data;
+    add("Enter", "Open Session Conversation", s.title, () =>
+      openTarget({ type: "session", id: s.id, scope: entity.scope }),
+    );
+    add("i", "Reply in Composer", "Focus composer in INSERT mode", () => {
+      openTarget({ type: "session", id: s.id, scope: entity.scope });
+      executeCommand("mode.insert");
+    });
+    add("r", "Review Commits (trueflow)", s.branch ?? s.folder, () => {
+      state.slot.tab = "review";
+      openTarget({ type: "session", id: s.id, scope: entity.scope });
+    });
+    add("w", "Schedule Free-Flow Watch", "Watch PR/CI/sessions & deliver prompt", () =>
+      openWatchSheet({ session: s.id }),
+    );
+    add("@", "Insert @session Mention in Active Composer", `@session:${s.id}`, () =>
+      insertMentionIntoActiveComposer(`@session:${s.id}`),
+    );
+    add("b", "Spawn Sibling Worktree + ACP Session", s.cwd, () => openSpawnWorktreeSheet(s.cwd));
+    add("m", "Move Session to Workstream…", s.workstreamId ?? "unassigned", () =>
+      openMoveWorkstreamSheet([s.id]),
+    );
+    add("l", "Pin PR / Issue / Slack Link…", "Attach external object", () => openPinSheet(s.id));
+    add("f", "Fork Session via ACP", s.harness, () => {
+      void daemonAction({ type: "acpFork", session: s.id }).then((res) => {
+        if (res.ok && res.data?.sessionId) {
+          openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+        }
+      });
+    });
+    if (s.unread) {
+      add("x", "Mark Latest Turn Seen", "Dismiss unread indicator", () => void markSessionSeen(s));
+    }
+    add("e", "Open Working Directory in Emacs", s.folder, () => openEditorPath(s.cwd, null));
+    showPickerItems("ACT", `Act on session “${s.title}”…`, actions);
+    return;
+  }
+
+  if (entity.kind === "object") {
+    const o = entity.data;
+    const num = /^#(\d+)\b/.exec(o.label);
+    const tok =
+      num && (o.kind === "pullRequest" || o.kind === "issueOrPullRequest")
+        ? `@pr#${num[1]}`
+        : `@object:${o.id}`;
+    add("Enter", "Inspect Object Backtrace", o.label, () =>
+      openTarget({ type: "object", id: o.id, scope: entity.scope }),
+    );
+    if (o.url) add("o", "Open in Browser", o.url, () => openExternalUrl(o.url));
+    add("@", `Insert ${tok} Mention in Composer`, "Auto-expands & pins on send", () =>
+      insertMentionIntoActiveComposer(tok),
+    );
+    add("w", "Schedule Watch on This Object", o.label, () =>
+      openWatchSheet({
+        text: `When CI finishes or review changes on ${shortObjectRef(o) || o.label}, then inspect the update and follow up`,
+      }),
+    );
+    const curSess = activeSession();
+    if (curSess && o.url) {
+      add("p", `Pin to “${curSess.title}”`, curSess.id, () =>
+        void daemonAction({ type: "pinObject", session: curSess.id, target: o.url }),
+      );
+    }
+    showPickerItems("ACT", `Act on ${o.label}…`, actions);
+    return;
+  }
+
+  if (entity.kind === "worktree") {
+    const wt = entity.data;
+    add("Enter", "Open Worktree Status & Diff Buffer", wt.folder, () =>
+      openTarget({ type: "worktree", id: wt.id, scope: "live" }),
+    );
+    add("b", "Spawn Sibling Worktree + ACP Session", wt.path, () => openSpawnWorktreeSheet(wt.path));
+    add("@", "Insert @worktree Mention in Composer", `@worktree:${wt.id}`, () =>
+      insertMentionIntoActiveComposer(`@worktree:${wt.id}`),
+    );
+    add("e", "Open Worktree Root in Emacs", wt.folder, () => openEditorPath(wt.path, null));
+    showPickerItems("ACT", `Act on worktree ${wt.folder}…`, actions);
+    return;
+  }
+
+  if (entity.kind === "artifact") {
+    const art = entity.data;
+    add("Enter", "Read Artifact", art.title, () =>
+      openTarget({ type: "artifact", id: art.id, scope: "live" }),
+    );
+    add("@", "Insert @artifact Mention in Composer", `@artifact:${art.id}`, () =>
+      insertMentionIntoActiveComposer(`@artifact:${art.id}`),
+    );
+    add("e", "Open Artifact in Emacs", art.displayPath, () => openEditorPath(art.path, null));
+    showPickerItems("ACT", `Act on artifact “${art.title}”…`, actions);
+    return;
+  }
+
+  if (entity.kind === "workstream") {
+    const ws = entity.data;
+    add("Enter", "Open Workstream Overview", ws.name, () =>
+      openTarget({ type: "workstream", id: ws.id, scope: "live" }),
+    );
+    add("e", "Edit Stream Memory & Decisions…", ws.status, () => openWorkstreamSheet(ws));
+    add("n", "Spawn ACP Session in This Stream…", "Inherits decisions & linked PRs", () =>
+      openSpawnSheet({ workstream: ws.id }),
+    );
+    add("@", "Insert @workstream Mention in Composer", `@workstream:${ws.id}`, () =>
+      insertMentionIntoActiveComposer(`@workstream:${ws.id}`),
+    );
+    showPickerItems("ACT", `Act on stream “${ws.name}”…`, actions);
+    return;
+  }
+
+  if (entity.kind === "watch") {
+    const w = entity.data;
+    add("Enter", "Inspect Watch & Fired Reactions", w.trigger.condition, () =>
+      openTarget({ type: "watch", id: w.id, scope: "live" }),
+    );
+    add("c", "Check & Evaluate Watch Now", "Re-polls state & runs LLM evaluator", () =>
+      void daemonAction({ type: "updateWatch", id: w.id, evaluateNow: true }),
+    );
+    add("p", w.status === "active" ? "Pause Watch" : "Resume Watch", w.status, () =>
+      void daemonAction({
+        type: "updateWatch",
+        id: w.id,
+        status: w.status === "active" ? "paused" : "active",
+      }),
+    );
+    add("d", "Delete Watch", w.id, () => void daemonAction({ type: "deleteWatch", id: w.id }));
+    showPickerItems("ACT", "Act on watch…", actions);
+    return;
+  }
+
+  if (entity.kind === "inbox") {
+    const entry = entity.data;
+    add("Enter", "Open Target", entry.title, () => openEntityUri(entry.targetUri));
+    const opt = inboxPrimaryOption(entry);
+    if (opt) {
+      add("a", `Approve (${opt.name})`, entry.title, () => void resolveInboxOption(entry, opt.optionId));
+    }
+    add("x", "Mark Seen", "Dismiss until next update", () => void markTriageItem(entry, "seen"));
+    add("z", "Snooze", "Hide until state digest changes", () => void markTriageItem(entry, "snoozed"));
+    showPickerItems("ACT", `Act on inbox item…`, actions);
+  }
 }
 
 // --- Sheets: Consolidate, Pin Link, Spawn ACP, Keyboard Help ---
@@ -3941,18 +5402,31 @@ function openPinSheet(sessionId) {
   input.focus();
 }
 
-function openSpawnSheet() {
+function openSpawnSheet(seed = {}) {
   const current = activeSession();
   const harnessSelect = el(
     "select",
     {},
     ["omp", "agy", "gemini", "claude"].map((h) => el("option", { value: h }, h)),
   );
-  const cwdInput = el("input", { type: "text", value: current?.cwd ?? "" });
+  const workstreams = state.graph?.workstreams ?? [];
+  const wsSelect = el(
+    "select",
+    {},
+    el("option", { value: "" }, "(none)"),
+    workstreams.map((w) => el("option", { value: w.id }, w.name)),
+  );
+  if (seed?.workstream) wsSelect.value = seed.workstream;
+  const cwdInput = el("input", {
+    type: "text",
+    value: seed?.cwd ?? current?.cwd ?? "",
+    placeholder: seed?.workstream ? "Leave blank to inherit stream working directory" : "/path/to/repo",
+  });
   const promptInput = el("textarea", { rows: "3", placeholder: "Optional initial task prompt…" });
   openSheet([
     el("h3", { class: "m0" }, "Start New ACP Session"),
     el("label", { class: "field-group" }, "Harness", harnessSelect),
+    el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
     el("label", { class: "field-group" }, "Working directory", cwdInput),
     el("label", { class: "field-group" }, "Initial prompt", promptInput),
     el(
@@ -3964,11 +5438,12 @@ function openSpawnSheet() {
           type: "button",
           class: "btn primary",
           onclick: async () => {
-            if (!cwdInput.value.trim()) return;
+            if (!cwdInput.value.trim() && !wsSelect.value) return;
             const res = await daemonAction({
               type: "acpSpawn",
               harness: harnessSelect.value,
               cwd: cwdInput.value.trim(),
+              workstream: wsSelect.value || null,
               prompt: promptInput.value.trim() || null,
             });
             if (res.ok && res.data?.sessionId) {
@@ -3983,6 +5458,323 @@ function openSpawnSheet() {
     ),
   ]);
   cwdInput.focus();
+}
+
+function openSpawnWorktreeSheet(sourceCwd = "") {
+  const current = activeSession();
+  const srcInput = el("input", { type: "text", value: sourceCwd || current?.cwd || "" });
+  const branchInput = el("input", { type: "text", placeholder: "feat/isolated-task" });
+  const harnessSelect = el(
+    "select",
+    {},
+    ["omp", "agy", "gemini", "claude"].map((h) => el("option", { value: h }, h)),
+  );
+  const promptInput = el("textarea", { rows: "3", placeholder: "Optional initial task prompt…" });
+  openSheet([
+    el("h3", { class: "m0" }, "Spawn Sibling Git Worktree + ACP Session"),
+    el("p", { class: "muted m0" }, "Creates a sibling git worktree on a new or existing branch so concurrent agents never collide on index.lock or uncommitted files."),
+    el("label", { class: "field-group" }, "Source repository path", srcInput),
+    el("label", { class: "field-group" }, "Branch name", branchInput),
+    el("label", { class: "field-group" }, "Harness", harnessSelect),
+    el("label", { class: "field-group" }, "Initial prompt", promptInput),
+    el(
+      "div",
+      { class: "chips" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            if (!branchInput.value.trim()) return;
+            const res = await daemonAction({
+              type: "spawnWorktreeSession",
+              sourceCwd: srcInput.value.trim(),
+              branch: branchInput.value.trim(),
+              harness: harnessSelect.value,
+              prompt: promptInput.value.trim() || null,
+            });
+            if (res.ok && res.data?.sessionId) {
+              closeSheet();
+              openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+            }
+          },
+        },
+        "Create Worktree & Spawn",
+      ),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
+  branchInput.focus();
+}
+
+function openWatchSheet(seed = {}) {
+  const sessions = (state.graph?.sessions ?? []).filter((s) => !s.supersededBy);
+  if (sessions.length === 0) {
+    notifyError("Open or spawn a session first to schedule a watch.");
+    return;
+  }
+  const preferredSession = seed?.session ?? activeSession()?.id ?? sessions[0].id;
+  const sessSelect = el(
+    "select",
+    {},
+    sessions.map((s) => el("option", { value: s.id }, `${s.title} (${s.harness})`)),
+  );
+  if (sessions.some((s) => s.id === preferredSession)) sessSelect.value = preferredSession;
+
+  const textInput = el("textarea", {
+    rows: "4",
+    placeholder:
+      "Describe the condition and follow-up in free-flow natural language, e.g.:\n“When CI finishes on #42, if any check fails or someone requests changes, inspect the failures and push a fix.”",
+  });
+  textInput.value = seed?.text ?? "";
+  const standingCheck = el("input", { type: "checkbox" });
+
+  openSheet([
+    el("h3", { class: "m0" }, "Schedule Agent-Native Event Watch"),
+    el(
+      "p",
+      { class: "muted m0" },
+      "Switchboard translates your free-flow description into an EventTrigger, evaluates state changes with an LLM, and delivers the follow-up prompt back into the session.",
+    ),
+    el("label", { class: "field-group" }, "Target session to prompt when triggered", sessSelect),
+    el("label", { class: "field-group" }, "Watch condition & follow-up action", textInput),
+    el(
+      "label",
+      { class: "check-row" },
+      standingCheck,
+      "Standing watch (keep watching across subsequent state transitions)",
+    ),
+    el(
+      "div",
+      { class: "chips" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            if (!textInput.value.trim()) return;
+            const res = await daemonAction({
+              type: "createWatch",
+              session: sessSelect.value,
+              text: textInput.value.trim(),
+              repeat: standingCheck.checked ? "standing" : "once",
+            });
+            if (res.ok) {
+              closeSheet();
+              if (res.data?.watch?.id) {
+                openTarget({ type: "watch", id: res.data.watch.id, scope: "live" });
+              }
+            }
+          },
+        },
+        "Compile & Schedule Watch",
+      ),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
+  textInput.focus();
+}
+
+function openWorkstreamSheet(ws = null) {
+  const projects = state.graph?.projects ?? [];
+  const nameInput = el("input", { type: "text", value: ws?.name ?? "", placeholder: "WAL Handshake" });
+  const projSelect = el(
+    "select",
+    {},
+    el("option", { value: "" }, "(no project)"),
+    projects.map((p) => el("option", { value: p.id }, p.name)),
+  );
+  if (ws?.projectId) projSelect.value = ws.projectId;
+  const statusSelect = el(
+    "select",
+    {},
+    ["active", "parked", "done"].map((st) => el("option", { value: st }, st)),
+  );
+  statusSelect.value = ws?.status ?? "active";
+  const summaryInput = el("input", {
+    type: "text",
+    value: ws?.summary ?? "",
+    placeholder: "Concise workstream goal & status",
+  });
+  const decisionsInput = el("textarea", {
+    rows: "4",
+    placeholder: "Pinned architectural decisions & invariants (inherited by new ACP sessions spawned in this stream)…",
+  });
+  decisionsInput.value = ws?.decisions ?? "";
+
+  openSheet([
+    el("h3", { class: "m0" }, ws ? `Curate Workstream: ${ws.name}` : "Create Durable Workstream"),
+    el("label", { class: "field-group" }, "Name", nameInput),
+    el("label", { class: "field-group" }, "Project", projSelect),
+    el("label", { class: "field-group" }, "Lifecycle status", statusSelect),
+    el("label", { class: "field-group" }, "Summary", summaryInput),
+    el("label", { class: "field-group" }, "Pinned decisions & invariants (Markdown)", decisionsInput),
+    el(
+      "div",
+      { class: "chips" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            if (!nameInput.value.trim()) return;
+            const res = await daemonAction({
+              type: "upsertWorkstream",
+              id: ws?.id ?? null,
+              name: nameInput.value.trim(),
+              projectId: projSelect.value,
+              status: statusSelect.value,
+              summary: summaryInput.value,
+              decisions: decisionsInput.value,
+            });
+            if (res.ok) {
+              closeSheet();
+              if (res.data?.objectId) {
+                openTarget({ type: "workstream", id: res.data.objectId, scope: "live" });
+              }
+            }
+          },
+        },
+        "Save Durable Stream",
+      ),
+      ws?.durable &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn bad",
+            onclick: async () => {
+              const res = await daemonAction({ type: "deleteWorkstream", id: ws.id });
+              if (res.ok) closeSheet();
+            },
+          },
+          "Delete",
+        ),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
+  nameInput.focus();
+}
+
+function openProjectSheet(proj = null) {
+  const nameInput = el("input", { type: "text", value: proj?.name ?? "", placeholder: "Turso Core" });
+  const hueInput = el("input", { type: "text", value: proj?.hue ?? "#17a673", placeholder: "#17a673" });
+  openSheet([
+    el("h3", { class: "m0" }, proj ? "Edit Project" : "Create Durable Project"),
+    el("label", { class: "field-group" }, "Project name", nameInput),
+    el("label", { class: "field-group" }, "Accent color", hueInput),
+    el(
+      "div",
+      { class: "chips" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            if (!nameInput.value.trim()) return;
+            const res = await daemonAction({
+              type: "upsertProject",
+              id: proj?.id ?? null,
+              name: nameInput.value.trim(),
+              hue: hueInput.value.trim() || null,
+            });
+            if (res.ok) closeSheet();
+          },
+        },
+        "Save Project",
+      ),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
+  nameInput.focus();
+}
+
+function openBatchPromptSheet() {
+  const ids = [...state.marked];
+  if (ids.length === 0) {
+    notifyError("Mark one or more sessions with `m` first.");
+    return;
+  }
+  const textInput = el("textarea", {
+    rows: "4",
+    placeholder: "Prompt to send to all marked sessions (supports @pr#…, @artifact:…, @worktree:…)…",
+  });
+  openSheet([
+    el("h3", { class: "m0" }, `Batch Prompt (${plural(ids.length, "marked session")})`),
+    el("label", { class: "field-group" }, "Message", textInput),
+    el(
+      "div",
+      { class: "chips" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            if (!textInput.value.trim()) return;
+            const res = await daemonAction({
+              type: "batchPrompt",
+              sessions: ids,
+              text: textInput.value.trim(),
+            });
+            if (res.ok) closeSheet();
+          },
+        },
+        "Send to All Marked",
+      ),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
+  textInput.focus();
+}
+
+function openMoveWorkstreamSheet(sessionIds) {
+  const ids = sessionIds?.length ? sessionIds : [...state.marked];
+  if (ids.length === 0) {
+    notifyError("Mark sessions with `m` (or act on a session) first.");
+    return;
+  }
+  const workstreams = state.graph?.workstreams ?? [];
+  const wsSelect = el(
+    "select",
+    {},
+    el("option", { value: "" }, "(remove from workstream)"),
+    workstreams.map((w) => el("option", { value: w.id }, w.name)),
+  );
+  openSheet([
+    el("h3", { class: "m0" }, `Move ${plural(ids.length, "session")} to Workstream`),
+    el("label", { class: "field-group" }, "Destination workstream", wsSelect),
+    el(
+      "div",
+      { class: "chips" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            const res = await daemonAction({
+              type: "moveSession",
+              sessions: ids,
+              workstreamId: wsSelect.value || null,
+            });
+            if (res.ok) closeSheet();
+          },
+        },
+        "Move",
+      ),
+      el(
+        "button",
+        { type: "button", class: "btn", onclick: () => openWorkstreamSheet(null) },
+        "+ New Stream…",
+      ),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
 }
 
 function formatKeyCap(k) {
@@ -4027,10 +5819,14 @@ function openHelpSheet() {
 function wkCommandBadge(cmd) {
   const g = state.graph;
   if (!g) return null;
+  if (cmd === "sidebar.inbox") return String((g.inbox ?? []).length);
   if (cmd === "sidebar.sessions") return String(g.sessions.filter((s) => !s.supersededBy).length);
   if (cmd === "sidebar.workstreams") return String((g.workstreams ?? []).length);
   if (cmd === "sidebar.overlaps") return String((g.overlaps ?? []).length);
-  if (cmd === "sidebar.objects") return String(g.objects.length);
+  if (cmd === "sidebar.objects") {
+    return String(g.objects.length + (g.worktrees?.length ?? 0) + (g.artifacts?.length ?? 0));
+  }
+  if (cmd === "sidebar.watches") return String((g.watches ?? []).length);
   return null;
 }
 
@@ -4114,10 +5910,12 @@ function renderWhichKey(prefix) {
       continue;
     }
     const isCurrentSidebar =
+      (cmd === "sidebar.inbox" && state.railMode === "inbox") ||
       (cmd === "sidebar.sessions" && state.railMode === "sessions") ||
       (cmd === "sidebar.workstreams" && state.railMode === "workstreams") ||
       (cmd === "sidebar.overlaps" && state.railMode === "overlaps") ||
-      (cmd === "sidebar.objects" && state.railMode === "objects");
+      (cmd === "sidebar.objects" && state.railMode === "objects") ||
+      (cmd === "sidebar.watches" && state.railMode === "watches");
     const row = wkRowButton(
       k,
       COMMAND_TITLES[cmd] ?? cmd,
@@ -4203,7 +6001,9 @@ function movePoint(delta) {
 
 function activateRailItem(item) {
   if (!item) return;
-  if (item.kind === "section") {
+  if (item.kind === "bar") {
+    item.buttons[0]?.run();
+  } else if (item.kind === "section") {
     toggleSectionFold(item.key);
   } else if (item.kind === "session") {
     openTarget({ type: "session", id: item.session.id, scope: item.scope });
@@ -4213,6 +6013,20 @@ function activateRailItem(item) {
     openTarget({ type: "overlap", id: item.overlapId, scope: "live" });
   } else if (item.kind === "object") {
     openTarget({ type: "object", id: item.object.id, scope: "live" });
+  } else if (item.kind === "worktree") {
+    openTarget({ type: "worktree", id: item.worktree.id, scope: "live" });
+  } else if (item.kind === "artifact") {
+    openTarget({ type: "artifact", id: item.artifact.id, scope: "live" });
+  } else if (item.kind === "watch") {
+    openTarget({ type: "watch", id: item.watch.id, scope: "live" });
+  } else if (item.kind === "watchEvent") {
+    openTarget({
+      type: "session",
+      id: item.event.deliveredSession ?? item.event.targetSession,
+      scope: "live",
+    });
+  } else if (item.kind === "inbox") {
+    openEntityUri(item.entry.targetUri);
   } else if (item.kind === "perm") {
     openTarget({ type: "session", id: item.perm.session, scope: "live" });
   }
@@ -4252,12 +6066,18 @@ function executeCommand(cmd) {
     case "entity.open":
       activateRailItem(item);
       break;
+    case "entity.act":
+      openActAtPoint();
+      break;
     case "section.toggle":
       if (item?.kind === "section") toggleSectionFold(item.key);
       break;
     case "sidebar.filter":
       $("rail-filter").focus();
       $("rail-filter").select();
+      break;
+    case "sidebar.inbox":
+      setRailMode("inbox");
       break;
     case "sidebar.sessions":
       setRailMode("sessions");
@@ -4271,14 +6091,23 @@ function executeCommand(cmd) {
     case "sidebar.objects":
       setRailMode("objects");
       break;
+    case "sidebar.watches":
+      setRailMode("watches");
+      break;
+    case "inbox.snooze":
+      if (item?.kind === "inbox") void markTriageItem(item.entry, "snoozed");
+      break;
     case "mode.insert":
     case "mode.steer": {
+      if (state.railMode === "inbox" && item?.kind === "inbox" && item.entry.sessionId) {
+        openTarget({ type: "session", id: item.entry.sessionId, scope: "live" });
+      }
       state.view = "workspace";
       state.slot.tab = "chat";
       renderWorkspace();
       const slotEl = $("slot-0");
       const ta = slotEl?.querySelector(".composer textarea");
-      const sel = slotEl?.querySelector(".composer select");
+      const sel = slotEl?.querySelector(".composer .composer-mode");
       if (ta && !ta.disabled) {
         if (sel) {
           sel.value = cmd === "mode.steer" ? "steer" : "followUp";
@@ -4301,8 +6130,26 @@ function executeCommand(cmd) {
           break;
         }
       }
+      if (t?.type === "worktree") {
+        const wt = (state.graph?.worktrees ?? []).find((w) => w.id === t.id);
+        if (wt) {
+          openEditorPath(wt.path, null);
+          break;
+        }
+      }
+      if (t?.type === "artifact") {
+        const art = (state.graph?.artifacts ?? []).find((a) => a.id === t.id);
+        if (art) {
+          openEditorPath(art.path, null);
+          break;
+        }
+      }
       if (item?.kind === "object" && item.object.url) {
         openExternalUrl(item.object.url);
+      } else if (item?.kind === "worktree") {
+        openEditorPath(item.worktree.path, null);
+      } else if (item?.kind === "artifact") {
+        openEditorPath(item.artifact.path, null);
       } else if (item?.kind === "session") {
         const objectsById = item.objectsById;
         const firstUrl = item.session.objects
@@ -4381,9 +6228,46 @@ function executeCommand(cmd) {
       }
       break;
     }
+    case "workstream.new": {
+      const curWs =
+        item?.kind === "workstream"
+          ? item.ws
+          : currentTarget()?.type === "workstream"
+            ? (state.graph?.workstreams ?? []).find((w) => w.id === currentTarget().id)
+            : null;
+      openWorkstreamSheet(curWs ?? null);
+      break;
+    }
     case "acp.spawn":
       openSpawnSheet();
       break;
+    case "acp.spawnWorktree":
+      openSpawnWorktreeSheet();
+      break;
+    case "watch.add":
+      openWatchSheet();
+      break;
+    case "batch.prompt":
+      openBatchPromptSheet();
+      break;
+    case "batch.moveWorkstream":
+      openMoveWorkstreamSheet(null);
+      break;
+    case "batch.closeAcp": {
+      const ids = [...state.marked];
+      if (ids.length === 0) {
+        notifyError("Mark ACP sessions with `m` first.");
+      } else {
+        void daemonAction({ type: "batchCloseAcp", sessions: ids }).then((res) => {
+          if (res.ok) {
+            state.marked.clear();
+            updateModeBar();
+            renderRail();
+          }
+        });
+      }
+      break;
+    }
     case "acp.fork": {
       const s = activeSession();
       if (s) {
@@ -4427,10 +6311,22 @@ function executeCommand(cmd) {
       stepReview(-1);
       break;
     case "review.approve":
-      giveReviewVerdict("approved");
+      if (shownReview()) {
+        giveReviewVerdict("approved");
+      } else if (state.railMode === "inbox" && item?.kind === "inbox") {
+        const opt = inboxPrimaryOption(item.entry);
+        if (opt) void resolveInboxOption(item.entry, opt.optionId);
+        else openEntityUri(item.entry.targetUri);
+      }
       break;
     case "review.reject":
-      giveReviewVerdict("rejected");
+      if (shownReview()) {
+        giveReviewVerdict("rejected");
+      } else if (state.railMode === "inbox" && item?.kind === "inbox") {
+        void markTriageItem(item.entry, "seen");
+      } else if (item?.kind === "session" && item.session.unread) {
+        void markSessionSeen(item.session);
+      }
       break;
     case "review.comment":
       giveReviewVerdict("comment");
@@ -4549,6 +6445,17 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  // Single-key permission option disposition (`1`..`3`) in Inbox NORMAL mode
+  if (!state.chord && state.railMode === "inbox" && (key === "1" || key === "2" || key === "3")) {
+    const item = pointItem();
+    const opt = item?.kind === "inbox" ? item.entry.options?.[Number(key) - 1] : null;
+    if (opt) {
+      e.preventDefault();
+      void resolveInboxOption(item.entry, opt.optionId);
+      return;
+    }
+  }
+
   // NORMAL mode single-key and multi-key (gg, gx) dispatch
   const candidate = state.chord ? `${state.chord}${key}` : key;
   const direct = state.keymap.normal[candidate];
@@ -4649,8 +6556,10 @@ async function loadConfig() {
     const cfg = await resp.json();
     if (cfg.bindings?.normal && cfg.bindings?.leader) {
       state.keymap = cfg.bindings;
-      updateModeBar();
     }
+    if (Array.isArray(cfg.transforms)) state.transforms = cfg.transforms;
+    if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
+    updateModeBar();
   } catch {
     // Keep built-in default keymap until connected.
   }
@@ -4703,7 +6612,9 @@ async function signInFromHash() {
 }
 
 function adoptLocationHash() {
-  const match = /^#(session|object|workstream|overlap)=([^&]+)(&history)?$/.exec(location.hash);
+  const match = /^#(session|object|workstream|overlap|worktree|artifact|watch)=([^&]+)(&history)?$/.exec(
+    location.hash,
+  );
   if (match) {
     const scope = match[3] ? "history" : "live";
     if (scope === "history") {
@@ -4724,6 +6635,7 @@ $("btn-view-workspace").onclick = () => executeCommand("view.workspace");
 $("btn-view-board").onclick = () => executeCommand("view.board");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
 $("btn-picker").onclick = () => openPicker("all");
+$("btn-watch").onclick = () => openWatchSheet();
 $("btn-spawn").onclick = () => openSpawnSheet();
 $("btn-help").onclick = () => openHelpSheet();
 for (const btn of document.querySelectorAll(".rail-mode-btn")) {

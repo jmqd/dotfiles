@@ -33,12 +33,14 @@ impl KeymapConfig {
             ("gg".into(), "nav.top".into()),
             ("G".into(), "nav.bottom".into()),
             ("Enter".into(), "entity.open".into()),
+            (".".into(), "entity.act".into()),
             ("Tab".into(), "section.toggle".into()),
             ("K".into(), "hover.toggle".into()),
             ("o".into(), "entity.openExternal".into()),
             ("gx".into(), "entity.openExternal".into()),
             ("m".into(), "mark.toggle".into()),
             ("u".into(), "mark.clear".into()),
+            ("z".into(), "inbox.snooze".into()),
             ("/".into(), "sidebar.filter".into()),
             ("?".into(), "help.toggle".into()),
             ("n".into(), "review.next".into()),
@@ -51,18 +53,27 @@ impl KeymapConfig {
         ]);
         let leader = BTreeMap::from([
             (" ".into(), "picker.all".into()),
+            (".".into(), "entity.act".into()),
+            ("n".into(), "sidebar.inbox".into()),
             ("s".into(), "sidebar.sessions".into()),
             ("w".into(), "sidebar.workstreams".into()),
             ("o".into(), "sidebar.overlaps".into()),
             ("p".into(), "sidebar.objects".into()),
+            ("t".into(), "sidebar.watches".into()),
             ("r".into(), "review.open".into()),
             ("Tab".into(), "slot.alternate".into()),
             ("g c".into(), "group.consolidate".into()),
             ("g l".into(), "group.pin".into()),
             ("g m".into(), "group.muteOverlap".into()),
+            ("g w".into(), "workstream.new".into()),
             ("a n".into(), "acp.spawn".into()),
+            ("a w".into(), "acp.spawnWorktree".into()),
             ("a f".into(), "acp.fork".into()),
             ("a x".into(), "acp.abort".into()),
+            ("t w".into(), "watch.add".into()),
+            ("m p".into(), "batch.prompt".into()),
+            ("m w".into(), "batch.moveWorkstream".into()),
+            ("m x".into(), "batch.closeAcp".into()),
             ("v m".into(), "view.workspace".into()),
             ("v b".into(), "view.board".into()),
             ("v g".into(), "view.topology".into()),
@@ -174,6 +185,22 @@ mod tests {
         assert_eq!(
             hjkl.normal.get("i").map(String::as_str),
             Some("mode.insert")
+        );
+        assert_eq!(
+            hjkl.normal.get(".").map(String::as_str),
+            Some("entity.act")
+        );
+        assert_eq!(
+            hjkl.leader.get(".").map(String::as_str),
+            Some("entity.act")
+        );
+        assert_eq!(
+            hjkl.leader.get("n").map(String::as_str),
+            Some("sidebar.inbox")
+        );
+        assert_eq!(
+            hjkl.leader.get("t").map(String::as_str),
+            Some("sidebar.watches")
         );
         assert_eq!(
             hjkl.leader.get(" ").map(String::as_str),

@@ -20,6 +20,7 @@
     <button type="button" id="btn-view-board" class="tool-btn" aria-pressed="false" title="Workstream summarization board (SPC v b)">Board</button>
     <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Link topology SVG (SPC v g)">Topology</button>
     <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
+    <button type="button" id="btn-watch" class="tool-btn" title="Schedule free-flow watch (SPC t w)">+ Watch</button>
     <button type="button" id="btn-spawn" class="tool-btn" title="Start ACP session (SPC a n)">+ ACP</button>
     <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
   </div>
@@ -28,6 +29,11 @@
 <main id="layout">
   <nav id="rail" aria-label="Modal workspace sidebar">
     <div id="rail-modes" role="tablist" aria-label="Sidebar mode">
+      <button type="button" class="rail-mode-btn" data-rail-mode="inbox" role="tab" aria-selected="false" title="Triage Inbox (SPC n)">
+        <span>Inbox</span>
+        <kbd>n</kbd>
+        <span id="count-inbox" class="mode-count">0</span>
+      </button>
       <button type="button" class="rail-mode-btn is-active" data-rail-mode="sessions" role="tab" aria-selected="true" title="Sessions (SPC s)">
         <span>Sessions</span>
         <kbd>s</kbd>
@@ -43,10 +49,15 @@
         <kbd>o</kbd>
         <span id="count-overlaps" class="mode-count">0</span>
       </button>
-      <button type="button" class="rail-mode-btn" data-rail-mode="objects" role="tab" aria-selected="false" title="PRs &amp; Objects (SPC p)">
+      <button type="button" class="rail-mode-btn" data-rail-mode="objects" role="tab" aria-selected="false" title="PRs, Worktrees &amp; Artifacts (SPC p)">
         <span>Objects</span>
         <kbd>p</kbd>
         <span id="count-objects" class="mode-count">0</span>
+      </button>
+      <button type="button" class="rail-mode-btn" data-rail-mode="watches" role="tab" aria-selected="false" title="Agent-Native Watches (SPC t)">
+        <span>Watches</span>
+        <kbd>t</kbd>
+        <span id="count-watches" class="mode-count">0</span>
       </button>
     </div>
     <div id="rail-filter-bar">
@@ -116,6 +127,7 @@
 </div>
 <script src="/markdown.js"></script>
 <script src="/review.js"></script>
+<script src="/entities.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

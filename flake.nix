@@ -552,12 +552,15 @@
                     "projects/switchboard/package.json"
                     "projects/switchboard/web/markdown.js"
                     "projects/switchboard/web/review.js"
+                    "projects/switchboard/web/entities.js"
                     "projects/switchboard/tests/markdown.test.ts"
                     "projects/switchboard/tests/review.test.ts"
+                    "projects/switchboard/tests/entities.test.ts"
                   ]
                 }
                 node --test projects/switchboard/tests/markdown.test.ts \
-                  projects/switchboard/tests/review.test.ts
+                  projects/switchboard/tests/review.test.ts \
+                  projects/switchboard/tests/entities.test.ts
                 touch $out
               '';
 

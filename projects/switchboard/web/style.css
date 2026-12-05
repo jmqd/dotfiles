@@ -191,7 +191,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 
 #rail-modes {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 3px;
   padding: 6px 7px;
   background: var(--surface-alt);
@@ -1143,6 +1143,103 @@ ul.plain li:first-child { border-top: 0; }
 .m0 { margin: 0; }
 .mt6 { margin-top: 6px; }
 .check-row { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+
+/* Triage Inbox, @-Entity Composer Autocomplete, Transform Preview & Diff Buffers */
+.rail-actions-bar {
+  display: flex;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+.unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.composer {
+  position: relative;
+}
+.mention-popup {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 4px);
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  box-shadow: var(--shadow-lg);
+  z-index: 35;
+}
+.mention-popup li {
+  padding: 6px 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.mention-popup li.is-selected, .mention-popup li:hover {
+  background: var(--point-bg);
+}
+.mention-token {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.transform-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  font-size: 11.5px;
+}
+.transform-diff {
+  margin: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+.wt-file-card, .watch-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wt-hunk {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+.wt-hunk pre {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.42;
+  overflow-x: auto;
+}
+.decisions-box {
+  padding: 8px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-alt);
+  border-radius: 0 7px 7px 0;
+}
 
 @media (max-width: 900px) {
   body { overflow: auto; height: auto; }
