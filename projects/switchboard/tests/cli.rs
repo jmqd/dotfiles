@@ -3125,6 +3125,8 @@ struct AcpAgent {
 
 /// What the stand-in agents write.
 struct AcpFiles {
+    /// Every line an agent was sent.
+    log: PathBuf,
     /// The process id of each agent started, one to a line.
     pids: PathBuf,
 }
@@ -3139,7 +3141,9 @@ esac
 echo $$ >>'@PIDS@'
 reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
 while IFS= read -r line; do
+  printf '%s\n' "$line" >>'@LOG@'
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
   case "$line" in
   *'"method":"initialize"'*)
     @START@
@@ -3147,7 +3151,25 @@ while IFS= read -r line; do
     ;;
   *'"method":"session/new"'*) @NEW@ ;;
   *'"method":"session/resume"'*) reply "$id" '{}' ;;
-  *'"method":"session/prompt"'*) reply "$id" '{"stopReason":"end_turn"}' ;;
+  *'"method":"session/prompt"'*)
+    stop=end_turn
+    case "$line" in
+    *'"need-perm"'*)
+      printf '{"jsonrpc":"2.0","id":"srv-perm-1","method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"tc-1","title":"Run test suite"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}\n' "$sid"
+      # The turn waits for the answer; other lines may come before it.
+      while IFS= read -r during; do
+        printf '%s\n' "$during" >>'@LOG@'
+        case "$during" in
+        *'"id":"srv-perm-1"'*) break ;;
+        esac
+      done
+      case "$during" in
+      *'"outcome":"cancelled"'*) stop=cancelled ;;
+      esac
+      ;;
+    esac
+    reply "$id" "{\"stopReason\":\"$stop\"}"
+    ;;
   *'"method":"session/close"'*) reply "$id" '{}'; exit 0 ;;
   esac
 done
@@ -3157,6 +3179,7 @@ impl World {
     /// Replaces omp by a stand-in that is also an agent when run as `omp acp`.
     fn acp_agent(&self, agent: AcpAgent) -> AcpFiles {
         let files = AcpFiles {
+            log: self.path("acp.log"),
             pids: self.path("acp.pids"),
         };
         let new = if agent.refuses_sessions {
@@ -3166,6 +3189,7 @@ impl World {
         };
         let script = ACP_AGENT
             .replace("@LEASE@", &self.path("lease.json").display().to_string())
+            .replace("@LOG@", &files.log.display().to_string())
             .replace("@PIDS@", &files.pids.display().to_string())
             .replace("@START@", if agent.slow_start { "sleep 0.3" } else { ":" })
             .replace("@NEW@", new);
@@ -3194,6 +3218,62 @@ fn settled(pids: &str, expected: usize) -> usize {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// What `path` holds once it holds `needle`: a stand-in may write a line
+/// after the daemon has answered the request that caused it.
+fn logged(path: &Path, needle: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {needle} in {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Starts the session `acp-new-1` on a stand-in agent.
+fn start_agent_session(world: &World, server: &Server) {
+    let (status, why) = server.post(
+        "/api/actions",
+        json!({"type": "acpSpawn", "harness": "omp", "cwd": world.path("proj")}),
+    );
+    assert_eq!(status, 200, "{why}");
+}
+
+/// Whether a permission request waits for the user.
+fn asked(graph: &Value) -> bool {
+    graph["pendingPermissions"]
+        .as_array()
+        .is_some_and(|asked| !asked.is_empty())
+}
+
+#[test]
+fn aborting_a_turn_withdraws_the_permission_it_waited_for() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    start_agent_session(&world, &server);
+
+    let prompt = json!({"type": "sessionPrompt", "session": "acp-new-1", "text": "need-perm"});
+    assert_eq!(server.post("/api/actions", prompt).0, 200);
+    let waiting = server.wait_for(asked);
+    assert_eq!(session(&waiting, "acp-new-1")["activity"], "waitingOnUser");
+
+    let abort = json!({"type": "sessionAbort", "session": "acp-new-1"});
+    assert_eq!(server.post("/api/actions", abort).0, 200);
+    // A client that cancels a turn must tell the agent that the turn's
+    // requests will not be answered.
+    let log = logged(&agent.log, r#""outcome":"cancelled""#);
+    assert!(log.contains(r#""method":"session/cancel""#), "{log}");
+    // The card is gone, and the session is the user's again.
+    let after = server.wait_for(|graph| !asked(graph));
+    assert_eq!(session(&after, "acp-new-1")["activity"], "idle");
 }
 
 #[test]

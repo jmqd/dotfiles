@@ -468,45 +468,41 @@ impl AcpHub {
 
     /// Cancels the active turn of an ACP-hosted session (`session/cancel`).
     pub async fn cancel(&self, session_id: &str) -> Result<(), String> {
-        let (peer, raw_id) = {
-            let state = self.lock();
+        let (peer, raw_id, withdrawn) = {
+            let mut state = self.lock();
             let hosted = state
                 .sessions
                 .get(session_id)
                 .ok_or("session is not hosted over ACP")?;
-            (Arc::clone(&hosted.peer), hosted.raw_id.clone())
+            let turn = (Arc::clone(&hosted.peer), hosted.raw_id.clone());
+            let withdrawn = take_permissions(&mut state, session_id);
+            self.publish(&state);
+            (turn.0, turn.1, withdrawn)
         };
-        peer.notify("session/cancel", json!({ "sessionId": raw_id }))
-            .await
+        let cancelled = peer
+            .notify("session/cancel", json!({ "sessionId": raw_id }))
+            .await;
+        // The protocol has a client that cancels a turn answer every request
+        // of that turn that still waits. Left alone, the request stayed on
+        // the page as a card for a turn that was over.
+        withdraw(withdrawn).await;
+        self.changed.notify_one();
+        cancelled
     }
 
     /// Closes an ACP-hosted session and terminates its subprocess.
     pub async fn close_session(&self, session_id: &str) -> Result<(), String> {
-        let removed = {
+        let (hosted, withdrawn) = {
             let mut state = self.lock();
             let hosted = state
                 .sessions
                 .remove(session_id)
                 .ok_or("session is not hosted over ACP")?;
-            let cancelled: Vec<PendingPermission> = state
-                .permissions
-                .extract_if(|_, p| p.view.session == session_id)
-                .map(|(_, p)| p)
-                .collect();
+            let withdrawn = take_permissions(&mut state, session_id);
             self.publish(&state);
-            (hosted, cancelled)
+            (hosted, withdrawn)
         };
-        let (hosted, cancelled) = removed;
-        for perm in cancelled {
-            drop(
-                perm.peer
-                    .respond(
-                        perm.rpc_id,
-                        json!({ "outcome": { "outcome": "cancelled" } }),
-                    )
-                    .await,
-            );
-        }
+        withdraw(withdrawn).await;
         drop(
             hosted
                 .peer
@@ -851,6 +847,31 @@ impl AcpHub {
 
 struct AgentCaps {
     supports_steering: bool,
+}
+
+/// Takes the permission requests of `session_id` that still wait for an
+/// answer out of `state`.
+fn take_permissions(state: &mut HubState, session_id: &str) -> Vec<PendingPermission> {
+    state
+        .permissions
+        .extract_if(|_, p| p.view.session == session_id)
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// Tells the agent that `requests` will not be answered.
+async fn withdraw(requests: Vec<PendingPermission>) {
+    for request in requests {
+        drop(
+            request
+                .peer
+                .respond(
+                    request.rpc_id,
+                    json!({ "outcome": { "outcome": "cancelled" } }),
+                )
+                .await,
+        );
+    }
 }
 
 fn trim_tail_chars(text: &mut String, max_chars: usize) {
