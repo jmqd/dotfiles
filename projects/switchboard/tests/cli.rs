@@ -3114,6 +3114,135 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
     );
 }
 
+/// How the stand-in agent that `World::acp_agent` installs behaves.
+#[derive(Clone, Copy, Default)]
+struct AcpAgent {
+    /// Answers `session/new` with an error and keeps running.
+    refuses_sessions: bool,
+    /// Takes a moment to answer `initialize`.
+    slow_start: bool,
+}
+
+/// What the stand-in agents write.
+struct AcpFiles {
+    /// The process id of each agent started, one to a line.
+    pids: PathBuf,
+}
+
+/// A POSIX sh agent: one request to a line in, one answer to a line out.
+const ACP_AGENT: &str = r#"#!/bin/sh
+case "$*" in
+*lease*) exec cat '@LEASE@' ;;
+*acp*) ;;
+*) exit 3 ;;
+esac
+echo $$ >>'@PIDS@'
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+  *'"method":"initialize"'*)
+    @START@
+    reply "$id" '{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}'
+    ;;
+  *'"method":"session/new"'*) @NEW@ ;;
+  *'"method":"session/resume"'*) reply "$id" '{}' ;;
+  *'"method":"session/prompt"'*) reply "$id" '{"stopReason":"end_turn"}' ;;
+  *'"method":"session/close"'*) reply "$id" '{}'; exit 0 ;;
+  esac
+done
+"#;
+
+impl World {
+    /// Replaces omp by a stand-in that is also an agent when run as `omp acp`.
+    fn acp_agent(&self, agent: AcpAgent) -> AcpFiles {
+        let files = AcpFiles {
+            pids: self.path("acp.pids"),
+        };
+        let new = if agent.refuses_sessions {
+            r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"no credentials"}}\n' "$id""#
+        } else {
+            r#"reply "$id" '{"sessionId":"acp-new-1"}'"#
+        };
+        let script = ACP_AGENT
+            .replace("@LEASE@", &self.path("lease.json").display().to_string())
+            .replace("@PIDS@", &files.pids.display().to_string())
+            .replace("@START@", if agent.slow_start { "sleep 0.3" } else { ":" })
+            .replace("@NEW@", new);
+        self.program("omp", &script);
+        files
+    }
+}
+
+fn running(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// How many of `pids` are running, once that is `expected` or a few seconds
+/// have passed: a process the daemon ends is gone a moment later.
+fn settled(pids: &str, expected: usize) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let count = pids.lines().filter(|pid| running(pid)).count();
+        if count == expected || std::time::Instant::now() >= deadline {
+            return count;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_agent_that_cannot_make_a_session_is_not_left_running() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent {
+        refuses_sessions: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+
+    let (status, why) = server.post(
+        "/api/actions",
+        json!({"type": "acpSpawn", "harness": "omp", "cwd": world.path("proj")}),
+    );
+    assert_eq!((status, why.as_str()), (502, "no credentials"));
+    // The agent waits for its next request. Nothing lists it, so nothing
+    // would ever end it, and each new try would add another.
+    assert_eq!(settled(&written(&agent.pids), 0), 0);
+}
+
+#[test]
+fn two_resumes_of_one_session_at_once_leave_one_agent_running() {
+    let world = World::new();
+    world.session("s-closed", "Closed work", &[user("u1", "start")]);
+    // Slow enough that the second request finds the session not yet hosted.
+    let agent = world.acp_agent(AcpAgent {
+        slow_start: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+
+    std::thread::scope(|scope| {
+        let resume = || {
+            server.post(
+                "/api/actions",
+                json!({"type": "acpResume", "session": "s-closed"}),
+            )
+        };
+        let first = scope.spawn(resume);
+        let second = scope.spawn(resume);
+        assert_eq!(first.join().unwrap().0, 200);
+        assert_eq!(second.join().unwrap().0, 200);
+    });
+    // The session has one agent. A second one that was started for it is
+    // ended, not left running where nothing lists it.
+    assert_eq!(settled(&written(&agent.pids), 1), 1);
+}
+
 #[test]
 fn acp_drives_spawn_streaming_permissions_steering_fork_and_lazy_resume() {
     let world = World::new();

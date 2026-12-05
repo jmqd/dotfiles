@@ -133,6 +133,23 @@ struct RpcPeer {
     _child: Mutex<Child>,
 }
 
+/// An agent process that no session is registered for yet. Dropping it ends
+/// the process. The task that reads the agent's output holds the peer too,
+/// so an agent whose spawn, resume or fork failed would otherwise wait on
+/// its input, listed nowhere, for as long as the daemon runs.
+struct Starting {
+    peer: Arc<RpcPeer>,
+    registered: bool,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if !self.registered {
+            self.peer.kill();
+        }
+    }
+}
+
 impl RpcPeer {
     async fn request(
         &self,
@@ -259,8 +276,9 @@ impl AcpHub {
         cwd: &str,
         initial_prompt: Option<(String, Option<String>)>,
     ) -> Result<String, String> {
-        let (peer, caps) = self.spawn_peer(harness, cwd).await?;
-        let reply = peer
+        let (starting, caps) = self.spawn_peer(harness, cwd).await?;
+        let reply = starting
+            .peer
             .request(
                 "session/new",
                 json!({ "cwd": cwd, "mcpServers": [] }),
@@ -273,7 +291,18 @@ impl AcpHub {
             .ok_or("ACP session/new returned no sessionId")?
             .to_owned();
         let full_id = harness.format_id(&raw_id);
-        self.register(full_id.clone(), raw_id, harness, cwd.to_owned(), caps, peer);
+        if !self.register(
+            full_id.clone(),
+            raw_id,
+            harness,
+            cwd.to_owned(),
+            caps,
+            starting,
+        ) {
+            return Err(format!(
+                "the agent's new session {full_id} is hosted already"
+            ));
+        }
         if let Some((text, prompt_id)) = initial_prompt {
             self.prompt(&full_id, text, prompt_id, DeliveryMode::FollowUp)
                 .await?;
@@ -294,27 +323,32 @@ impl AcpHub {
         }
         let raw_id = harness.raw_id(&full_id).to_owned();
         let effective_cwd = if cwd.is_empty() { "." } else { cwd };
-        let (peer, caps) = self.spawn_peer(harness, effective_cwd).await?;
+        let (starting, caps) = self.spawn_peer(harness, effective_cwd).await?;
         let params = json!({
             "sessionId": raw_id,
             "cwd": effective_cwd,
             "mcpServers": [],
         });
-        if peer
+        if starting
+            .peer
             .request("session/resume", params.clone(), SESSION_RPC_TIMEOUT)
             .await
             .is_err()
         {
-            peer.request("session/load", params, SESSION_RPC_TIMEOUT)
+            starting
+                .peer
+                .request("session/load", params, SESSION_RPC_TIMEOUT)
                 .await?;
         }
+        // Not registered when another request resumed the session meanwhile:
+        // then that one hosts it.
         self.register(
             full_id.clone(),
             raw_id,
             harness,
             effective_cwd.to_owned(),
             caps,
-            peer,
+            starting,
         );
         Ok(full_id)
     }
@@ -330,8 +364,9 @@ impl AcpHub {
     ) -> Result<String, String> {
         let raw_source = harness.raw_id(source_session_id).to_owned();
         let effective_cwd = if cwd.is_empty() { "." } else { cwd };
-        let (peer, caps) = self.spawn_peer(harness, effective_cwd).await?;
-        let reply = peer
+        let (starting, caps) = self.spawn_peer(harness, effective_cwd).await?;
+        let reply = starting
+            .peer
             .request(
                 "session/fork",
                 json!({
@@ -348,14 +383,16 @@ impl AcpHub {
             .ok_or("ACP session/fork returned no sessionId")?
             .to_owned();
         let full_id = harness.format_id(&new_raw);
-        self.register(
+        if !self.register(
             full_id.clone(),
             new_raw,
             harness,
             effective_cwd.to_owned(),
             caps,
-            peer,
-        );
+            starting,
+        ) {
+            return Err(format!("the agent's fork {full_id} is hosted already"));
+        }
         if let Some(text) = initial_prompt
             && !text.trim().is_empty()
         {
@@ -527,7 +564,7 @@ impl AcpHub {
         self: &Arc<Self>,
         harness: HarnessKind,
         cwd: &str,
-    ) -> Result<(Arc<RpcPeer>, AgentCaps), String> {
+    ) -> Result<(Starting, AgentCaps), String> {
         let (bin, args) = self.bins.command_for(harness)?;
         let mut cmd = Command::new(bin);
         cmd.args(args)
@@ -547,16 +584,20 @@ impl AcpHub {
         let (tx, rx) = mpsc::channel::<String>(32);
         tokio::spawn(write_lines(stdin, rx));
 
-        let peer = Arc::new(RpcPeer {
-            tx,
-            pending: Mutex::default(),
-            next_id: Mutex::new(0),
-            _child: Mutex::new(child),
-        });
+        let starting = Starting {
+            peer: Arc::new(RpcPeer {
+                tx,
+                pending: Mutex::default(),
+                next_id: Mutex::new(0),
+                _child: Mutex::new(child),
+            }),
+            registered: false,
+        };
+        let peer = &starting.peer;
         tokio::spawn(read_lines(
             Arc::clone(self),
             harness,
-            Arc::clone(&peer),
+            Arc::clone(peer),
             stdout,
         ));
 
@@ -581,9 +622,11 @@ impl AcpHub {
             .and_then(|s| s.get("supported"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        Ok((peer, AgentCaps { supports_steering }))
+        Ok((starting, AgentCaps { supports_steering }))
     }
 
+    /// Records a session and the agent that hosts it. When the session is
+    /// hosted already, that agent stays and the one just started is ended.
     fn register(
         &self,
         full_id: String,
@@ -591,9 +634,13 @@ impl AcpHub {
         harness: HarnessKind,
         cwd: String,
         caps: AgentCaps,
-        peer: Arc<RpcPeer>,
-    ) {
+        mut starting: Starting,
+    ) -> bool {
         let mut state = self.lock();
+        if state.sessions.contains_key(&full_id) {
+            return false;
+        }
+        starting.registered = true;
         state.sessions.insert(
             full_id,
             HostedSession {
@@ -604,11 +651,12 @@ impl AcpHub {
                 partial: String::new(),
                 supports_steering: caps.supports_steering,
                 taken_prompts: Vec::new(),
-                peer,
+                peer: Arc::clone(&starting.peer),
             },
         );
         self.publish(&state);
         self.changed.notify_one();
+        true
     }
 
     fn handle_incoming(self: &Arc<Self>, harness: HarnessKind, peer: &Arc<RpcPeer>, msg: Value) {
