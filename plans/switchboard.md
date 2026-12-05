@@ -434,10 +434,10 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   listens there, so the daemon never serves a port that someone else holds
   on `::1`: it does not start on a port it was asked for, and picks again
   when the system picked the port. A machine without `::1` is served on
-  `127.0.0.1` alone. The cookie and the
-  bearer header of `act` and the desktop wrapper still go to whoever holds
-  the port while the daemon is down; a Unix socket for those two and a
-  cookie that lasts one run would close that, and are not built.
+  `127.0.0.1` alone. The cookie and the bearer header of `act` and the
+  desktop wrapper still go to whoever holds the port while the daemon is
+  down; a Unix socket for those two and a cookie that lasts one run would
+  close that, and are not built.
 - The extension socket is mode 0600, so only the user's own processes can
   claim to be a session. A claim is a session id; the daemon sends a command
   only to the connection that claimed that id, and the extension refuses a
@@ -691,9 +691,11 @@ offers three unforced choices:
   `MuteOverlap`, `MarkSuperseded`, `OpenUrl` (`/usr/bin/open` on Darwin,
   `xdg-open` on Linux, strictly allowlisting `https://` and `slack://`),
   `OpenEditor` (`emacsclient -n +line path`), and `FocusTerminal`, which is
-  named but not built: the daemon answers it with 501. When
-  `switchboard serve` holds the Turso lock, `switchboard dump` and
-  `switchboard act` route through the daemon using `state_dir/token`.
+  named but not built: the daemon answers it with 501. Decision 10 dropped
+  the button that would use it, and the workspace mockup offers one again;
+  build it or remove the action. When `switchboard serve` holds the Turso
+  lock, `switchboard dump` and `switchboard act` route through the daemon
+  using `state_dir/token`.
 - **Incremental window host**:
   - **Step 1**: `switchboard open` launches a standalone `--app` window, signed
     in by a one-time ticket (`--class=switchboard` on Linux i3).
