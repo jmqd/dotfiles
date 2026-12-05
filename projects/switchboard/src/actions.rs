@@ -63,7 +63,8 @@ pub enum DaemonAction {
         #[serde(default)]
         line: Option<u32>,
     },
-    /// Focuses a terminal pane when supported on the host.
+    /// Focuses the terminal a session runs in. Not built yet: the daemon
+    /// refuses it.
     FocusTerminal {
         tty: String,
     },

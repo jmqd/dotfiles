@@ -680,7 +680,8 @@ offers three unforced choices:
   daemon—ACP/bridge session commands, `PinObject` / `UnpinObject`,
   `MuteOverlap`, `MarkSuperseded`, `OpenUrl` (`/usr/bin/open` on Darwin,
   `xdg-open` on Linux, strictly allowlisting `https://` and `slack://`),
-  `OpenEditor` (`emacsclient -n +line path`), and `FocusTerminal`. When
+  `OpenEditor` (`emacsclient -n +line path`), and `FocusTerminal`, which is
+  named but not built: the daemon answers it with 501. When
   `switchboard serve` holds the Turso lock, `switchboard dump` and
   `switchboard act` route through the daemon using `state_dir/token`.
 - **Incremental window host**:

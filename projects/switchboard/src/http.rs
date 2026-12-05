@@ -770,17 +770,12 @@ async fn dispatch_action(
                 Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
             }
         }
-        DaemonAction::FocusTerminal { tty } => {
-            if tty.is_empty()
-                || tty.len() > 64
-                || !tty
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
-            {
-                return failure(StatusCode::BAD_REQUEST, "malformed terminal name");
-            }
-            Json(actions::ok_response(None, Some(format!("terminal {tty}")))).into_response()
-        }
+        // Nothing here can focus a terminal yet. Until something can, the
+        // answer is that, not the success this used to report.
+        DaemonAction::FocusTerminal { .. } => failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "focusing a terminal is not built yet",
+        ),
         DaemonAction::SessionPrompt {
             session,
             text,

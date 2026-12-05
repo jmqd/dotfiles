@@ -3112,6 +3112,13 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
         edited.trim(),
         format!("-n +42 -- {}", target_file.display())
     );
+
+    // Nothing focuses a terminal yet, and the daemon does not claim to.
+    let (focus_status, _) = server.post(
+        "/api/actions",
+        json!({"type": "focusTerminal", "tty": "ttys003"}),
+    );
+    assert_eq!(focus_status, 501);
 }
 
 /// How the stand-in agent that `World::acp_agent` installs behaves.
