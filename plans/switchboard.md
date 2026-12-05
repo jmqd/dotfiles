@@ -721,11 +721,19 @@ offers three unforced choices:
   wholesale `replaceChildren` on SSE refreshes).
 - **Modes & configurable keymaps**:
   - Modes: `NORMAL` (`Esc` from anywhere, including composer, keeping drafts),
-    `INSERT` (`Enter` sends/steers, `Shift+Enter` newline), `LEADER` (`SPC` with
+    `INSERT` (typing in any text box), `LEADER` (`SPC` with
     `which-key` hints: `SPC s` sessions, `SPC p` PRs/objects, `SPC g`
     group/consolidate/pin, `SPC w` slots/splits/board, `SPC TAB` last buffer),
     and `PICKER` (`Orderless`-style space-separated token narrowing with live
     slot preview).
+  - **One text box (`web/textbox.js`)**: every place where something is
+    typed is the same box, so the keys are the same everywhere: `Enter` does
+    what the box is for, `Ctrl+Enter` its second thing (transform a reply,
+    save long text), `Shift+Enter` a new line, `Esc` leaves. A box can show
+    a suggestion in grey after what is typed (`→` takes it, `↓`/`↑` show the
+    others) and list completions for the word at the caret, such as an
+    `@`-mention (`↓`/`↑` choose, `Enter` or `Tab` takes one, `Esc` closes the
+    list). The line under a box names the keys that do something now.
   - **Built-in default keymap (`hjkl`)**: `h` left/fold, `j` down, `k` up, `l`
     right/unfold, `i` enter `INSERT`, `I` steer/insert at start, `K` hover card,
     `o` / `gx` `OpenUrl` daemon action, `m` mark, `Tab` fold, `/` filter, and
@@ -786,6 +794,23 @@ offers three unforced choices:
      `durable_workstreams` (`active` | `parked` | `done`, `summary`, pinned
      `decisions`), and `workstream_sessions` surviving closed sessions and
      seeding new ACP spawns inside a workstream.
+6. **Phase 6 — Reviews through trueflow, asked for in words**:
+   - **Review tab (`SPC r`)**: the blocks of a session's commits that have no
+     approval, as `trueflow review --json` lists them, read block by block
+     (`n`/`p`, `a` approve, `x` reject, `c` comment, `e` editor). trueflow
+     keeps every verdict; a rejection or comment also goes as a message to
+     the one session whose edit tools wrote the file, and to no one when
+     that is several sessions or none.
+   - **Intent dialog**: `SPC r` first asks what to read. The model suggests
+     up to three answers (`Task: review-suggestions`), each with its plan,
+     and reads other words as a plan (`Task: review-plan`). A plan is what
+     `trueflow review` can be told: the session's commits, commits since a
+     revision, uncommitted files or the whole tree; files and folders;
+     kinds of block; a full or a focused pass. The model runs without
+     tools: the daemon checks the plan against the working tree, makes the
+     call, and the tab shows the command that was run
+     (`/api/sessions/{id}/review?plan=`, `/review/plan`,
+     `/review/suggestions`).
 
 ## Completed follow-ups
 
