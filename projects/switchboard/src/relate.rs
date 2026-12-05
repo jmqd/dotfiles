@@ -204,22 +204,51 @@ pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
     related
 }
 
+/// A file's place in its repository when it lies in the session's worktree,
+/// so that one file checked out in two worktrees compares equal. A path
+/// outside the worktree stays as it is.
+fn in_repository<'a>(path: &'a str, worktree: Option<&str>) -> &'a str {
+    worktree
+        .and_then(|root| path.strip_prefix(root))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(path)
+}
+
 /// Finds live session pairs whose work overlaps on a pull request, branch,
 /// dirty working tree, or edited file set.
 pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
-    let written: Vec<BTreeSet<&String>> = subjects
+    let written: Vec<BTreeSet<&str>> = subjects
         .iter()
-        .map(|subject| non_housekeeping(subject.files.iter()))
+        .map(|subject| {
+            non_housekeeping(subject.files.iter())
+                .into_iter()
+                .map(String::as_str)
+                .collect()
+        })
         .collect();
-    let touched: Vec<BTreeSet<&String>> = subjects
+    let touched: Vec<BTreeSet<&str>> = subjects
         .iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let mut set = written[i].clone();
+        .zip(&written)
+        .map(|(subject, wrote)| {
+            let mut set = wrote.clone();
             if let Some(dirty) = subject.dirty_files {
-                set.extend(non_housekeeping(dirty.iter()));
+                set.extend(
+                    non_housekeeping(dirty.iter())
+                        .into_iter()
+                        .map(String::as_str),
+                );
             }
             set
+        })
+        .collect();
+    let placed: Vec<BTreeSet<&str>> = subjects
+        .iter()
+        .zip(&touched)
+        .map(|(subject, paths)| {
+            paths
+                .iter()
+                .map(|path| in_repository(path, subject.worktree))
+                .collect()
         })
         .collect();
 
@@ -268,22 +297,32 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
                 }
             }
 
-            // When two sessions work in separate worktrees/branches, include
-            // uncommitted files as well as transcript writes to spot impending
-            // merge conflicts; inside one shared worktree use transcript writes.
+            // Inside one shared worktree the transcripts say who wrote what.
+            // Across worktrees, files left uncommitted count as well, to spot
+            // a merge conflict in the making; and across worktrees of one
+            // repository a file is the same file by its place in it, not by
+            // its full path.
+            let one_repository =
+                matches!((a.repository, b.repository), (Some(ra), Some(rb)) if ra == rb);
             let (set_a, set_b) = if same_worktree {
                 (&written[i], &written[j])
+            } else if one_repository {
+                (&placed[i], &placed[j])
             } else {
                 (&touched[i], &touched[j])
             };
-            let common: Vec<&String> = set_a.intersection(set_b).copied().collect();
+            let common: Vec<&str> = set_a.intersection(set_b).copied().collect();
             let smaller = set_a.len().min(set_b.len());
             if common.len() >= FILE_OVERLAP_MIN_FILES
                 && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
             {
                 details.push(OverlapDetail::CrossBranchFiles {
                     shared: common.len(),
-                    files: common.into_iter().take(FILE_EXAMPLES).cloned().collect(),
+                    files: common
+                        .into_iter()
+                        .take(FILE_EXAMPLES)
+                        .map(str::to_owned)
+                        .collect(),
                 });
             }
 
