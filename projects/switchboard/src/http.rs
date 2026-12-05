@@ -26,7 +26,7 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::acp::{AcpHub, DeliveryMode};
 use crate::actions::{self, DaemonAction};
-use crate::auth::Token;
+use crate::auth::{Ticket, Token};
 use crate::engine::Snapshot;
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::keymap::KeymapConfig;
@@ -97,6 +97,9 @@ pub struct Shared {
     pub open_bin: std::path::PathBuf,
     pub editor_bin: std::path::PathBuf,
     pub keymap: KeymapConfig,
+    /// Where `switchboard open` leaves a sign-in ticket and the page that
+    /// leads a browser to it.
+    pub state_dir: std::path::PathBuf,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -150,6 +153,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))),
         )
         .route("/api/login", post(login))
+        .route("/login/{ticket}", get(redeem))
         .route("/api/config", get(ui_config))
         .route("/api/actions", post(dispatch_action))
         .route("/graph.svg", get(graph_svg))
@@ -173,6 +177,9 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
 /// Paths served without signing in: the page itself, which explains how to
 /// sign in, and the request that does it.
 const PUBLIC: [&str; 4] = ["/", "/app.js", "/style.css", "/api/login"];
+/// Start of the address that signs in a browser started by `switchboard
+/// open`; the rest is a ticket that works once.
+pub const TICKET_PATH: &str = "/login/";
 
 /// Refuses requests that a foreign page or a rebound DNS name could make, and
 /// requests for anything private that do not carry the token.
@@ -183,13 +190,18 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
         let ours = |host: &str| shared.hosts.iter().any(|h| h == host);
         let reads = request.method() == Method::GET || request.method() == Method::HEAD;
         let host_ok = header(HOST.as_str()).is_some_and(ours);
+        // A ticket arrives in a visit that began outside this origin: on the
+        // private page the browser was started with, or in the system's
+        // opener. It is its own proof, and a wrong one changes nothing.
+        let ticket = reads && request.uri().path().starts_with(TICKET_PATH);
         // Browsers send Sec-Fetch-Site; `none` is a typed address or a
         // bookmark, which can open the page but not change anything.
-        let site_ok = match header("sec-fetch-site") {
-            None | Some("same-origin") => true,
-            Some("none") => reads,
-            Some(_) => false,
-        };
+        let site_ok = ticket
+            || match header("sec-fetch-site") {
+                None | Some("same-origin") => true,
+                Some("none") => reads,
+                Some(_) => false,
+            };
         let origin_ok = reads
             || header(ORIGIN.as_str())
                 .is_none_or(|origin| origin.strip_prefix("http://").is_some_and(ours));
@@ -209,7 +221,7 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
         };
         if !(host_ok && site_ok && origin_ok) {
             Some((StatusCode::FORBIDDEN, "forbidden"))
-        } else if PUBLIC.contains(&request.uri().path()) || signed_in() {
+        } else if PUBLIC.contains(&request.uri().path()) || ticket || signed_in() {
             None
         } else {
             Some((StatusCode::UNAUTHORIZED, "not signed in"))
@@ -240,13 +252,46 @@ async fn login(State(shared): State<Arc<Shared>>, Json(body): Json<Login>) -> Re
     if !shared.token.matches(&body.token) {
         return failure(StatusCode::UNAUTHORIZED, "wrong token");
     }
-    // Scripts cannot read it, other sites cannot send it, and it lasts a year.
-    let cookie = format!(
+    (
+        StatusCode::NO_CONTENT,
+        [(SET_COOKIE, sign_in_cookie(&shared))],
+    )
+        .into_response()
+}
+
+/// Scripts cannot read it, other sites cannot send it, and it lasts a year.
+fn sign_in_cookie(shared: &Shared) -> String {
+    format!(
         "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
         shared.cookie,
         shared.token.as_str()
-    );
-    (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
+    )
+}
+
+/// Signs in the browser that `switchboard open` started, which shows a
+/// ticket that works once. The answer is a page that moves on to the
+/// dashboard, not a redirect: a browser follows a redirect as part of the
+/// visit that began elsewhere, and leaves a `SameSite=Strict` cookie out of
+/// it.
+async fn redeem(State(shared): State<Arc<Shared>>, Path(ticket): Path<String>) -> Response {
+    if !Ticket::redeem(&shared.state_dir, &ticket) {
+        return (
+            StatusCode::FORBIDDEN,
+            "This sign-in address was already used or has run out. Run `switchboard open` again.\n",
+        )
+            .into_response();
+    }
+    actions::remove_login_page(&shared.state_dir);
+    (
+        [
+            (SET_COOKIE, sign_in_cookie(&shared)),
+            (CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+        ],
+        "<!doctype html>\n<meta charset=\"utf-8\">\n\
+         <meta http-equiv=\"refresh\" content=\"0;url=/\">\n<title>Switchboard</title>\n\
+         <p>Signed in. <a href=\"/\">Open Switchboard</a></p>\n",
+    )
+        .into_response()
 }
 
 fn failure(status: StatusCode, what: &str) -> Response {

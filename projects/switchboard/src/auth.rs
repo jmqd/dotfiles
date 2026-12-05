@@ -8,12 +8,89 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 const FILE: &str = "token";
-/// Random bytes in a token, written as twice as many hex digits.
+const TICKET_FILE: &str = "login.ticket";
+/// Random bytes in a token or ticket, written as twice as many hex digits.
 const BYTES: usize = 32;
+/// How long a ticket can be used. A browser shows it within a second or two
+/// of being started.
+const TICKET_TTL: Duration = Duration::from_secs(120);
+
+fn random_hex() -> io::Result<String> {
+    let mut random = [0_u8; BYTES];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The state directory, readable only by the user when it is made here.
+fn private_dir(state_dir: &Path) -> io::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state_dir)
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+/// A sign-in that works once and for a short time, for the browser that
+/// `switchboard open` starts. That browser is not given the token: what a
+/// program is started with shows among its arguments, which every user of
+/// the machine can read for as long as it runs.
+pub struct Ticket(String);
+
+impl Ticket {
+    /// Makes the one ticket of `state_dir`, replacing any not yet used.
+    pub fn issue(state_dir: &Path) -> io::Result<Ticket> {
+        private_dir(state_dir)?;
+        let text = random_hex()?;
+        let fresh = state_dir.join(format!("{TICKET_FILE}.{}", std::process::id()));
+        drop(std::fs::remove_file(&fresh));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fresh)?;
+        file.write_all(text.as_bytes())?;
+        drop(file);
+        // Renamed into place, so the daemon never reads half a ticket.
+        std::fs::rename(&fresh, state_dir.join(TICKET_FILE))?;
+        Ok(Ticket(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `shown` is the ticket of `state_dir` and still in time. A
+    /// ticket that is accepted or has run out is used up; a wrong guess
+    /// leaves it for the browser it was made for.
+    pub fn redeem(state_dir: &Path, shown: &str) -> bool {
+        let path = state_dir.join(TICKET_FILE);
+        let Ok(issued) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let in_time = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age <= TICKET_TTL));
+        if !in_time {
+            drop(std::fs::remove_file(&path));
+            return false;
+        }
+        // Digests are compared, as for the token.
+        if digest(issued.trim()) != digest(shown) {
+            return false;
+        }
+        // Removing it is what makes it work once: of two requests that show
+        // it at the same moment, only the one that removes the file signs in.
+        std::fs::remove_file(&path).is_ok()
+    }
+}
 
 pub struct Token {
     text: String,
@@ -23,11 +100,7 @@ pub struct Token {
 impl Token {
     /// The token kept in `state_dir`, made on first use.
     pub fn load_or_create(state_dir: &Path) -> io::Result<Token> {
-        // The mode applies only to a directory created here.
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)?;
+        private_dir(state_dir)?;
         let path = state_dir.join(FILE);
         if !path.exists() {
             let fresh = state_dir.join(format!("{FILE}.{}", std::process::id()));
@@ -36,9 +109,7 @@ impl Token {
                 .create_new(true)
                 .mode(0o600)
                 .open(&fresh)?;
-            let mut random = [0_u8; BYTES];
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-            let text: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let text = random_hex()?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             // A link appears whole or not at all, and fails when the daemon
@@ -58,7 +129,7 @@ impl Token {
             )));
         }
         Ok(Token {
-            digest: Sha256::digest(text.as_bytes()).into(),
+            digest: digest(&text),
             text,
         })
     }

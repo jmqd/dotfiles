@@ -999,9 +999,27 @@ fn stand_in_browser(world: &World, name: &str) -> (PathBuf, PathBuf) {
     (pid, args)
 }
 
+/// What a stand-in wrote to `path`, once it has written a whole line there.
+/// The command that started the stand-in may return before it gets that far.
+fn written(path: &Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.ends_with('\n') {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing was written to {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Whether the process a stand-in recorded is still running; ends it.
 fn end_stand_in(pid: &Path) -> bool {
-    let pid = fs::read_to_string(pid).unwrap();
+    let pid = written(pid);
     let signal = |args: &[&str]| Command::new("kill").args(args).status().unwrap().success();
     let alive = signal(&["-0", pid.trim()]);
     signal(&[pid.trim()]);
@@ -1037,6 +1055,150 @@ fn open_leaves_the_browser_it_started_running() {
     assert!(waited < std::time::Duration::from_secs(4), "{waited:?}");
     assert!(alive);
     assert!(!called.exists());
+}
+
+#[test]
+fn the_app_window_signs_in_with_nothing_secret_among_its_arguments() {
+    let world = World::new();
+    let server = world.serve();
+    let (pid, args) = stand_in_browser(&world, "chromium");
+    let output = world
+        .command()
+        .env("PATH", world.path("bin"))
+        // Were the stand-in not started, nothing real would open instead.
+        .arg("--open-bin")
+        .arg(world.path("bin/absent"))
+        .args(["open", "--port", &server.port.to_string()])
+        .output()
+        .unwrap();
+    let args = written(&args);
+    let alive = end_stand_in(&pid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(alive);
+
+    // The browser is started with a page that only the user can read, and
+    // the page leads to an address on the daemon that signs in.
+    let page = args
+        .lines()
+        .find_map(|arg| arg.strip_prefix("--app=file://"))
+        .unwrap();
+    let page = Path::new(page);
+    assert_eq!(
+        fs::metadata(page).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let text = fs::read_to_string(page).unwrap();
+    let daemon = format!("http://switchboard.localhost:{}", server.port);
+    let path = text
+        .split('"')
+        .find_map(|quoted| quoted.strip_prefix(daemon.as_str()))
+        .unwrap();
+    let ticket = path.strip_prefix("/login/").unwrap();
+    // Every user of the machine can read the arguments of a running process
+    // for as long as the window stays open, so nothing among them signs in.
+    // The token is not handed over at all.
+    assert!(
+        !args.contains(ticket) && !args.contains(&server.token),
+        "{args}"
+    );
+    assert!(!text.contains(&server.token));
+
+    // A wrong ticket, or the right one under a rebound DNS name, signs
+    // nobody in and leaves the ticket to the browser it was made for.
+    // Chromium reports the visit as begun on another site, which the page
+    // it was started with is.
+    let arriving = [("Sec-Fetch-Site", "cross-site")];
+    let refused = server.send("GET", "/login/0000", &arriving, "");
+    assert_eq!(refused.status, 403);
+    assert!(!refused.head.to_lowercase().contains("set-cookie"));
+    let rebound = [("Host", "evil.example")];
+    assert_eq!(server.send("GET", path, &rebound, "").status, 403);
+
+    let accepted = server.send("GET", path, &arriving, "");
+    // A page that moves on to the dashboard, not a redirect: a browser would
+    // follow a redirect without the cookie it was just given.
+    assert_eq!(accepted.status, 200);
+    assert!(
+        accepted.body.contains(r#"content="0;url=/""#),
+        "{}",
+        accepted.body
+    );
+    let cookie = accepted
+        .head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    let pair = cookie.split(';').next().unwrap();
+    assert_eq!(
+        server
+            .send("GET", "/api/graph", &[("Cookie", pair)], "")
+            .status,
+        200
+    );
+
+    // The ticket worked once, and the page that held it is gone.
+    assert_eq!(server.send("GET", path, &arriving, "").status, 403);
+    assert!(!page.exists());
+}
+
+#[test]
+fn without_an_app_browser_the_opener_gets_an_address_that_works_once_and_runs_out() {
+    let world = World::new();
+    let server = world.serve();
+    let given = world.path("opener.args");
+    world.program(
+        "opener",
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\n", given.display()),
+    );
+    // Runs `switchboard open`; returns the path of the address the opener got.
+    let open = || {
+        drop(fs::remove_file(&given));
+        let output = world
+            .command()
+            // No browser to start here, real or stand-in.
+            .env("PATH", world.path("bin"))
+            .arg("--open-bin")
+            .arg(world.path("bin/opener"))
+            .args(["open", "--port", &server.port.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let address = written(&given);
+        assert!(!address.contains(&server.token), "{address}");
+        address
+            .trim()
+            .strip_prefix(&format!("http://switchboard.localhost:{}", server.port))
+            .unwrap()
+            .to_owned()
+    };
+    // A browser reports an address it was handed as begun on no site.
+    let arriving = [("Sec-Fetch-Site", "none")];
+
+    // A ticket nobody used in time signs nobody in later.
+    let stale = open();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    fs::File::options()
+        .write(true)
+        .open(world.path("state/login.ticket"))
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    assert_eq!(server.send("GET", &stale, &arriving, "").status, 403);
+
+    // Asking again gives another, which works once.
+    let fresh = open();
+    assert_ne!(fresh, stale);
+    assert_eq!(server.send("GET", &fresh, &arriving, "").status, 200);
+    assert_eq!(server.send("GET", &fresh, &arriving, "").status, 403);
 }
 
 #[test]

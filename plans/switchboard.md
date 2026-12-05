@@ -413,11 +413,22 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   `switchboard login-url` prints an address with the token in its fragment;
   the page trades it for an `HttpOnly`, `SameSite=Strict` cookie named after
   the port, and removes it from the address. A bearer header also works.
+- `switchboard open` hands the token to nobody, because what a browser is
+  started with shows among its arguments, which every user of the machine can
+  read while the window is open. It writes a ticket (mode 0600) that works
+  once, for two minutes. A Chromium `--app` window is started with a mode-0600
+  page that leads to `/login/<ticket>`; the system opener gets that address
+  itself. The daemon answers a ticket with the cookie and a page that moves
+  on to the dashboard, then removes the ticket and the page. It does not
+  redirect: a browser follows a redirect as part of a visit begun elsewhere
+  and leaves a `SameSite=Strict` cookie out.
 - The server binds loopback only, refuses a request whose `Host` is not its
   own (DNS rebinding) or whose `Sec-Fetch-Site` is neither `same-origin` nor
   `none`, and sends no CORS headers and a `default-src 'self'` content
   security policy. A request that changes anything must also come from this
-  origin: `Sec-Fetch-Site: none` and a foreign `Origin` are refused.
+  origin: `Sec-Fetch-Site: none` and a foreign `Origin` are refused. The one
+  exception is a `GET` of `/login/<ticket>`, which arrives from the local
+  page or the opener and is its own proof.
 - The extension socket is mode 0600, so only the user's own processes can
   claim to be a session. A claim is a session id; the daemon sends a command
   only to the connection that claimed that id, and the extension refuses a
@@ -666,8 +677,8 @@ offers three unforced choices:
   `switchboard serve` holds the Turso lock, `switchboard dump` and
   `switchboard act` route through the daemon using `state_dir/token`.
 - **Incremental window host**:
-  - **Step 1**: `switchboard open` launches a standalone `--app` window using
-    `#token=<hex>` fragment sign-in (`--class=switchboard` on Linux i3).
+  - **Step 1**: `switchboard open` launches a standalone `--app` window, signed
+    in by a one-time ticket (`--class=switchboard` on Linux i3).
   - **Step 2**: `switchboard-desktop`, a separate Cargo crate and Nix derivation
     installed into `home.packages` (`PATH`) by `services.switchboard` alongside
     `switchboard`, wraps the daemon URL in a thin native WebView with a global

@@ -2,10 +2,11 @@
 //! client used by `switchboard dump`, `switchboard act` and `switchboard open`.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ use crate::refs;
 use crate::run::run;
 
 const DAEMON_INFO: &str = "daemon.json";
+const LOGIN_PAGE: &str = "login.html";
 const MAX_URL_LEN: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +243,54 @@ pub fn default_open_bin() -> &'static str {
     }
 }
 
+/// Writes a page only the user can read that sends a browser on to
+/// `address`, and returns the page's path. `switchboard open` starts a
+/// browser with this file where it would have given the address: the
+/// arguments of a process can be read by every user of the machine for as
+/// long as it runs, and the address signs a browser in.
+///
+/// `address` must be made of this program's own host name, a port and hex
+/// digits, so that nothing in it can end the string or the script.
+pub fn write_login_page(state_dir: &Path, address: &str) -> io::Result<PathBuf> {
+    let path = state_dir.join(LOGIN_PAGE);
+    let fresh = state_dir.join(format!("{LOGIN_PAGE}.{}", std::process::id()));
+    let body = format!(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Switchboard</title>\n\
+         <script>location.replace(\"{address}\")</script>\n"
+    );
+    drop(fs::remove_file(&fresh));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&fresh)?;
+    file.write_all(body.as_bytes())?;
+    drop(file);
+    // Renamed into place, so a browser never reads half a page.
+    fs::rename(&fresh, &path)?;
+    // Absolute, as a `file:` address needs; the state directory may have
+    // been given relative to where the command ran.
+    fs::canonicalize(path)
+}
+
+/// Removes the sign-in page once a browser has signed in with it.
+pub fn remove_login_page(state_dir: &Path) {
+    drop(fs::remove_file(state_dir.join(LOGIN_PAGE)));
+}
+
+/// `path` as a `file:` address.
+pub fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
 #[derive(Serialize, Deserialize)]
 struct DaemonInfo {
     port: u16,
@@ -450,5 +500,13 @@ mod tests {
         let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_http_body(head, raw).expect("decode"), "hello world");
+    }
+
+    #[test]
+    fn a_path_with_spaces_and_accents_makes_a_valid_file_address() {
+        assert_eq!(
+            file_url(Path::new("/Users/a b/état/login.html")),
+            "file:///Users/a%20b/%C3%A9tat/login.html"
+        );
     }
 }

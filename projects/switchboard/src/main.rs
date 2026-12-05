@@ -159,7 +159,7 @@ enum Command {
         #[arg(long, default_value_t = 8788)]
         port: u16,
     },
-    /// Open Switchboard in a dedicated app window (or browser) signed in via `#token=`.
+    /// Open Switchboard, signed in, in a dedicated app window (or browser).
     Open {
         /// Port the daemon serves on [default: running daemon port or 8788]
         #[arg(long)]
@@ -484,12 +484,22 @@ async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
     let port = port
         .or_else(|| actions::daemon_port(&cfg.state_dir))
         .unwrap_or(8788);
-    let token = auth::Token::load_or_create(&cfg.state_dir)
-        .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
-    let url = format!("http://{HOST_NAME}:{port}/#token={}", token.as_str());
-    // Prefer a chromeless `--app` window on Linux/Chromium when installed;
-    // otherwise delegate to the configured host URL opener.
-    let app_arg = format!("--app={url}");
+    // A sign-in that works once, not the token: what a browser is started
+    // with shows among its arguments, which every user of the machine can
+    // read for as long as its window is open.
+    let ticket = auth::Ticket::issue(&cfg.state_dir)
+        .map_err(|err| format!("cannot set up the sign-in: {err}"))?;
+    let address = format!(
+        "http://{HOST_NAME}:{port}{}{}",
+        http::TICKET_PATH,
+        ticket.as_str()
+    );
+    // A chromeless `--app` window where a Chromium is installed. It is
+    // started with a private page that leads to the address, so that not
+    // even the ticket is among its arguments.
+    let page = actions::write_login_page(&cfg.state_dir, &address)
+        .map_err(|err| format!("cannot write the sign-in page: {err}"))?;
+    let app_arg = format!("--app={}", actions::file_url(&page));
     for candidate in ["chromium", "google-chrome", "brave"] {
         if launch(Path::new(candidate), &[&app_arg, "--class=switchboard"])
             .await
@@ -498,7 +508,10 @@ async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
             return Ok(());
         }
     }
-    launch(&cfg.open, &[&url]).await
+    // Otherwise the system's opener, which takes an address and may open a
+    // page file in something other than a browser.
+    actions::remove_login_page(&cfg.state_dir);
+    launch(&cfg.open, &[&address]).await
 }
 
 /// Starts `program` and leaves it running. The first instance of a browser
@@ -755,6 +768,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         open_bin,
         editor_bin,
         keymap,
+        state_dir: state_dir.clone(),
     });
 
     let app = http::router(Arc::clone(&shared));
