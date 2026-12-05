@@ -134,10 +134,18 @@ impl Cache {
         {
             sample.clone()
         } else {
+            // Without the flag `git status` rewrites the index under
+            // `index.lock`, and a commit the session runs meanwhile fails.
             let mut sample = git_out(
                 git,
                 &root,
-                &["status", "--porcelain=v2", "--branch", "-uno"],
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "-uno",
+                ],
             )
             .await
             .map(|out| parse_porcelain_v2(&out, &root))

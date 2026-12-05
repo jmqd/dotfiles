@@ -2036,6 +2036,43 @@ fn worktree_probe_resolves_subdirectory_root_and_uncommitted_files() {
 }
 
 #[test]
+fn watching_a_worktree_asks_git_not_to_take_its_index_lock() {
+    let world = World::new();
+    let calls = world.path("git.calls");
+    // A plain `git status` rewrites the index under `index.lock`, which makes
+    // a commit the session runs at that moment fail.
+    let git_script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\ncase \"$*\" in\n\
+         *--show-toplevel*) printf '%s\\n' '{}' ;;\n\
+         *rev-parse*) exec cat '{}' ;;\n\
+         *status*) printf '# branch.head main\\0' ;;\n\
+         *) exec cat '{}' ;;\n\
+         esac\n",
+        calls.display(),
+        world.path("proj").display(),
+        world.path("branch").display(),
+        world.path("remote").display(),
+    );
+    world.program("git", &git_script);
+    world.session("s1", "Work", &[user("u1", "edit the api")]);
+    world.hold(&["s1"]);
+
+    world.dump_with(&["--no-network"]);
+    let calls = fs::read_to_string(&calls).unwrap();
+    let status: Vec<&str> = calls
+        .lines()
+        .filter(|call| call.contains(" status "))
+        .collect();
+    assert!(!status.is_empty(), "{calls}");
+    assert!(
+        status
+            .iter()
+            .all(|call| call.contains("--no-optional-locks")),
+        "{calls}"
+    );
+}
+
+#[test]
 fn branch_and_object_lookups_share_one_batch_and_surface_checks_and_reviews() {
     let world = World::new();
     let log = world.path("gh.calls");
