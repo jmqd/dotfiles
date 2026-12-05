@@ -430,9 +430,11 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   exception is a `GET` of `/login/<ticket>`, which arrives from the local
   page or the opener and is its own proof.
 - It listens on `127.0.0.1` and `::1`. Some browsers try `::1` first for
-  `switchboard.localhost` and would send the cookie to whoever listens
-  there, so the daemon does not start when its port is taken on `::1`. A
-  machine without `::1` is served on `127.0.0.1` alone. The cookie and the
+  `switchboard.localhost` and would send the cookie, or a ticket, to whoever
+  listens there, so the daemon never serves a port that someone else holds
+  on `::1`: it does not start on a port it was asked for, and picks again
+  when the system picked the port. A machine without `::1` is served on
+  `127.0.0.1` alone. The cookie and the
   bearer header of `act` and the desktop wrapper still go to whoever holds
   the port while the daemon is down; a Unix socket for those two and a
   cookie that lasts one run would close that, and are not built.

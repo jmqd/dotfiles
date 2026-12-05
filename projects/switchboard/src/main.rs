@@ -509,6 +509,38 @@ async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
     launch(&cfg.open, &[&ticket.address(HOST_NAME, port)]).await
 }
 
+/// Listens on `asked` at both loopback addresses; 0 lets the system pick.
+///
+/// Some browsers try `::1` first for a name under `localhost`, and send the
+/// sign-in cookie, or a ticket, to whoever listens there. So the daemon does
+/// not serve a port that someone else holds on `::1`: a port that was asked
+/// for is refused, and one that the system picked is picked again. A machine
+/// without that address is served on 127.0.0.1 alone.
+async fn bind_loopback(asked: u16) -> Result<(TcpListener, Option<TcpListener>), String> {
+    let tries = if asked == 0 { 8 } else { 1 };
+    let mut taken = String::new();
+    for _ in 0..tries {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, asked)))
+            .await
+            .map_err(|err| format!("cannot listen on 127.0.0.1:{asked}: {err}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| format!("cannot read the listening address: {err}"))?
+            .port();
+        match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
+            Ok(other) => return Ok((listener, Some(other))),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                taken = format!("cannot listen on [::1]:{port}: {err}");
+            }
+            Err(err) => {
+                eprintln!("not listening on [::1]:{port}: {err}");
+                return Ok((listener, None));
+            }
+        }
+    }
+    Err(taken)
+}
+
 /// Starts `program` and leaves it running. The first instance of a browser
 /// does not exit until its window closes, so waiting for it as for the other
 /// programs this daemon runs meant killing the window at the time limit. A
@@ -748,29 +780,11 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     engine.attach_runtime(Arc::clone(&links), Arc::clone(&acp));
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
-    let asked = port;
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, asked)))
-        .await
-        .map_err(|err| format!("cannot listen on 127.0.0.1:{asked}: {err}"))?;
+    let (listener, other) = bind_loopback(port).await?;
     let port = listener
         .local_addr()
         .map_err(|err| format!("cannot read the listening address: {err}"))?
         .port();
-    // Some browsers try `::1` first for a name under `localhost`, and send
-    // the sign-in cookie to whoever listens there. So a port that was asked
-    // for and that someone else holds on `::1` stops the daemon. A machine
-    // without that address, or a port the system picked, is served on
-    // 127.0.0.1 alone.
-    let other = match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
-        Ok(listener) => Some(listener),
-        Err(err) if asked != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(format!("cannot listen on [::1]:{port}: {err}"));
-        }
-        Err(err) => {
-            eprintln!("not listening on [::1]:{port}: {err}");
-            None
-        }
-    };
     if let Err(err) = actions::write_daemon_info(&state_dir, port) {
         eprintln!("cannot record daemon port: {err}");
     }
