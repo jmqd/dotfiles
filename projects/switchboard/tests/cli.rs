@@ -4049,7 +4049,7 @@ fn review_tools(world: &World) {
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{log}'\ncase \"$*\" in\n\
              *' review '*) [ -e trueflow-review.json ] || {{\n\
-             printf '\\nError: the revision could not be resolved\\n\\nCaused by:\\n    0: x\\n' >&2\n\
+             printf 'warning: a.bin is not text\\n\\nError: the revision could not be resolved\\n\\nCaused by:\\n    0: x\\n' >&2\n\
              exit 1\n}}\nexec cat trueflow-review.json ;;\n\
              *' log '*) exec cat trueflow-log.json ;;\n\
              *' mark '*) [ ! -e trueflow-refuses ] || {{\n\

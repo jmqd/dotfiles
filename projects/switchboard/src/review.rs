@@ -133,12 +133,24 @@ pub enum Unavailable {
     Failed { program: Program, detail: String },
 }
 
-/// The first line a program printed about its failure.
+/// What a program printed about its failure: the first line that names an
+/// error, since warnings and log lines can come before it, else the first
+/// line of all.
 fn reason(printed: &str) -> String {
-    let line = printed
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let lines = || {
+        printed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let names_error = |line: &&str| {
+        ["Error:", "error:", "fatal:"]
+            .iter()
+            .any(|word| line.starts_with(word))
+    };
+    let line = lines()
+        .find(names_error)
+        .or_else(|| lines().next())
         .unwrap_or("it gave no reason");
     clip(line, 300)
 }
