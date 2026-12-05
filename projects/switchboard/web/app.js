@@ -139,6 +139,19 @@ const fullEntries = new Map(); // `${scope}:${sessionId}:${entryId}` -> string
 const drafts = new Map();
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
+
+/** Puts `text` in a session's reply box, whether the box is shown or not,
+ * after anything already typed there. */
+function draftInto(sessionId, text) {
+  const box = [...document.querySelectorAll(".composer textarea")].find(
+    (shown) => shown.dataset.sessionId === sessionId,
+  );
+  const held = (box ? box.value : drafts.get(sessionId)) ?? "";
+  const next = held.includes(text) ? held : held.trim() ? `${held}\n\n${text}` : text;
+  drafts.set(sessionId, next);
+  if (box) box.value = next;
+}
+
 let hoverTimer = null;
 
 const $ = (id) => document.getElementById(id);
@@ -1557,13 +1570,18 @@ function buildComposerNode(slotIdx) {
           id: att.id,
           deliverAs: modeSelect.value,
         });
-        sendBtn.disabled = false;
+        // The box may show another session by now. Its text, status and
+        // button are that session's; only what was sent is this send's.
+        const shown = textarea.dataset.sessionId === sid;
+        if (shown) sendBtn.disabled = false;
         if (res.ok) {
           attempts.delete(sid);
           drafts.delete(sid);
-          textarea.value = "";
-          statusEl.textContent = "";
-        } else {
+          if (shown) {
+            textarea.value = "";
+            statusEl.textContent = "";
+          }
+        } else if (shown) {
           statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
         }
       },
@@ -2300,7 +2318,7 @@ function openConsolidateSheet(seedSessionIds) {
             const survivor = sessionsById.get(survivorId);
             const donors = members.filter((m) => m.id !== survivorId);
             const brief = buildHandoffBrief(survivor, donors);
-            drafts.set(survivorId, brief);
+            draftInto(survivorId, brief);
             for (const d of donors) {
               await daemonAction({ type: "markSuperseded", donor: d.id, survivor: survivorId });
               if (closeDonorsCheck.checked && d.controlMode === "acpHosted") {
