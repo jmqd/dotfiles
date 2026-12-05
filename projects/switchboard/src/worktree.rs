@@ -145,6 +145,7 @@ impl Cache {
                     "--porcelain=v2",
                     "--branch",
                     "-uno",
+                    "-z",
                 ],
             )
             .await
@@ -176,11 +177,14 @@ async fn git_out(git: &Path, cwd: &str, args: &[&str]) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Parses `git status --porcelain=v2 --branch -uno` output relative to `root`.
+/// Parses `git status --porcelain=v2 --branch -uno -z` output relative to
+/// `root`. With `-z` git separates records by NUL and prints each path as it
+/// is on disk; without it, a name that is not plain ASCII comes out quoted.
 pub fn parse_porcelain_v2(output: &str, root: &str) -> Sample {
     let mut sample = Sample::default();
     let root_path = Path::new(root);
-    for line in output.lines() {
+    let mut records = output.split('\0');
+    while let Some(line) = records.next() {
         if let Some(meta) = line.strip_prefix("# ") {
             if let Some(oid) = meta.strip_prefix("branch.oid ") {
                 let oid = oid.trim();
@@ -207,19 +211,21 @@ pub fn parse_porcelain_v2(output: &str, root: &str) -> Sample {
             }
             continue;
         }
-        if sample.modified_paths.len() >= MAX_DIRTY_PATHS {
-            continue;
-        }
         let rel = if line.starts_with("1 ") {
             nth_field_rest(line, 8)
         } else if line.starts_with("2 ") {
-            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\t<origPath>`
-            nth_field_rest(line, 9).map(|both| both.split('\t').next().unwrap_or(both))
+            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>`, and the
+            // path it was renamed or copied from as the record after it.
+            records.next();
+            nth_field_rest(line, 9)
         } else if line.starts_with("u ") {
             nth_field_rest(line, 10)
         } else {
             None
         };
+        if sample.modified_paths.len() >= MAX_DIRTY_PATHS {
+            continue;
+        }
         if let Some(rel) = rel.filter(|p| !p.is_empty()) {
             let joined: PathBuf = root_path.join(rel);
             if let Some(text) = joined.to_str() {
@@ -246,17 +252,20 @@ mod tests {
 
     #[test]
     fn parses_branch_ahead_behind_and_dirty_paths_from_porcelain_v2() {
-        let raw = "\
-# branch.oid 0123456789abcdef0123456789abcdef01234567
-# branch.head feat/wal-lock
-# branch.upstream origin/feat/wal-lock
-# branch.ab +3 -1
-1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/wal.rs
-1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb dir with spaces/lib.rs
-2 R. N... 100644 100644 100644 aaaaaaa bbbbbbb R100 src/renamed.rs\tsrc/old.rs
-u UU N... 100644 100644 100644 100644 a b c src/conflict.rs
-";
-        let sample = parse_porcelain_v2(raw, "/work/repo");
+        let raw = [
+            "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+            "# branch.head feat/wal-lock",
+            "# branch.upstream origin/feat/wal-lock",
+            "# branch.ab +3 -1",
+            "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/wal.rs",
+            "1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb dir with spaces/lib.rs",
+            "2 R. N... 100644 100644 100644 aaaaaaa bbbbbbb R100 src/renamed.rs",
+            "src/old.rs",
+            "u UU N... 100644 100644 100644 100644 a b c src/conflict.rs",
+            "",
+        ]
+        .join("\0");
+        let sample = parse_porcelain_v2(&raw, "/work/repo");
         assert_eq!(sample.branch.as_deref(), Some("feat/wal-lock"));
         assert_eq!(sample.head_oid.as_deref(), Some("0123456789ab"));
         assert_eq!((sample.ahead, sample.behind), (3, 1));
@@ -270,8 +279,39 @@ u UU N... 100644 100644 100644 100644 a b c src/conflict.rs
     }
 
     #[test]
+    fn a_name_git_would_quote_is_read_as_it_is_on_disk() {
+        // Without `-z` these print as "src/caf\303\251.rs" and "src/tab\tname.rs".
+        let raw = [
+            "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/café.rs",
+            "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/tab\tname.rs",
+            "",
+        ]
+        .join("\0");
+        let sample = parse_porcelain_v2(&raw, "/w");
+        let expected = BTreeSet::from([
+            "/w/src/café.rs".to_owned(),
+            "/w/src/tab\tname.rs".to_owned(),
+        ]);
+        assert_eq!(sample.modified_paths, expected);
+    }
+
+    #[test]
+    fn the_name_a_file_was_renamed_from_is_not_read_as_a_record() {
+        let raw = [
+            "2 R. N... 100644 100644 100644 aaaaaaa bbbbbbb R100 src/new.rs",
+            "1 a b c d e f g decoy.rs",
+            "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/after.rs",
+            "",
+        ]
+        .join("\0");
+        let sample = parse_porcelain_v2(&raw, "/w");
+        let expected = BTreeSet::from(["/w/src/after.rs".to_owned(), "/w/src/new.rs".to_owned()]);
+        assert_eq!(sample.modified_paths, expected);
+    }
+
+    #[test]
     fn detached_and_initial_headers_map_cleanly() {
-        let raw = "# branch.oid (initial)\n# branch.head (detached)\n";
+        let raw = "# branch.oid (initial)\0# branch.head (detached)\0";
         let sample = parse_porcelain_v2(raw, "/w");
         assert_eq!(sample.head_oid, None);
         assert_eq!(sample.branch.as_deref(), Some("HEAD"));

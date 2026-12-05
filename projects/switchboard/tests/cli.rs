@@ -1989,12 +1989,14 @@ fn worktree_probe_resolves_subdirectory_root_and_uncommitted_files() {
     let world = World::new();
     let sub = world.path("proj/crates/api");
     fs::create_dir_all(&sub).unwrap();
-    let status = "\
-# branch.oid abcdef0123456789abcdef0123456789abcdef01
-# branch.head feat/worktree
-# branch.ab +2 -1
-1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb crates/api/src/lib.rs
-";
+    let status = [
+        "# branch.oid abcdef0123456789abcdef0123456789abcdef01",
+        "# branch.head feat/worktree",
+        "# branch.ab +2 -1",
+        "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb crates/api/src/lib.rs",
+        "",
+    ]
+    .join("\0");
     fs::write(world.path("git-status"), status).unwrap();
     let git_script = format!(
         "#!/bin/sh\ncase \"$*\" in\n\
