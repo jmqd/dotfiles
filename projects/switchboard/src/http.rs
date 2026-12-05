@@ -192,8 +192,11 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
         let host_ok = header(HOST.as_str()).is_some_and(ours);
         // A ticket arrives in a visit that began outside this origin: on the
         // private page the browser was started with, or in the system's
-        // opener. It is its own proof, and a wrong one changes nothing.
-        let ticket = reads && request.uri().path().starts_with(TICKET_PATH);
+        // opener. It is its own proof, and a wrong one changes nothing. Only
+        // a request for the page spends it, not a `HEAD` from a tool that
+        // checks the address.
+        let ticket =
+            request.method() == Method::GET && request.uri().path().starts_with(TICKET_PATH);
         // Browsers send Sec-Fetch-Site; `none` is a typed address or a
         // bookmark, which can open the page but not change anything.
         let site_ok = ticket

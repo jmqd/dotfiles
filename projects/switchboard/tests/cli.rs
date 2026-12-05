@@ -1167,6 +1167,10 @@ fn the_app_window_signs_in_with_nothing_secret_among_its_arguments() {
     assert!(!refused.head.to_lowercase().contains("set-cookie"));
     let rebound = [("Host", "evil.example")];
     assert_eq!(server.send("GET", path, &rebound, "").status, 403);
+    // Nor does a look at the address that does not ask for the page, as a
+    // tool that checks a link takes.
+    assert_eq!(server.send("HEAD", path, &arriving, "").status, 403);
+    assert_eq!(server.send("HEAD", path, &[], "").status, 401);
 
     let accepted = server.send("GET", path, &arriving, "");
     // A page that moves on to the dashboard, not a redirect: a browser would
