@@ -2685,7 +2685,10 @@ function patchComposerNode(form, session, scope) {
   textarea.disabled = !replyable;
   sendBtn.disabled = !replyable;
   if (transformBtn) transformBtn.disabled = !replyable;
-  sendBtn.textContent = desiredMode === "steer" ? "Steer" : "Send";
+  // A session in a terminal that is not connected cannot be typed into:
+  // sending forks it. The button says so before it is pressed.
+  const forks = replyable && session.controlMode === "externalLiveTui";
+  sendBtn.textContent = forks ? "Fork & send" : desiredMode === "steer" ? "Steer" : "Send";
 
   const working =
     session.activity === "working" ||
