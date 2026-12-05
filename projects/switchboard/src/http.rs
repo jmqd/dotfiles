@@ -935,7 +935,8 @@ async fn review_mark(
     let feedback = match mark.feedback() {
         None => Feedback::None,
         Some(text) => {
-            match deliver_prompt(shared, session, text.clone(), id.clone(), deliver_as).await {
+            let recipient = standing_for(shared, session).await;
+            match deliver_prompt(shared, recipient, text.clone(), id.clone(), deliver_as).await {
                 Ok(delivered) => Feedback::Delivered {
                     session_id: delivered.session,
                     superseded_session_id: delivered.superseded,
@@ -946,6 +947,24 @@ async fn review_mark(
         }
     };
     Json(json!({ "ok": true, "feedback": feedback })).into_response()
+}
+
+/// Sessions followed from one that was superseded to the one that stands
+/// for it now. Bounded, so that records that name each other cannot hold a
+/// request.
+const SUPERSEDED_HOPS: usize = 8;
+
+/// The session that continues `session`'s work: the one that took its
+/// place, and so on, or `session` itself when none did.
+async fn standing_for(shared: &Shared, session: String) -> String {
+    let mut current = session;
+    for _ in 0..SUPERSEDED_HOPS {
+        match with_session(shared, &current, |view| view.superseded_by.clone()).await {
+            Some(Some(next)) if next != current => current = next,
+            Some(_) | None => break,
+        }
+    }
+    current
 }
 
 async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {

@@ -481,7 +481,14 @@ fn queue_of(
     log: &str,
     written: &BTreeSet<String>,
 ) -> Result<Queue, serde_json::Error> {
-    let listed: Vec<WireFile> = serde_json::from_str(review)?;
+    let mut listed: Vec<WireFile> = serde_json::from_str(review)?;
+    // Commits taken only because they were made since the session started
+    // may hold another session's work. The files this session's tools
+    // wrote are read first, each group in trueflow's order, so that a cut
+    // queue keeps what is surely the session's.
+    if matches!(scope.basis, Basis::SessionStart { .. }) {
+        listed.sort_by_key(|file| !written.contains(&file.path));
+    }
     let mut heard = last_said(log)?;
     let pending: usize = listed.iter().map(|file| file.blocks.len()).sum();
     let mut room = BLOCKS_MAX;
@@ -588,6 +595,25 @@ async fn queue(
         .map_err(|err| failed(format!("it printed what is not a review: {err}")))
 }
 
+/// `path` as trueflow names it, relative to the working tree `root`, when
+/// it lies inside. A tool may name a file through a symlink that git's name
+/// for the root does not go through, so a path that does not start with
+/// the root is resolved, against `real_root`, before it is given up.
+fn inside(root: &Path, real_root: &Path, path: &Path) -> Option<String> {
+    if let Ok(within) = path.strip_prefix(root) {
+        return within.to_str().map(str::to_owned);
+    }
+    let real = std::fs::canonicalize(path).ok().or_else(|| {
+        // A file that is gone still has a folder that can be resolved.
+        let folder = std::fs::canonicalize(path.parent()?).ok()?;
+        Some(folder.join(path.file_name()?))
+    })?;
+    real.strip_prefix(real_root)
+        .ok()?
+        .to_str()
+        .map(str::to_owned)
+}
+
 /// The review of the work of a session that runs in the working tree
 /// `worktree` and started at `started`. `written` holds the files its edit
 /// tools wrote, as absolute paths.
@@ -607,11 +633,11 @@ pub async fn review(
         return Review::NoChanges { scope };
     }
     let root = Path::new(worktree);
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let written: BTreeSet<String> = written
         .into_iter()
         .flatten()
-        .filter_map(|path| Path::new(path).strip_prefix(root).ok()?.to_str())
-        .map(str::to_owned)
+        .filter_map(|path| inside(root, &real_root, Path::new(path)))
         .collect();
     match queue(tools.trueflow, scope, &written).await {
         Ok(queue) => Review::Ready(queue),

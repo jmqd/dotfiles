@@ -4373,24 +4373,28 @@ fn a_review_that_cannot_be_shown_says_why() {
 }
 
 #[test]
-fn a_queue_longer_than_the_page_takes_is_cut_and_says_what_is_left_out() {
+fn a_queue_longer_than_the_page_takes_is_cut_and_keeps_the_files_the_session_wrote() {
     let world = World::new();
     review_tools(&world);
-    world.session("s1", "One", &[user("u1", "hi")]);
+    let own = world.path("proj/b.rs");
+    world.session(
+        "s1",
+        "One",
+        &[user("u1", "hi"), writes("a1", "c1", own.to_str().unwrap())],
+    );
     world.hold(&["s1"]);
     git_says(&world, "head", Some(HEAD));
     git_says(&world, "branch", Some("master"));
     git_says(&world, "before", Some(BASE));
     // One byte, then two-byte letters: the cut may not fall inside one.
     let long = format!("x{}", "é".repeat(20_000));
-    let mut first: Vec<Value> = (0..399)
-        .map(|line| block(BLOCK_A, "function", (line, line + 1), "fn a() {}"))
-        .collect();
-    first.push(block(BLOCK_B, "function", (400, 401), &long));
+    let mut others = vec![block(BLOCK_B, "function", (0, 1), &long)];
+    others.extend((1..400).map(|line| block(BLOCK_A, "function", (line, line + 1), "fn a() {}")));
+    // trueflow reads `a.rs` first; the session's own file comes after it.
     trueflow_prints(
         &world,
         &json!([
-            {"path": "a.rs", "language": "Rust", "blocks": first},
+            {"path": "a.rs", "language": "Rust", "blocks": others},
             {"path": "b.rs", "language": "Rust", "blocks": [
                 block(BLOCK_A, "function", (0, 1), "fn a() {}"),
                 block(BLOCK_B, "function", (2, 3), "fn b() {}")]},
@@ -4404,12 +4408,32 @@ fn a_queue_longer_than_the_page_takes_is_cut_and_says_what_is_left_out() {
         (&review["pending"], &review["omitted"]),
         (&json!(402), &json!(2))
     );
-    let files = review["files"].as_array().unwrap();
-    assert_eq!(files.len(), 1);
-    let last = &files[0]["blocks"][399];
-    assert_eq!(last["cut"], true);
-    assert_eq!(last["text"].as_str().unwrap().len(), 32 * 1024 - 1);
-    assert_eq!(files[0]["blocks"][0]["cut"], false);
+    let shown: Vec<(&str, bool, usize)> = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            (
+                file["path"].as_str().unwrap(),
+                file["written"].as_bool().unwrap(),
+                file["blocks"].as_array().unwrap().len(),
+            )
+        })
+        .collect();
+    assert_eq!(shown, [("b.rs", true, 2), ("a.rs", false, 398)]);
+    let long = &review["files"][1]["blocks"][0];
+    assert_eq!(long["cut"], true);
+    assert_eq!(long["text"].as_str().unwrap().len(), 32 * 1024 - 1);
+    assert_eq!(review["files"][1]["blocks"][1]["cut"], false);
+
+    // On a branch of its own every commit is the session's, so trueflow's
+    // order stands.
+    git_says(&world, "branch", Some("feature"));
+    git_says(&world, "trunks", Some("refs/heads/master"));
+    git_says(&world, "merge-base", Some(FORK));
+    let review = server.get("/api/sessions/s1/review");
+    assert_eq!(review["files"][0]["path"], "a.rs");
+    assert_eq!(review["files"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -4581,4 +4605,96 @@ fn a_verdict_that_does_not_say_which_block_or_why_is_not_recorded() {
     assert_eq!(changed("session", json!("s3")), 409);
 
     assert_eq!(asked_of(&world, "trueflow", " mark "), Vec::<String>::new());
+}
+
+#[test]
+fn a_note_on_work_that_was_handed_on_goes_to_the_session_that_continues_it() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.session("s2", "Two", &[user("u1", "hi")]);
+    world.hold(&["s1", "s2"]);
+    let server = world.serve();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s2", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s2", "working": false}])
+    });
+    let handed_on = json!({"type": "markSuperseded", "donor": "s1", "survivor": "s2"});
+    assert_eq!(act(&server, handed_on).0, 200);
+
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| act(&server, verdict("s1", "comment", Some("see the test"))));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(command["session"], "s2");
+        assert_eq!(
+            sent.join().unwrap().1["feedback"],
+            json!({"state": "delivered", "sessionId": "s2"})
+        );
+    });
+    // The verdict itself is recorded once, for the block it is about.
+    assert_eq!(asked_of(&world, "trueflow", " mark ").len(), 1);
+}
+
+#[test]
+fn a_file_a_tool_named_through_a_symlink_is_still_the_session_s_own() {
+    let world = World::new();
+    review_tools(&world);
+    fs::create_dir_all(world.path("proj/src")).unwrap();
+    fs::write(world.path("proj/src/lib.rs"), "fn a() {}\n").unwrap();
+    std::os::unix::fs::symlink(world.path("proj"), world.path("link")).unwrap();
+    let kept = world.path("link/src/lib.rs");
+    // Written and since deleted: only its folder is left to resolve.
+    let gone = world.path("link/src/gone.rs");
+    world.session(
+        "s1",
+        "One",
+        &[
+            user("u1", "hi"),
+            writes("a1", "c1", kept.to_str().unwrap()),
+            writes("a2", "c2", gone.to_str().unwrap()),
+        ],
+    );
+    world.hold(&["s1"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    git_says(&world, "before", Some(BASE));
+    let listed = |path: &str, change: Option<&str>| {
+        let mut one = block(BLOCK_A, "function", (0, 1), "fn a() {}");
+        if let Some(change) = change {
+            one["change"] = json!(change);
+        }
+        json!({"path": path, "language": "Rust", "blocks": [one]})
+    };
+    trueflow_prints(
+        &world,
+        &json!([
+            listed("src/lib.rs", None),
+            listed("src/gone.rs", Some("deleted")),
+            listed("src/other.rs", None),
+        ]),
+        &json!([]),
+    );
+    let server = world.serve();
+
+    let review = server.get("/api/sessions/s1/review");
+    let written: Vec<(&str, bool)> = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            (
+                file["path"].as_str().unwrap(),
+                file["written"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [
+            ("src/lib.rs", true),
+            ("src/gone.rs", true),
+            ("src/other.rs", false)
+        ]
+    );
 }
