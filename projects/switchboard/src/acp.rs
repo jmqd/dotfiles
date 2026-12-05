@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
+use crate::discover;
 use crate::harness::HarnessKind;
 use crate::links::Partial;
 
@@ -120,6 +121,28 @@ impl WorkDir {
 
     fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Why a session was not resumed.
+#[derive(Debug)]
+pub enum ResumeError {
+    /// Another omp process holds the session. omp would let a second one
+    /// resume it and, at that one's first write, move it to a fork which
+    /// still answers to the old id. The daemon would then list the session
+    /// as resumed while it talks to one nobody asked for.
+    HeldElsewhere,
+    Failed(String),
+}
+
+impl std::fmt::Display for ResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResumeError::HeldElsewhere => {
+                f.write_str("the session is open in another omp, which would fork it")
+            }
+            ResumeError::Failed(why) => f.write_str(why),
+        }
     }
 }
 
@@ -335,13 +358,25 @@ impl AcpHub {
         harness: HarnessKind,
         session_id: &str,
         cwd: &WorkDir,
-    ) -> Result<String, String> {
+    ) -> Result<String, ResumeError> {
         let full_id = harness.format_id(harness.raw_id(session_id));
         if self.is_hosted(&full_id) {
             return Ok(full_id);
         }
         let raw_id = harness.raw_id(&full_id).to_owned();
-        let (starting, caps) = self.spawn_peer(harness, cwd).await?;
+        // Only omp says who holds a session.
+        if harness == HarnessKind::Omp {
+            let held = discover::held_leases(&self.bins.omp, &[raw_id.as_str()])
+                .await
+                .map_err(ResumeError::Failed)?;
+            if held.contains(&raw_id) {
+                return Err(ResumeError::HeldElsewhere);
+            }
+        }
+        let (starting, caps) = self
+            .spawn_peer(harness, cwd)
+            .await
+            .map_err(ResumeError::Failed)?;
         let params = json!({
             "sessionId": raw_id,
             "cwd": cwd.as_str(),
@@ -356,7 +391,8 @@ impl AcpHub {
             starting
                 .peer
                 .request("session/load", params, SESSION_RPC_TIMEOUT)
-                .await?;
+                .await
+                .map_err(ResumeError::Failed)?;
         }
         // Not registered when another request resumed the session meanwhile:
         // then that one hosts it.

@@ -3483,6 +3483,53 @@ fn an_agent_starts_only_in_a_directory_named_in_full() {
     );
 }
 
+#[test]
+fn a_session_that_a_terminal_took_is_not_resumed_into_a_hidden_fork() {
+    let world = World::new();
+    world.session("s-closed", "Closed work", &[user("u1", "start")]);
+    world.hold(&[]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    // The daemon lists the session as closed. Since it last looked, a
+    // terminal has opened it.
+    let closed = server.get("/api/history");
+    assert_eq!(
+        session(&closed, "s-closed")["controlMode"],
+        "resumableViaAcp"
+    );
+    world.hold(&["s-closed"]);
+
+    // omp lets a second process resume a session that another one holds,
+    // and at its first write moves it to a fork that still answers to the
+    // old id. The daemon would list the original as resumed and talk to a
+    // session nobody asked for. Asked to resume, it says who holds it.
+    let (status, why) = server.post(
+        "/api/actions",
+        json!({"type": "acpResume", "session": "s-closed"}),
+    );
+    assert_eq!(status, 409, "{why}");
+    assert!(!agent.pids.exists(), "an agent was started");
+
+    // A reply goes the way it goes for any session a terminal holds: to a
+    // fork made in the open, which takes the session's place.
+    let bearer = format!("Bearer {}", server.token);
+    let reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", bearer.as_str())],
+        &json!({"type": "sessionPrompt", "session": "s-closed", "text": "continue"}).to_string(),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let told: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        (&told["sessionId"], &told["supersededSessionId"]),
+        (&json!("acp-fork-1"), &json!("s-closed"))
+    );
+    let log = logged(&agent.log, r#""method":"session/prompt""#);
+    assert!(log.contains(r#""method":"session/fork""#), "{log}");
+    assert!(!log.contains(r#""method":"session/resume""#), "{log}");
+}
+
 /// Whether a permission request waits for the user.
 fn asked(graph: &Value) -> bool {
     graph["pendingPermissions"]

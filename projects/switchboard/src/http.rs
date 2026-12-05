@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
-use crate::acp::{AcpHub, DeliveryMode, WorkDir};
+use crate::acp::{AcpHub, DeliveryMode, ResumeError, WorkDir};
 use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
@@ -1053,7 +1053,7 @@ async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<()
             .acp
             .resume_session(harness, id, &cwd)
             .await
-            .map_err(|why| failure(StatusCode::BAD_GATEWAY, &why))?;
+            .map_err(resume_failure)?;
         return shared
             .acp
             .prompt(&resumed, text, pid, deliver_as)
@@ -1166,61 +1166,78 @@ async fn deliver_prompt(
     }
     let cwd = WorkDir::parse(&cwd_raw)
         .map_err(|why| Undelivered::Refused(StatusCode::BAD_REQUEST, why))?;
-    match control_mode {
+    // A session that a terminal holds is continued in a fork, and one that
+    // the daemon believed closed may have been taken since: see
+    // `ResumeError::HeldElsewhere`.
+    let resumed = match control_mode {
         ControlMode::ResumableViaAcp | ControlMode::AcpHosted | ControlMode::BridgeAttached => {
-            let resumed = shared
-                .acp
-                .resume_session(harness, &session, &cwd)
-                .await
-                .map_err(gateway)?;
-            shared
-                .acp
-                .prompt(&resumed, text, id, deliver_as)
-                .await
-                .map_err(gateway)?;
-            Ok(Delivered {
-                session: resumed,
-                superseded: None,
-                resumed: true,
-            })
-        }
-        ControlMode::ExternalLiveTui => {
-            let forked = shared
-                .acp
-                .fork_session(harness, &session, &cwd, None)
-                .await
-                .map_err(gateway)?;
-            shared
-                .acp
-                .prompt(&forked, text, id, deliver_as)
-                .await
-                .map_err(gateway)?;
-            let (reply, answer) = oneshot::channel();
-            if shared
-                .jobs
-                .send(Job::Mutate {
-                    mutation: Box::new(Mutation::MarkSuperseded {
-                        donor: session.clone(),
-                        survivor: forked.clone(),
-                    }),
-                    reply,
-                })
-                .await
-                .is_ok()
-            {
-                drop(answer.await);
+            match shared.acp.resume_session(harness, &session, &cwd).await {
+                Ok(resumed) => Some(resumed),
+                Err(ResumeError::HeldElsewhere) => None,
+                Err(ResumeError::Failed(why)) => return Err(gateway(why)),
             }
-            Ok(Delivered {
-                session: forked,
-                superseded: Some(session),
-                resumed: false,
-            })
         }
-        ControlMode::ReadOnly => Err(Undelivered::Refused(
-            StatusCode::CONFLICT,
-            "this session is read-only".to_owned(),
-        )),
+        ControlMode::ExternalLiveTui => None,
+        ControlMode::ReadOnly => {
+            return Err(Undelivered::Refused(
+                StatusCode::CONFLICT,
+                "this session is read-only".to_owned(),
+            ));
+        }
+    };
+    if let Some(resumed) = resumed {
+        shared
+            .acp
+            .prompt(&resumed, text, id, deliver_as)
+            .await
+            .map_err(gateway)?;
+        return Ok(Delivered {
+            session: resumed,
+            superseded: None,
+            resumed: true,
+        });
     }
+    let forked = shared
+        .acp
+        .fork_session(harness, &session, &cwd, None)
+        .await
+        .map_err(gateway)?;
+    shared
+        .acp
+        .prompt(&forked, text, id, deliver_as)
+        .await
+        .map_err(gateway)?;
+    let (reply, answer) = oneshot::channel();
+    if shared
+        .jobs
+        .send(Job::Mutate {
+            mutation: Box::new(Mutation::MarkSuperseded {
+                donor: session.clone(),
+                survivor: forked.clone(),
+            }),
+            reply,
+        })
+        .await
+        .is_ok()
+    {
+        drop(answer.await);
+    }
+    Ok(Delivered {
+        session: forked,
+        superseded: Some(session),
+        resumed: false,
+    })
+}
+
+/// Says why a session was not resumed. One that another omp holds is a
+/// conflict the caller can settle by forking; anything else went wrong at
+/// the agent.
+fn resume_failure(why: ResumeError) -> Response {
+    let status = match why {
+        ResumeError::HeldElsewhere => StatusCode::CONFLICT,
+        ResumeError::Failed(_) => StatusCode::BAD_GATEWAY,
+    };
+    failure(status, &why.to_string())
 }
 
 async fn dispatch_session_prompt(
@@ -1991,7 +2008,7 @@ async fn dispatch_action(
             };
             match shared.acp.resume_session(harness, &session, &cwd).await {
                 Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
-                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+                Err(why) => resume_failure(why),
             }
         }
         DaemonAction::AcpFork {
