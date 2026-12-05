@@ -255,14 +255,22 @@ static NSString *readToken(NSString *stateDir) {
   NSURL *url = navigationAction.request.URL;
   NSString *scheme = url.scheme.lowercaseString;
   NSString *host = url.host.lowercaseString;
-  BOOL isLocal = [host isEqualToString:@"switchboard.localhost"] ||
-                 [host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"];
-  if (!isLocal && ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"slack"])) {
-    [NSWorkspace.sharedWorkspace openURL:url];
-    decisionHandler(WKNavigationActionPolicyCancel);
+  BOOL isDaemon =
+      [scheme isEqualToString:@"http"] &&
+      url.port.unsignedIntegerValue == resolvePort(self.stateDir, self.explicitPort) &&
+      ([host isEqualToString:@"switchboard.localhost"] || [host isEqualToString:@"localhost"] ||
+       [host isEqualToString:@"127.0.0.1"]);
+  // `about:` is the page this window writes when the daemon does not answer.
+  if (isDaemon || [scheme isEqualToString:@"about"]) {
+    decisionHandler(WKNavigationActionPolicyAllow);
     return;
   }
-  decisionHandler(WKNavigationActionPolicyAllow);
+  // Links go to the system's browser or to Slack. Anything else, another
+  // site over http or a file, is not shown in a window that is signed in.
+  if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"slack"]) {
+    [NSWorkspace.sharedWorkspace openURL:url];
+  }
+  decisionHandler(WKNavigationActionPolicyCancel);
 }
 
 @end
