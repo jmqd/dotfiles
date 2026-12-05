@@ -5568,7 +5568,7 @@ function newWorktreeSession(sourceCwd = "") {
  * Waits for the graph to list the session `id`, which it does a moment
  * after the daemon starts one, and for no more than a few seconds.
  */
-async function listed(id) {
+async function untilListed(id) {
   const patience = Date.now() + 3000;
   while (!state.graph?.sessions.some((s) => s.id === id)) {
     if (Date.now() > patience) {
@@ -5582,15 +5582,20 @@ async function listed(id) {
 }
 
 /**
- * Shows the session a dialog has just started, once the graph lists it:
- * until then it has no reply box. One that was told nothing waits to be
- * told, so its reply box takes the keys.
+ * Shows the conversation of the session a dialog has just started, once the
+ * graph lists it: until then it has no reply box. One that was told nothing
+ * waits to be told, so its reply box takes the keys.
  */
 async function showStarted(sessionId, prompt) {
-  await listed(sessionId);
+  await untilListed(sessionId);
   closeSheet();
+  state.slot.tab = "chat";
   openTarget({ type: "session", id: sessionId, scope: "live" });
-  if (!prompt) executeCommand("mode.insert");
+  if (prompt) return;
+  // Its own box and no other. The command that starts a reply follows the
+  // point, which in the inbox is on another session.
+  const box = $("slot-0").querySelector(".composer textarea");
+  if (box && !box.disabled && box.dataset.sessionId === sessionId) box.focus();
 }
 
 /**
