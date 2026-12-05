@@ -1699,6 +1699,7 @@ async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {
         "transforms": &shared.transforms.transforms,
         "pipelines": &shared.transforms.pipelines,
         "allowedUrlSchemes": ["https", "slack"],
+        "harnesses": shared.acp.startable(),
     }))
     .into_response()
 }

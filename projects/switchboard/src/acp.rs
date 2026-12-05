@@ -79,6 +79,27 @@ pub struct AcpBinaries {
     pub claude_acp: PathBuf,
 }
 
+/// The harnesses a session can be started on, in the order they are offered.
+const OFFERED: [HarnessKind; 4] = [
+    HarnessKind::Omp,
+    HarnessKind::Claude,
+    HarnessKind::Gemini,
+    HarnessKind::Antigravity,
+];
+
+/// A harness a session can be started on, and whether its agent is there to
+/// start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Startable {
+    pub harness: HarnessKind,
+    /// The command that starts its agent.
+    pub program: String,
+    /// Why that command cannot be run; absent when it can. This is how
+    /// things stand when asked: starting a session is what settles it.
+    pub missing: Option<String>,
+}
+
 impl AcpBinaries {
     fn command_for(
         &self,
@@ -94,6 +115,42 @@ impl AcpBinaries {
             }
         }
     }
+
+    fn startable(&self) -> Vec<Startable> {
+        OFFERED
+            .into_iter()
+            .filter_map(|harness| {
+                let (program, args) = self.command_for(harness).ok()?;
+                let mut command = program.display().to_string();
+                for arg in args {
+                    command.push(' ');
+                    command.push_str(arg);
+                }
+                Some(Startable {
+                    harness,
+                    program: command,
+                    missing: absent(program),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Why `program` cannot be run, looked for as the system looks for it: at
+/// its path when it names one, along `PATH` when it is a bare name.
+fn absent(program: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |path: &Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+    };
+    if program.as_os_str().as_bytes().contains(&b'/') {
+        return (!runs(program)).then(|| format!("there is no program at {}", program.display()));
+    }
+    let found = std::env::var_os("PATH")
+        .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| runs(&dir.join(program))));
+    (!found).then(|| format!("{} is not on the daemon's PATH", program.display()))
 }
 
 /// The directory an agent is started in: the absolute path of a directory
@@ -309,6 +366,12 @@ impl AcpHub {
 
     pub fn is_hosted(&self, session_id: &str) -> bool {
         self.lock().sessions.contains_key(session_id)
+    }
+
+    /// The harnesses a session can be started on, in the order they are
+    /// offered, each with whether its agent is there to start.
+    pub fn startable(&self) -> Vec<Startable> {
+        self.bins.startable()
     }
 
     /// Spawns a fresh ACP session (`session/new`) and optionally sends its initial prompt.

@@ -3661,6 +3661,42 @@ fn a_session_that_has_said_nothing_yet_has_an_empty_conversation() {
 }
 
 #[test]
+fn the_page_is_told_which_harnesses_a_session_can_be_started_on() {
+    let world = World::new();
+    world.program("agy", "#!/bin/sh\n");
+    // A file nothing can run.
+    fs::write(world.path("bin/gemini"), "").unwrap();
+    let (omp, agy, gemini) = (
+        world.path("bin/omp"),
+        world.path("bin/agy"),
+        world.path("bin/gemini"),
+    );
+    let server = world.serve_with(&[
+        "--agy-bin",
+        agy.to_str().unwrap(),
+        "--gemini-bin",
+        gemini.to_str().unwrap(),
+        "--claude-acp-bin",
+        "no-such-claude-adapter",
+    ]);
+
+    // In the order they are offered, each with the command that starts it.
+    // A program named by its path is looked for there, a bare name along
+    // the daemon's PATH.
+    assert_eq!(
+        server.get("/api/config")["harnesses"],
+        json!([
+            {"harness": "omp", "program": format!("{} acp", omp.display()), "missing": null},
+            {"harness": "claude", "program": "no-such-claude-adapter",
+             "missing": "no-such-claude-adapter is not on the daemon's PATH"},
+            {"harness": "gemini", "program": format!("{} --acp", gemini.display()),
+             "missing": format!("there is no program at {}", gemini.display())},
+            {"harness": "agy", "program": format!("{} acp", agy.display()), "missing": null},
+        ])
+    );
+}
+
+#[test]
 fn an_agent_starts_only_in_a_directory_named_in_full() {
     let world = World::new();
     world.session("s-closed", "Closed work", &[user("u1", "start")]);
