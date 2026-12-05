@@ -5,6 +5,7 @@
 //! cancel, and answer interactive tool-permission requests from Switchboard.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -527,17 +528,19 @@ impl AcpHub {
     ) -> Result<(), String> {
         let perm = {
             let mut state = self.lock();
-            let matches = state
-                .permissions
-                .get(request_id)
-                .is_some_and(|p| p.view.session == session_id);
-            if !matches {
+            let Entry::Occupied(waiting) = state.permissions.entry(request_id.to_owned()) else {
+                return Err("unknown or already resolved permission request".into());
+            };
+            let view = &waiting.get().view;
+            if view.session != session_id {
                 return Err("unknown or already resolved permission request".into());
             }
-            let perm = state
-                .permissions
-                .remove(request_id)
-                .ok_or("unknown permission request")?;
+            // The agent decides what may be granted, and the user saw only
+            // these answers. The request keeps waiting for one of them.
+            if !view.options.iter().any(|o| o.option_id == option_id) {
+                return Err("the agent did not offer that answer".into());
+            }
+            let perm = waiting.remove();
             self.publish(&state);
             perm
         };

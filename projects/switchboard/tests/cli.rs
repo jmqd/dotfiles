@@ -3277,6 +3277,40 @@ fn aborting_a_turn_withdraws_the_permission_it_waited_for() {
 }
 
 #[test]
+fn a_permission_is_answered_only_with_an_option_the_agent_offered() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    start_agent_session(&world, &server);
+    let prompt = json!({"type": "sessionPrompt", "session": "acp-new-1", "text": "need-perm"});
+    assert_eq!(server.post("/api/actions", prompt).0, 200);
+    let waiting = server.wait_for(asked);
+    let request = waiting["pendingPermissions"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    let answer = |option: &str| {
+        server.post(
+            "/api/actions",
+            json!({
+                "type": "resolvePermission",
+                "session": "acp-new-1",
+                "requestId": request,
+                "optionId": option
+            }),
+        )
+    };
+
+    // The agent asked whether to allow or reject this once. An answer that
+    // allows it always is not one the user was shown.
+    assert_eq!(answer("allow_always").0, 400);
+    // The request still waits, and an answer it offered is passed on.
+    assert!(asked(&server.get("/api/graph")));
+    assert_eq!(answer("reject_once").0, 200);
+    let log = logged(&agent.log, r#""optionId":"reject_once""#);
+    assert!(!log.contains("allow_always"), "{log}");
+}
+
+#[test]
 fn an_agent_that_cannot_make_a_session_is_not_left_running() {
     let world = World::new();
     let agent = world.acp_agent(AcpAgent {
