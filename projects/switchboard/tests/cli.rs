@@ -1327,6 +1327,21 @@ fn history_lists_recent_sessions_that_are_not_open_and_nothing_older() {
 }
 
 #[test]
+fn a_history_window_too_long_to_count_is_refused() {
+    let world = World::new();
+    world.session("s1", "Kept", &[user("u1", "edit the api")]);
+    // Past about a hundred million million days the cleaning cutoff wrapped
+    // around and every stored row counted as stale.
+    let output = world.run(&["dump", "--history-days", "150000000000000"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--history-days"), "{stderr}");
+
+    let widest = world.run(&["dump", "--history-days", "36500"]);
+    assert!(widest.status.success());
+}
+
+#[test]
 fn the_drawn_graph_escapes_titles_and_honours_the_strength_filter() {
     let world = World::new();
     world.session(

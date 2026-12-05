@@ -114,8 +114,11 @@ struct Common {
     /// Do not look objects up on GitHub
     #[arg(long, global = true)]
     no_network: bool,
-    /// Days the history list reaches back
-    #[arg(long, global = true, default_value_t = 7)]
+    // Stored rows are kept for the history window and a month more. The bound
+    // keeps that sum inside what a timestamp can hold: past it the cutoff
+    // wrapped around and the daily cleaning removed every row.
+    /// Days the history list reaches back, at most 36500
+    #[arg(long, global = true, default_value_t = 7, value_parser = clap::value_parser!(u64).range(..=36_500))]
     history_days: u64,
     /// Model that writes summaries, groups sessions and infers Slack threads
     #[arg(long, global = true, default_value = "anthropic/claude-opus-5-5:low")]
