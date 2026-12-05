@@ -330,9 +330,9 @@ impl SessionObjects<'_> {
              or reviews, the issue it fixes, the thread it answers. Leave out what it only \
              looked up, compared against or passed on the way. Most sessions are about one \
              object. Pick at most three, and none when the session is about none of them.\n\n\
-             Reply with one JSON object and nothing else, listing the numbers of the picked \
-             objects:\n\
-             {\"main\": [1]}\n\n\
+             Reply with one JSON object and nothing else. `main` lists the numbers of the \
+             picked objects, and is empty when there are none:\n\
+             {\"main\": [<numbers>]}\n\n\
              Objects:\n",
         );
         for (index, object) in self.offered.iter().enumerate() {
