@@ -1,6 +1,6 @@
 # Switchboard Design
 
-Status: **v0.1 (Stages 1 to 3) is built (2026-12-04). v0.2 architecture is settled (2026-12-05) and not started; see [v0.2 Design](#v02-design) below.**
+Status: **v0.1–v0.3 built through Phase 5 (2026-12-05); see [v0.2 & v0.3 Design](#v02-design) below.**
 
 The code is in [`projects/switchboard`](../projects/switchboard). The first
 half of this document records the v0.1 build as it runs today; the second half
@@ -756,11 +756,41 @@ offers three unforced choices:
 4. **Phase 4 — `switchboard-desktop` Nix package**: thin native WebView wrapper
    installed onto `PATH` via `services.switchboard`, with auto-token sign-in
    and waiting-session indicator. A global hotkey is still to do.
+5. **Phase 5 — Graph-native entities, triage inbox, prompt transforms, watches &
+   durable workstream memory**:
+   - **Embark-style Act-at-Point (`.` / `SPC .`) & `@`-entity mentions**:
+     contextual actions on any entity or CI/review sub-anchor, plus inline `@`
+     completion (`@pr#…`, `@object:…`, `@session:…`, `@worktree:…`,
+     `@workstream:…`, `@artifact:…`) that expands structured graph context and
+     auto-pins referenced external objects on send.
+   - **Unified Triage Inbox (`SPC n`)**: single-key `NORMAL`-mode disposition
+     (`a` approve, `1..3` option choice, `x` mark seen, `z` snooze until
+     `stateDigest` changes) across permissions, waiting sessions, critical
+     overlaps, PR attention, fired watches, and unread turns.
+   - **Graph-aware prompt transforms & batch dispatch (`SPC m p/w/x`)**:
+     out-of-band multi-step transform pipelines (`POST /api/transform`,
+     `services.switchboard.transforms` & `pipelines`) with inline diff preview
+     and `Revert`, plus batch prompt/stream-move/close across `m`-marked
+     sessions.
+   - **First-class `Worktree` & `Artifact` nodes**: Magit-lite uncommitted diff
+     hunk buffer (`/api/worktrees/{id}/diff`) with per-file writer attribution
+     and 1-command sibling worktree + ACP spawn (`SPC a w`), plus rendered
+     Markdown/data/mockup artifacts (`/api/artifacts/{id}`).
+   - **Explicit agent-native watches & reactions (`SPC t`, `/api/watches`,
+     `switchboard watch`)**: free-flow natural-language watch descriptions
+     compiled into `EventTrigger`s (`Task: watch-compile`), edge-triggered on
+     deterministic entity state fingerprints, evaluated by LLM
+     (`Task: watch-evaluate`), and automatically delivered back as follow-up
+     prompts into the target session.
+   - **Durable projects & workstream memory**: persisted `projects`,
+     `durable_workstreams` (`active` | `parked` | `done`, `summary`, pinned
+     `decisions`), and `workstream_sessions` surviving closed sessions and
+     seeding new ACP spawns inside a workstream.
 
-## To do
+## Completed follow-ups
 
-- [ ] **Prompt transforms before send**: add a composer button (and a
-  `SPC`-leader command) that runs the draft in the input box through an
+- [x] **Prompt transforms before send**: add a composer button (and a
+  `SPC`-leader command / `Ctrl+Enter`) that runs the draft in the input box through an
   ordered series of transform actions before anything enters the session
   context. The user reviews the rewritten draft, then sends, edits, or
   reverts it. Example transform: "Rewrite this prompt the way an expert in
