@@ -451,8 +451,7 @@ wrong shape is dropped rather than guessed at. Replies are stored, so a
 question is asked again only when its inputs change. The default is Opus
 5.5 at low reasoning
 (`services.switchboard.model`; `null` or `--no-llm` turns model use off).
-The Slack rules are untested against real threads, and so is the choice of
-main objects.
+The Slack rules are untested against real threads.
 
 Click an object for its metadata, the GitHub record, and the transcript text
 that named it. Click a session for its conversation: your messages, the

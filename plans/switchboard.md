@@ -237,12 +237,16 @@ text. `mentioned` edges are hidden by default and never relate two sessions.
 Evidence says what a session touched, not what it is for: a session that
 works on one pull request looks many others up. So each edge also says
 whether the session is about the object (`main`). A pinned object always is.
-Among the other edges of kind `viewed` or stronger the model picks (see Model
-use). Until it has, and when its reply is unusable, the objects with the
-strongest kind of evidence are main, most touched first, at most three. A
-`mentioned` object never is. Only main objects show as a session's tags and
-in its workstream. Every edge stays under Details, in the topology and in
-the relations between sessions.
+For the rest the model picks (see Model use) among the edges of kind
+`viewed` or stronger and up to six objects the session only mentions, each
+at least three times and in the repository it works in. An agent that works
+on a pull request through git never touches it with `gh`, so the session
+only names it; what it names from other repositories is reading matter.
+Until the model has picked, and when its reply is unusable, the objects
+with the strongest kind of evidence are main, most touched first, at most
+three, and a `mentioned` object never is. Only main objects show as a
+session's tags and in its workstream. Every edge stays under Details, in
+the topology and in the relations between sessions.
 
 Over the last 70 days of real sessions these rules gave 48 `created`, 7
 `acted`, 8 `viewed`, 3 `pasted`, and 572 `mentioned` edges across 165
@@ -332,12 +336,17 @@ the reply triggers a rebuild.
   linked objects.
 - **Initiatives.** One question takes every live session and the previous
   grouping, and returns named groups of two or more.
-- **Main objects.** For a session with two or more strongly linked objects,
+- **Main objects.** For a session with two or more objects to choose from,
   which of them it is about: at most three, or none. The question lists up
   to twelve objects with kind, title, state, evidence and count, beside the
-  session's title, first prompt and last five prompts. Its digest holds the
-  first prompt and each object's key and evidence, so it is asked again when
-  the links change and not at each prompt.
+  session's title, first prompt and last five prompts. Each object has a
+  name (`o1`, `o2`) and the reply picks by name: asked for numbers, the model
+  answered with the numbers of the pull requests. Its digest holds the first
+  prompt and each object's key and evidence, so it is asked again when the
+  links change and not at each prompt. On two real sessions the replies
+  named the two pull requests one session was rebasing, both only
+  `mentioned`, and the three of the stack the other was writing, leaving out
+  four it had looked up.
 - **Slack title.** For a linked thread, from the user message around the link.
 - **Slack thread.** For a user message with at least two lines that carry a
   time of day, whether it holds a pasted thread, and if so its title,
