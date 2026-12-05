@@ -160,6 +160,13 @@ function el(tag, props, ...children) {
   return node;
 }
 
+/** Replaces a node's children with what `el` would give it: nested lists
+ * are flattened, and what is absent is left out. `replaceChildren` by itself
+ * writes `undefined`, `null` and `false` into the page. */
+function fill(node, ...children) {
+  node.replaceChildren(...children.flat(4).filter((child) => child || child === 0));
+}
+
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 
 function ago(millis) {
@@ -785,13 +792,14 @@ function patchRailNode(node, item, active0, active1) {
     const sig = `${ws.name}:${ws.summary ?? ""}:${ws.sessions.length}:${ws.overlaps}:${item.folded}`;
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
-      node.replaceChildren(
+      fill(
+        node,
         el(
           "div",
           { class: "rail-row" },
           el("span", {}, item.folded ? "▸" : "▾"),
           el("span", { class: "rail-title" }, ws.name),
-          ws.overlaps > 0 && el("span", { class: "badge warn" }, `${ws.overlaps} overlap`),
+          ws.overlaps > 0 && el("span", { class: "badge warn" }, plural(ws.overlaps, "overlap")),
           el("span", { class: "badge" }, String(ws.sessions.length)),
         ),
         ws.summary && el("div", { class: "rail-summary" }, ws.summary),
@@ -1058,7 +1066,7 @@ function renderSlot(slotIdx, container) {
   if (slotState.tab === "details") {
     slotChats[slotIdx] = null;
     body.dataset.mode = `details:${key}`;
-    body.replaceChildren(...sessionDetailsNodes(session, target.scope, data));
+    fill(body, sessionDetailsNodes(session, target.scope, data));
     return;
   }
 
@@ -1465,7 +1473,8 @@ function drawSlotPartial(slotIdx, body, session) {
 
   node.hidden = !text && !linkWorking && !acpWorking;
   if (!node.hidden) {
-    node.replaceChildren(
+    fill(
+      node,
       activeTool && el("div", { class: "who" }, `Running ${activeTool}…`),
       text
         ? el("div", { class: "text" }, text)
@@ -1706,7 +1715,7 @@ function sessionDetailsNodes(session, scope, data) {
             ),
           ),
         ),
-  ].flat(2);
+  ];
 }
 
 async function renderObjectInSlot(slotIdx, container, target) {
@@ -1834,7 +1843,8 @@ function renderSightingItem(objectId, scope, sighting, eager) {
       return;
     }
     const entry = await resp.json();
-    holder.replaceChildren(
+    fill(
+      holder,
       el("pre", {}, ...linkifyText(entry.text)),
       entry.partial && el("button", { type: "button", class: "btn", onclick: () => void load(true) }, "Show whole entry"),
     );
@@ -2016,7 +2026,8 @@ function showHoverCard(uri, pinned) {
   if (entity.kind === "session") {
     const s = entity.data;
     const objectsById = new Map((scopeData(entity.scope)?.objects ?? []).map((o) => [o.id, o]));
-    card.replaceChildren(
+    fill(
+      card,
       el(
         "div",
         { class: "rail-row" },
@@ -2049,7 +2060,8 @@ function showHoverCard(uri, pinned) {
 
   if (entity.kind === "object") {
     const o = entity.data;
-    card.replaceChildren(
+    fill(
+      card,
       el(
         "div",
         { class: "rail-row" },
@@ -2095,7 +2107,8 @@ function showHoverCard(uri, pinned) {
 
   if (entity.kind === "workstream") {
     const ws = entity.data;
-    card.replaceChildren(
+    fill(
+      card,
       el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, ws.name), closeBtn),
       ws.summary && el("p", {}, ws.summary),
       el("div", { class: "slot-meta" }, `${plural(ws.sessions.length, "session")} · ${plural(ws.overlaps, "overlap")}`),
@@ -2196,7 +2209,7 @@ function closePicker() {
 
 function openSheet(nodes) {
   const modal = $("sheet-modal");
-  modal.replaceChildren(...nodes.flat(2).filter(Boolean));
+  fill(modal, nodes);
   $("sheet-backdrop").hidden = false;
   setMode("sheet");
 }
