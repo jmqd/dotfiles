@@ -541,6 +541,23 @@
                 touch $out
               '';
 
+          switchboardWebTests =
+            pkgs.runCommand "switchboard-web-tests"
+              {
+                nativeBuildInputs = [ pkgs.nodejs_26 ];
+              }
+              ''
+                cd ${
+                  checkSource [
+                    "projects/switchboard/package.json"
+                    "projects/switchboard/web/markdown.js"
+                    "projects/switchboard/tests/markdown.test.ts"
+                  ]
+                }
+                node --test projects/switchboard/tests/markdown.test.ts
+                touch $out
+              '';
+
           bootstrapRustTests =
             pkgs.runCommand "bootstrap-rust-tests"
               {
@@ -789,6 +806,7 @@
             switchboard = local.switchboard;
             switchboard-desktop = local.switchboard.desktop;
             switchboard-extension-tests = switchboardExtensionTests;
+            switchboard-web-tests = switchboardWebTests;
             turso-merge-pr = local.turso-merge-pr;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

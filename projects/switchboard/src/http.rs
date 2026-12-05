@@ -140,6 +140,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
             }),
         )
         .route(
+            "/markdown.js",
+            get(|| {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/markdown.js"),
+                )
+            }),
+        )
+        .route(
             "/app.js",
             get(|| {
                 asset(
@@ -176,7 +185,7 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
 
 /// Paths served without signing in: the page itself, which explains how to
 /// sign in, and the request that does it.
-const PUBLIC: [&str; 4] = ["/", "/app.js", "/style.css", "/api/login"];
+const PUBLIC: [&str; 5] = ["/", "/markdown.js", "/app.js", "/style.css", "/api/login"];
 
 /// Refuses requests that a foreign page or a rebound DNS name could make, and
 /// requests for anything private that do not carry the token.
