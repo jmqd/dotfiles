@@ -3117,6 +3117,8 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
 /// How the stand-in agent that `World::acp_agent` installs behaves.
 #[derive(Clone, Copy, Default)]
 struct AcpAgent {
+    /// Says that it takes messages during a turn, the way omp says it.
+    steering: bool,
     /// Answers `session/new` with an error and keeps running.
     refuses_sessions: bool,
     /// Takes a moment to answer `initialize`.
@@ -3143,31 +3145,40 @@ case "$*" in
 esac
 echo $$ >>'@PIDS@'
 reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+number() { printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+say() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" "$1"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >>'@LOG@'
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  id=$(number "$line")
   sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
   case "$line" in
   *'"method":"initialize"'*)
     @START@
-    reply "$id" '{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}'
+    reply "$id" '@INIT@'
     ;;
   *'"method":"session/new"'*) @NEW@ ;;
   *'"method":"session/resume"'*) reply "$id" '{}' ;;
+  *'"method":"session/fork"'*) reply "$id" '{"sessionId":"acp-fork-1"}' ;;
+  # This loop reads a line only when no turn is running.
+  *'"method":"_session/steering"'*) reply "$id" '{"outcome":"promptRequired"}' ;;
   *'"method":"session/prompt"'*)
     stop=end_turn
     case "$line" in
     *'"need-perm"'*)
+      say 'Checking permission...'
       printf '{"jsonrpc":"2.0","id":"srv-perm-1","method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"tc-1","title":"Run test suite"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}\n' "$sid"
       # The turn waits for the answer; other lines may come before it.
       while IFS= read -r during; do
         printf '%s\n' "$during" >>'@LOG@'
         case "$during" in
         *'"id":"srv-perm-1"'*) break ;;
+        *'"refuse this"'*) reply "$(number "$during")" '{"outcome":"failed","reason":"the queue is full"}' ;;
+        *'"method":"_session/steering"'*) reply "$(number "$during")" '{"outcome":"injected"}' ;;
         esac
       done
       case "$during" in
       *'"outcome":"cancelled"'*) stop=cancelled ;;
+      *'"optionId":"allow_once"'*) say ' Approved!' ;;
       esac
       ;;
     *'"think"'*)
@@ -3199,12 +3210,19 @@ impl World {
         } else {
             r#"reply "$id" '{"sessionId":"acp-new-1"}'"#
         };
+        // omp says so beside its capabilities, not among them.
+        let initialized = if agent.steering {
+            r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"_meta":{"steering":{"supported":true}}}"#
+        } else {
+            r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#
+        };
         let script = ACP_AGENT
             .replace("@LEASE@", &self.path("lease.json").display().to_string())
             .replace("@LOOKS@", &files.looks.display().to_string())
             .replace("@LOG@", &files.log.display().to_string())
             .replace("@PIDS@", &files.pids.display().to_string())
             .replace("@START@", if agent.slow_start { "sleep 0.3" } else { ":" })
+            .replace("@INIT@", initialized)
             .replace("@NEW@", new);
         self.program("omp", &script);
         files
@@ -3236,15 +3254,21 @@ fn settled(pids: &str, expected: usize) -> usize {
 /// What `path` holds once it holds `needle`: a stand-in may write a line
 /// after the daemon has answered the request that caused it.
 fn logged(path: &Path, needle: &str) -> String {
+    logged_once(path, |log| log.contains(needle))
+}
+
+/// What `path` holds once `ready` holds of it.
+fn logged_once(path: &Path, ready: impl Fn(&str) -> bool) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let text = fs::read_to_string(path).unwrap_or_default();
-        if text.contains(needle) {
+        if ready(&text) {
             return text;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no {needle} in {text}"
+            "{} never held what was waited for: {text}",
+            path.display()
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -3344,6 +3368,164 @@ fn asked(graph: &Value) -> bool {
     graph["pendingPermissions"]
         .as_array()
         .is_some_and(|asked| !asked.is_empty())
+}
+
+/// Sends `text` to the stand-in's session, to be delivered as `deliver_as`.
+fn tell(server: &Server, text: &str, deliver_as: &str) {
+    let (status, why) = server.post(
+        "/api/actions",
+        json!({
+            "type": "sessionPrompt",
+            "session": "acp-new-1",
+            "text": text,
+            "deliverAs": deliver_as
+        }),
+    );
+    assert_eq!(status, 200, "{why}");
+}
+
+/// Answers the one waiting permission request with `allow_once`.
+fn allow(server: &Server, waiting: &Value) {
+    let (status, why) = server.post(
+        "/api/actions",
+        json!({
+            "type": "resolvePermission",
+            "session": "acp-new-1",
+            "requestId": waiting["pendingPermissions"][0]["requestId"],
+            "optionId": "allow_once"
+        }),
+    );
+    assert_eq!(status, 200, "{why}");
+}
+
+fn prompts(log: &str) -> usize {
+    log.matches(r#""method":"session/prompt""#).count()
+}
+
+#[test]
+fn a_message_sent_during_a_turn_waits_for_the_turn_to_end() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    start_agent_session(&world, &server);
+
+    tell(&server, "need-perm", "followUp");
+    let waiting = server.wait_for(asked);
+    // The agent is in the middle of a turn and has not said that it takes
+    // messages there. A second prompt for a session in a turn is refused at
+    // best; omp cancels the turn it is in.
+    tell(&server, "and then the docs", "followUp");
+    tell(&server, "use the staging database", "steer");
+    allow(&server, &waiting);
+
+    // Each becomes a turn of its own, in the order sent, after the turn
+    // that was running.
+    let log = logged_once(&agent.log, |log| prompts(log) == 3);
+    let at = |needle: &str| log.find(needle).unwrap();
+    assert!(
+        at(r#""optionId":"allow_once""#) < at("and then the docs"),
+        "{log}"
+    );
+    assert!(
+        at("and then the docs") < at("use the staging database"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_agent_that_takes_messages_during_a_turn_is_given_them_at_once() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent {
+        steering: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+    start_agent_session(&world, &server);
+
+    tell(&server, "need-perm", "followUp");
+    server.wait_for(asked);
+    tell(&server, "and then the docs", "followUp");
+    tell(&server, "use the staging database", "steer");
+
+    // Both go to the turn in progress by omp's method for that, each to the
+    // queue it was sent for. Neither is a prompt, which would cancel the
+    // turn.
+    let log = logged(&agent.log, "use the staging database");
+    let sent = |text: &str| log.lines().find(|line| line.contains(text)).unwrap();
+    let follow_up = sent("and then the docs");
+    assert!(
+        follow_up.contains(r#""method":"_session/steering""#)
+            && follow_up.contains(r#""queue":"followUp""#),
+        "{follow_up}"
+    );
+    let steer = sent("use the staging database");
+    assert!(
+        steer.contains(r#""method":"_session/steering""#) && !steer.contains("followUp"),
+        "{steer}"
+    );
+    assert_eq!(prompts(&log), 1, "{log}");
+}
+
+#[test]
+fn a_message_the_agent_refused_can_be_sent_again() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent {
+        steering: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+    start_agent_session(&world, &server);
+    tell(&server, "need-perm", "followUp");
+    server.wait_for(asked);
+
+    // The page sends a second try under the id of the first, so that a
+    // message that did arrive is not delivered twice. This one did not.
+    let send = || {
+        server.post(
+            "/api/actions",
+            json!({
+                "type": "sessionPrompt",
+                "session": "acp-new-1",
+                "text": "refuse this",
+                "id": "m-1"
+            }),
+        )
+    };
+    assert_eq!(send(), (502, "the queue is full".to_owned()));
+    assert_eq!(send(), (502, "the queue is full".to_owned()));
+    let log = logged(&agent.log, "refuse this");
+    assert_eq!(log.matches("refuse this").count(), 2, "{log}");
+}
+
+#[test]
+fn a_message_that_reaches_the_agent_after_its_turn_starts_the_next_turn() {
+    let world = World::new();
+    let agent = world.acp_agent(AcpAgent {
+        steering: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+    start_agent_session(&world, &server);
+
+    // The stand-in reads nothing while it thinks, so the message that is
+    // sent during this turn reaches it when the turn is over.
+    tell(&server, "think", "followUp");
+    tell(&server, "then tidy up", "followUp");
+
+    // The agent says that there is no turn to take the message into, and
+    // the message becomes a turn of its own.
+    let log = logged_once(&agent.log, |log| prompts(log) == 2);
+    let mut told = log.lines().filter(|line| line.contains("then tidy up"));
+    let offered = told.next().unwrap();
+    assert!(
+        offered.contains(r#""method":"_session/steering""#),
+        "{offered}"
+    );
+    let prompted = told.next().unwrap();
+    assert!(
+        prompted.contains(r#""method":"session/prompt""#),
+        "{prompted}"
+    );
 }
 
 #[test]
@@ -3451,65 +3633,15 @@ fn two_resumes_of_one_session_at_once_leave_one_agent_running() {
 }
 
 #[test]
-fn acp_drives_spawn_streaming_permissions_steering_fork_and_lazy_resume() {
+fn acp_drives_spawn_streaming_permissions_fork_and_lazy_resume() {
     let world = World::new();
-    let acp_log = world.path("acp.log");
     // Closed session `s-closed` sits on disk without an active terminal lease.
     world.session("s-closed", "Closed work", &[user("u1", "start")]);
     world.hold(&[]);
-
-    // Pure POSIX sh ACP stand-in supporting initialize, new, resume, fork,
-    // streaming chunks, interactive permission requests, steering, and close.
-    let acp_script = format!(
-        r#"#!/bin/sh
-case "$*" in
-*lease*) exec cat '{}' ;;
-*acp*)
-  while IFS= read -r line; do
-    printf '%s\n' "$line" >>'{}'
-    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-    case "$line" in
-    *'"method":"initialize"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"_meta":{{"steering":{{"supported":true}}}}}}}}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-new-1"}}}}\n' "$id"
-      ;;
-    *'"method":"session/resume"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
-      ;;
-    *'"method":"session/fork"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-fork-1"}}}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      case "$line" in
-      *'"need-perm"'*)
-        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Checking permission..."}}}}}}}}\n' "$sid"
-        printf '{{"jsonrpc":"2.0","id":"srv-perm-1","method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-1","title":"Run test suite"}},"options":[{{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}},{{"optionId":"reject_once","name":"Reject","kind":"reject_once"}}]}}}}\n' "$sid"
-        IFS= read -r perm_reply
-        printf '%s\n' "$perm_reply" >>'{}'
-        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":" Approved!"}}}}}}}}\n' "$sid"
-        ;;
-      esac
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
-      ;;
-    *'"method":"session/close"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
-      exit 0
-      ;;
-    esac
-  done
-  exit 0
-  ;;
-esac
-exit 3
-"#,
-        world.path("lease.json").display(),
-        acp_log.display(),
-        acp_log.display()
-    );
-    world.program("omp", &acp_script);
+    let agent = world.acp_agent(AcpAgent {
+        steering: true,
+        ..AcpAgent::default()
+    });
 
     let server = world.serve();
     let mut events = server.events();
@@ -3617,8 +3749,7 @@ exit 3
     );
     assert_eq!(close_status, 200);
 
-    let log = fs::read_to_string(&acp_log).unwrap();
-    assert!(log.contains("\"steering\":true"), "{log}");
+    let log = logged(&agent.log, r#""method":"session/close""#);
     assert!(log.contains("\"optionId\":\"allow_once\""), "{log}");
 }
 

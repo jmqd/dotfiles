@@ -599,10 +599,17 @@ therefore separates two planes:
 2. **`SessionDriver` (bidirectional control)**:
    - **`AcpDriver` (`src/acp.rs`)**: one shared Rust JSON-RPC client driving all
      sessions spawned, forked, or resumed inside Switchboard (`session/new`,
-     `resume`, `fork`, `close`, `prompt`, `cancel`, `_meta.steering`,
-     `session/update`, and `session/request_permission`). Closed sessions carry
+     `resume`, `fork`, `close`, `prompt`, `cancel`, `session/update`, and
+     `session/request_permission`). Closed sessions carry
      `ControlMode::ResumableViaAcp` and wake lazily into ACP when answered from
-     the composer.
+     the composer. A session takes one `session/prompt` at a time; a second
+     one makes `omp` cancel the turn it is in. A message sent during a turn
+     therefore goes out as `omp`'s `_session/steering` (`steer`, or
+     `_meta.steering.queue: "followUp"`) when `initialize` answered
+     `_meta.steering.supported` beside `agentCapabilities`, and falls back to a
+     prompt when the agent answers `promptRequired`. For other agents the
+     message waits in the daemon and becomes the next turn. Aborting drops
+     what waits.
    - **`OmpTuiBridge` (`extension.sock`)**: kept and upgraded for live WezTerm
      `omp` sessions, exposing `deliverAs: "steer" | "followUp" | "aside"`,
      queued-message visibility, and approval/`ask` cards. Live external TUIs in

@@ -4,8 +4,8 @@
 //! `gemini --acp`, `claude-code-acp`) to create, resume, fork, prompt, steer,
 //! cancel, and answer interactive tool-permission requests from Switchboard.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -142,7 +142,11 @@ struct HostedSession {
     raw_id: String,
     harness: HarnessKind,
     cwd: String,
+    /// A `session/prompt` is out, or about to be sent.
     working: bool,
+    /// Messages sent during a turn to an agent that takes none there, in
+    /// the order sent. Each becomes a turn when the one before it ends.
+    waiting: VecDeque<String>,
     partial: String,
     supports_steering: bool,
     taken_prompts: Vec<String>,
@@ -429,7 +433,11 @@ impl AcpHub {
         Ok(full_id)
     }
 
-    /// Sends a prompt or steering message to an ACP-hosted session.
+    /// Sends a message to an ACP-hosted session. A session takes one prompt
+    /// at a time: a second one for a session in a turn is refused by some
+    /// agents and makes omp cancel the turn. So a message sent during a turn
+    /// goes to an agent that takes messages there, and otherwise waits here
+    /// for the turn to end.
     pub async fn prompt(
         self: &Arc<Self>,
         session_id: &str,
@@ -437,7 +445,7 @@ impl AcpHub {
         prompt_id: Option<String>,
         delivery: DeliveryMode,
     ) -> Result<(), String> {
-        let (peer, raw_id, steer) = {
+        let (peer, raw_id) = {
             let mut state = self.lock();
             let hosted = state
                 .sessions
@@ -452,48 +460,104 @@ impl AcpHub {
                     hosted.taken_prompts.remove(0);
                 }
             }
-            let steer = delivery == DeliveryMode::Steer && hosted.supports_steering;
-            hosted.working = true;
-            let out = (Arc::clone(&hosted.peer), hosted.raw_id.clone(), steer);
-            self.publish(&state);
-            out
+            if !(hosted.working && hosted.supports_steering) {
+                self.prompt_or_queue(&mut state, session_id, text);
+                return Ok(());
+            }
+            (Arc::clone(&hosted.peer), hosted.raw_id.clone())
         };
-        // The graph shows a turn from its start, whatever the agent sends
-        // first.
-        self.changed.notify_one();
 
+        // omp's method for a message during a turn. It names the queue the
+        // message joins: `steering` unless told `followUp`.
         let mut params = json!({
             "sessionId": raw_id,
             "prompt": [{ "type": "text", "text": text }],
         });
-        if steer && let Some(obj) = params.as_object_mut() {
-            obj.insert("_meta".into(), json!({ "steering": true }));
+        match delivery {
+            DeliveryMode::Steer => {}
+            DeliveryMode::FollowUp | DeliveryMode::Aside => {
+                params["_meta"] = json!({ "steering": { "queue": "followUp" } });
+            }
         }
+        match offer(&peer, params).await {
+            Ok(Offered::Taken) => Ok(()),
+            // The turn ended before the agent read the message.
+            Ok(Offered::NoTurn) => {
+                let mut state = self.lock();
+                if !state.sessions.contains_key(session_id) {
+                    return Err("session is not hosted over ACP".into());
+                }
+                self.prompt_or_queue(&mut state, session_id, text);
+                Ok(())
+            }
+            Err(why) => {
+                // Not delivered, so the same message may be sent again: the
+                // page sends a retry under the id of the first try.
+                if let Some(pid) = &prompt_id
+                    && let Some(hosted) = self.lock().sessions.get_mut(session_id)
+                {
+                    hosted.taken_prompts.retain(|taken| taken != pid);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Starts a turn with `text`, or has it wait for the turn that is
+    /// running. The session must be hosted.
+    fn prompt_or_queue(self: &Arc<Self>, state: &mut HubState, session_id: &str, text: String) {
+        let Some(hosted) = state.sessions.get_mut(session_id) else {
+            return;
+        };
+        if hosted.working {
+            hosted.waiting.push_back(text);
+            return;
+        }
+        hosted.working = true;
+        let (peer, raw_id) = (Arc::clone(&hosted.peer), hosted.raw_id.clone());
+        self.publish(state);
+        // The graph shows a turn from its start, whatever the agent sends
+        // first.
+        self.changed.notify_one();
 
         let hub = Arc::clone(self);
         let sid = session_id.to_owned();
         tokio::spawn(async move {
-            if let Err(err) = peer
-                .request("session/prompt", params, Duration::from_secs(3600))
-                .await
-            {
-                eprintln!("ACP prompt on {sid} ended with error: {err}");
-            }
-            {
-                let mut state = hub.lock();
-                if let Some(hosted) = state.sessions.get_mut(&sid) {
-                    hosted.working = false;
-                    hosted.partial.clear();
+            let mut text = text;
+            loop {
+                let params = json!({
+                    "sessionId": raw_id,
+                    "prompt": [{ "type": "text", "text": text }],
+                });
+                if let Err(err) = peer
+                    .request("session/prompt", params, Duration::from_secs(3600))
+                    .await
+                {
+                    eprintln!("ACP prompt on {sid} ended with error: {err}");
                 }
-                hub.publish(&state);
+                let next = {
+                    let mut state = hub.lock();
+                    // Gone when the session was closed or its agent exited.
+                    let next = state.sessions.get_mut(&sid).and_then(|hosted| {
+                        hosted.partial.clear();
+                        let next = hosted.waiting.pop_front();
+                        hosted.working = next.is_some();
+                        next
+                    });
+                    hub.publish(&state);
+                    next
+                };
+                drop(hub.partials.send(Partial {
+                    session: sid.clone(),
+                    text: String::new(),
+                }));
+                hub.changed.notify_one();
+                match next {
+                    Some(waiting) => text = waiting,
+                    None => break,
+                }
             }
-            drop(hub.partials.send(Partial {
-                session: sid,
-                text: String::new(),
-            }));
-            hub.changed.notify_one();
         });
-        Ok(())
     }
 
     /// Cancels the active turn of an ACP-hosted session (`session/cancel`).
@@ -502,8 +566,11 @@ impl AcpHub {
             let mut state = self.lock();
             let hosted = state
                 .sessions
-                .get(session_id)
+                .get_mut(session_id)
                 .ok_or("session is not hosted over ACP")?;
+            // To abort is to stop: what waited for this turn to end would
+            // start the next one at once.
+            hosted.waiting.clear();
             let turn = (Arc::clone(&hosted.peer), hosted.raw_id.clone());
             let withdrawn = take_permissions(&mut state, session_id);
             self.publish(&state);
@@ -641,13 +708,11 @@ impl AcpHub {
                 INIT_TIMEOUT,
             )
             .await?;
-        let supports_steering = init
-            .get("agentCapabilities")
-            .and_then(|c| c.get("_meta"))
-            .and_then(|m| m.get("steering"))
-            .and_then(|s| s.get("supported"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // omp says it beside its capabilities; the protocol's place for an
+        // extension is among them.
+        let supports_steering = [&init, &init["agentCapabilities"]]
+            .iter()
+            .any(|at| at["_meta"]["steering"]["supported"] == true);
         Ok((starting, AgentCaps { supports_steering }))
     }
 
@@ -674,6 +739,7 @@ impl AcpHub {
                 harness,
                 cwd,
                 working: false,
+                waiting: VecDeque::new(),
                 partial: String::new(),
                 supports_steering: caps.supports_steering,
                 taken_prompts: Vec::new(),
@@ -918,6 +984,28 @@ fn changes_graph(kind: &str, update: Option<&Value>) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|status| status == "completed" || status == "failed"),
         _ => false,
+    }
+}
+
+/// What an agent did with a message offered to the turn it is in.
+enum Offered {
+    Taken,
+    /// No turn is running any more; the message needs a prompt of its own.
+    NoTurn,
+}
+
+/// Offers a message to the running turn by omp's `_session/steering`.
+async fn offer(peer: &RpcPeer, params: Value) -> Result<Offered, String> {
+    let reply = peer
+        .request("_session/steering", params, SESSION_RPC_TIMEOUT)
+        .await?;
+    match reply["outcome"].as_str() {
+        Some("injected") => Ok(Offered::Taken),
+        Some("promptRequired") => Ok(Offered::NoTurn),
+        _ => Err(reply["reason"]
+            .as_str()
+            .unwrap_or("the agent did not take the message")
+            .to_owned()),
     }
 }
 
