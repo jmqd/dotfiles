@@ -244,11 +244,17 @@ pub fn session_files(harness: HarnessKind, sessions_dir: &Path) -> Vec<(PathBuf,
                 };
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    let is_session = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("session-") && n.ends_with(".json"));
-                    if is_session {
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !name.starts_with("session-") {
+                        continue;
+                    }
+                    // Resuming a legacy `.json` session copies it into a
+                    // `.jsonl` beside it and writes only there from then on.
+                    let current = name.ends_with(".jsonl")
+                        || (name.ends_with(".json") && !path.with_extension("jsonl").exists());
+                    if current {
                         push_file(&mut out, path);
                     }
                 }
@@ -406,21 +412,29 @@ fn read_gemini_head(
     path: &Path,
     index: &RootIndex,
 ) -> io::Result<Option<(Header, Option<String>)>> {
-    // Path shape: `<base>/tmp/<bucket>/chats/session-*.json`.
+    // Path shape: `<base>/tmp/<bucket>/chats/session-*.json[l]`.
     let bucket = path
         .parent()
         .and_then(Path::parent)
         .and_then(Path::file_name)
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let raw = fs::read_to_string(path)?;
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+    let raw = if is_gemini_jsonl(path) {
+        // A `.jsonl` session opens with its metadata record.
+        let mut reader = BufReader::new(File::open(path)?.take(HEAD_LIMIT));
+        let mut first = Vec::new();
+        reader.read_until(b'\n', &mut first)?;
+        first
+    } else {
+        fs::read(path)?
+    };
+    let Ok(meta) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
-    let Some(raw_id) = val.get("sessionId").and_then(Value::as_str) else {
+    let Some(raw_id) = meta.get("sessionId").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let created = val
+    let created = meta
         .get("startTime")
         .and_then(Value::as_str)
         .map(str::to_owned);
@@ -440,6 +454,167 @@ fn read_gemini_head(
         },
         None,
     )))
+}
+
+fn is_gemini_jsonl(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
+/// The messages of a Gemini CLI session, as the CLI itself loads them.
+/// Before 0.71 a session was one JSON document; since then it is an
+/// append-only `.jsonl` of a metadata record, message records, and records
+/// that update both.
+#[derive(Default)]
+struct GeminiSession {
+    messages: Vec<Value>,
+    skipped_lines: u32,
+}
+
+fn read_gemini_session(path: &Path) -> io::Result<GeminiSession> {
+    let raw = fs::read(path)?;
+    let mut session = GeminiSession::default();
+    if !is_gemini_jsonl(path) {
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(mut doc) => {
+                if let Some(Value::Array(messages)) = doc.get_mut("messages").map(Value::take) {
+                    session.messages = messages;
+                }
+            }
+            Err(_) => session.skipped_lines = 1,
+        }
+        return Ok(session);
+    }
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        // A line without its newline is still being written.
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(line) {
+            Ok(record) => session.apply(record),
+            Err(_) => session.skipped_lines += 1,
+        }
+    }
+    Ok(session)
+}
+
+fn gemini_message_id(message: &Value) -> Option<&str> {
+    message.get("id").and_then(Value::as_str)
+}
+
+impl GeminiSession {
+    /// Applies one `.jsonl` record. A message record replaces the earlier
+    /// record with its id; `$rewindTo` drops that message and everything
+    /// after it; `$patch` edits, removes, or reorders messages. Of the
+    /// metadata a `$set` updates, such as `lastUpdated`, only a new message
+    /// list matters here: it replaces them all.
+    fn apply(&mut self, mut record: Value) {
+        if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
+            let keep = self
+                .messages
+                .iter()
+                .position(|m| gemini_message_id(m) == Some(id))
+                .unwrap_or(0);
+            self.messages.truncate(keep);
+        } else if let Some(patch) = record.get("$patch").filter(|p| p.is_object()) {
+            self.patch(patch);
+        } else if gemini_message_id(&record).is_some() {
+            self.upsert(record);
+        } else if let Some(Value::Array(messages)) = record
+            .get_mut("$set")
+            .and_then(|set| set.get_mut("messages"))
+            .map(Value::take)
+        {
+            self.messages = messages
+                .into_iter()
+                .filter(|m| gemini_message_id(m).is_some())
+                .collect();
+        } else if record.get("sessionId").is_some_and(Value::is_string)
+            && record.get("projectHash").is_some_and(Value::is_string)
+            && let Some(Value::Array(messages)) = record.get_mut("messages").map(Value::take)
+        {
+            for message in messages {
+                if gemini_message_id(&message).is_some() {
+                    self.upsert(message);
+                }
+            }
+        }
+    }
+
+    fn upsert(&mut self, message: Value) {
+        let id = gemini_message_id(&message);
+        match self
+            .messages
+            .iter()
+            .rposition(|m| gemini_message_id(m) == id)
+        {
+            Some(idx) => self.messages[idx] = message,
+            None => self.messages.push(message),
+        }
+    }
+
+    fn patch(&mut self, patch: &Value) {
+        self.patch_message(patch);
+        let updates = patch.get("updates").and_then(Value::as_array);
+        for update in updates.into_iter().flatten() {
+            self.patch_message(update);
+        }
+        let removed = patch.get("removeIds").and_then(Value::as_array);
+        for id in removed.into_iter().flatten().filter_map(Value::as_str) {
+            self.messages.retain(|m| gemini_message_id(m) != Some(id));
+        }
+        if let Some(order) = patch.get("orderIds").and_then(Value::as_array) {
+            let order: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
+            let rank = |m: &Value| order.iter().position(|o| Some(*o) == gemini_message_id(m));
+            // Messages the order leaves out keep their place in front.
+            let messages = std::mem::take(&mut self.messages);
+            let (mut ordered, rest): (Vec<Value>, Vec<Value>) =
+                messages.into_iter().partition(|m| rank(m).is_some());
+            ordered.sort_by_key(rank);
+            self.messages = rest;
+            self.messages.extend(ordered);
+        }
+    }
+
+    /// Applies a `$patch` update to the message it names: new content, or
+    /// results for some of a model message's tool calls.
+    fn patch_message(&mut self, patch: &Value) {
+        let Some(id) = gemini_message_id(patch) else {
+            return;
+        };
+        let Some(message) = self
+            .messages
+            .iter_mut()
+            .rfind(|m| gemini_message_id(m) == Some(id))
+        else {
+            return;
+        };
+        let is_model = message.get("type").and_then(Value::as_str) == Some("gemini");
+        let Some(fields) = message.as_object_mut() else {
+            return;
+        };
+        if let Some(content) = patch.get("content") {
+            fields.insert("content".to_owned(), content.clone());
+        }
+        if is_model
+            && let Some(results) = patch.get("toolCalls").and_then(Value::as_array)
+            && let Some(calls) = fields.get_mut("toolCalls").and_then(Value::as_array_mut)
+        {
+            for result in results {
+                if let Some(call_id) = result.get("id").and_then(Value::as_str)
+                    && let Some(output) = result.get("result")
+                    && let Some(call) = calls
+                        .iter_mut()
+                        .find(|c| c.get("id").and_then(Value::as_str) == Some(call_id))
+                        .and_then(Value::as_object_mut)
+                {
+                    call.insert("result".to_owned(), output.clone());
+                }
+            }
+        }
+    }
 }
 
 fn read_codex_head(path: &Path) -> io::Result<Option<(Header, Option<String>)>> {
@@ -605,14 +780,20 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
             let Some(content) = val.get("message").and_then(|m| m.get("content")) else {
                 return;
             };
+            let typed = !is_claude_meta(&val);
             match content {
-                Value::String(text) => facts.ingest_user_text(text, &place, ctx),
+                Value::String(text) if typed && !is_system_reminder(text) => {
+                    facts.ingest_user_text(text, &place, ctx);
+                }
                 Value::Array(blocks) => {
                     let mut user_texts = Vec::new();
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str) {
                             Some("text") => {
-                                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                if typed
+                                    && let Some(t) = block.get("text").and_then(Value::as_str)
+                                    && !is_system_reminder(t)
+                                {
                                     user_texts.push(t);
                                 }
                             }
@@ -688,8 +869,25 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
             facts.tail.last = Last::Assistant { stop_reason };
             facts.tail.exit = None;
         }
+        "custom-title" => {
+            if let Some(title) = val.get("customTitle").and_then(Value::as_str)
+                && !title.trim().is_empty()
+            {
+                facts.title = Some(title.trim().to_owned());
+            }
+        }
         _ => {}
     }
+}
+
+/// Claude Code writes `isMeta` user entries and `<system-reminder>` blocks
+/// into the conversation; the person typed neither.
+fn is_claude_meta(entry: &Value) -> bool {
+    entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_system_reminder(text: &str) -> bool {
+    text.trim_start().starts_with("<system-reminder>")
 }
 
 fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>) {
@@ -711,7 +909,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
     match kind {
         "USER_INPUT" => {
             if let Some(content) = val.get("content").and_then(Value::as_str) {
-                facts.ingest_user_text(content, &place, ctx);
+                facts.ingest_user_text(agy_user_text(content), &place, ctx);
             }
         }
         "PLANNER_RESPONSE" => {
@@ -765,6 +963,17 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
     }
 }
 
+/// Antigravity wraps what the person typed in `<USER_REQUEST>` and appends
+/// metadata and settings blocks after it.
+fn agy_user_text(content: &str) -> &str {
+    let Some(rest) = content.trim_start().strip_prefix("<USER_REQUEST>") else {
+        return content;
+    };
+    rest.split_once("</USER_REQUEST>")
+        .map_or(rest, |(request, _)| request)
+        .trim()
+}
+
 fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::Result<Facts> {
     let cursor = full_cursor(path)?;
     if let Some(previous) = previous
@@ -772,17 +981,11 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
     {
         return Ok(previous);
     }
-    let raw = fs::read_to_string(path)?;
+    let session = read_gemini_session(path)?;
     let mut facts = Facts::default();
     facts.cursor = cursor;
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        facts.skipped_lines = 1;
-        return Ok(facts);
-    };
-    let Some(messages) = val.get("messages").and_then(Value::as_array) else {
-        return Ok(facts);
-    };
-    for (idx, msg) in messages.iter().enumerate() {
+    facts.skipped_lines = session.skipped_lines;
+    for (idx, msg) in session.messages.iter().enumerate() {
         let entry_id = msg
             .get("id")
             .and_then(Value::as_str)
@@ -1189,14 +1392,20 @@ fn read_claude_conversation(
                 let Some(content) = val.get("message").and_then(|m| m.get("content")) else {
                     continue;
                 };
+                let typed = !is_claude_meta(&val);
                 match content {
-                    Value::String(s) => push_user_turn(&mut turns, &mut run, id, at, s),
+                    Value::String(s) if typed && !is_system_reminder(s) => {
+                        push_user_turn(&mut turns, &mut run, id, at, s);
+                    }
                     Value::Array(blocks) => {
                         let mut texts = Vec::new();
                         for block in blocks {
                             match block.get("type").and_then(Value::as_str) {
                                 Some("text") => {
-                                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                    if typed
+                                        && let Some(t) = block.get("text").and_then(Value::as_str)
+                                        && !is_system_reminder(t)
+                                    {
                                         texts.push(t);
                                     }
                                 }
@@ -1287,7 +1496,7 @@ fn read_agy_conversation(
         match val.get("type").and_then(Value::as_str) {
             Some("USER_INPUT") => {
                 if let Some(text) = val.get("content").and_then(Value::as_str) {
-                    push_user_turn(&mut turns, &mut run, id, at, text);
+                    push_user_turn(&mut turns, &mut run, id, at, agy_user_text(text));
                 }
             }
             Some("PLANNER_RESPONSE") => {
@@ -1342,57 +1551,49 @@ fn read_gemini_conversation(
     limit: usize,
     before: Option<&str>,
 ) -> io::Result<Conversation> {
-    let raw = fs::read_to_string(path)?;
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Ok(Conversation {
-            turns: Vec::new(),
-            earlier: None,
-        });
-    };
+    let session = read_gemini_session(path)?;
     let mut turns = Vec::new();
     let mut run: Option<PendingAssistant> = None;
-    if let Some(messages) = val.get("messages").and_then(Value::as_array) {
-        for (idx, msg) in messages.iter().enumerate() {
-            let id = msg
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("msg-{idx}"));
-            let at = msg
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            match msg.get("type").and_then(Value::as_str) {
-                Some("user") => {
-                    let text = collect_value_texts(msg.get("content")).join("\n");
-                    push_user_turn(&mut turns, &mut run, id, at, &text);
-                }
-                Some("gemini" | "model") => {
-                    let cur = run.get_or_insert_with(|| PendingAssistant::new(id.clone(), at));
-                    let text = collect_value_texts(msg.get("content")).join("\n");
-                    cur.push_text(&text);
-                    if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
-                        for (cidx, call) in calls.iter().enumerate() {
-                            let cid = call
-                                .get("id")
+    for (idx, msg) in session.messages.iter().enumerate() {
+        let id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("msg-{idx}"));
+        let at = msg
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match msg.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                let text = collect_value_texts(msg.get("content")).join("\n");
+                push_user_turn(&mut turns, &mut run, id, at, &text);
+            }
+            Some("gemini" | "model") => {
+                let cur = run.get_or_insert_with(|| PendingAssistant::new(id.clone(), at));
+                let text = collect_value_texts(msg.get("content")).join("\n");
+                cur.push_text(&text);
+                if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
+                    for (cidx, call) in calls.iter().enumerate() {
+                        let cid = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{id}:{cidx}"));
+                        let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+                        let res = call.get("result").map(|r| {
+                            let out = collect_value_texts(Some(r)).join("\n");
+                            let failed = call
+                                .get("status")
                                 .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("{id}:{cidx}"));
-                            let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-                            let res = call.get("result").map(|r| {
-                                let out = collect_value_texts(Some(r)).join("\n");
-                                let failed = call
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| s == "error");
-                                (clip(out.trim(), RESULT_CHARS), failed)
-                            });
-                            cur.push_tool(&cid, name, call.get("args"), res);
-                        }
+                                .is_some_and(|s| s == "error");
+                            (clip(out.trim(), RESULT_CHARS), failed)
+                        });
+                        cur.push_tool(&cid, name, call.get("args"), res);
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     if let Some(prev) = run
@@ -1575,18 +1776,14 @@ pub fn read_entry_by_id(
 }
 
 fn read_gemini_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, EvidenceError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let session = match read_gemini_session(path) {
+        Ok(session) => session,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(EvidenceError::Unavailable);
         }
         Err(err) => return Err(EvidenceError::Io(err)),
     };
-    let val: Value = serde_json::from_str(&raw).map_err(|_| EvidenceError::Unavailable)?;
-    let messages = val
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or(EvidenceError::Unavailable)?;
+    let messages = &session.messages;
     let found = messages
         .get(sighting.offset as usize)
         .filter(|m| {
@@ -1656,11 +1853,14 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
                 .get("created_at")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let mut parts = collect_value_texts(
-                val.get("content")
-                    .or_else(|| val.get("output"))
-                    .or_else(|| val.get("result")),
-            );
+            let content = val
+                .get("content")
+                .or_else(|| val.get("output"))
+                .or_else(|| val.get("result"));
+            let mut parts = match (role.as_str(), content) {
+                ("user", Some(Value::String(text))) => vec![agy_user_text(text).to_owned()],
+                _ => collect_value_texts(content),
+            };
             if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
                     parts.push(call.to_string());
@@ -1699,8 +1899,7 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
                 .map(str::to_owned);
             let body = val
                 .get("payload")
-                .map(Value::to_string)
-                .unwrap_or_else(|| val.to_string());
+                .map_or_else(|| val.to_string(), codex_payload_text);
             (role, at, body)
         }
     };
@@ -1710,6 +1909,28 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
         at,
         text,
         truncated,
+    }
+}
+
+/// The text of a Codex record: what a message says, what a call was given,
+/// or what it printed.
+fn codex_payload_text(payload: &Value) -> String {
+    let text = match payload.get("type").and_then(Value::as_str) {
+        Some("message") => Some(collect_codex_message_texts(payload.get("content")).join("\n")),
+        Some("function_call") => payload.get("arguments").map(plain_text),
+        Some("custom_tool_call") => payload.get("input").map(plain_text),
+        Some("function_call_output" | "custom_tool_call_output") => {
+            Some(collect_value_texts(payload.get("output")).join("\n"))
+        }
+        _ => None,
+    };
+    text.unwrap_or_else(|| payload.to_string())
+}
+
+fn plain_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -1799,5 +2020,525 @@ mod tests {
                         number: 88,
                     }
         }));
+    }
+
+    /// Writes `lines` as JSONL and returns the byte offset of each line.
+    fn write_jsonl(path: &Path, lines: &[Value]) -> Vec<u64> {
+        let mut body = String::new();
+        let mut offsets = Vec::new();
+        for line in lines {
+            offsets.push(body.len() as u64);
+            body.push_str(&format!("{line}\n"));
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        offsets
+    }
+
+    fn human() -> Context<'static> {
+        Context {
+            default_repo: None,
+            human: true,
+            cwd: "/work/proj",
+        }
+    }
+
+    fn at(entry_id: &str, offset: u64) -> Sighting {
+        Sighting {
+            entry_id: entry_id.to_owned(),
+            offset,
+            at: None,
+            needle: String::new(),
+        }
+    }
+
+    fn user_texts(conversation: &Conversation) -> Vec<&str> {
+        conversation
+            .turns
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::User { text, .. } => Some(text.as_str()),
+                Turn::Assistant { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Adds `text` to the end of the file at `path`, which keeps its inode.
+    fn append(path: &Path, text: &str) {
+        let mut body = fs::read_to_string(path).unwrap();
+        body.push_str(text);
+        fs::write(path, body).unwrap();
+    }
+
+    fn tool_results(conversation: &Conversation) -> Vec<Option<&str>> {
+        conversation
+            .turns
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Assistant { steps, .. } => Some(steps),
+                Turn::User { .. } => None,
+            })
+            .flatten()
+            .filter_map(|step| match step {
+                Step::Tool(tool) => Some(tool.result.as_deref()),
+                Step::Text { .. } => None,
+            })
+            .collect()
+    }
+
+    fn gemini_index() -> RootIndex {
+        RootIndex {
+            agy_workspaces: HashMap::new(),
+            gemini_projects: HashMap::from([("widgets".to_owned(), "/work/proj".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn gemini_jsonl_sessions_are_listed_once_beside_the_legacy_file_they_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("widgets/chats");
+        fs::create_dir_all(&chats).unwrap();
+        for name in [
+            "session-2025-11-22T03-13-old1.json",
+            "session-2025-11-22T03-17-both.json",
+            "session-2025-11-22T03-17-both.jsonl",
+            "session-2026-12-05T02-03-new1.jsonl",
+            "session-2026-12-05T02-03-new1.jsonl.tmp-42",
+            "logs.json",
+        ] {
+            fs::write(chats.join(name), "{}\n").unwrap();
+        }
+        let mut names: Vec<String> = session_files(HarnessKind::Gemini, dir.path())
+            .into_iter()
+            .map(|(path, _, _)| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "session-2025-11-22T03-13-old1.json",
+                "session-2025-11-22T03-17-both.jsonl",
+                "session-2026-12-05T02-03-new1.jsonl",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gemini_jsonl_session_is_read_through_its_updates_rewinds_and_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("widgets/chats/session-2026-12-05T02-03-g1.jsonl");
+        let user = |id: &str, text: &str| {
+            json!({
+                "id": id,
+                "timestamp": "2026-12-05T02:03:01Z",
+                "type": "user",
+                "content": [{ "text": text }]
+            })
+        };
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "sessionId": "g1",
+                    "projectHash": "h1",
+                    "startTime": "2026-12-05T02:03:00Z",
+                    "lastUpdated": "2026-12-05T02:03:00Z",
+                    "kind": "main"
+                }),
+                user("m1", "Review https://github.com/acme/widgets/pull/7"),
+                json!({ "$set": { "lastUpdated": "2026-12-05T02:03:01Z" } }),
+                json!({
+                    "id": "m2",
+                    "timestamp": "2026-12-05T02:03:02Z",
+                    "type": "gemini",
+                    "content": "Reading it.",
+                    "toolCalls": [{
+                        "id": "t1",
+                        "name": "read_file",
+                        "args": { "path": "src/lib.rs" }
+                    }]
+                }),
+                json!({ "$patch": { "updates": [{
+                    "id": "m2",
+                    "toolCalls": [{
+                        "id": "t1",
+                        "result": [{ "functionResponse": {
+                            "id": "t1",
+                            "name": "read_file",
+                            "response": { "output": "fn main() {}" }
+                        } }]
+                    }]
+                }] } }),
+                user("m3", "Never mind"),
+                json!({ "$rewindTo": "m3" }),
+                user("m4", "Fix the loop"),
+                user("m4", "Fix the loop in main"),
+                json!({ "$set": { "lastUpdated": "2026-12-05T02:03:05Z" } }),
+            ],
+        );
+        append(&path, "not json\n{\"id\":\"m5\",\"type\":\"user\",\"con");
+
+        let (header, title) = read_head(HarnessKind::Gemini, &path, &gemini_index())
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.id, "gemini:g1");
+        assert_eq!(header.cwd, "/work/proj");
+        assert_eq!(header.created.as_deref(), Some("2026-12-05T02:03:00Z"));
+        assert_eq!(title, None);
+
+        let facts = scan(HarnessKind::Gemini, &path, None, &human()).unwrap();
+        assert_eq!(
+            facts.first_prompt.as_deref(),
+            Some("Review https://github.com/acme/widgets/pull/7")
+        );
+        assert_eq!(
+            facts.recent_prompts,
+            [
+                "Review https://github.com/acme/widgets/pull/7",
+                "Fix the loop in main"
+            ]
+        );
+        assert!(facts.tail.pending_tools.is_empty());
+        assert_eq!(facts.tail.last, Last::User);
+        assert_eq!(facts.skipped_lines, 1);
+
+        let conversation = read_conversation(HarnessKind::Gemini, &path, 10, None).unwrap();
+        assert_eq!(
+            user_texts(&conversation),
+            [
+                "Review https://github.com/acme/widgets/pull/7",
+                "Fix the loop in main"
+            ]
+        );
+        assert_eq!(tool_results(&conversation), [Some("fn main() {}")]);
+
+        let entry = read_entry(HarnessKind::Gemini, &path, &at("m4", 2)).unwrap();
+        assert_eq!(entry.role, "user");
+        assert_eq!(entry.text, "Fix the loop in main");
+    }
+
+    #[test]
+    fn gemini_patches_remove_reorder_and_replace_messages_as_the_cli_does() {
+        let ids = |session: &GeminiSession| -> Vec<String> {
+            session
+                .messages
+                .iter()
+                .filter_map(gemini_message_id)
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut session = GeminiSession::default();
+        for id in ["a", "b", "c"] {
+            session.apply(json!({ "id": id, "type": "user", "content": id }));
+        }
+        session.apply(json!({ "$patch": { "removeIds": ["b"], "orderIds": ["c", "a"] } }));
+        assert_eq!(ids(&session), ["c", "a"]);
+
+        session.apply(json!({ "$patch": { "id": "a", "content": "changed" } }));
+        assert_eq!(session.messages[1]["content"], "changed");
+
+        session.apply(json!({ "$rewindTo": "unknown" }));
+        assert!(session.messages.is_empty());
+
+        session.apply(json!({ "$set": { "lastUpdated": "2026-12-05T02:03:05Z" } }));
+        session.apply(json!({ "$set": {
+            "messages": [{ "id": "z", "type": "user", "content": "Fresh start" }, 7]
+        } }));
+        assert_eq!(ids(&session), ["z"]);
+
+        for odd in [
+            json!({ "$set": 5 }),
+            json!({ "$patch": { "updates": [{ "id": "nope", "content": "x" }, 3] } }),
+            json!({ "$patch": { "removeIds": [3], "orderIds": [null] } }),
+            json!({ "type": "user" }),
+            json!([1, 2]),
+        ] {
+            session.apply(odd);
+        }
+        assert_eq!(ids(&session), ["z"]);
+    }
+
+    #[test]
+    fn empty_and_unfinished_gemini_jsonl_sessions_read_as_empty_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("widgets/chats");
+        fs::create_dir_all(&chats).unwrap();
+        let empty = chats.join("session-2026-12-05T02-04-empty.jsonl");
+        fs::write(&empty, "").unwrap();
+        let unfinished = chats.join("session-2026-12-05T02-05-cut.jsonl");
+        fs::write(&unfinished, r#"{"sessionId":"g3","projectHash":"h"#).unwrap();
+
+        for path in [&empty, &unfinished] {
+            assert!(
+                read_head(HarnessKind::Gemini, path, &gemini_index())
+                    .unwrap()
+                    .is_none()
+            );
+            let facts = scan(HarnessKind::Gemini, path, None, &human()).unwrap();
+            assert_eq!(facts.first_prompt, None);
+            assert_eq!(facts.skipped_lines, 0);
+            let conversation = read_conversation(HarnessKind::Gemini, path, 10, None).unwrap();
+            assert!(conversation.turns.is_empty());
+            assert!(matches!(
+                read_entry(HarnessKind::Gemini, path, &at("m1", 0)),
+                Err(EvidenceError::Unavailable)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_legacy_gemini_json_session_still_reads_as_one_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("widgets/chats/session-2025-11-22T03-13-old1.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let doc = json!({
+            "sessionId": "old1",
+            "projectHash": "h0",
+            "startTime": "2025-11-22T03:13:00Z",
+            "lastUpdated": "2025-11-22T03:14:00Z",
+            "messages": [
+                {
+                    "id": "o1",
+                    "timestamp": "2025-11-22T03:13:01Z",
+                    "type": "user",
+                    "content": "Inspect the cache"
+                },
+                {
+                    "id": "o2",
+                    "timestamp": "2025-11-22T03:13:05Z",
+                    "type": "gemini",
+                    "content": "It is cold.",
+                    "toolCalls": [{ "id": "t1", "name": "ls", "args": {}, "result": "cache.db" }]
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let (header, _) = read_head(HarnessKind::Gemini, &path, &gemini_index())
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.id, "gemini:old1");
+        assert_eq!(header.created.as_deref(), Some("2025-11-22T03:13:00Z"));
+        let facts = scan(HarnessKind::Gemini, &path, None, &human()).unwrap();
+        assert_eq!(facts.first_prompt.as_deref(), Some("Inspect the cache"));
+        assert_eq!(facts.skipped_lines, 0);
+        let conversation = read_conversation(HarnessKind::Gemini, &path, 10, None).unwrap();
+        assert_eq!(user_texts(&conversation), ["Inspect the cache"]);
+        assert_eq!(tool_results(&conversation), [Some("cache.db")]);
+        let entry = read_entry(HarnessKind::Gemini, &path, &at("o2", 1)).unwrap();
+        assert_eq!(entry.role, "assistant");
+        assert!(entry.text.starts_with("It is cold."));
+    }
+
+    #[test]
+    fn antigravity_prompts_are_read_from_inside_the_user_request_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("brain/a1/.system_generated/logs/transcript.jsonl");
+        let offsets = write_jsonl(
+            &path,
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "created_at": "2026-12-05T02:01:00Z",
+                    "content": "<USER_REQUEST>\nPolish the docs\nfor the release\n\
+                        </USER_REQUEST>\n<ADDITIONAL_METADATA>\n\
+                        The current local time is: 2026-12-05T02:01:00Z.\n\
+                        </ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\n\
+                        mode: fast\n</USER_SETTINGS_CHANGE>"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "created_at": "2026-12-05T02:01:05Z",
+                    "content": "Done."
+                }),
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 2,
+                    "created_at": "2026-12-05T02:02:00Z",
+                    "content": "Then tag it"
+                }),
+            ],
+        );
+
+        let facts = scan(HarnessKind::Antigravity, &path, None, &human()).unwrap();
+        assert_eq!(
+            facts.first_prompt.as_deref(),
+            Some("Polish the docs\nfor the release")
+        );
+        assert_eq!(
+            facts.recent_prompts,
+            ["Polish the docs\nfor the release", "Then tag it"]
+        );
+        let conversation = read_conversation(HarnessKind::Antigravity, &path, 10, None).unwrap();
+        assert_eq!(
+            user_texts(&conversation),
+            ["Polish the docs\nfor the release", "Then tag it"]
+        );
+        let entry = read_entry(HarnessKind::Antigravity, &path, &at("", offsets[0])).unwrap();
+        assert_eq!(entry.role, "user");
+        assert_eq!(entry.text, "Polish the docs\nfor the release");
+    }
+
+    #[test]
+    fn claude_system_reminders_and_meta_entries_are_not_the_users_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("-work-proj/c2.jsonl");
+        let user = |uuid: &str, content: Value| {
+            json!({
+                "type": "user",
+                "sessionId": "c2",
+                "uuid": uuid,
+                "cwd": "/work/proj",
+                "timestamp": "2026-12-05T01:00:00Z",
+                "message": { "role": "user", "content": content }
+            })
+        };
+        let mut meta = user(
+            "u2",
+            json!([{ "type": "text", "text": "[Image: source: /tmp/shot.png]" }]),
+        );
+        meta["isMeta"] = json!(true);
+        write_jsonl(
+            &path,
+            &[
+                user(
+                    "u1",
+                    json!([
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nNo folder was chosen.\n</system-reminder>\n"
+                        },
+                        { "type": "text", "text": "Fix the bug" }
+                    ]),
+                ),
+                json!({
+                    "type": "assistant",
+                    "sessionId": "c2",
+                    "uuid": "a1",
+                    "timestamp": "2026-12-05T01:00:05Z",
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "Fixed." }]
+                    }
+                }),
+                meta,
+                user(
+                    "u3",
+                    json!("  <system-reminder>\nToday is Friday.\n</system-reminder>"),
+                ),
+            ],
+        );
+
+        let facts = scan(HarnessKind::Claude, &path, None, &human()).unwrap();
+        assert_eq!(facts.first_prompt.as_deref(), Some("Fix the bug"));
+        assert_eq!(facts.recent_prompts, ["Fix the bug"]);
+        assert_eq!(
+            facts.tail.last,
+            Last::Assistant {
+                stop_reason: "stop".to_owned()
+            }
+        );
+        let conversation = read_conversation(HarnessKind::Claude, &path, 10, None).unwrap();
+        assert_eq!(user_texts(&conversation), ["Fix the bug"]);
+    }
+
+    #[test]
+    fn a_claude_rename_after_the_head_lines_is_the_scanned_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("-work-proj/c3.jsonl");
+        let title =
+            |name: &str| json!({ "type": "custom-title", "sessionId": "c3", "customTitle": name });
+        let mut lines = vec![
+            title("First name"),
+            json!({
+                "type": "user",
+                "sessionId": "c3",
+                "uuid": "u1",
+                "cwd": "/work/proj",
+                "timestamp": "2026-12-05T01:00:00Z",
+                "message": { "role": "user", "content": "Start" }
+            }),
+        ];
+        lines.extend((0..70).map(|i| json!({ "type": "file-history-snapshot", "messageId": i })));
+        write_jsonl(&path, &lines);
+        let facts = scan(HarnessKind::Claude, &path, None, &human()).unwrap();
+        assert_eq!(facts.title.as_deref(), Some("First name"));
+
+        append(&path, &format!("{}\n", title("Renamed")));
+        let facts = scan(HarnessKind::Claude, &path, Some(facts), &human()).unwrap();
+        assert_eq!(facts.title.as_deref(), Some("Renamed"));
+        let (_, head_title) = read_head(HarnessKind::Claude, &path, &RootIndex::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(head_title.as_deref(), Some("First name"));
+    }
+
+    #[test]
+    fn codex_evidence_is_the_text_of_the_message_call_or_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026/12/05/rollout-x1.jsonl");
+        let item = |payload: Value| {
+            json!({
+                "timestamp": "2026-12-05T02:02:01Z",
+                "type": "response_item",
+                "payload": payload
+            })
+        };
+        let offsets = write_jsonl(
+            &path,
+            &[
+                json!({
+                    "timestamp": "2026-12-05T02:02:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": "x1", "cwd": "/work/proj" }
+                }),
+                item(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "<environment_context>\n</environment_context>" },
+                        { "type": "input_text", "text": "a 10:42\nb 10:43" }
+                    ]
+                })),
+                item(json!({
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"ls\"}"
+                })),
+                item(json!({
+                    "type": "custom_tool_call",
+                    "call_id": "c2",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** End Patch\n"
+                })),
+                item(json!({
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "a.rs\nb.rs"
+                })),
+                item(json!({ "type": "reasoning", "summary": [] })),
+            ],
+        );
+        let text = |line: usize| {
+            read_entry(HarnessKind::Codex, &path, &at("", offsets[line]))
+                .unwrap()
+                .text
+        };
+        assert_eq!(text(1), "a 10:42\nb 10:43");
+        assert_eq!(text(2), "{\"cmd\":\"ls\"}");
+        assert_eq!(text(3), "*** Begin Patch\n*** End Patch\n");
+        assert_eq!(text(4), "a.rs\nb.rs");
+        let other: Value = serde_json::from_str(&text(5)).unwrap();
+        assert_eq!(other, json!({ "type": "reasoning", "summary": [] }));
     }
 }

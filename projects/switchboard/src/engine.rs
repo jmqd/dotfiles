@@ -1774,7 +1774,8 @@ impl Engine {
             .and_then(|facts| facts.first_prompt.as_deref())
             .and_then(|prompt| prompt.lines().find(|line| !line.trim().is_empty()))
             .map(|line| clip(line.trim(), TITLE_CHARS));
-        match (&session.head.title, prompt_title) {
+        let scanned_title = self.facts(session).and_then(|facts| facts.title.as_ref());
+        match (scanned_title.or(session.head.title.as_ref()), prompt_title) {
             (Some(title), _) => {
                 let origin = match harness {
                     HarnessKind::Omp | HarnessKind::Pi => TitleOrigin::Omp,

@@ -176,7 +176,7 @@ impl Engine {
                 if (need_name || need_summary) && facts.first_prompt.is_some() =>
             {
                 let digest = SessionDigest {
-                    title: session.head.title.as_deref(),
+                    title: facts.title.as_deref().or(session.head.title.as_deref()),
                     first_prompt: facts.first_prompt.as_deref(),
                     recent_prompts: &facts.recent_prompts,
                     last_assistant: facts.last_assistant.as_deref(),

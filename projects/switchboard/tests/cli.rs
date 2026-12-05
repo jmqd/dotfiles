@@ -2341,12 +2341,13 @@ fn observes_claude_antigravity_gemini_and_codex_sessions_with_conversations_and_
     );
     world.hold(&["s1"]);
 
-    // 2. Claude Code session creating PR #99 and named via custom-title.
+    // 2. Claude Code session creating PR #99, named via custom-title and
+    //    renamed after the lines the session head is read from.
     let claude_dir = world.path("claude");
     let claude_bucket = claude_dir.join("projects/-proj");
     fs::create_dir_all(&claude_bucket).unwrap();
     let claude_file = claude_bucket.join("c-live.jsonl");
-    let claude_lines = [
+    let mut claude_lines = vec![
         json!({
             "type": "custom-title",
             "sessionId": "c-live",
@@ -2403,6 +2404,13 @@ fn observes_claude_antigravity_gemini_and_codex_sessions_with_conversations_and_
             }
         }),
     ];
+    claude_lines
+        .extend((0..70).map(|i| json!({ "type": "file-history-snapshot", "messageId": i })));
+    claude_lines.push(json!({
+        "type": "custom-title",
+        "sessionId": "c-live",
+        "customTitle": "Claude PR 99 shipped"
+    }));
     fs::write(
         &claude_file,
         claude_lines
@@ -2444,7 +2452,10 @@ printf '[{"sessionId":"c-live"}]\n'
             "type": "USER_INPUT",
             "step_index": 0,
             "created_at": "2026-12-05T02:01:00Z",
-            "content": format!("Polish {pr_url}")
+            "content": format!(
+                "<USER_REQUEST>\nPolish {pr_url}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n\
+                 The current local time is: 2026-12-05T02:01:00Z.\n</ADDITIONAL_METADATA>"
+            )
         }),
         json!({
             "type": "PLANNER_RESPONSE",
@@ -2561,6 +2572,39 @@ printf '[{"sessionId":"c-live"}]\n'
     )
     .unwrap();
 
+    // 6. Gemini CLI 0.71 session: a metadata line, then message and update records.
+    let gemini_new = [
+        json!({
+            "sessionId": "g-new",
+            "projectHash": "h-widgets",
+            "startTime": "2026-12-05T01:40:00Z",
+            "lastUpdated": "2026-12-05T01:40:00Z",
+            "kind": "main"
+        }),
+        json!({
+            "id": "gn1",
+            "timestamp": "2026-12-05T01:40:01Z",
+            "type": "user",
+            "content": [{ "text": "Trace the flaky test" }]
+        }),
+        json!({ "$set": { "lastUpdated": "2026-12-05T01:40:01Z" } }),
+        json!({
+            "id": "gn2",
+            "timestamp": "2026-12-05T01:40:09Z",
+            "type": "gemini",
+            "content": [{ "text": "It races on the clock." }]
+        }),
+        json!({ "$set": { "lastUpdated": "2026-12-05T01:40:09Z" } }),
+    ];
+    fs::write(
+        gemini_chats.join("session-2026-12-05T01-40-g-new.jsonl"),
+        gemini_new
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+
     // Stand-in lsof reports `agy/presence/a-live.lock` and `codex/.../rollout-2026-x-live.jsonl` open.
     world.program(
         "lsof",
@@ -2607,7 +2651,7 @@ printf '[{"sessionId":"c-live"}]\n'
 
     let c_view = session(&graph, "claude:c-live");
     assert_eq!(c_view["harness"], "claude");
-    assert_eq!(c_view["title"], "Claude PR 99");
+    assert_eq!(c_view["title"], "Claude PR 99 shipped");
     assert_eq!(c_view["titleOrigin"], "session");
     assert_eq!(c_view["activity"], "idle");
     assert_eq!(c_view["controlMode"], "externalLiveTui");
@@ -2620,6 +2664,8 @@ printf '[{"sessionId":"c-live"}]\n'
     let a_view = session(&graph, "agy:a-live");
     assert_eq!(a_view["harness"], "agy");
     assert_eq!(a_view["resumeCommand"], "agy resume a-live");
+    assert_eq!(a_view["title"], format!("Polish {pr_url}"));
+    assert_eq!(a_view["titleOrigin"], "prompt");
 
     // Cross-harness shared PR #99 overlap is detected between omp, claude, and agy.
     let overlaps = graph["overlaps"].as_array().unwrap();
@@ -2643,6 +2689,10 @@ printf '[{"sessionId":"c-live"}]\n'
     assert_eq!(g_view["harness"], "gemini");
     assert_eq!(g_view["controlMode"], "resumableViaAcp");
     assert_eq!(g_view["resumeCommand"], "gemini --resume g-hist");
+    let g_new = session(&history, "gemini:g-new");
+    assert_eq!(g_new["cwd"], proj_str);
+    assert_eq!(g_new["title"], "Trace the flaky test");
+    assert_eq!(g_new["resumeCommand"], "gemini --resume g-new");
 
     // Serve and verify conversation & sighting evidence endpoints across harnesses.
     let mut child = world
@@ -2677,11 +2727,19 @@ printf '[{"sessionId":"c-live"}]\n'
     let a_conv = server.get("/api/sessions/agy%3Aa-live/conversation");
     assert_eq!(a_conv["turns"].as_array().unwrap().len(), 2);
     assert_eq!(a_conv["turns"][1]["steps"][1]["name"], "edit_file");
+    assert_eq!(a_conv["turns"][0]["text"], format!("Polish {pr_url}"));
 
     let _ = server.get("/api/history");
     let g_conv = server.get("/api/sessions/gemini%3Ag-hist/conversation?scope=history");
     assert_eq!(g_conv["turns"].as_array().unwrap().len(), 2);
     assert_eq!(g_conv["turns"][1]["steps"][0]["text"], "Looks clean.");
+    let g_new_conv = server.get("/api/sessions/gemini%3Ag-new/conversation?scope=history");
+    assert_eq!(g_new_conv["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(g_new_conv["turns"][0]["text"], "Trace the flaky test");
+    assert_eq!(
+        g_new_conv["turns"][1]["steps"][0]["text"],
+        "It races on the clock."
+    );
 
     let pr_id = graph["objects"][0]["id"].as_str().unwrap();
     let detail = server.get(&format!("/api/objects/{pr_id}"));

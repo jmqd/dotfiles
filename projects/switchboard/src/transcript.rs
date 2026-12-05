@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 5;
+pub const FACTS_VERSION: i64 = 6;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -146,6 +146,10 @@ pub struct Facts {
     /// The latest assistant text.
     pub last_assistant: Option<String>,
     pub slack_candidates: Vec<SlackCandidate>,
+    /// Newest title the harness wrote into the transcript; it supersedes the
+    /// title read from the head, which covers only the first lines.
+    #[serde(default)]
+    pub title: Option<String>,
     pub skipped_lines: u32,
 }
 
