@@ -410,4 +410,106 @@ mod tests {
         assert_eq!(found[0].severity, OverlapSeverity::High);
         assert_eq!(found[0].details.len(), 2);
     }
+
+    #[test]
+    fn the_same_files_changed_in_two_worktrees_of_one_repository_overlap() {
+        let none = BTreeSet::new();
+        let under = |root: &str| -> BTreeSet<String> {
+            ["src/wal.rs", "src/lock.rs", "src/db.rs"]
+                .iter()
+                .map(|file| format!("{root}/{file}"))
+                .collect()
+        };
+        let (in_one, in_two) = (under("/src/wt1"), under("/src/wt2"));
+        let wrote = [
+            Subject {
+                id: "s1",
+                path: Path::new("/t/1.jsonl"),
+                live: true,
+                parent: None,
+                continuation_of: None,
+                repository: Some("acme/widgets"),
+                branch: Some("feat/a"),
+                worktree: Some("/src/wt1"),
+                dirty_files: Some(&none),
+                objects: vec![],
+                active_prs: vec![],
+                files: &in_one,
+            },
+            Subject {
+                id: "s2",
+                path: Path::new("/t/2.jsonl"),
+                live: true,
+                parent: None,
+                continuation_of: None,
+                repository: Some("acme/widgets"),
+                branch: Some("feat/b"),
+                worktree: Some("/src/wt2"),
+                dirty_files: Some(&none),
+                objects: vec![],
+                active_prs: vec![],
+                files: &in_two,
+            },
+        ];
+        let expected = [Overlap {
+            a: 0,
+            b: 1,
+            severity: OverlapSeverity::Medium,
+            details: vec![OverlapDetail::CrossBranchFiles {
+                shared: 3,
+                files: vec![
+                    "src/db.rs".into(),
+                    "src/lock.rs".into(),
+                    "src/wal.rs".into(),
+                ],
+            }],
+        }];
+        assert_eq!(overlaps(&wrote), expected);
+
+        // Left uncommitted counts as much as written by the session.
+        let left_dirty = [
+            Subject {
+                dirty_files: Some(&in_one),
+                files: &none,
+                ..wrote[0].clone()
+            },
+            Subject {
+                dirty_files: Some(&in_two),
+                files: &none,
+                ..wrote[1].clone()
+            },
+        ];
+        assert_eq!(overlaps(&left_dirty), expected);
+
+        // The same names in two repositories are different files.
+        let two_repositories = [
+            wrote[0].clone(),
+            Subject {
+                repository: Some("acme/gadgets"),
+                ..wrote[1].clone()
+            },
+        ];
+        assert_eq!(overlaps(&two_repositories), []);
+
+        // A file outside both worktrees is the same file by its full path.
+        let outside = under("/tmp/shared");
+        let both_outside = [
+            Subject {
+                files: &outside,
+                ..wrote[0].clone()
+            },
+            Subject {
+                files: &outside,
+                ..wrote[1].clone()
+            },
+        ];
+        let found = overlaps(&both_outside);
+        assert_eq!(
+            found[0].details,
+            [OverlapDetail::CrossBranchFiles {
+                shared: 3,
+                files: outside.iter().cloned().collect(),
+            }]
+        );
+    }
 }
