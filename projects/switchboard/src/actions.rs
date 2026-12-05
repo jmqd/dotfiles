@@ -207,16 +207,29 @@ pub async fn open_external_url(open_bin: &Path, url: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `path` as the editor may be given it: the absolute path of a file on
+/// this machine.
+pub fn editor_path(path: &str) -> Result<&str, String> {
+    let path = path.trim();
+    let local = Path::new(path).is_absolute()
+        && !path.chars().any(char::is_control)
+        // Emacs reads a first part with a colon in it, as in
+        // `/ssh:host:/etc/passwd`, as a file on another machine, and
+        // connects to that machine.
+        && !path[1..]
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'));
+    if local {
+        Ok(path)
+    } else {
+        Err("editor path must be the absolute path of a local file".into())
+    }
+}
+
 /// Opens a local absolute file path in `emacsclient -n`.
 pub async fn open_editor(editor_bin: &Path, path: &str, line: Option<u32>) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.chars().any(char::is_control)
-        || !Path::new(trimmed).is_absolute()
-    {
-        return Err("editor path must be an absolute file path".into());
-    }
+    let trimmed = editor_path(path)?;
     let mut owned = vec!["-n".to_owned()];
     if let Some(line) = line.filter(|l| *l > 0) {
         owned.push(format!("+{line}"));
@@ -509,5 +522,26 @@ mod tests {
             file_url(Path::new("/Users/a b/état/login.html")),
             "file:///Users/a%20b/%C3%A9tat/login.html"
         );
+    }
+
+    #[test]
+    fn the_editor_is_given_only_local_absolute_paths() {
+        assert_eq!(editor_path(" /src/app/main.rs "), Ok("/src/app/main.rs"));
+        // A colon further in is part of an ordinary file name.
+        assert_eq!(
+            editor_path("/src/notes/10:30.md"),
+            Ok("/src/notes/10:30.md")
+        );
+        for refused in [
+            "",
+            "main.rs",
+            "-e",
+            "/src/a\nb",
+            "/ssh:host.example:/etc/passwd",
+            "/sudo::/etc/shadow",
+            "/scp:me@host#2222:x",
+        ] {
+            assert!(editor_path(refused).is_err(), "{refused:?}");
+        }
     }
 }

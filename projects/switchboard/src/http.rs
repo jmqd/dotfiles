@@ -756,14 +756,8 @@ async fn dispatch_action(
             }
         }
         DaemonAction::OpenEditor { path, line } => {
-            if path.trim().is_empty()
-                || path.trim().starts_with('-')
-                || !std::path::Path::new(path.trim()).is_absolute()
-            {
-                return failure(
-                    StatusCode::BAD_REQUEST,
-                    "editor path must be an absolute file path",
-                );
+            if let Err(why) = actions::editor_path(&path) {
+                return failure(StatusCode::BAD_REQUEST, &why);
             }
             match actions::open_editor(&shared.editor_bin, &path, line).await {
                 Ok(()) => Json(actions::ok_response(None, None)).into_response(),

@@ -3112,6 +3112,17 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
         edited.trim(),
         format!("-n +42 -- {}", target_file.display())
     );
+    // Emacs reads a first part with a colon in it as a file on another
+    // machine, and connects to that machine.
+    for remote in ["/ssh:host.example:/etc/passwd", "/sudo::/etc/shadow"] {
+        let (status, why) = server.post(
+            "/api/actions",
+            json!({"type": "openEditor", "path": remote}),
+        );
+        assert_eq!(status, 400, "{remote}: {why}");
+    }
+    let edited = fs::read_to_string(&editor_log).unwrap();
+    assert_eq!(edited.lines().count(), 1, "{edited}");
 
     // Nothing focuses a terminal yet, and the daemon does not claim to.
     let (focus_status, _) = server.post(
