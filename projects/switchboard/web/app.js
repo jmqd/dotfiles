@@ -1909,7 +1909,7 @@ function renderSessionDetailsTab(session, scope, data) {
         ],
       ),
     ),
-    wt?.modifiedPaths?.length > 0 &&
+    wt?.modifiedFiles?.length > 0 &&
       el(
         "div",
         { class: "detail-section" },
@@ -1917,8 +1917,10 @@ function renderSessionDetailsTab(session, scope, data) {
         el(
           "ul",
           { class: "plain" },
-          wt.modifiedPaths.map((rel) => {
-            const abs = `${session.cwd.replace(/\/$/, "")}/${rel}`;
+          wt.modifiedFiles.map((rel) => {
+            // Named from the worktree's root, which a session started in a
+            // subdirectory is not in.
+            const abs = rel.startsWith("/") ? rel : `${wt.path.replace(/\/$/, "")}/${rel}`;
             return el(
               "li",
               {},
@@ -2716,12 +2718,12 @@ function showHoverCard(uri, pinned) {
       ),
       headline && el("p", { class: "session-short-summary mt6" }, headline),
       s.summary?.text && s.summary.text !== headline && el("p", { class: "muted mt6 m0" }, s.summary.text),
-      s.worktree?.modifiedPaths?.length > 0 &&
+      s.worktree?.modifiedFiles?.length > 0 &&
         el(
           "div",
           { class: "mt6" },
           el("strong", {}, `Dirty files (${s.worktree.dirtyCount}): `),
-          el("span", { class: "mono muted" }, s.worktree.modifiedPaths.slice(0, 8).join(", ")),
+          el("span", { class: "mono muted" }, s.worktree.modifiedFiles.slice(0, 8).join(", ")),
         ),
       s.objects.length > 0 &&
         el(
@@ -2810,7 +2812,12 @@ function showHoverCard(uri, pinned) {
       el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, `Overlap (${ov.severity})`), closeBtn),
       el("p", { class: "mt6 m0" }, ov.details.map(overlapLabel).join(" · ")),
     );
+    return;
   }
+
+  // A permission request has no card: its row says all there is. The card
+  // of what was pointed at before must not stay.
+  hideHoverCard(true);
 }
 
 function hideHoverCard(force = false) {
@@ -2961,8 +2968,8 @@ function buildHandoffBrief(survivor, donors) {
     if (d.branch) lines.push(`- Branch: ${d.branch}`);
     const summaryText = d.summary?.text ?? d.shortSummary;
     if (summaryText) lines.push(`- Summary: ${summaryText}`);
-    if (d.worktree?.modifiedPaths?.length) {
-      lines.push(`- Uncommitted paths: ${d.worktree.modifiedPaths.join(", ")}`);
+    if (d.worktree?.modifiedFiles?.length) {
+      lines.push(`- Uncommitted paths: ${d.worktree.modifiedFiles.join(", ")}`);
     }
     lines.push("");
   }
