@@ -72,6 +72,13 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
   sessions. The daemon must not `flock` the sidecar files in
   `~/.omp/run/session-owners` itself: holding the lock makes a concurrent omp
   writer fork its session.
+- **A held session cannot be joined, only forked.** A second omp process that
+  resumes a held session over ACP (`session/resume` or `session/load`) gets no
+  error. At its first write omp moves it to a new session file with
+  `parentSession` set and keeps answering to the old id; the held file is
+  untouched. `session/fork` of a held session returns the id of the fork it
+  writes to. Forking a 23 MB session that was open in a terminal also left a
+  first copy that no process holds.
 - **omp already names and summarizes.** Current files start with a fixed
   256-byte title slot, and each idle recap is in the transcript as a
   `model_usage` entry with purpose `recap`. The daemon therefore never opens
@@ -227,6 +234,16 @@ its references are `mentioned`, not `pasted`. Each edge keeps a count and up
 to 20 sightings per transcript: entry id, byte offset, time, and the matched
 text. `mentioned` edges are hidden by default and never relate two sessions.
 
+Evidence says what a session touched, not what it is for: a session that
+works on one pull request looks many others up. So each edge also says
+whether the session is about the object (`main`). A pinned object always is.
+Among the other edges of kind `viewed` or stronger the model picks (see Model
+use). Until it has, and when its reply is unusable, the objects with the
+strongest kind of evidence are main, most touched first, at most three. A
+`mentioned` object never is. Only main objects show as a session's tags and
+in its workstream. Every edge stays under Details, in the topology and in
+the relations between sessions.
+
 Over the last 70 days of real sessions these rules gave 48 `created`, 7
 `acted`, 8 `viewed`, 3 `pasted`, and 572 `mentioned` edges across 165
 sessions, and related 57 of those sessions to at least one other.
@@ -315,6 +332,12 @@ the reply triggers a rebuild.
   linked objects.
 - **Initiatives.** One question takes every live session and the previous
   grouping, and returns named groups of two or more.
+- **Main objects.** For a session with two or more strongly linked objects,
+  which of them it is about: at most three, or none. The question lists up
+  to twelve objects with kind, title, state, evidence and count, beside the
+  session's title, first prompt and last five prompts. Its digest holds the
+  first prompt and each object's key and evidence, so it is asked again when
+  the links change and not at each prompt.
 - **Slack title.** For a linked thread, from the user message around the link.
 - **Slack thread.** For a user message with at least two lines that carry a
   time of day, whether it holds a pasted thread, and if so its title,
@@ -326,9 +349,10 @@ Rules:
   reply is stored under the digest whatever it says, so a question is asked
   again only when its inputs change.
 - Each reply is parsed into a typed value. A reply that does not parse, names
-  an unknown session, assigns a session twice, or gives a line range outside
-  the message is no answer: the session stays unnamed or ungrouped, and no
-  object is created.
+  an unknown session, assigns a session twice, picks an object that was not
+  offered, or gives a line range outside the message is no answer: the
+  session stays unnamed or ungrouped, its main objects are the ones with the
+  strongest evidence, and no object is created.
 - A call that fails outright is not stored; model use pauses for five minutes.
 - A paste in the same message as exactly one Slack link describes that linked
   thread and creates no second object.
@@ -628,7 +652,12 @@ therefore separates two planes:
      `resume`, `fork`, `close`, `prompt`, `cancel`, `session/update`, and
      `session/request_permission`). Closed sessions carry
      `ControlMode::ResumableViaAcp` and wake lazily into ACP when answered from
-     the composer. A session takes one `session/prompt` at a time; a second
+     the composer. The daemon first asks omp who holds the session: one that a
+     terminal took since the last look would be resumed into a hidden fork
+     (see Findings). A session open in a terminal without the bridge is
+     answered through `session/fork`: the reply goes to the fork and the
+     terminal's copy is marked superseded. A session takes one
+     `session/prompt` at a time; a second
      one makes `omp` cancel the turn it is in. A message sent during a turn
      therefore goes out as `omp`'s `_session/steering` (`steer`, or
      `_meta.steering.queue: "followUp"`) when `initialize` answered

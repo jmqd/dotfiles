@@ -438,16 +438,21 @@ smaller session's writes, or one continues the other. Housekeeping files such
 as `README.md`, `flake.nix`, and lock files do not count. Sessions closed
 within the last 7 days load in a fold-down below the open ones.
 
-A model, reached through `omp -p` with no tools, fills three gaps. It names
+A model, reached through `omp -p` with no tools, fills four gaps. It names
 sessions omp has not titled and summarizes those whose recap predates the
-latest prompt. It groups open sessions into named initiatives. It infers
-Slack threads: a title for a pasted link from the message around it, and a
-thread with no link from chat text pasted into a prompt. Anything it produced
-is marked `inferred` on the page, and a reply of the wrong shape is dropped
-rather than guessed at. Replies are stored, so a question is asked again only
-when its inputs change. The default is Opus 5.5 at low reasoning
+latest prompt. It groups open sessions into named initiatives. It says which
+of the objects a session links the session is about, so that a row, a header
+and a workstream show the pull request being worked on and not every one
+that was looked up; the rest stay listed under Details. It infers Slack
+threads: a title for a pasted link from the message around it, and a thread
+with no link from chat text pasted into a prompt. A name, a group or a
+thread it produced is marked `inferred` on the page, and a reply of the
+wrong shape is dropped rather than guessed at. Replies are stored, so a
+question is asked again only when its inputs change. The default is Opus
+5.5 at low reasoning
 (`services.switchboard.model`; `null` or `--no-llm` turns model use off).
-The Slack rules are untested against real threads.
+The Slack rules are untested against real threads, and so is the choice of
+main objects.
 
 Click an object for its metadata, the GitHub record, and the transcript text
 that named it. Click a session for its conversation: your messages, the
@@ -459,10 +464,13 @@ it.
 Answering needs the session's cooperation. Home Manager installs an omp
 extension (`~/.omp/agent/extensions/switchboard`) that connects each
 interactive session to the daemon over a private Unix socket. A session
-started before the extension was installed can be read but not answered
-until it restarts (`omp --resume <id>`); `/switchboard` in a session shows
-whether it is connected. A closed session, and one started from the page,
-runs under the daemon over ACP (`omp acp`, `agy acp`, `gemini --acp`).
+started before the extension was installed has no connection until it
+restarts (`omp --resume <id>`); `/switchboard` in a session shows whether it
+is connected. A reply to an unconnected session that is open in a terminal
+does not reach that terminal, because omp gives a session one owner. The
+daemon forks the session over ACP, sends the reply to the fork, and marks
+the terminal's copy superseded. A closed session, and one started from the
+page, runs under the daemon over ACP (`omp acp`, `agy acp`, `gemini --acp`).
 Claude Code, Antigravity, Gemini and Codex sessions are listed and read
 from their own transcripts. Driving a Claude session needs the
 `claude-code-acp` adapter (`services.switchboard.claudeAcpBin`), which
