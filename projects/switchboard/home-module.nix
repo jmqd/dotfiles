@@ -17,6 +17,8 @@ let
     cfg.geminiBin
     "--claude-bin"
     cfg.claudeBin
+    "--claude-acp-bin"
+    cfg.claudeAcpBin
     "--gh-bin"
     cfg.ghBin
     "--git-bin"
@@ -94,6 +96,15 @@ in
       type = lib.types.str;
       default = "${profileBin}/claude";
       description = "The Claude Code executable asked which sessions are open.";
+    };
+    claudeAcpBin = lib.mkOption {
+      type = lib.types.str;
+      default = "${profileBin}/claude-code-acp";
+      description = ''
+        The ACP adapter for Claude Code, run to resume, fork and start Claude
+        sessions from the page. This module does not install it; without it
+        those actions fail and Claude sessions are read only.
+      '';
     };
     editorBin = lib.mkOption {
       type = lib.types.str;
