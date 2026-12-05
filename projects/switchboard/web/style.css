@@ -844,7 +844,9 @@ button.grey-pill:hover {
   color: var(--muted);
 }
 .textbox-foot > * { margin-top: 5px; }
-.textbox-status { flex: 1; }
+/* What a box says keeps a readable width: the hints go to a line of their
+   own before it is squeezed into a column. */
+.textbox-status, .textbox-foot .composer-status { flex: 1; min-width: min(30ch, 100%); }
 .textbox-status:empty { display: none; }
 .textbox-status.is-bad { color: var(--bad); }
 .textbox-hints {
