@@ -50,6 +50,9 @@ static NSString *readToken(NSString *stateDir) {
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSTimer *pollTimer;
+/// The window does not show the dashboard signed in: the daemon did not
+/// answer, or there was no token yet. The poll loads it again once it can.
+@property(nonatomic, assign) BOOL awaitingDaemon;
 @end
 
 @implementation SwitchboardAppDelegate
@@ -123,7 +126,30 @@ static NSString *readToken(NSString *stateDir) {
 
 - (void)reloadPage:(id)sender {
   (void)sender;
+  self.awaitingDaemon = readToken(self.stateDir) == nil;
   [self.webView loadRequest:[NSURLRequest requestWithURL:[self dashboardURL]]];
+}
+
+/// Says why the window is empty, where it used to stay white: the daemon is
+/// not up yet, or launchd is restarting it.
+- (void)webView:(WKWebView *)webView
+    didFailProvisionalNavigation:(WKNavigation *)navigation
+                       withError:(NSError *)error {
+  (void)navigation;
+  // A load that a newer one replaced did not fail.
+  if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
+  self.awaitingDaemon = YES;
+  NSString *why = error.localizedDescription ?: @"";
+  why = [why stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+  why = [why stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+  NSString *page = [NSString
+      stringWithFormat:@"<!doctype html><meta charset=\"utf-8\"><title>Switchboard</title>"
+                        "<body style=\"font: 15px -apple-system, sans-serif; margin: 3em\">"
+                        "<h2>Switchboard is not answering</h2>"
+                        "<p>Port %lu: %@</p>"
+                        "<p>The dashboard loads by itself once the daemon is up.</p>",
+                       (unsigned long)resolvePort(self.stateDir, self.explicitPort), why];
+  [webView loadHTMLString:page baseURL:nil];
 }
 
 - (void)pollWaitingCount {
@@ -162,6 +188,8 @@ static NSString *readToken(NSString *stateDir) {
             self.statusItem.button.title =
                 waiting > 0 ? [NSString stringWithFormat:@"SB · %lu", (unsigned long)waiting]
                             : @"SB";
+            // The daemon answers now, so the dashboard can be shown.
+            if (self.awaitingDaemon) [self reloadPage:nil];
           });
         }];
   [task resume];
