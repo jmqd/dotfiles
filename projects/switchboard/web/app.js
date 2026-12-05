@@ -2027,7 +2027,9 @@ function markTopologySelection() {
 function showHoverCard(uri, pinned) {
   const entity = state.entities.get(uri);
   const card = $("hover-card");
-  if (!entity) {
+  // An overlap and a permission request have no card: their row says all
+  // there is. The card of what was pointed at before must not stay.
+  if (!entity || !["session", "object", "workstream"].includes(entity.kind)) {
     hideHoverCard(true);
     return;
   }
@@ -2851,8 +2853,10 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("mouseover", (e) => {
   if (state.hoverPinned) return;
   const target = e.target.closest?.("[data-entity]");
-  clearTimeout(hoverTimer);
+  // Over nothing that has a card, the wait to hide the card runs on:
+  // leaving what it belongs to started it.
   if (!target) return;
+  clearTimeout(hoverTimer);
   const uri = target.dataset.entity;
   hoverTimer = setTimeout(() => showHoverCard(uri, false), 240);
 });
