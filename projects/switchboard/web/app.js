@@ -314,9 +314,10 @@ function sessionGreyPills(session, objectsById, clickablePr = false) {
     pills.push(el("span", { class: "grey-pill", title: `Topic: ${session.topic}` }, session.topic));
   }
   if (objectsById) {
+    // The pill names a pull request the session is about, not one it came by.
     const prEdge = session.objects?.find((e) => {
       const obj = objectsById.get(e.object);
-      return obj && (obj.kind === "pullRequest" || obj.kind === "issueOrPullRequest");
+      return e.main && obj && (obj.kind === "pullRequest" || obj.kind === "issueOrPullRequest");
     });
     const prObj = prEdge ? objectsById.get(prEdge.object) : null;
     if (prObj) {
@@ -1682,7 +1683,7 @@ function patchRailNode(node, item, active) {
       s.unread,
       s.supersededBy,
       marked,
-      s.objects.map((e) => e.object),
+      s.objects.map((e) => [e.object, e.main]),
       linkInfo?.activeTool,
     ]);
     if (node.dataset.sig !== sig) {
@@ -1969,9 +1970,9 @@ function patchSessionHead(head, session, scope, data) {
         .join(" · ")
     : `${session.repository ?? session.folder}${session.branch ? ` · ${session.branch}` : ""}`;
 
-  const shownEdges = session.objects
-    .filter((e) => ORDER.indexOf(e.kind) >= ORDER.indexOf("viewed"))
-    .slice(0, 7);
+  // The objects the session is about. The rest are evidence, under Details.
+  const shownEdges = session.objects.filter((e) => e.main);
+  const otherEdges = session.objects.length - shownEdges.length;
 
   const deepAnchors = [];
   for (const edge of shownEdges) {
@@ -2124,6 +2125,17 @@ function patchSessionHead(head, session, scope, data) {
           el("span", { class: "label" }, anchor.label ?? anchor.kind),
         ),
       ),
+      otherEdges > 0 &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "chip",
+            title: `${plural(otherEdges, "more object")} this session came by, listed under Details`,
+            onclick: () => showSlotTab("details"),
+          },
+          `+${otherEdges}`,
+        ),
     ),
   );
 }
@@ -4635,7 +4647,11 @@ function showHoverCard(uri, pinned) {
         el(
           "div",
           { class: "chips mt6" },
-          s.objects.slice(0, 6).map((e) => objectChip(objectsById.get(e.object), e, entity.scope)),
+          s.objects
+            .filter((e) => e.main)
+            .map((e) => objectChip(objectsById.get(e.object), e, entity.scope)),
+          s.objects.some((e) => !e.main) &&
+            el("span", { class: "muted" }, `+${s.objects.filter((e) => !e.main).length} more`),
         ),
     );
     return;
