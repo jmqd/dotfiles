@@ -2202,6 +2202,70 @@ fn branch_and_object_lookups_share_one_batch_and_surface_checks_and_reviews() {
 }
 
 #[test]
+fn review_threads_still_open_are_counted_among_the_newest() {
+    let world = World::new();
+    // A pull request with 30 review threads, of which the 20 oldest are
+    // resolved and the 10 newest are not. Like GitHub, the stand-in returns
+    // 20 threads from the end the query asks for.
+    let thread = |n: u32, resolved: bool| {
+        json!({
+            "isResolved": resolved,
+            "isOutdated": false,
+            "comments": { "nodes": [{
+                "url": format!("https://github.com/acme/widgets/pull/42#discussion_r{n}"),
+                "path": "src/wal.rs",
+                "line": n,
+                "bodyText": "Check lock order",
+                "author": { "login": "ana" }
+            }] }
+        })
+    };
+    let reply = |threads: Vec<Value>| {
+        json!({ "data": { "r0": { "t42": {
+            "__typename": "PullRequest",
+            "number": 42,
+            "prState": "OPEN",
+            "isDraft": false,
+            "title": "Fix WAL race",
+            "url": "https://github.com/acme/widgets/pull/42",
+            "reviewThreads": { "totalCount": 30, "nodes": threads }
+        } } } })
+        .to_string()
+    };
+    let (oldest, newest) = (world.path("gh-oldest.json"), world.path("gh-newest.json"));
+    fs::write(&oldest, reply((1..=20).map(|n| thread(n, true)).collect())).unwrap();
+    fs::write(
+        &newest,
+        reply((11..=30).map(|n| thread(n, n <= 20)).collect()),
+    )
+    .unwrap();
+    world.program(
+        "gh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*'reviewThreads(last:'*) exec cat '{}' ;;\n\
+             *) exec cat '{}' ;;\nesac\n",
+            newest.display(),
+            oldest.display()
+        ),
+    );
+    world.session(
+        "s1",
+        "Review",
+        &[user("u1", "fixing https://github.com/acme/widgets/pull/42")],
+    );
+    world.hold(&["s1"]);
+
+    let graph = world.dump();
+    let pr = graph["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["label"] == "#42 Fix WAL race")
+        .unwrap();
+    assert_eq!(pr["unresolvedThreads"], 10);
+}
+
+#[test]
 fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for_summaries() {
     let world = World::new();
     let pr_url = "https://github.com/acme/widgets/pull/42";

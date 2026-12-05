@@ -94,10 +94,12 @@ pub struct BatchResult {
 /// Items (objects + branch queries) per GraphQL request.
 pub const BATCH: usize = 40;
 
+// `last`, not `first`: threads come oldest first, and the ones still open are
+// mostly the newest, so the first 20 of a long review are all resolved.
 const PULL_REQUEST_FIELDS: &str = "__typename number title prState: state isDraft url \
     createdAt updatedAt headRefName baseRefName reviewDecision mergeStateStatus \
     author { login } \
-    reviewThreads(first: 20) { totalCount nodes { isResolved isOutdated \
+    reviewThreads(last: 20) { totalCount nodes { isResolved isOutdated \
         comments(first: 1) { nodes { url path line bodyText author { login } } } } } \
     commits(last: 1) { nodes { commit { statusCheckRollup { state \
         contexts(first: 20) { nodes { __typename \
