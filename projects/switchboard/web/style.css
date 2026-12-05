@@ -623,7 +623,15 @@ button.grey-pill:hover {
 .md .md-link { text-decoration: underline dotted; }
 .md .md-table { overflow-x: auto; }
 .md table { border-collapse: collapse; font-size: 12.5px; }
-.md th, .md td { border: 1px solid var(--border); padding: 4px 9px; text-align: left; vertical-align: top; }
+/* `break-word`, unlike the text's `anywhere`, leaves columns as wide as their
+   longest word; a table wider than the pane scrolls instead. */
+.md th, .md td {
+  border: 1px solid var(--border);
+  padding: 4px 9px;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
 .md .align-center { text-align: center; }
 .md .align-right { text-align: right; }
 .md th { font-weight: 600; background: color-mix(in srgb, var(--fg) 4%, transparent); }
