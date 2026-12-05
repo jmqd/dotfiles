@@ -3645,6 +3645,22 @@ fn an_agent_that_thinks_does_not_make_the_daemon_look_at_every_session_again() {
 }
 
 #[test]
+fn a_session_that_has_said_nothing_yet_has_an_empty_conversation() {
+    let world = World::new();
+    let _agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    start_agent_session(&world, &server);
+
+    // The daemon lists a session from the moment it starts one, and the
+    // agent writes nothing down until something is said. That is not a
+    // conversation that cannot be read.
+    assert_eq!(
+        server.get("/api/sessions/acp-new-1/conversation"),
+        json!({"turns": [], "earlier": null})
+    );
+}
+
+#[test]
 fn an_agent_starts_only_in_a_directory_named_in_full() {
     let world = World::new();
     world.session("s-closed", "Closed work", &[user("u1", "start")]);

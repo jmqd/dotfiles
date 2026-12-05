@@ -535,6 +535,16 @@ async fn conversation(
     .await;
     match read {
         Ok(Ok(conversation)) => Json(conversation).into_response(),
+        // A session the daemon hosts is listed from the moment it starts,
+        // and its agent writes nothing down until something is said: so
+        // far its conversation is empty.
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound && shared.acp.is_hosted(&id) => {
+            Json(crate::conversation::Conversation {
+                turns: Vec::new(),
+                earlier: None,
+            })
+            .into_response()
+        }
         Ok(Err(err)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
