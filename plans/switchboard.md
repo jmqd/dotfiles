@@ -708,6 +708,11 @@ offers three unforced choices:
 
 ### Modal Vi + `SPC`-leader UI & configurable keymaps
 
+- **Keys first**: the page is driven from the keyboard. A new action is a
+  command with a key before it is anything else; a button is optional and
+  at most names that key, and nothing is reached only by pointing or
+  hovering. Not all of the page meets this yet: scrolling the main pane and
+  following the links in it still need the mouse.
 - **Layout**: persistent left **Triage & Workstream** rail (`Needs You`,
   `Overlaps`, `Workstreams`, `History`) beside a **1- or 2-slot main workspace**
   (wide conversation with a pinned 3-line summary/links/overlap header strip,
