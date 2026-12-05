@@ -36,6 +36,18 @@ let
       "${lhs}=${rhs}"
     ]) cfg.extraBindings
   )
+  ++ lib.concatLists (
+    lib.mapAttrsToList (id: t: [
+      "--transform"
+      "${id}|${t.name}=${t.prompt}"
+    ]) cfg.transforms
+  )
+  ++ lib.concatLists (
+    lib.mapAttrsToList (id: p: [
+      "--pipeline"
+      "${id}|${p.name}=${lib.concatStringsSep "," p.steps}"
+    ]) cfg.pipelines
+  )
   ++ (
     if cfg.model == null then
       [ "--no-llm" ]
@@ -128,6 +140,50 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = "Per-key overrides (`normal:<keys>` or `leader:<keys>` -> command or `none`).";
+    };
+    transforms = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { name, ... }:
+          {
+            options = {
+              name = lib.mkOption {
+                type = lib.types.str;
+                default = name;
+                description = "Display name of the prompt transform step.";
+              };
+              prompt = lib.mkOption {
+                type = lib.types.str;
+                description = "System instruction applied during this transform step.";
+              };
+            };
+          }
+        )
+      );
+      default = { };
+      description = "Named out-of-band prompt transform steps merged with built-in transforms.";
+    };
+    pipelines = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { name, ... }:
+          {
+            options = {
+              name = lib.mkOption {
+                type = lib.types.str;
+                default = name;
+                description = "Display name of the prompt transform pipeline.";
+              };
+              steps = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                description = "Ordered list of transform step ids run sequentially.";
+              };
+            };
+          }
+        )
+      );
+      default = { };
+      description = "Named out-of-band prompt transform pipelines.";
     };
     model = lib.mkOption {
       type = lib.types.nullOr lib.types.str;

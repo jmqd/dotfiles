@@ -25,13 +25,14 @@ struct World {
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 6] = [
+const MODEL_TASKS: [&str; 7] = [
     "session-summary",
     "initiatives",
     "slack-thread",
     "slack-title",
     "watch-compile",
     "watch-evaluate",
+    "prompt-transform",
 ];
 
 impl World {
@@ -83,6 +84,7 @@ impl World {
         world.model("slack-title", r#"{"title": null}"#);
         world.model("watch-compile", "{}");
         world.model("watch-evaluate", r#"{"triggered": false}"#);
+        world.model("prompt-transform", r#"{"transformed": "unchanged"}"#);
         world.llm.set(false);
         world
     }
@@ -5308,4 +5310,133 @@ fn agent_native_freeflow_watches_compile_via_llm_evaluate_state_transitions_and_
     assert!(rm_out.status.success());
     let final_watches = server.get("/api/watches");
     assert_eq!(final_watches["watches"], json!([]));
+}
+
+#[test]
+fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_to_end() {
+    let world = World::new();
+    let proj = world.path("proj");
+    fs::create_dir_all(proj.join("plans")).unwrap();
+    let spec_md = proj.join("plans/spec.md");
+    fs::write(&spec_md, "# WAL Spec\n\nInvariant: hold lock across checkpoint.\n").unwrap();
+
+    world.github(json!({"data": {"r0": {"t42": {
+        "__typename": "PullRequest",
+        "number": 42,
+        "prState": "OPEN",
+        "isDraft": false,
+        "title": "Fix WAL race",
+        "url": "https://github.com/acme/widgets/pull/42",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-02T00:00:00Z",
+        "author": {"login": "jmq"},
+        "commits": {"nodes": [{"commit": {
+            "statusCheckRollup": {
+                "state": "FAILURE",
+                "contexts": { "nodes": [] }
+            }
+        }}]}
+    }}}}));
+
+    world.session(
+        "s1",
+        "WAL Primary",
+        &[
+            user("u1", "Work on https://github.com/acme/widgets/pull/42"),
+            writes("a1", "c1", spec_md.to_str().unwrap()),
+        ],
+    );
+    world.session("s2", "WAL Reviewer", &[user("u1", "Ready for review")]);
+    world.hold(&["s1", "s2"]);
+
+    world.model(
+        "prompt-transform",
+        r#"{"transformed": "Inspect PR #42 (Fix WAL race) failing CI and enforce checkpoint lock invariant."}"#,
+    );
+
+    let server = world.serve();
+    let mut ext1 = world.extension();
+    ext1.say(json!({"type": "hello", "session": "s1", "working": false}));
+    let mut ext2 = world.extension();
+    ext2.say(json!({"type": "hello", "session": "s2", "working": false}));
+    server.events().next("links", |links| {
+        links.as_array().is_some_and(|arr| arr.len() == 2)
+    });
+    ext1.say(json!({"type": "changed"}));
+    let g0 = server.wait_for(|g| {
+        session(g, "s1")["controlMode"] == "bridgeAttached"
+            && session(g, "s2")["controlMode"] == "bridgeAttached"
+    });
+    let art_id = g0["artifacts"][0]["id"].as_str().unwrap().to_owned();
+
+    // 1. `/api/config` exposes transform definitions and pipelines.
+    let cfg = server.get("/api/config");
+    assert!(
+        cfg["pipelines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "default")
+    );
+
+    // 2. `/api/transform` runs the multi-step pipeline out-of-band with graph neighborhood context.
+    let tf_reply = server.send(
+        "POST",
+        "/api/transform",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "session": "s1",
+            "draft": "fix the race",
+            "pipeline": "default"
+        })
+        .to_string(),
+    );
+    assert_eq!(tf_reply.status, 200, "{}", tf_reply.body);
+    let tf_json: Value = serde_json::from_str(&tf_reply.body).unwrap();
+    assert_eq!(tf_json["original"], "fix the race");
+    assert_eq!(tf_json["steps"].as_array().unwrap().len(), 2);
+    assert!(
+        tf_json["transformed"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect PR #42")
+    );
+    assert_eq!(world.asked("prompt-transform"), 2);
+    let model_log = fs::read_to_string(world.path("model.log")).unwrap();
+    assert!(model_log.contains("Fix WAL race"), "{model_log}");
+
+    // 3. BatchPrompt expands `@pr#42` and `@artifact:<id>`, delivers to both
+    // marked sessions, and auto-pins PR #42 onto `s2`.
+    let mention_prompt = format!("Verify @pr#42 against @artifact:{art_id}");
+    std::thread::scope(|scope| {
+        let batch_call = scope.spawn(|| {
+            server.send(
+                "POST",
+                "/api/actions",
+                &[("Authorization", &format!("Bearer {}", server.token))],
+                &json!({
+                    "type": "batchPrompt",
+                    "sessions": ["s1", "s2"],
+                    "text": mention_prompt
+                })
+                .to_string(),
+            )
+        });
+        let cmd1 = ext1.answer(json!({"ok": true}));
+        let cmd2 = ext2.answer(json!({"ok": true}));
+        for cmd in [&cmd1, &cmd2] {
+            let sent_text = cmd["text"].as_str().unwrap();
+            assert!(sent_text.contains("Referenced Switchboard Context:"), "{sent_text}");
+            assert!(sent_text.contains("#42 Fix WAL race"), "{sent_text}");
+            assert!(
+                sent_text.contains("Invariant: hold lock across checkpoint."),
+                "{sent_text}"
+            );
+        }
+        let batch_reply = batch_call.join().unwrap();
+        assert_eq!(batch_reply.status, 200, "{}", batch_reply.body);
+    });
+
+    let g1 = server.wait_for(|g| !session(g, "s2")["objects"].as_array().unwrap().is_empty());
+    assert_eq!(session(&g1, "s2")["objects"][0]["kind"], "pinned");
 }

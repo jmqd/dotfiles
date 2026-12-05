@@ -231,6 +231,27 @@ pub enum DaemonAction {
     DeleteWatch {
         id: String,
     },
+    /// Runs an out-of-band graph-aware prompt transform pipeline on `draft`.
+    TransformPrompt {
+        #[serde(default)]
+        session: Option<String>,
+        draft: String,
+        #[serde(default)]
+        pipeline: Option<String>,
+        #[serde(default)]
+        steps: Vec<String>,
+    },
+    /// Sends a prompt (expanding `@`-entity mentions) to multiple marked sessions.
+    BatchPrompt {
+        sessions: Vec<String>,
+        text: String,
+        #[serde(default, rename = "deliverAs", alias = "deliver_as")]
+        deliver_as: Option<DeliveryMode>,
+    },
+    /// Closes multiple ACP-hosted sessions in one batch action.
+    BatchCloseAcp {
+        sessions: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

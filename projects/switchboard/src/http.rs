@@ -37,6 +37,7 @@ use crate::review::{self, Mark, Owner, Review, Reviewed, Tools, Unavailable, Wri
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
 use crate::transcript::EvidenceError;
+use crate::transform::{self, TransformConfig};
 use crate::watch::{self as watch_mod, EventTrigger, Watch, WatchRepeat, WatchStatus};
 use crate::worktree;
 
@@ -153,6 +154,7 @@ pub struct Shared {
     pub trueflow_bin: std::path::PathBuf,
     pub runner: Option<Arc<crate::model::Runner>>,
     pub keymap: KeymapConfig,
+    pub transforms: TransformConfig,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
     pub state_dir: std::path::PathBuf,
@@ -229,6 +231,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/login", post(login))
         .route(&format!("{TICKET_PATH}{{ticket}}"), get(redeem))
         .route("/api/config", get(ui_config))
+        .route("/api/transform", post(transform_prompt_http))
         .route("/api/actions", post(dispatch_action))
         .route("/graph.svg", get(graph_svg))
         .route("/api/graph", get(graph))
@@ -862,12 +865,33 @@ async fn prompt(
     if body.id.as_deref().is_some_and(|id| !links::valid_id(id)) {
         return failure(StatusCode::BAD_REQUEST, "malformed message id");
     }
+    let expanded = transform::expand_mentions(&body.text, &shared.live());
     let action = Action::Prompt {
-        text: body.text,
+        text: expanded.text,
         id: body.id,
         deliver_as: body.deliver_as.unwrap_or_default(),
     };
-    command(&shared, &id, action).await
+    let resp = command(&shared, &id, action).await;
+    if resp.status().is_success() {
+        auto_pin_mentions(&shared, &id, &expanded.pin_targets).await;
+    }
+    resp
+}
+
+async fn auto_pin_mentions(shared: &Shared, session: &str, targets: &[String]) {
+    for target in targets {
+        if actions::parse_pin_target(target).is_ok() {
+            let _ = run_mutation(
+                shared,
+                Mutation::PinObject {
+                    session: session.to_owned(),
+                    target: target.clone(),
+                    note: Some("Pinned from @-mention.".into()),
+                },
+            )
+            .await;
+        }
+    }
 }
 
 /// Stops the turn an open session is in.
@@ -1145,8 +1169,12 @@ async fn dispatch_session_prompt(
     id: Option<String>,
     deliver_as: DeliveryMode,
 ) -> Response {
-    match deliver_prompt(shared, session, text, id, deliver_as).await {
-        Ok(delivered) => Json(delivered.body()).into_response(),
+    let expanded = transform::expand_mentions(&text, &shared.live());
+    match deliver_prompt(shared, session, expanded.text, id, deliver_as).await {
+        Ok(delivered) => {
+            auto_pin_mentions(shared, &delivered.session, &expanded.pin_targets).await;
+            Json(delivered.body()).into_response()
+        }
         Err(why) => why.response(),
     }
 }
@@ -1378,9 +1406,60 @@ async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {
     Json(json!({
         "keymap": shared.keymap.preset,
         "bindings": &shared.keymap,
+        "transforms": &shared.transforms.transforms,
+        "pipelines": &shared.transforms.pipelines,
         "allowedUrlSchemes": ["https", "slack"],
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransformRequest {
+    #[serde(default)]
+    session: Option<String>,
+    draft: String,
+    #[serde(default)]
+    pipeline: Option<String>,
+    #[serde(default)]
+    steps: Vec<String>,
+}
+
+async fn transform_prompt_http(
+    State(shared): State<Arc<Shared>>,
+    Json(req): Json<TransformRequest>,
+) -> Response {
+    run_transform_action(&shared, req.session, req.draft, req.pipeline, req.steps).await
+}
+
+async fn run_transform_action(
+    shared: &Shared,
+    session: Option<String>,
+    draft: String,
+    pipeline: Option<String>,
+    steps: Vec<String>,
+) -> Response {
+    if let Some(ref sid) = session
+        && !sid.is_empty()
+        && !links::valid_id(sid)
+    {
+        return failure(StatusCode::BAD_REQUEST, "malformed session id");
+    }
+    let snap = shared.live();
+    match transform::run_transform_pipeline(
+        shared.runner.as_deref(),
+        &shared.transforms,
+        session.as_deref(),
+        &draft,
+        pipeline.as_deref(),
+        &steps,
+        &snap,
+    )
+    .await
+    {
+        Ok(out) => Json(out).into_response(),
+        Err(why) => failure(StatusCode::BAD_REQUEST, &why),
+    }
 }
 
 async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
@@ -1828,6 +1907,82 @@ async fn dispatch_action(
                 return failure(StatusCode::BAD_REQUEST, "malformed watch id");
             }
             run_mutation(&shared, Mutation::DeleteWatch { id }).await
+        }
+        DaemonAction::TransformPrompt {
+            session,
+            draft,
+            pipeline,
+            steps,
+        } => run_transform_action(&shared, session, draft, pipeline, steps).await,
+        DaemonAction::BatchPrompt {
+            sessions,
+            text,
+            deliver_as,
+        } => {
+            if sessions.is_empty()
+                || sessions.len() > 50
+                || !sessions.iter().all(|s| links::valid_id(s))
+            {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "expected 1 to 50 valid session ids",
+                );
+            }
+            if text.trim().is_empty() || text.chars().count() > PROMPT_CHARS {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "a message holds 1 to 32000 characters",
+                );
+            }
+            let expanded = transform::expand_mentions(&text, &shared.live());
+            let mode = deliver_as.unwrap_or_default();
+            let mut results = Vec::with_capacity(sessions.len());
+            for sid in sessions {
+                let recipient = standing_for(&shared, sid.clone()).await;
+                match deliver_prompt(&shared, recipient, expanded.text.clone(), None, mode).await {
+                    Ok(delivered) => {
+                        auto_pin_mentions(&shared, &delivered.session, &expanded.pin_targets).await;
+                        results.push(json!({
+                            "session": sid,
+                            "ok": true,
+                            "deliveredSession": delivered.session,
+                        }));
+                    }
+                    Err(Undelivered::Refused(_, why)) => {
+                        results.push(json!({
+                            "session": sid,
+                            "ok": false,
+                            "error": why,
+                        }));
+                    }
+                    Err(Undelivered::Unanswered) => {
+                        results.push(json!({
+                            "session": sid,
+                            "ok": false,
+                            "error": "session did not answer",
+                        }));
+                    }
+                }
+            }
+            Json(json!({ "ok": true, "results": results })).into_response()
+        }
+        DaemonAction::BatchCloseAcp { sessions } => {
+            if sessions.is_empty()
+                || sessions.len() > 50
+                || !sessions.iter().all(|s| links::valid_id(s))
+            {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "expected 1 to 50 valid session ids",
+                );
+            }
+            let mut closed = Vec::new();
+            for sid in sessions {
+                if shared.acp.close_session(&sid).await.is_ok() {
+                    closed.push(sid);
+                }
+            }
+            Json(json!({ "ok": true, "closed": closed })).into_response()
         }
     }
 }

@@ -23,6 +23,7 @@ mod store;
 mod svg;
 mod think;
 mod transcript;
+mod transform;
 mod watch;
 mod worktree;
 
@@ -43,6 +44,7 @@ use crate::discover::Root;
 use crate::engine::{Config, Engine};
 use crate::harness::HarnessKind;
 use crate::keymap::{BindingOverride, KeymapConfig, KeymapPreset};
+use crate::transform::{PipelineOverride, TransformConfig, TransformOverride};
 
 /// Name the page is served under; browsers resolve `*.localhost` to loopback.
 const HOST_NAME: &str = "switchboard.localhost";
@@ -139,6 +141,12 @@ struct Common {
     /// Override a key binding (`normal:<keys>=<cmd>` or `leader:<keys>=<cmd>`; `=none` unbinds)
     #[arg(long = "bind", global = true)]
     bindings: Vec<BindingOverride>,
+    /// Define or override a prompt transform (`<id>[|<name>]=<prompt>`)
+    #[arg(long = "transform", global = true)]
+    transforms: Vec<TransformOverride>,
+    /// Define or override a prompt transform pipeline (`<id>[|<name>]=<step1,step2>`)
+    #[arg(long = "pipeline", global = true)]
+    pipelines: Vec<PipelineOverride>,
 }
 
 #[derive(Subcommand)]
@@ -303,6 +311,14 @@ enum ActCommand {
         request_id: String,
         option_id: String,
     },
+    /// Run a graph-aware prompt transform pipeline on `draft`.
+    Transform {
+        draft: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        pipeline: Option<String>,
+    },
 }
 
 fn config(common: Common) -> Result<Config, String> {
@@ -394,6 +410,11 @@ fn config(common: Common) -> Result<Config, String> {
             let mut km = KeymapConfig::from_preset(common.keymap);
             km.apply_overrides(&common.bindings);
             km
+        },
+        transforms: {
+            let mut tc = TransformConfig::default();
+            tc.apply_overrides(&common.transforms, &common.pipelines);
+            tc
         },
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
@@ -767,6 +788,16 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             request_id,
             option_id,
         },
+        ActCommand::Transform {
+            draft,
+            session,
+            pipeline,
+        } => DaemonAction::TransformPrompt {
+            session,
+            draft,
+            pipeline,
+            steps: Vec::new(),
+        },
     };
     run_action(cfg, action).await
 }
@@ -984,14 +1015,39 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
+        DaemonAction::TransformPrompt {
+            session,
+            draft,
+            pipeline,
+            steps,
+        } => {
+            let transforms = cfg.transforms.clone();
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let runner = engine.runner();
+            let out = transform::run_transform_pipeline(
+                runner.as_ref(),
+                &transforms,
+                session.as_deref(),
+                &draft,
+                pipeline.as_deref(),
+                &steps,
+                &snap,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         DaemonAction::FocusTerminal { .. }
         | DaemonAction::SessionPrompt { .. }
+        | DaemonAction::BatchPrompt { .. }
         | DaemonAction::SessionAbort { .. }
         | DaemonAction::AcpSpawn { .. }
         | DaemonAction::SpawnWorktreeSession { .. }
         | DaemonAction::AcpResume { .. }
         | DaemonAction::AcpFork { .. }
         | DaemonAction::AcpClose { .. }
+        | DaemonAction::BatchCloseAcp { .. }
         | DaemonAction::ReviewMark { .. }
         | DaemonAction::ResolvePermission { .. } => {
             Err("switchboard serve is not running for this state directory".into())
@@ -1107,6 +1163,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let git_bin = cfg.git.clone();
     let trueflow_bin = cfg.trueflow.clone();
     let keymap = cfg.keymap.clone();
+    let transforms = cfg.transforms.clone();
     let acp_bins = AcpBinaries {
         omp: cfg.omp.clone(),
         agy: cfg.agy.clone(),
@@ -1155,6 +1212,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         trueflow_bin,
         runner: runner.clone(),
         keymap,
+        transforms,
         state_dir: state_dir.clone(),
     });
 

@@ -26,6 +26,7 @@ use crate::store::{
 };
 use crate::think::{Ask, Inference, Narration, PasteFacts};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
+use crate::transform::TransformConfig;
 use crate::watch::{
     self, DueWatchEval, EventTrigger, Watch, WatchEvalFinished, WatchEvent, WatchEventKind,
     WatchRepeat, WatchStatus,
@@ -47,6 +48,7 @@ pub struct Config {
     pub open: PathBuf,
     pub editor: PathBuf,
     pub keymap: KeymapConfig,
+    pub transforms: TransformConfig,
     /// Look objects up on GitHub.
     pub network: bool,
     /// How far back the history list reaches.
