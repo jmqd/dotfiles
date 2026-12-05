@@ -203,10 +203,9 @@ in
       example = "anthropic/claude-haiku-5-5:off";
       description = ''
         Model that suggests what to type into a box, such as what to review.
-        Someone is waiting on its answer. Null asks `model`. Measured on one
-        small repository, the example answered in about 2.1 s where `model`
-        took 2.9 s, and about three of its replies in a hundred could not be
-        read, so that nothing was suggested that time.
+        Someone is waiting on its answer. Null asks `model`. A smaller model
+        answers sooner, and more often with a reply that cannot be read, so
+        that nothing is suggested that time.
       '';
     };
     ghBin = lib.mkOption {
