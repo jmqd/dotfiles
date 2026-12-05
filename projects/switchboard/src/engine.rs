@@ -509,6 +509,12 @@ pub struct Engine {
     superseded: BTreeMap<String, String>,
     links: Option<Arc<Links>>,
     acp: Option<Arc<AcpHub>>,
+    /// What the hub hosted when the refresh under way began. A graph is made
+    /// from this one reading, so that its sessions, their activity and its
+    /// permission requests agree with one another: a request that arrives
+    /// while the graph is made is in the next one, with the session that
+    /// waits for it.
+    hosted: Arc<acp::AcpStateView>,
     version: u64,
     fingerprint: String,
     marked: Marked,
@@ -566,6 +572,7 @@ impl Engine {
             superseded: BTreeMap::new(),
             links: None,
             acp: None,
+            hosted: Arc::default(),
             version: 0,
             fingerprint: String::new(),
             marked: Marked::default(),
@@ -1208,11 +1215,7 @@ impl Engine {
 
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
-        let pending_permissions = self
-            .acp
-            .as_ref()
-            .map(|a| a.snapshot().permissions.clone())
-            .unwrap_or_default();
+        let pending_permissions = self.hosted.permissions.clone();
         Ok(Snapshot {
             graph: Graph {
                 version: 0,
@@ -1238,6 +1241,11 @@ impl Engine {
     /// open sessions. A failed omp lease query leaves leased sessions with
     /// unknown liveness and returns the reason.
     async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
+        self.hosted = self
+            .acp
+            .as_ref()
+            .map(|hub| hub.snapshot())
+            .unwrap_or_default();
         let indices: Vec<RootIndex> = self
             .cfg
             .roots
@@ -1347,15 +1355,11 @@ impl Engine {
         }
 
         let acp_hosted: HashMap<String, acp::AcpSessionView> = self
-            .acp
-            .as_ref()
-            .map(|a| {
-                a.hosted_sessions()
-                    .into_iter()
-                    .map(|s| (s.session.clone(), s))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .hosted
+            .sessions
+            .iter()
+            .map(|s| (s.session.clone(), s.clone()))
+            .collect();
 
         let mut sessions: Vec<Discovered> = by_id
             .into_iter()
@@ -1835,7 +1839,15 @@ impl Engine {
         let root = &self.cfg.roots[session.file.root];
         let harness = root.harness;
         let id = session.head.header.id.clone();
-        let acp_state = self.acp.as_ref().and_then(|a| a.session_state(&id));
+        let acp_state = self
+            .hosted
+            .sessions
+            .iter()
+            .find(|hosted| hosted.session == id)
+            .map(|hosted| {
+                let waits = self.hosted.permissions.iter().any(|p| p.session == id);
+                (hosted.working, waits)
+            });
         let bridge_attached = self.links.as_ref().is_some_and(|l| l.is_connected(&id));
         let control_mode = ControlMode::classify(
             harness,

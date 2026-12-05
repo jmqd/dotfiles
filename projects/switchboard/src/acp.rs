@@ -288,20 +288,6 @@ impl AcpHub {
         self.lock().sessions.contains_key(session_id)
     }
 
-    pub fn session_state(&self, session_id: &str) -> Option<(bool, bool)> {
-        let state = self.lock();
-        let hosted = state.sessions.get(session_id)?;
-        let waiting_perm = state
-            .permissions
-            .values()
-            .any(|p| p.view.session == session_id);
-        Some((hosted.working, waiting_perm))
-    }
-
-    pub fn hosted_sessions(&self) -> Vec<AcpSessionView> {
-        self.snapshot().sessions.clone()
-    }
-
     /// Spawns a fresh ACP session (`session/new`) and optionally sends its initial prompt.
     pub async fn create_session(
         self: &Arc<Self>,
