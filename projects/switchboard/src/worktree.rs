@@ -81,12 +81,38 @@ impl Worktree {
     }
 }
 
+/// What a lookup found, or when it found nothing. Nothing is asked again once
+/// [`STATUS_TTL`] has passed: the directory may have become a repository or
+/// gained an `origin` since, and the lookup may only have failed or timed out.
+enum Lookup {
+    Found(String),
+    Missing(Instant),
+}
+
+impl Lookup {
+    fn of(found: Option<String>) -> Lookup {
+        match found {
+            Some(value) => Lookup::Found(value),
+            None => Lookup::Missing(Instant::now()),
+        }
+    }
+
+    /// The answer to reuse, or `None` when it is time to ask again.
+    fn answer(&self) -> Option<Option<String>> {
+        match self {
+            Lookup::Found(value) => Some(Some(value.clone())),
+            Lookup::Missing(at) if at.elapsed() < STATUS_TTL => Some(None),
+            Lookup::Missing(_) => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Cache {
-    /// Working directory -> canonical git worktree root (`None` outside git).
-    roots: HashMap<String, Option<String>>,
+    /// Working directory -> canonical git worktree root.
+    roots: HashMap<String, Lookup>,
     /// Worktree root -> GitHub `owner/name` of `origin`.
-    repos: HashMap<String, Option<String>>,
+    repos: HashMap<String, Lookup>,
     /// Worktree root -> latest sampled status.
     samples: HashMap<String, (Instant, Sample)>,
 }
@@ -98,8 +124,8 @@ impl Cache {
         if !Path::new(cwd).is_dir() {
             return None;
         }
-        let root = match self.roots.get(cwd) {
-            Some(known) => known.clone()?,
+        let root = match self.roots.get(cwd).and_then(Lookup::answer) {
+            Some(known) => known?,
             None => {
                 let detected = git_out(git, cwd, &["rev-parse", "--show-toplevel"])
                     .await
@@ -110,17 +136,18 @@ impl Cache {
                             cwd.to_owned()
                         }
                     });
-                self.roots.insert(cwd.to_owned(), detected.clone());
+                self.roots
+                    .insert(cwd.to_owned(), Lookup::of(detected.clone()));
                 detected?
             }
         };
-        let repository = match self.repos.get(&root) {
-            Some(known) => known.clone(),
+        let repository = match self.repos.get(&root).and_then(Lookup::answer) {
+            Some(known) => known,
             None => {
                 let repo = git_out(git, &root, &["remote", "get-url", "origin"])
                     .await
                     .and_then(|url| refs::repo_of_remote(&url));
-                self.repos.insert(root.clone(), repo.clone());
+                self.repos.insert(root.clone(), Lookup::of(repo.clone()));
                 repo
             }
         };
@@ -248,7 +275,48 @@ fn nth_field_rest(line: &str, skip: usize) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_directory_that_becomes_a_repository_is_found_on_a_later_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let initialised = dir.path().join("initialised");
+        // Stands in for git: it fails, as outside a repository, until the
+        // marker exists.
+        let git = dir.path().join("git");
+        std::fs::write(
+            &git,
+            format!(
+                "#!/bin/sh\n[ -e '{}' ] || exit 128\ncase \"$*\" in\n\
+                 *--show-toplevel*) printf '%s\\n' '{cwd}' ;;\n\
+                 *status*) printf '# branch.head main\\0' ;;\n\
+                 *) exit 1 ;;\nesac\n",
+                initialised.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cache = Cache::default();
+        assert_eq!(cache.probe(&git, cwd, true).await, None);
+        std::fs::write(&initialised, "").unwrap();
+        // Within the reuse window the answer stands, so git is not run again
+        // for every session on every build.
+        assert_eq!(cache.probe(&git, cwd, true).await, None);
+
+        let long_ago = Instant::now().checked_sub(STATUS_TTL).unwrap();
+        for lookup in cache.roots.values_mut() {
+            *lookup = Lookup::Missing(long_ago);
+        }
+        let found = cache.probe(&git, cwd, true).await.unwrap();
+        assert_eq!(found.root, cwd);
+        assert_eq!(found.sample.branch.as_deref(), Some("main"));
+    }
 
     #[test]
     fn parses_branch_ahead_behind_and_dirty_paths_from_porcelain_v2() {
