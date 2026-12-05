@@ -4103,6 +4103,27 @@ fn asked_of(world: &World, program: &str, word: &str) -> Vec<String> {
         .collect()
 }
 
+/// The files of a review, in its order, each with who is taken to have
+/// written it.
+fn owners(review: &Value) -> Vec<(String, Value)> {
+    review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            (
+                file["path"].as_str().unwrap().to_owned(),
+                file["owner"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// How a review names the one session that wrote a file.
+fn written_by(session: &str) -> Value {
+    json!({"kind": "session", "session": session})
+}
+
 /// Sends an action as the page does; the status and the body come back.
 fn act(server: &Server, action: Value) -> (u16, Value) {
     let bearer = format!("Bearer {}", server.token);
@@ -4180,14 +4201,14 @@ fn a_session_s_review_lists_the_blocks_of_its_commits_with_what_was_last_said_of
             "pending": 3,
             "omitted": 0,
             "files": [
-                {"path": "src/lib.rs", "language": "Rust", "written": true, "blocks": [
+                {"path": "src/lib.rs", "language": "Rust", "owner": written_by("s1"), "blocks": [
                     {"hash": BLOCK_A, "kind": "function", "startLine": 0, "endLine": 1,
                      "change": "content", "text": "fn a() {}", "cut": false,
                      "said": said("rejected", "name it", 200)},
                     {"hash": BLOCK_B, "kind": "function", "startLine": 4, "endLine": 7,
                      "change": "deleted", "text": "fn b() {}", "cut": false,
                      "said": said("comment", "why drop it?", 120)}]},
-                {"path": "README.md", "language": "Markdown", "written": false, "blocks": [
+                {"path": "README.md", "language": "Markdown", "owner": {"kind": "unknown"}, "blocks": [
                     {"hash": BLOCK_A, "kind": "CodeBlock", "startLine": 2, "endLine": 3,
                      "change": "content", "text": "fn a() {}", "cut": false, "said": null}]},
             ],
@@ -4408,19 +4429,20 @@ fn a_queue_longer_than_the_page_takes_is_cut_and_keeps_the_files_the_session_wro
         (&review["pending"], &review["omitted"]),
         (&json!(402), &json!(2))
     );
-    let shown: Vec<(&str, bool, usize)> = review["files"]
+    let sizes: Vec<usize> = review["files"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|file| {
-            (
-                file["path"].as_str().unwrap(),
-                file["written"].as_bool().unwrap(),
-                file["blocks"].as_array().unwrap().len(),
-            )
-        })
+        .map(|file| file["blocks"].as_array().unwrap().len())
         .collect();
-    assert_eq!(shown, [("b.rs", true, 2), ("a.rs", false, 398)]);
+    assert_eq!(sizes, [2, 398]);
+    assert_eq!(
+        owners(&review),
+        [
+            ("b.rs".to_owned(), written_by("s1")),
+            ("a.rs".to_owned(), json!({"kind": "unknown"}))
+        ]
+    );
     let long = &review["files"][1]["blocks"][0];
     assert_eq!(long["cut"], true);
     assert_eq!(long["text"].as_str().unwrap().len(), 32 * 1024 - 1);
@@ -4440,8 +4462,16 @@ fn a_queue_longer_than_the_page_takes_is_cut_and_keeps_the_files_the_session_wro
 fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session() {
     let world = World::new();
     review_tools(&world);
-    world.session("s1", "One", &[user("u1", "hi")]);
+    let lib = world.path("proj/src/lib.rs");
+    world.session(
+        "s1",
+        "One",
+        &[user("u1", "hi"), writes("a1", "c1", lib.to_str().unwrap())],
+    );
     world.hold(&["s1"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    git_says(&world, "before", Some(BASE));
     let server = world.serve();
     let mut extension = world.extension();
     extension.say(json!({"type": "hello", "session": "s1", "working": false}));
@@ -4476,7 +4506,7 @@ fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session
             json!({"type": "command", "requestId": command["requestId"], "session": "s1",
             "action": "prompt", "promptId": "note-1",
             "text": format!(
-                "Review feedback on your changes, from trueflow by way of Switchboard.\n\n\
+                "Review feedback from trueflow, by way of Switchboard.\n\n\
                  `src/lib.rs`, lines 11-14 (function), as of commit {}\n\
                  Verdict: rejected\n\n- name it\n- test it",
                 &HEAD[..12]
@@ -4511,7 +4541,7 @@ fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session
         assert_eq!(
             command["text"],
             format!(
-                "Review feedback on your changes, from trueflow by way of Switchboard.\n\n\
+                "Review feedback from trueflow, by way of Switchboard.\n\n\
                  `src/lib.rs`, line 11 (function) before commit {}, which removes them\n\
                  Verdict on the removal: comment\n\nwhy drop it?",
                 &HEAD[..12]
@@ -4553,7 +4583,8 @@ fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session
         assert_eq!(status, 200);
         assert_eq!(
             body["feedback"],
-            json!({"state": "undelivered", "reason": "Session no longer connected",
+            json!({"state": "undelivered", "sessionId": "s1",
+                   "reason": "Session no longer connected",
                    "text": command["text"], "id": "note-2"})
         );
         assert!(marks().last().unwrap().ends_with("--note=see the test"));
@@ -4564,7 +4595,7 @@ fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session
         drop(extension);
         assert_eq!(
             sent.join().unwrap().1["feedback"],
-            json!({"state": "unknown", "text": command["text"], "id": null})
+            json!({"state": "unknown", "sessionId": "s1", "text": command["text"], "id": null})
         );
     });
 }
@@ -4611,9 +4642,17 @@ fn a_verdict_that_does_not_say_which_block_or_why_is_not_recorded() {
 fn a_note_on_work_that_was_handed_on_goes_to_the_session_that_continues_it() {
     let world = World::new();
     review_tools(&world);
-    world.session("s1", "One", &[user("u1", "hi")]);
+    let lib = world.path("proj/src/lib.rs");
+    world.session(
+        "s1",
+        "One",
+        &[user("u1", "hi"), writes("a1", "c1", lib.to_str().unwrap())],
+    );
     world.session("s2", "Two", &[user("u1", "hi")]);
     world.hold(&["s1", "s2"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    git_says(&world, "before", Some(BASE));
     let server = world.serve();
     let mut extension = world.extension();
     extension.say(json!({"type": "hello", "session": "s2", "working": false}));
@@ -4678,23 +4717,145 @@ fn a_file_a_tool_named_through_a_symlink_is_still_the_session_s_own() {
     let server = world.serve();
 
     let review = server.get("/api/sessions/s1/review");
-    let written: Vec<(&str, bool)> = review["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|file| {
-            (
-                file["path"].as_str().unwrap(),
-                file["written"].as_bool().unwrap(),
-            )
-        })
-        .collect();
     assert_eq!(
-        written,
+        owners(&review),
         [
-            ("src/lib.rs", true),
-            ("src/gone.rs", true),
-            ("src/other.rs", false)
+            ("src/lib.rs".to_owned(), written_by("s1")),
+            ("src/gone.rs".to_owned(), written_by("s1")),
+            ("src/other.rs".to_owned(), json!({"kind": "unknown"}))
         ]
     );
+}
+
+#[test]
+fn a_note_goes_to_the_one_session_that_wrote_the_file_and_to_no_one_when_that_is_not_known() {
+    let world = World::new();
+    review_tools(&world);
+    let at = |name: &str| world.path(&format!("proj/{name}")).display().to_string();
+    // Two sessions in one working tree, both on the trunk.
+    world.session(
+        "s1",
+        "One",
+        &[
+            user("u1", "hi"),
+            writes("a1", "c1", &at("mine.rs")),
+            writes("a2", "c2", &at("both.rs")),
+        ],
+    );
+    world.session(
+        "s2",
+        "Two",
+        &[
+            user("u1", "hi"),
+            writes("a1", "c1", &at("theirs.rs")),
+            writes("a2", "c2", &at("both.rs")),
+        ],
+    );
+    world.hold(&["s1", "s2"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    git_says(&world, "before", Some(BASE));
+    let one = |path: &str| {
+        json!({"path": path, "language": "Rust",
+               "blocks": [block(BLOCK_A, "function", (10, 14), "fn a() {}")]})
+    };
+    trueflow_prints(
+        &world,
+        &json!([
+            one("theirs.rs"),
+            one("both.rs"),
+            one("nobody.rs"),
+            one("mine.rs")
+        ]),
+        &json!([]),
+    );
+    let server = world.serve();
+    let both = json!({"kind": "shared", "sessions": ["s1", "s2"]});
+    let nobody = json!({"kind": "unknown"});
+
+    // The commits since the first session started hold the second one's
+    // work too. Its review names who wrote each file, its own files first.
+    assert_eq!(
+        owners(&server.get("/api/sessions/s1/review")),
+        [
+            ("mine.rs".to_owned(), written_by("s1")),
+            ("theirs.rs".to_owned(), written_by("s2")),
+            ("both.rs".to_owned(), both.clone()),
+            ("nobody.rs".to_owned(), nobody.clone()),
+        ]
+    );
+
+    let mut theirs = world.extension();
+    theirs.say(json!({"type": "hello", "session": "s2", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s2", "working": false}])
+    });
+    let note = |path: &str, text: &str| {
+        let mut action = verdict("s1", "comment", Some(text));
+        action["path"] = json!(path);
+        action
+    };
+    std::thread::scope(|scope| {
+        // A note given in the first session's review on a file the second
+        // wrote goes to the second.
+        let sent = scope.spawn(|| act(&server, note("theirs.rs", "for the other")));
+        let command = theirs.answer(json!({"ok": true}));
+        assert_eq!(command["session"], "s2");
+        assert_eq!(
+            sent.join().unwrap().1["feedback"],
+            json!({"state": "delivered", "sessionId": "s2"})
+        );
+
+        // Where both wrote the file, or neither did, the verdict is recorded
+        // and no one is sent it: the answer carries the note for the
+        // reviewer to send on.
+        let (status, shared) = act(&server, note("both.rs", "whose is this"));
+        assert_eq!(status, 200);
+        assert_eq!(shared["feedback"]["state"], "unsent");
+        assert_eq!(shared["feedback"]["owner"], both);
+        let text = shared["feedback"]["text"].as_str().unwrap();
+        assert!(text.ends_with("\n\nwhose is this"), "{text}");
+        let (status, unowned) = act(&server, note("nobody.rs", "nor this"));
+        assert_eq!(status, 200);
+        assert_eq!(unowned["feedback"]["state"], "unsent");
+        assert_eq!(unowned["feedback"]["owner"], nobody);
+
+        // The next thing the second session hears is the next note for it.
+        let sent = scope.spawn(|| act(&server, note("theirs.rs", "once more")));
+        let command = theirs.answer(json!({"ok": true}));
+        assert!(command["text"].as_str().unwrap().ends_with("once more"));
+        assert_eq!(sent.join().unwrap().0, 200);
+    });
+    assert_eq!(asked_of(&world, "trueflow", " mark ").len(), 4);
+
+    // On a branch of its own the commits are the first session's, so it
+    // owns what no tool is known to have written. What another session's
+    // tools wrote there is still that session's.
+    git_says(&world, "branch", Some("feature"));
+    git_says(&world, "trunks", Some("refs/heads/master"));
+    git_says(&world, "merge-base", Some(FORK));
+    assert_eq!(
+        owners(&server.get("/api/sessions/s1/review")),
+        [
+            ("theirs.rs".to_owned(), written_by("s2")),
+            ("both.rs".to_owned(), both),
+            ("nobody.rs".to_owned(), written_by("s1")),
+            ("mine.rs".to_owned(), written_by("s1")),
+        ]
+    );
+    // So its note is for the first session.
+    let mut mine = world.extension();
+    mine.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        links.as_array().is_some_and(|linked| linked.len() == 2)
+    });
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| act(&server, note("nobody.rs", "mine after all")));
+        let command = mine.answer(json!({"ok": true}));
+        assert_eq!(command["session"], "s1");
+        assert_eq!(
+            sent.join().unwrap().1["feedback"],
+            json!({"state": "delivered", "sessionId": "s1"})
+        );
+    });
 }

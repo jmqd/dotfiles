@@ -115,8 +115,10 @@ pub enum DaemonAction {
         #[serde(rename = "optionId", alias = "option_id")]
         option_id: String,
     },
-    /// Records a verdict on one block of a session's review. A rejection
-    /// or a comment is also sent on to the session as a message, named `id`
+    /// Records a verdict on one block of the review of `session`. A
+    /// rejection or a comment is also sent on as a message to the one
+    /// session that wrote the block's file, which need not be `session`,
+    /// and to no one when that is not known. The message is named `id`,
     /// so that sending it again cannot say it twice.
     ReviewMark {
         session: String,

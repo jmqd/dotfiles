@@ -17,23 +17,26 @@ function reviewKey(path, block) {
 }
 
 /**
- * The blocks of a ready review as cards `{key, path, language, block, own}`,
- * in the order the daemon sends them, which is the order they are read in.
+ * The blocks of a ready review of the session `sessionId` as cards `{key,
+ * path, language, owner, block, own}`, in the order the daemon sends them,
+ * which is the order they are read in.
  *
- * Commits taken only because they were made since the session started may
- * hold another session's work. For those, `own` tells the files the
- * session's edit tools wrote, which the daemon sends first, from the rest.
- * For any other basis every block is the session's own.
+ * `owner` is who the daemon takes to have written the file. Commits taken
+ * only because they were made since the session started may hold another
+ * session's work: for those, `own` tells the files that are this session's,
+ * which the daemon sends first, from the rest. For any other basis the
+ * commits are the session's own and so is every card.
  */
-function reviewCards(review) {
+function reviewCards(review, sessionId) {
   const shared = review.scope.basis === "sessionStart";
   return review.files.flatMap((file) =>
     file.blocks.map((block) => ({
       key: reviewKey(file.path, block),
       path: file.path,
       language: file.language,
+      owner: file.owner,
       block,
-      own: !shared || file.written,
+      own: !shared || (file.owner.kind === "session" && file.owner.session === sessionId),
     })),
   );
 }
@@ -132,29 +135,50 @@ function reviewUnavailableText(review) {
 }
 
 /**
- * What became of the note a verdict sent to the session `sessionId`, as
- * `{text, again}`; `again` says the note can be sent once more. Null when
- * the verdict sent nothing.
+ * What became of the note a verdict on a block of `sessionId`'s review
+ * sent, as `{text, again, among}`, or null when the verdict sent nothing.
+ * `name` gives a session's name from its id, for a note that was for
+ * another session than `sessionId`.
+ *
+ * `again` says the note did not surely arrive and can be sent to the same
+ * session once more. `among` is set when the note was sent to no one
+ * because no one session wrote the file: the sessions whose edit tools
+ * wrote it, for the reviewer to pick from, or an empty list when none did
+ * and any session may be picked.
  */
-function reviewOutcome(outcome, sessionId) {
+function reviewOutcome(outcome, sessionId, name) {
+  const other = outcome.sessionId && outcome.sessionId !== sessionId;
+  const who = other ? name(outcome.sessionId) : "the session";
   switch (outcome.state) {
     case "none":
       return null;
     case "delivered":
-      return {
-        text:
-          outcome.sessionId === sessionId
-            ? "Sent to the session."
-            : "Sent to the session that continues this one.",
-        again: false,
-      };
+      return { text: `Sent to ${who}.`, again: false, among: null };
     case "undelivered":
-      return { text: `Recorded, but the session was not told: ${outcome.reason}`, again: true };
+      return { text: `Recorded, but ${who} was not told: ${outcome.reason}`, again: true, among: null };
     case "unknown":
       return {
-        text: "Recorded. The session took the note without answering and may not have it.",
+        text: `Recorded, but ${who} took the note without answering and may not have it.`,
         again: true,
+        among: null,
       };
+    case "unsent":
+      switch (outcome.owner.kind) {
+        case "shared":
+          return {
+            text: "Recorded, and sent to no one: several sessions edited this file.",
+            again: false,
+            among: outcome.owner.sessions,
+          };
+        case "unknown":
+          return {
+            text: "Recorded, and sent to no one: no session's edit tools wrote this file.",
+            again: false,
+            among: [],
+          };
+        default:
+          throw new Error(`a note to ${outcome.owner.kind} was not sent`);
+      }
     default:
       throw new Error(`unknown feedback state ${outcome.state}`);
   }

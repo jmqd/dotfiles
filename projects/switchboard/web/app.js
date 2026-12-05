@@ -2063,6 +2063,7 @@ function renderReviewTab(body, target, session) {
   if (paneReview?.key !== key) {
     paneReview = {
       key,
+      session: session.id,
       seen: null,
       loading: false,
       review: null, // What the daemon last sent, with verdicts given since applied.
@@ -2089,7 +2090,7 @@ function renderReviewTab(body, target, session) {
 /** Takes `review` as what the tab shows, keeping the reader's place while its card is still there. */
 function adoptReview(current, review) {
   current.review = review;
-  current.cards = review.state === "ready" ? reviewCards(review) : [];
+  current.cards = review.state === "ready" ? reviewCards(review, current.session) : [];
   const listed = (key) => current.cards.some((card) => card.key === key);
   if (!listed(current.current)) current.current = reviewStart(current.cards);
   if (current.note && !listed(current.note.key)) current.note = null;
@@ -2224,13 +2225,7 @@ function reviewNodes(current, session, scope) {
       own = card.own;
       path = null;
       cards.push(
-        el(
-          "h3",
-          { class: "review-group" },
-          own
-            ? "Files this session edited"
-            : "Also changed since it started, not through this session's edit tools",
-        ),
+        el("h3", { class: "review-group" }, own ? "Files this session edited" : "Also changed since it started"),
       );
     }
     const file = `${root}/${card.path}`;
@@ -2238,11 +2233,137 @@ function reviewNodes(current, session, scope) {
       path = card.path;
       const link = editorLink(file, null, path);
       link.classList.add("mono");
-      cards.push(el("div", { class: "review-file" }, link, el("span", { class: "badge" }, card.language)));
+      cards.push(
+        el(
+          "div",
+          { class: "review-file" },
+          link,
+          el("span", { class: "badge" }, card.language),
+          reviewOwnerNode(card.owner, session.id),
+        ),
+      );
     }
     cards.push(reviewCardNode(current, session, card, file));
   }
   return [head(summary), keys.length > 0 && el("div", { class: "review-keys" }, keys), cards];
+}
+
+/** The session `id` wherever it is listed: among the open ones, else in the history. */
+function listedSession(id) {
+  for (const scope of ["live", "history"]) {
+    const session = scopeData(scope)?.sessions.find((s) => s.id === id);
+    if (session) return { session, scope };
+  }
+  return null;
+}
+
+/** A session's title in quotes, or the start of its id when it is not listed. */
+function reviewSessionName(id) {
+  const title = listedSession(id)?.session.title;
+  if (!title) return id.slice(0, 12);
+  return `“${title.length > 48 ? `${title.slice(0, 47)}…` : title}”`;
+}
+
+/** Who wrote a file of the review of `sessionId`, when that is not just that session. */
+function reviewOwnerNode(owner, sessionId) {
+  const link = (id) => {
+    const found = listedSession(id);
+    const name = id === sessionId ? "this session" : reviewSessionName(id);
+    if (!found || id === sessionId) return name;
+    return el(
+      "button",
+      {
+        type: "button",
+        class: "inline-link",
+        title: "Open this session",
+        onclick: (e) => {
+          e.stopPropagation();
+          openTarget({ type: "session", id, scope: found.scope });
+        },
+      },
+      name,
+    );
+  };
+  switch (owner.kind) {
+    case "session":
+      return owner.session !== sessionId && el("span", { class: "review-owner" }, "edited by ", link(owner.session));
+    case "shared":
+      return el(
+        "span",
+        { class: "review-owner" },
+        "edited by ",
+        owner.sessions.map((id, at) => [at > 0 && " and ", link(id)]),
+      );
+    case "unknown":
+      return el("span", { class: "review-owner" }, "no session's edit tools wrote this");
+    default:
+      throw new Error(`unknown review owner ${owner.kind}`);
+  }
+}
+
+/** What the note form says of where a note on a file of `owner` goes. */
+function reviewNoteHint(owner, session) {
+  switch (owner.kind) {
+    case "shared":
+      return "The note is recorded. Several sessions edited this file, so you then pick who gets it.";
+    case "unknown":
+      return "The note is recorded. No session's edit tools wrote this file, so you then pick who gets it.";
+    case "session": {
+      const own = owner.session === session.id;
+      const to = own ? session : listedSession(owner.session)?.session;
+      const name = own ? "this session" : reviewSessionName(owner.session);
+      if (!to) return `The note is recorded and sent to ${name}, which wrote this file.`;
+      if (to.supersededBy) return `The note is recorded and sent to the session that continues ${name}.`;
+      if (!canDriveSession(to)) {
+        return `The note is only recorded: ${name} cannot be sent messages.`;
+      }
+      if (to.controlMode === "externalLiveTui") {
+        return `Sending continues ${name} in Switchboard over ACP and supersedes its terminal copy.`;
+      }
+      return own
+        ? "The note is recorded and sent to the session."
+        : `The note is recorded and sent to ${name}, which wrote this file.`;
+    }
+    default:
+      throw new Error(`unknown review owner ${owner.kind}`);
+  }
+}
+
+/**
+ * The sessions a note that went to no one can be sent to, and the button
+ * that sends it. `among` holds the sessions whose edit tools wrote the
+ * file; when there are none, any session that runs in the working tree can
+ * be picked, the one under review first.
+ */
+function reviewRecipientPicker(current, session, key, among) {
+  const root = current.review.scope.worktree;
+  const here = (state.graph?.sessions ?? [])
+    .filter((s) => s.id !== session.id && s.worktree?.path === root)
+    .map((s) => s.id);
+  const ids = among.length > 0 ? among : [session.id, ...here];
+  const select = el(
+    "select",
+    { class: "btn", "aria-label": "Session to send the note to" },
+    ids.map((id) => el("option", { value: id }, id === session.id ? "this session" : reviewSessionName(id))),
+  );
+  select.value = ids.includes(session.id) ? session.id : ids[0];
+  select.addEventListener("click", (e) => e.stopPropagation());
+  return [
+    select,
+    el(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        disabled: current.busy.has(key),
+        onclick: (e) => {
+          e.stopPropagation();
+          void sendReviewNote(current, key, select.value);
+        },
+      },
+      "Send",
+    ),
+  ];
 }
 
 function reviewCardNode(current, session, card, file) {
@@ -2250,7 +2371,8 @@ function reviewCardNode(current, session, card, file) {
   const busy = current.busy.has(key);
   const error = current.errors.get(key);
   const said = block.said;
-  const sent = current.outcomes.has(key) ? reviewOutcome(current.outcomes.get(key), session.id) : null;
+  const outcome = current.outcomes.get(key);
+  const sent = outcome ? reviewOutcome(outcome, session.id, reviewSessionName) : null;
   const verdictButton = (verdict, label, tone) =>
     el(
       "button",
@@ -2319,11 +2441,12 @@ function reviewCardNode(current, session, card, file) {
               disabled: busy,
               onclick: (e) => {
                 e.stopPropagation();
-                void resendReviewNote(current, session, key);
+                void sendReviewNote(current, key, outcome.sessionId);
               },
             },
             "Send again",
           ),
+        sent.among && reviewRecipientPicker(current, session, key, sent.among),
       ),
     error && el("p", { class: "review-outcome is-bad" }, error),
     current.note?.key === key
@@ -2371,13 +2494,7 @@ function reviewNoteForm(current, session, card) {
       close();
     }
   });
-  const told = session.supersededBy
-    ? "The note is recorded and sent to the session that continues this one."
-    : !canDriveSession(session)
-      ? "This session cannot be sent messages, so the note is only recorded."
-      : session.controlMode === "externalLiveTui"
-        ? "Sending continues the session in Switchboard over ACP and supersedes the terminal copy."
-        : "The note is recorded and sent to the session.";
+  const told = reviewNoteHint(card.owner, session);
   return el(
     "div",
     { class: "review-note", onclick: (e) => e.stopPropagation() },
@@ -2507,29 +2624,31 @@ async function sendReviewVerdict(current, session, card, verdict, note) {
   if (body && res.ok) markReviewCurrent(body, current, true);
 }
 
-/** Sends once more a note that did not surely reach the session. */
-async function resendReviewNote(current, session, key) {
+/**
+ * Sends the note of the verdict on `key` to the session `to`: once more
+ * when it did not surely arrive, or for the first time when it went to no
+ * one and the reviewer has picked who gets it.
+ */
+async function sendReviewNote(current, key, to) {
   const outcome = current.outcomes.get(key);
   if (!outcome?.text || current.busy.has(key)) return;
   current.busy.add(key);
   current.version += 1;
   renderWorkspace();
+  // A session that was superseded is continued by another, which is the one to tell.
+  const recipient = listedSession(to)?.session.supersededBy ?? to;
   const res = await daemonAction(
-    {
-      type: "sessionPrompt",
-      session: session.supersededBy ?? session.id,
-      text: outcome.text,
-      id: outcome.id,
-    },
+    { type: "sessionPrompt", session: recipient, text: outcome.text, id: outcome.id },
     { quiet: true },
   );
   current.busy.delete(key);
   current.outcomes.set(
     key,
     res.ok
-      ? { state: "delivered", sessionId: res.data.sessionId ?? session.id }
+      ? { state: "delivered", sessionId: res.data.sessionId ?? recipient }
       : {
           state: "undelivered",
+          sessionId: recipient,
           reason: res.error ?? "the daemon did not answer",
           text: outcome.text,
           id: outcome.id,

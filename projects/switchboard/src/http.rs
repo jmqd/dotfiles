@@ -32,7 +32,7 @@ use crate::harness::{self, ControlMode, HarnessKind};
 use crate::keymap::KeymapConfig;
 use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
-use crate::review::{self, Mark, Review, Tools, Unavailable};
+use crate::review::{self, Mark, Owner, Review, Reviewed, Tools, Unavailable, Writer};
 use crate::svg;
 use crate::transcript::EvidenceError;
 
@@ -886,24 +886,59 @@ async fn session_review(
                 git: &shared.git_bin,
                 trueflow: &shared.trueflow_bin,
             };
-            review::review(
-                &tools,
-                &worktree.path,
-                view.created.as_deref(),
-                snapshot.written.get(&id),
-            )
-            .await
+            let reviewed = Reviewed {
+                session: &view.id,
+                worktree: &worktree.path,
+                started: view.created.as_deref(),
+            };
+            review::review(&tools, &reviewed, &writers(&snapshot, &worktree.path)).await
         }
         None => Review::Unavailable(Unavailable::NoRepository),
     };
     Json(review).into_response()
 }
 
-/// What became of the message a verdict sends its session.
+/// The sessions of `snapshot` whose edit tools wrote files, as the review
+/// of a session that runs in `worktree` takes them.
+fn writers<'a>(snapshot: &'a Snapshot, worktree: &str) -> Vec<Writer<'a>> {
+    snapshot
+        .graph
+        .sessions
+        .iter()
+        .filter_map(|view| {
+            Some(Writer {
+                session: &view.id,
+                here: view
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|theirs| theirs.path == worktree),
+                files: snapshot.written.get(&view.id)?,
+            })
+        })
+        .collect()
+}
+
+/// The list that names the session `id`: the open sessions, else the
+/// history.
+async fn snapshot_of(shared: &Shared, id: &str) -> Option<Arc<Snapshot>> {
+    let live = shared.live();
+    if live.graph.sessions.iter().any(|s| s.id == id) {
+        return Some(live);
+    }
+    let hist = ensure_history(shared).await?;
+    hist.graph
+        .sessions
+        .iter()
+        .any(|s| s.id == id)
+        .then_some(hist)
+}
+
+/// What became of the message a verdict sends the session that wrote the
+/// block.
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 enum Feedback {
-    /// An approval says nothing to the session.
+    /// An approval says nothing to anyone.
     None,
     #[serde(rename_all = "camelCase")]
     Delivered {
@@ -911,20 +946,37 @@ enum Feedback {
         #[serde(skip_serializing_if = "Option::is_none")]
         superseded_session_id: Option<String>,
     },
-    /// The session was not told. `text` under `id` is what to send again.
+    /// The session `session_id` was not told. `text` under `id` is what to
+    /// send it again.
+    #[serde(rename_all = "camelCase")]
     Undelivered {
+        session_id: String,
         reason: String,
         text: String,
         id: Option<String>,
     },
-    /// The session may or may not have the message. Sent again under `id`,
-    /// `text` cannot be said twice.
-    Unknown { text: String, id: Option<String> },
+    /// The session `session_id` may or may not have the message. Sent again
+    /// under `id`, `text` cannot be said twice.
+    #[serde(rename_all = "camelCase")]
+    Unknown {
+        session_id: String,
+        text: String,
+        id: Option<String>,
+    },
+    /// Nothing was sent: no one session is known to have written the
+    /// block's file. `text` under `id` is what to send to the session the
+    /// reviewer picks.
+    Unsent {
+        owner: Owner,
+        text: String,
+        id: Option<String>,
+    },
 }
 
 /// Records a verdict on a block of `session`'s review, then tells the
-/// session of a rejection or a comment. The record stands whether or not
-/// the session hears of it, and the answer says which happened.
+/// session that wrote the block's file of a rejection or a comment. The
+/// record stands whether or not anyone hears of it, and the answer says
+/// which happened.
 async fn review_mark(
     shared: &Shared,
     session: String,
@@ -932,35 +984,66 @@ async fn review_mark(
     id: Option<String>,
     deliver_as: DeliveryMode,
 ) -> Response {
-    let Some(worktree) = with_session(shared, &session, |view| {
-        view.worktree.as_ref().map(|worktree| worktree.path.clone())
-    })
-    .await
-    else {
+    let Some(snapshot) = snapshot_of(shared, &session).await else {
         return failure(StatusCode::NOT_FOUND, "unknown session");
     };
-    let Some(worktree) = worktree else {
+    let Some(view) = snapshot.graph.sessions.iter().find(|s| s.id == session) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let Some(worktree) = view
+        .worktree
+        .as_ref()
+        .map(|worktree| worktree.path.as_str())
+    else {
         return failure(
             StatusCode::CONFLICT,
             "the session's folder is not a git working tree",
         );
     };
-    if let Err(why) = review::mark(&shared.trueflow_bin, &worktree, &mark).await {
+    if let Err(why) = review::mark(&shared.trueflow_bin, worktree, &mark).await {
         return failure(StatusCode::BAD_GATEWAY, &why);
     }
-    let feedback = match mark.feedback() {
-        None => Feedback::None,
-        Some(text) => {
-            let recipient = standing_for(shared, session).await;
-            match deliver_prompt(shared, recipient, text.clone(), id.clone(), deliver_as).await {
+    let Some(text) = mark.feedback() else {
+        return Json(json!({ "ok": true, "feedback": Feedback::None })).into_response();
+    };
+    let reviewed = Reviewed {
+        session: &view.id,
+        worktree,
+        started: view.created.as_deref(),
+    };
+    // The commits under review may hold another session's work, so the
+    // note goes to whoever wrote the file, which need not be `session`.
+    let writers = writers(&snapshot, worktree);
+    let feedback = match review::owner(&shared.git_bin, &reviewed, &writers, mark.path()).await {
+        Owner::Session { session: owner } => {
+            let recipient = standing_for(shared, owner).await;
+            let sent = deliver_prompt(
+                shared,
+                recipient.clone(),
+                text.clone(),
+                id.clone(),
+                deliver_as,
+            )
+            .await;
+            match sent {
                 Ok(delivered) => Feedback::Delivered {
                     session_id: delivered.session,
                     superseded_session_id: delivered.superseded,
                 },
-                Err(Undelivered::Refused(_, reason)) => Feedback::Undelivered { reason, text, id },
-                Err(Undelivered::Unanswered) => Feedback::Unknown { text, id },
+                Err(Undelivered::Refused(_, reason)) => Feedback::Undelivered {
+                    session_id: recipient,
+                    reason,
+                    text,
+                    id,
+                },
+                Err(Undelivered::Unanswered) => Feedback::Unknown {
+                    session_id: recipient,
+                    text,
+                    id,
+                },
             }
         }
+        owner @ (Owner::Shared { .. } | Owner::Unknown) => Feedback::Unsent { owner, text, id },
     };
     Json(json!({ "ok": true, "feedback": feedback })).into_response()
 }

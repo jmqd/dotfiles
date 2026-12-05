@@ -779,7 +779,16 @@ button.grey-pill:hover {
   text-transform: uppercase;
   color: var(--muted);
 }
-.review-file { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; font-size: 12.5px; font-weight: 600; }
+.review-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.review-owner { font-size: 11.5px; font-weight: 400; color: var(--muted); }
 .review-card {
   border: 1px solid var(--border);
   border-left-width: 3px;

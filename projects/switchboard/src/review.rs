@@ -190,14 +190,36 @@ pub struct BlockView {
     pub said: Option<Said>,
 }
 
+/// Who is taken to have written a file of a review. What is known is which
+/// session's edit tools wrote a file, not which wrote a block of it, and a
+/// command a session ran writes files that no tool call names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Owner {
+    /// One session: the only one whose edit tools wrote the file, or the
+    /// session under review when the commits are its own branch's and no
+    /// tool is known to have written the file.
+    Session { session: String },
+    /// The edit tools of several sessions wrote the file; which of them
+    /// wrote a block is not known.
+    Shared { sessions: Vec<String> },
+    /// The commits may hold any session's work, and no session's edit tools
+    /// wrote the file.
+    Unknown,
+}
+
+impl Owner {
+    fn is(&self, candidate: &str) -> bool {
+        matches!(self, Owner::Session { session } if session == candidate)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileView {
     pub path: String,
     pub language: String,
-    /// One of the session's edit tools wrote the file. A file changed only
-    /// by a command the session ran is not known to be the session's.
-    pub written: bool,
+    pub owner: Owner,
     pub blocks: Vec<BlockView>,
 }
 
@@ -228,6 +250,24 @@ pub enum Review {
 pub struct Tools<'a> {
     pub git: &'a Path,
     pub trueflow: &'a Path,
+}
+
+/// The session whose work is under review.
+pub struct Reviewed<'a> {
+    pub session: &'a str,
+    /// Root of the working tree it runs in.
+    pub worktree: &'a str,
+    /// When it started, as its transcript says.
+    pub started: Option<&'a str>,
+}
+
+/// A session and the files its edit tools wrote, as absolute paths.
+pub struct Writer<'a> {
+    pub session: &'a str,
+    /// It runs in the working tree under review, so a file it names
+    /// through a symlink may still lie there.
+    pub here: bool,
+    pub files: &'a BTreeSet<String>,
 }
 
 struct Git<'a> {
@@ -483,29 +523,92 @@ fn last_said(log: &str) -> Result<HashMap<String, Vec<Heard>>, serde_json::Error
     Ok(latest)
 }
 
+/// Each session's files that lie in the working tree `root`, as trueflow
+/// names them, by session id so that the order sessions are listed in does
+/// not decide who is named first.
+fn written_here<'a>(root: &Path, writers: &[Writer<'a>]) -> Vec<(&'a str, BTreeSet<String>)> {
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut wrote: Vec<(&str, BTreeSet<String>)> = writers
+        .iter()
+        .map(|writer| {
+            let files = writer
+                .files
+                .iter()
+                .filter_map(|path| {
+                    let path = Path::new(path);
+                    if writer.here {
+                        inside(root, &real_root, path)
+                    } else {
+                        path.strip_prefix(root).ok()?.to_str().map(str::to_owned)
+                    }
+                })
+                .collect();
+            (writer.session, files)
+        })
+        .filter(|(_, files): &(&str, BTreeSet<String>)| !files.is_empty())
+        .collect();
+    wrote.sort_by_key(|(session, _)| *session);
+    wrote
+}
+
+/// Who wrote the file `path` of a review of `reviewed` made on `basis`.
+fn owner_of(
+    basis: &Basis,
+    reviewed: &str,
+    wrote: &[(&str, BTreeSet<String>)],
+    path: &str,
+) -> Owner {
+    let by: Vec<&str> = wrote
+        .iter()
+        .filter(|(_, files)| files.contains(path))
+        .map(|(session, _)| *session)
+        .collect();
+    match (by.as_slice(), basis) {
+        ([one], _) => Owner::Session {
+            session: (*one).to_owned(),
+        },
+        // The commits are the session's own, so what no tool is known to
+        // have written, a command the session ran did.
+        ([], Basis::Branch { .. } | Basis::NewRepository) => Owner::Session {
+            session: reviewed.to_owned(),
+        },
+        ([], Basis::SessionStart { .. }) => Owner::Unknown,
+        (several, _) => Owner::Shared {
+            sessions: several
+                .iter()
+                .map(|session| (*session).to_owned())
+                .collect(),
+        },
+    }
+}
+
 /// The queue trueflow printed for `scope`. `review` is the output of
 /// `trueflow review --json`, `log` that of `trueflow log --json --all`, and
-/// `written` the files the session's edit tools wrote, as paths in the
-/// working tree.
+/// `wrote` what [`written_here`] gives.
 fn queue_of(
     scope: Scope,
+    reviewed: &str,
     review: &str,
     log: &str,
-    written: &BTreeSet<String>,
+    wrote: &[(&str, BTreeSet<String>)],
 ) -> Result<Queue, serde_json::Error> {
-    let mut listed: Vec<WireFile> = serde_json::from_str(review)?;
+    let listed: Vec<WireFile> = serde_json::from_str(review)?;
+    let mut listed: Vec<(Owner, WireFile)> = listed
+        .into_iter()
+        .map(|file| (owner_of(&scope.basis, reviewed, wrote, &file.path), file))
+        .collect();
     // Commits taken only because they were made since the session started
-    // may hold another session's work. The files this session's tools
-    // wrote are read first, each group in trueflow's order, so that a cut
-    // queue keeps what is surely the session's.
+    // may hold another session's work. The files that are the session's
+    // are read first, each group in trueflow's order, so that a cut queue
+    // keeps what is surely its own.
     if matches!(scope.basis, Basis::SessionStart { .. }) {
-        listed.sort_by_key(|file| !written.contains(&file.path));
+        listed.sort_by_key(|(owner, _)| !owner.is(reviewed));
     }
     let mut heard = last_said(log)?;
-    let pending: usize = listed.iter().map(|file| file.blocks.len()).sum();
+    let pending: usize = listed.iter().map(|(_, file)| file.blocks.len()).sum();
     let mut room = BLOCKS_MAX;
     let mut files = Vec::new();
-    for file in listed {
+    for (owner, file) in listed {
         if room == 0 {
             break;
         }
@@ -545,7 +648,7 @@ fn queue_of(
         room -= blocks.len();
         if !blocks.is_empty() {
             files.push(FileView {
-                written: written.contains(&file.path),
+                owner,
                 path: file.path,
                 language: file.language,
                 blocks,
@@ -582,7 +685,8 @@ async fn trueflow_out(trueflow: &Path, worktree: &str, args: &[&str]) -> Result<
 async fn queue(
     trueflow: &Path,
     scope: Scope,
-    written: &BTreeSet<String>,
+    reviewed: &str,
+    wrote: &[(&str, BTreeSet<String>)],
 ) -> Result<Queue, Unavailable> {
     let range = match &scope.basis {
         Basis::Branch { base, .. } | Basis::SessionStart { base } => {
@@ -603,7 +707,7 @@ async fn queue(
         detail,
     };
     let (review, log) = (review.map_err(failed)?, log.map_err(failed)?);
-    queue_of(scope, &review, &log, written)
+    queue_of(scope, reviewed, &review, &log, wrote)
         .map_err(|err| failed(format!("it printed what is not a review: {err}")))
 }
 
@@ -626,16 +730,10 @@ fn inside(root: &Path, real_root: &Path, path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The review of the work of a session that runs in the working tree
-/// `worktree` and started at `started`. `written` holds the files its edit
-/// tools wrote, as absolute paths.
-pub async fn review(
-    tools: &Tools<'_>,
-    worktree: &str,
-    started: Option<&str>,
-    written: Option<&BTreeSet<String>>,
-) -> Review {
-    let scope = match scope(tools.git, worktree, started).await {
+/// The review of the work of `reviewed`. `writers` are the sessions whose
+/// edit tools may have written the files of its commits.
+pub async fn review(tools: &Tools<'_>, reviewed: &Reviewed<'_>, writers: &[Writer<'_>]) -> Review {
+    let scope = match scope(tools.git, reviewed.worktree, reviewed.started).await {
         Ok(scope) => scope,
         Err(why) => return Review::Unavailable(why),
     };
@@ -644,17 +742,27 @@ pub async fn review(
     {
         return Review::NoChanges { scope };
     }
-    let root = Path::new(worktree);
-    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let written: BTreeSet<String> = written
-        .into_iter()
-        .flatten()
-        .filter_map(|path| inside(root, &real_root, Path::new(path)))
-        .collect();
-    match queue(tools.trueflow, scope, &written).await {
+    let wrote = written_here(Path::new(reviewed.worktree), writers);
+    match queue(tools.trueflow, scope, reviewed.session, &wrote).await {
         Ok(queue) => Review::Ready(queue),
         Err(why) => Review::Unavailable(why),
     }
+}
+
+/// Who wrote the file `path` of the working tree `reviewed` runs in, as its
+/// review would say now. When the commits that are its work cannot be
+/// told, neither can the owner.
+pub async fn owner(
+    git: &Path,
+    reviewed: &Reviewed<'_>,
+    writers: &[Writer<'_>],
+    path: &str,
+) -> Owner {
+    let Ok(scope) = scope(git, reviewed.worktree, reviewed.started).await else {
+        return Owner::Unknown;
+    };
+    let wrote = written_here(Path::new(reviewed.worktree), writers);
+    owner_of(&scope.basis, reviewed.session, &wrote, path)
 }
 
 /// A verdict on one block as the page states it: the block's place as the
@@ -741,8 +849,14 @@ impl Mark {
         })
     }
 
-    /// What the session is sent about the block: where it is and what was
-    /// said. An approval says nothing.
+    /// The file the block is in, as trueflow names it.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// What a session is sent about the block: where it is and what was
+    /// said. It does not say whose the block is, since it may go to a
+    /// session the reviewer picked. An approval says nothing.
     pub fn feedback(&self) -> Option<String> {
         let note = match self.verdict {
             Verdict::Approved => return None,
@@ -772,7 +886,7 @@ impl Mark {
             ),
         };
         Some(format!(
-            "Review feedback on your changes, from trueflow by way of Switchboard.\n\n\
+            "Review feedback from trueflow, by way of Switchboard.\n\n\
              {place}\n{verdict}\n\n{note}"
         ))
     }

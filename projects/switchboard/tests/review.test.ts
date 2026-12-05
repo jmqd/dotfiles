@@ -23,7 +23,9 @@ function fromPage(name: string) {
   };
 }
 
-const reviewCards = fromPage("reviewCards");
+const cardsOf = fromPage("reviewCards");
+/** The cards of a review of the session `s1`, which every review here is of. */
+const reviewCards = (review: unknown) => cardsOf(review, "s1");
 const reviewStart = fromPage("reviewStart");
 const reviewStep = fromPage("reviewStep");
 const reviewAfter = fromPage("reviewAfter");
@@ -47,14 +49,24 @@ type Block = {
   said: Said;
 };
 
-type File = { path: string; language: string; written: boolean; blocks: Block[] };
+type Owner =
+  | { kind: "session"; session: string }
+  | { kind: "shared"; sessions: string[] }
+  | { kind: "unknown" };
+
+type File = { path: string; language: string; owner: Owner; blocks: Block[] };
+
+const mine: Owner = { kind: "session", session: "s1" };
+const theirs: Owner = { kind: "session", session: "s2" };
+const both: Owner = { kind: "shared", sessions: ["s1", "s2"] };
+const nobody: Owner = { kind: "unknown" };
 
 function block(hash: string, startLine: number, said: Said = null, change = "content"): Block {
   return { hash, kind: "function", startLine, endLine: startLine + 3, change, text: `fn ${hash}() {}`, cut: false, said };
 }
 
-function file(path: string, written: boolean, blocks: Block[]): File {
-  return { path, language: "Rust", written, blocks };
+function file(path: string, owner: Owner, blocks: Block[]): File {
+  return { path, language: "Rust", owner, blocks };
 }
 
 function review(basis: string, files: File[]) {
@@ -69,41 +81,45 @@ function order(cards: { path: string; block: { hash: string } }[]) {
 
 const rejected: Said = { verdict: "rejected", note: "name it", at: 100 };
 
-test("on commits since the session started, the files it edited are told from the rest", () => {
+test("on commits since the session started, only the files it alone wrote are told as its own", () => {
   const files = [
-    file("src/lib.rs", true, [block("b", 0), block("c", 9)]),
-    file("tests/t.rs", false, [block("a", 0)]),
+    file("src/lib.rs", mine, [block("b", 0), block("c", 9)]),
+    file("src/other.rs", theirs, [block("d", 0)]),
+    file("src/both.rs", both, [block("e", 0)]),
+    file("tests/t.rs", nobody, [block("a", 0)]),
   ];
   const cards = reviewCards(review("sessionStart", files));
-  assert.deepEqual(order(cards), ["src/lib.rs#b", "src/lib.rs#c", "tests/t.rs#a"]);
-  assert.deepEqual(cards.map((card: { own: boolean }) => card.own), [true, true, false]);
+  assert.deepEqual(order(cards), ["src/lib.rs#b", "src/lib.rs#c", "src/other.rs#d", "src/both.rs#e", "tests/t.rs#a"]);
+  assert.deepEqual(cards.map((card: { own: boolean }) => card.own), [true, true, false, false, false]);
+  assert.deepEqual(cards.map((card: { owner: Owner }) => card.owner), [mine, mine, theirs, both, nobody]);
 });
 
-test("on its own branch every block is the session's, whichever tool wrote the file", () => {
-  const files = [file("tests/t.rs", false, [block("a", 0)]), file("src/lib.rs", true, [block("b", 0)])];
+test("on its own branch every block is in the session's commits, whoever wrote the file", () => {
+  const files = [file("tests/t.rs", theirs, [block("a", 0)]), file("src/lib.rs", mine, [block("b", 0)])];
   for (const basis of ["branch", "newRepository"]) {
     const cards = reviewCards(review(basis, files));
     assert.deepEqual(order(cards), ["tests/t.rs#a", "src/lib.rs#b"]);
     assert.deepEqual(cards.map((card: { own: boolean }) => card.own), [true, true]);
+    assert.deepEqual(cards.map((card: { owner: Owner }) => card.owner), [theirs, mine]);
   }
 });
 
 test("the same text twice in a file, or removed and kept, is a card each", () => {
-  const files = [file("a.rs", true, [block("x", 0), block("x", 20), block("x", 0, null, "deleted")])];
+  const files = [file("a.rs", mine, [block("x", 0), block("x", 20), block("x", 0, null, "deleted")])];
   const keys = reviewCards(review("branch", files)).map((card: { key: string }) => card.key);
   assert.equal(new Set(keys).size, 3);
 });
 
 test("reading starts at the first block nothing was said of", () => {
-  const cards = reviewCards(review("branch", [file("a.rs", true, [block("a", 0, rejected), block("b", 5), block("c", 9)])]));
+  const cards = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0, rejected), block("b", 5), block("c", 9)])]));
   assert.equal(reviewStart(cards), cards[1].key);
-  const answered = reviewCards(review("branch", [file("a.rs", true, [block("a", 0, rejected)])]));
+  const answered = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0, rejected)])]));
   assert.equal(reviewStart(answered), answered[0].key);
   assert.equal(reviewStart([]), null);
 });
 
 test("moving through the cards stops at the first and the last", () => {
-  const cards = reviewCards(review("branch", [file("a.rs", true, [block("a", 0), block("b", 5), block("c", 9)])]));
+  const cards = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5), block("c", 9)])]));
   const [a, b, c] = cards.map((card: { key: string }) => card.key);
   assert.equal(reviewStep(cards, a, 1), b);
   assert.equal(reviewStep(cards, c, 1), c);
@@ -116,21 +132,21 @@ test("moving through the cards stops at the first and the last", () => {
 
 test("after a verdict, reading goes on to the next block nothing was said of, past the end if need be", () => {
   const cards = reviewCards(
-    review("branch", [file("a.rs", true, [block("a", 0), block("b", 5, rejected), block("c", 9), block("d", 14, rejected)])]),
+    review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5, rejected), block("c", 9), block("d", 14, rejected)])]),
   );
   const [a, , c, d] = cards.map((card: { key: string }) => card.key);
   assert.equal(reviewAfter(cards, a), c);
   assert.equal(reviewAfter(cards, c), a);
   assert.equal(reviewAfter(cards, d), a);
   // With every other block answered, it is simply the block after.
-  const done = reviewCards(review("branch", [file("a.rs", true, [block("a", 0), block("b", 5, rejected), block("c", 9, rejected)])]));
+  const done = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5, rejected), block("c", 9, rejected)])]));
   assert.equal(reviewAfter(done, done[0].key), done[1].key);
   assert.equal(reviewAfter(done, done[2].key), done[0].key);
   assert.equal(reviewAfter([cards[0]], a), null);
 });
 
 test("an approval takes the block out of the queue; a rejection stays as what was last said", () => {
-  const before = review("branch", [file("a.rs", true, [block("a", 0), block("b", 5)]), file("b.rs", true, [block("c", 0)])]);
+  const before = review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5)]), file("b.rs", mine, [block("c", 0)])]);
   const kept = JSON.stringify(before);
   const [a, , c] = reviewCards(before).map((card: { key: string }) => card.key);
 
@@ -177,20 +193,40 @@ test("a review that cannot be shown names the tool that failed and what it said"
   assert.throws(() => reviewUnavailableText({ reason: "asleep" }), /unknown review reason asleep/);
 });
 
-test("only a note that did not surely arrive can be sent again", () => {
-  assert.equal(reviewOutcome({ state: "none" }, "s1"), null);
-  assert.deepEqual(reviewOutcome({ state: "delivered", sessionId: "s1" }, "s1"), {
+test("a note says who it went to, and can be sent again only when it did not surely arrive", () => {
+  const name = (id: string) => `“${id}”`;
+  assert.equal(reviewOutcome({ state: "none" }, "s1", name), null);
+  assert.deepEqual(reviewOutcome({ state: "delivered", sessionId: "s1" }, "s1", name), {
     text: "Sent to the session.",
     again: false,
+    among: null,
   });
-  assert.deepEqual(reviewOutcome({ state: "delivered", sessionId: "s2" }, "s1"), {
-    text: "Sent to the session that continues this one.",
+  // A note on another session's file goes to that session, and says so.
+  assert.deepEqual(reviewOutcome({ state: "delivered", sessionId: "s2" }, "s1", name), {
+    text: "Sent to “s2”.",
     again: false,
+    among: null,
   });
-  assert.deepEqual(reviewOutcome({ state: "undelivered", reason: "this session is read-only", text: "t", id: "i" }, "s1"), {
-    text: "Recorded, but the session was not told: this session is read-only",
+  const refused = { state: "undelivered", sessionId: "s2", reason: "this session is read-only", text: "t", id: "i" };
+  assert.deepEqual(reviewOutcome(refused, "s1", name), {
+    text: "Recorded, but “s2” was not told: this session is read-only",
     again: true,
+    among: null,
   });
-  assert.equal(reviewOutcome({ state: "unknown", text: "t", id: null }, "s1").again, true);
-  assert.throws(() => reviewOutcome({ state: "lost" }, "s1"), /unknown feedback state lost/);
+  const unanswered = reviewOutcome({ state: "unknown", sessionId: "s1", text: "t", id: null }, "s1", name);
+  assert.match(unanswered.text, /^Recorded, but the session took the note without answering/);
+  assert.equal(unanswered.again, true);
+  assert.throws(() => reviewOutcome({ state: "lost" }, "s1", name), /unknown feedback state lost/);
+});
+
+test("a note on a file no one session wrote is sent to no one, and says whom to pick from", () => {
+  const name = (id: string) => id;
+  const shared = reviewOutcome({ state: "unsent", owner: both, text: "t", id: "i" }, "s1", name);
+  assert.deepEqual([shared.again, shared.among], [false, ["s1", "s2"]]);
+  assert.match(shared.text, /several sessions edited this file/);
+  const unowned = reviewOutcome({ state: "unsent", owner: nobody, text: "t", id: "i" }, "s1", name);
+  assert.deepEqual([unowned.again, unowned.among], [false, []]);
+  assert.match(unowned.text, /no session's edit tools wrote this file/);
+  // The daemon sends a note that has one owner; it never comes back unsent.
+  assert.throws(() => reviewOutcome({ state: "unsent", owner: mine, text: "t", id: "i" }, "s1", name), /was not sent/);
 });
