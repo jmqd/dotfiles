@@ -1,0 +1,304 @@
+//! First-class artifacts (plans, specs, reviews, CSVs, SVG/HTML mockups)
+//! written by sessions or stored in Antigravity brain directories.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::engine::SessionView;
+use crate::harness::HarnessKind;
+use crate::object::hex;
+use crate::transcript::clip;
+
+const HEADING_PROBE_BYTES: usize = 1024;
+const MAX_ARTIFACT_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArtifactKind {
+    Plan,
+    Doc,
+    Data,
+    Mockup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactView {
+    pub id: String,
+    pub path: String,
+    pub display_path: String,
+    pub title: String,
+    pub kind: ArtifactKind,
+    pub sessions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<String>,
+    pub modified: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDetailView {
+    #[serde(flatten)]
+    pub artifact: ArtifactView,
+    pub content: String,
+    pub truncated: bool,
+}
+
+pub fn artifact_id(path: &str) -> String {
+    format!("art-{}", hex(&Sha256::digest(path.as_bytes())[..6]))
+}
+
+fn classify_artifact(path: &Path) -> Option<ArtifactKind> {
+    let path_str = path.to_str()?;
+    for noisy_dir in ["/.system_generated/", "/node_modules/", "/.git/", "/target/"] {
+        if path_str.contains(noisy_dir) {
+            return None;
+        }
+    }
+    let file_name = path.file_name()?.to_str()?;
+    let lower_name = file_name.to_ascii_lowercase();
+    if matches!(
+        lower_name.as_str(),
+        "readme.md"
+            | "changelog.md"
+            | "license.md"
+            | "license.txt"
+            | "agents.md"
+            | "claude.md"
+            | "contributing.md"
+            | "index.html"
+    ) {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "org" | "txt" => {
+            let lower_path = path_str.to_ascii_lowercase();
+            let is_plan = lower_path.contains("/plans/")
+                || lower_path.contains("/brain/")
+                || ["plan", "blueprint", "spec", "design", "review", "walkthrough", "task"]
+                    .iter()
+                    .any(|kw| lower_name.contains(kw));
+            Some(if is_plan {
+                ArtifactKind::Plan
+            } else {
+                ArtifactKind::Doc
+            })
+        }
+        "csv" | "tsv" => Some(ArtifactKind::Data),
+        "svg" | "html" => Some(ArtifactKind::Mockup),
+        _ => None,
+    }
+}
+
+fn display_path(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
+        Ok(inside) => format!("~/{}", inside.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+fn extract_title(path: &Path, kind: ArtifactKind) -> String {
+    let fallback = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact")
+        .to_owned();
+    if !matches!(kind, ArtifactKind::Plan | ArtifactKind::Doc) {
+        return fallback;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return fallback;
+    };
+    let mut buf = [0u8; HEADING_PROBE_BYTES];
+    let Ok(read) = file.read(&mut buf) else {
+        return fallback;
+    };
+    let head = String::from_utf8_lossy(&buf[..read]);
+    for line in head.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("# ")
+            .or_else(|| trimmed.strip_prefix("#+TITLE:"))
+            .or_else(|| trimmed.strip_prefix("#+title:"))
+        {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                return clip(clean, 90);
+            }
+        }
+    }
+    fallback
+}
+
+/// Collects artifacts written by `views` (plus Antigravity `brain/<id>/*.md`
+/// artifacts), keyed by artifact id.
+pub fn collect_artifacts(
+    views: &[SessionView],
+    transcripts: &BTreeMap<String, (HarnessKind, PathBuf)>,
+    written: &BTreeMap<String, BTreeSet<String>>,
+    home: &Path,
+) -> BTreeMap<String, ArtifactView> {
+    let mut by_path: BTreeMap<String, (ArtifactKind, BTreeSet<String>, Option<String>)> =
+        BTreeMap::new();
+
+    for view in views {
+        let mut candidates: Vec<PathBuf> = written
+            .get(&view.id)
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect();
+
+        if view.harness == HarnessKind::Antigravity
+            && let Some((_, transcript)) = transcripts.get(&view.id)
+            && let Some(brain_dir) = transcript
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            && let Ok(entries) = fs::read_dir(brain_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    candidates.push(path);
+                }
+            }
+        }
+
+        for candidate in candidates {
+            let Some(kind) = classify_artifact(&candidate) else {
+                continue;
+            };
+            let Some(path_str) = candidate.to_str() else {
+                continue;
+            };
+            let entry = by_path.entry(path_str.to_owned()).or_insert_with(|| {
+                (kind, BTreeSet::new(), view.workstream_id.clone())
+            });
+            entry.1.insert(view.id.clone());
+            if entry.2.is_none() && view.workstream_id.is_some() {
+                entry.2.clone_from(&view.workstream_id);
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (path_str, (kind, sessions, workstream_id)) in by_path {
+        let path = Path::new(&path_str);
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        let id = artifact_id(&path_str);
+        out.insert(
+            id.clone(),
+            ArtifactView {
+                id,
+                display_path: display_path(path, home),
+                title: extract_title(path, kind),
+                kind,
+                sessions: sessions.into_iter().collect(),
+                workstream_id,
+                modified,
+                path: path_str,
+            },
+        );
+    }
+    out
+}
+
+pub fn read_artifact_detail(artifact: &ArtifactView) -> Result<ArtifactDetailView, String> {
+    let mut file = File::open(&artifact.path)
+        .map_err(|err| format!("cannot read {}: {err}", artifact.display_path))?;
+    let mut buf = Vec::with_capacity(4096);
+    (&mut file)
+        .take((MAX_ARTIFACT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("cannot read {}: {err}", artifact.display_path))?;
+    let truncated = buf.len() > MAX_ARTIFACT_BYTES;
+    if truncated {
+        buf.truncate(MAX_ARTIFACT_BYTES);
+    }
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    Ok(ArtifactDetailView {
+        artifact: artifact.clone(),
+        content,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_plans_docs_mockups_and_skips_noise() {
+        assert_eq!(
+            classify_artifact(Path::new("/work/repo/plans/wal-design.md")),
+            Some(ArtifactKind::Plan)
+        );
+        assert_eq!(
+            classify_artifact(Path::new("/work/repo/docs/protocol.md")),
+            Some(ArtifactKind::Doc)
+        );
+        assert_eq!(
+            classify_artifact(Path::new("/work/repo/bench/results.csv")),
+            Some(ArtifactKind::Data)
+        );
+        assert_eq!(
+            classify_artifact(Path::new("/work/repo/assets/topology.svg")),
+            Some(ArtifactKind::Mockup)
+        );
+        assert_eq!(classify_artifact(Path::new("/work/repo/README.md")), None);
+        assert_eq!(classify_artifact(Path::new("/work/repo/AGENTS.md")), None);
+        assert_eq!(
+            classify_artifact(Path::new("/work/repo/web/index.html")),
+            None
+        );
+        assert_eq!(
+            classify_artifact(Path::new(
+                "/home/u/.gemini/antigravity-cli/brain/a1/.system_generated/logs/notes.md"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_markdown_h1_title_and_reads_bounded_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = dir.path().join("implementation_plan.md");
+        fs::write(&plan, "\n# Distributed Lease Protocol\n\n## Goals\n- Fast\n").unwrap();
+        assert_eq!(
+            extract_title(&plan, ArtifactKind::Plan),
+            "Distributed Lease Protocol"
+        );
+        let view = ArtifactView {
+            id: artifact_id(plan.to_str().unwrap()),
+            path: plan.to_str().unwrap().to_owned(),
+            display_path: "~/implementation_plan.md".into(),
+            title: "Distributed Lease Protocol".into(),
+            kind: ArtifactKind::Plan,
+            sessions: vec!["s1".into()],
+            workstream_id: None,
+            modified: 1,
+        };
+        let detail = read_artifact_detail(&view).unwrap();
+        assert!(!detail.truncated);
+        assert!(detail.content.contains("## Goals"));
+    }
+}

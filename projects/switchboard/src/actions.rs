@@ -33,6 +33,10 @@ pub struct TriageItemInput {
     pub state_digest: String,
 }
 
+fn default_acp_harness() -> HarnessKind {
+    HarnessKind::Omp
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DaemonAction {
@@ -97,6 +101,20 @@ pub enum DaemonAction {
         harness: HarnessKind,
         #[serde(default)]
         cwd: String,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        workstream: Option<String>,
+    },
+    /// Creates a sibling git worktree on `branch` and spawns an ACP session inside it.
+    SpawnWorktreeSession {
+        #[serde(default, rename = "sourceCwd", alias = "source_cwd")]
+        source_cwd: String,
+        branch: String,
+        #[serde(default, rename = "worktreePath", alias = "worktree_path")]
+        worktree_path: Option<String>,
+        #[serde(default = "default_acp_harness")]
+        harness: HarnessKind,
         #[serde(default)]
         prompt: Option<String>,
         #[serde(default)]

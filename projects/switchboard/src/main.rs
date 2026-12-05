@@ -3,6 +3,7 @@
 
 mod acp;
 mod actions;
+mod artifact;
 mod auth;
 mod conversation;
 mod discover;
@@ -231,6 +232,20 @@ enum ActCommand {
         #[arg(long)]
         workstream: Option<String>,
     },
+    /// Create a sibling git worktree on `branch` and spawn an ACP session inside it.
+    SpawnWorktree {
+        branch: String,
+        #[arg(long, default_value = "")]
+        cwd: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value = "omp")]
+        harness: String,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        workstream: Option<String>,
+    },
     /// Resume a closed session under Switchboard's ACP client.
     Resume {
         session: String,
@@ -424,6 +439,9 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
                 .iter()
                 .any(|edge| edge.object == object.id)
         });
+        let sid = graph.sessions[0].id.clone();
+        graph.worktrees.retain(|wt| wt.sessions.contains(&sid));
+        graph.artifacts.retain(|art| art.sessions.contains(&sid));
     }
     let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
     println!("{json}");
@@ -657,6 +675,39 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
                 workstream,
             }
         }
+        ActCommand::SpawnWorktree {
+            branch,
+            cwd,
+            path,
+            harness,
+            prompt,
+            workstream,
+        } => {
+            let kind = match harness.as_str() {
+                "omp" => HarnessKind::Omp,
+                "agy" | "antigravity" => HarnessKind::Antigravity,
+                "gemini" => HarnessKind::Gemini,
+                "claude" => HarnessKind::Claude,
+                other => return Err(format!("unsupported ACP harness {other:?}")),
+            };
+            let resolved_cwd = if cwd.trim().is_empty() {
+                if workstream.is_some() {
+                    String::new()
+                } else {
+                    full_cwd(".")?
+                }
+            } else {
+                full_cwd(&cwd)?
+            };
+            DaemonAction::SpawnWorktreeSession {
+                source_cwd: resolved_cwd,
+                branch,
+                worktree_path: path,
+                harness: kind,
+                prompt,
+                workstream,
+            }
+        }
         ActCommand::Resume { session, cwd } => DaemonAction::AcpResume {
             session,
             cwd: cwd.as_deref().map(full_cwd).transpose()?,
@@ -808,6 +859,7 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         | DaemonAction::SessionPrompt { .. }
         | DaemonAction::SessionAbort { .. }
         | DaemonAction::AcpSpawn { .. }
+        | DaemonAction::SpawnWorktreeSession { .. }
         | DaemonAction::AcpResume { .. }
         | DaemonAction::AcpFork { .. }
         | DaemonAction::AcpClose { .. }

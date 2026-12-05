@@ -2336,9 +2336,12 @@ fn worktree_probe_resolves_subdirectory_root_and_uncommitted_files() {
     let s1 = session(&graph, "s1");
     assert_eq!(s1["folder"], "~/proj/crates/api");
     assert_eq!(s1["branch"], "feat/worktree");
+    let wt_id = s1["worktree"]["id"].as_str().unwrap();
+    assert!(wt_id.starts_with("wt-"), "{wt_id}");
     assert_eq!(
         s1["worktree"],
         json!({
+            "id": wt_id,
             "path": world.path("proj"),
             "folder": "~/proj",
             "headOid": "abcdef012345",
@@ -5016,4 +5019,128 @@ fn durable_projects_workstreams_and_triage_inbox_persist_and_seed_acp_spawns() {
             .unwrap()
             .contains(&json!("s1"))
     );
+}
+
+#[test]
+fn worktrees_and_artifacts_surface_as_first_class_entities_and_spawn_sibling_worktrees() {
+    let world = World::new();
+    let proj = world.path("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::create_dir_all(proj.join("plans")).unwrap();
+    let wal_rs = proj.join("src/wal.rs");
+    let spec_md = proj.join("plans/wal-spec.md");
+    fs::write(&wal_rs, "pub fn sync_wal() {}\n").unwrap();
+    fs::write(&spec_md, "# WAL Handshake Spec\n\nStep 1: lock header.\n").unwrap();
+
+    let status_file = world.path("wt-status.bin");
+    fs::write(
+        &status_file,
+        "# branch.oid 1111222233334444\0# branch.head feat/wal\0# branch.ab +2 -0\0\
+         1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/wal.rs\0",
+    )
+    .unwrap();
+    let diff_file = world.path("wt-diff.txt");
+    fs::write(
+        &diff_file,
+        "diff --git a/src/wal.rs b/src/wal.rs\n\
+         --- a/src/wal.rs\n\
+         +++ b/src/wal.rs\n\
+         @@ -15,2 +18,3 @@ pub fn sync_wal() {\n\
+          let ok = true;\n\
+         +fsync_header();\n",
+    )
+    .unwrap();
+    world.program(
+        "git",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *--show-toplevel*) printf '%s\\n' \"$2\" ;;\n\
+             *remote\\ get-url*) printf 'git@github.com:Acme/Widgets.git\\n' ;;\n\
+             *status*) exec cat '{}' ;;\n\
+             *diff*) exec cat '{}' ;;\n\
+             *'worktree add -b'*) mkdir -p \"$7\" && exit 0 ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+            status_file.display(),
+            diff_file.display()
+        ),
+    );
+
+    world.session(
+        "s1",
+        "WAL Handshake",
+        &[
+            user("u1", "Draft spec and implement sync_wal"),
+            writes("a1", "c1", wal_rs.to_str().unwrap()),
+            writes("a2", "c2", spec_md.to_str().unwrap()),
+        ],
+    );
+    world.hold(&["s1"]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+
+    let graph = server.get("/api/graph");
+    let wt = &graph["worktrees"][0];
+    let wt_id = wt["id"].as_str().unwrap();
+    assert_eq!(wt["branch"], "feat/wal");
+    assert_eq!(wt["ahead"], 2);
+    assert_eq!(wt["dirtyCount"], 1);
+    assert_eq!(wt["fileWriters"]["src/wal.rs"], json!(["s1"]));
+
+    let diff = server.get(&format!("/api/worktrees/{wt_id}/diff"));
+    assert_eq!(diff["files"][0]["path"], "src/wal.rs");
+    assert_eq!(diff["files"][0]["writers"], json!(["s1"]));
+    assert_eq!(diff["files"][0]["hunks"][0]["startLine"], 18);
+    assert!(
+        diff["files"][0]["hunks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("+fsync_header();")
+    );
+
+    let art = &graph["artifacts"][0];
+    let art_id = art["id"].as_str().unwrap();
+    assert_eq!(art["title"], "WAL Handshake Spec");
+    assert_eq!(art["kind"], "plan");
+    assert_eq!(art["sessions"], json!(["s1"]));
+
+    let art_detail = server.get(&format!("/api/artifacts/{art_id}"));
+    assert_eq!(art_detail["title"], "WAL Handshake Spec");
+    assert!(
+        art_detail["content"]
+            .as_str()
+            .unwrap()
+            .contains("Step 1: lock header.")
+    );
+
+    let spawn_reply = server.send(
+        "POST",
+        "/api/actions",
+        &[("Authorization", &format!("Bearer {}", server.token))],
+        &json!({
+            "type": "spawnWorktreeSession",
+            "sourceCwd": proj.to_str().unwrap(),
+            "branch": "feat/wal-bench",
+            "harness": "omp",
+            "prompt": "Run benchmark in isolated worktree"
+        })
+        .to_string(),
+    );
+    assert_eq!(spawn_reply.status, 200, "{}", spawn_reply.body);
+    let body: Value = serde_json::from_str(&spawn_reply.body).unwrap();
+    let new_sid = body["sessionId"].as_str().unwrap().to_owned();
+    let new_wt_path = body["detail"].as_str().unwrap().to_owned();
+    assert!(new_wt_path.ends_with("proj-feat-wal-bench"), "{new_wt_path}");
+    assert!(Path::new(&new_wt_path).is_dir());
+
+    let updated = server.wait_for(|g| {
+        g["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == new_sid)
+    });
+    assert_eq!(session(&updated, &new_sid)["cwd"], new_wt_path);
+    let _ = logged(&agent.log, "Run benchmark in isolated worktree");
 }

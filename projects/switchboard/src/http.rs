@@ -26,6 +26,7 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::acp::{AcpHub, DeliveryMode, WorkDir};
 use crate::actions::{self, DaemonAction};
+use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
@@ -36,6 +37,7 @@ use crate::review::{self, Mark, Owner, Review, Reviewed, Tools, Unavailable, Wri
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
 use crate::transcript::EvidenceError;
+use crate::worktree;
 
 /// Bytes of an entry shown around the match before the reader asks for more.
 const EXCERPT_BYTES: usize = 4096;
@@ -216,6 +218,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/sessions/{id}/abort", post(abort))
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
+        .route("/api/worktrees/{id}/diff", get(worktree_diff))
+        .route("/api/artifacts/{id}", get(artifact_detail))
         .route("/api/events", get(events))
         .layer(middleware::from_fn_with_state(Arc::clone(&shared), guard))
         .with_state(shared)
@@ -499,6 +503,42 @@ async fn object(
     {
         Some(detail) => Json(detail).into_response(),
         None => failure(StatusCode::NOT_FOUND, "unknown object"),
+    }
+}
+
+async fn worktree_diff(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<EntryQuery>,
+) -> Response {
+    let Some(node) = shared
+        .scoped(query.scope)
+        .and_then(|s| s.worktrees.get(&id).cloned())
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown worktree");
+    };
+    match worktree::read_worktree_diff(&shared.git_bin, &node).await {
+        Ok(diff) => Json(diff).into_response(),
+        Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
+async fn artifact_detail(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<EntryQuery>,
+) -> Response {
+    let Some(art) = shared
+        .scoped(query.scope)
+        .and_then(|s| s.artifacts.get(&id).cloned())
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown artifact");
+    };
+    let read = tokio::task::spawn_blocking(move || artifact::read_artifact_detail(&art)).await;
+    match read {
+        Ok(Ok(detail)) => Json(detail).into_response(),
+        Ok(Err(why)) => failure(StatusCode::BAD_GATEWAY, &why),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
@@ -1285,6 +1325,68 @@ async fn dispatch_action(
                         .await;
                     }
                     Json(actions::ok_session_response(sid, None)).into_response()
+                }
+                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+        DaemonAction::SpawnWorktreeSession {
+            source_cwd,
+            branch,
+            worktree_path,
+            harness,
+            prompt,
+            workstream,
+        } => {
+            let ws_id = workstream.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
+            let (ws_brief, ws_cwd) = match &ws_id {
+                Some(wid) => {
+                    let Some((brief, fallback_cwd)) = shared.live().workstream_spawn_context(wid)
+                    else {
+                        return failure(StatusCode::BAD_REQUEST, "unknown workstream");
+                    };
+                    (Some(brief), fallback_cwd)
+                }
+                None => (None, None),
+            };
+            let chosen_source = if source_cwd.trim().is_empty() {
+                ws_cwd.unwrap_or_default()
+            } else {
+                source_cwd
+            };
+            let wt_path = match worktree::create_sibling_worktree(
+                &shared.git_bin,
+                &chosen_source,
+                &branch,
+                worktree_path.as_deref(),
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+            };
+            let cwd = match WorkDir::parse(&wt_path) {
+                Ok(cwd) => cwd,
+                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+            };
+            let init = prompt
+                .filter(|p| !p.trim().is_empty())
+                .map(|user_prompt| match &ws_brief {
+                    Some(brief) => (format!("{brief}\n\n---\n\n{user_prompt}"), None),
+                    None => (user_prompt, None),
+                });
+            match shared.acp.create_session(harness, &cwd, init).await {
+                Ok(sid) => {
+                    if let Some(wid) = ws_id {
+                        let _ = run_mutation(
+                            &shared,
+                            Mutation::MoveSession {
+                                sessions: vec![sid.clone()],
+                                workstream_id: Some(wid),
+                            },
+                        )
+                        .await;
+                    }
+                    Json(actions::ok_session_response(sid, Some(wt_path))).into_response()
                 }
                 Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
             }

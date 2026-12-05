@@ -1,20 +1,28 @@
 //! Probes git working trees: their root directory, `origin` repository,
 //! checked-out branch, ahead/behind counts and uncommitted paths.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
+use crate::object::hex;
 use crate::refs;
 use crate::run::run;
+use crate::transcript::clip;
 
 /// How long a sampled worktree status is reused across builds.
 const STATUS_TTL: Duration = Duration::from_secs(30);
 /// Most uncommitted paths kept per worktree, and most shown in [`WorktreeView`].
 const MAX_DIRTY_PATHS: usize = 500;
 const VIEW_DIRTY_PATHS: usize = 25;
+const MAX_DIFF_CHARS: usize = 128_000;
+
+pub fn worktree_id(root: &str) -> String {
+    format!("wt-{}", hex(&Sha256::digest(root.as_bytes())[..6]))
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sample {
@@ -36,6 +44,7 @@ pub struct Worktree {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeView {
+    pub id: String,
     pub path: String,
     /// `path` with the home directory written `~`.
     pub folder: String,
@@ -45,6 +54,58 @@ pub struct WorktreeView {
     pub behind: u32,
     pub dirty_count: usize,
     pub modified_files: Vec<String>,
+}
+
+/// A first-class git working tree node in the graph, linking all sessions in
+/// that checkout and recording which session edited each modified path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeNodeView {
+    pub id: String,
+    pub path: String,
+    pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub dirty_count: usize,
+    pub modified_files: Vec<String>,
+    pub sessions: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_writers: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunkView {
+    pub header: String,
+    pub start_line: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFileView {
+    pub path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writers: Vec<String>,
+    pub hunks: Vec<DiffHunkView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDiffView {
+    pub id: String,
+    pub path: String,
+    pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub files: Vec<DiffFileView>,
+    pub truncated: bool,
 }
 
 impl Worktree {
@@ -70,6 +131,7 @@ impl Worktree {
             })
             .collect();
         WorktreeView {
+            id: worktree_id(&self.root),
             path: self.root.clone(),
             folder,
             head_oid: self.sample.head_oid.clone(),
@@ -273,6 +335,234 @@ fn nth_field_rest(line: &str, skip: usize) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// Reads uncommitted diff hunks of `node` without taking `index.lock`.
+pub async fn read_worktree_diff(
+    git: &Path,
+    node: &WorktreeNodeView,
+) -> Result<WorktreeDiffView, String> {
+    let primary = run(
+        git,
+        &[
+            "-C",
+            &node.path,
+            "--no-optional-locks",
+            "diff",
+            "HEAD",
+            "--unified=3",
+        ],
+        None,
+        None,
+        Duration::from_secs(15),
+    )
+    .await?;
+    let raw = if primary.success {
+        primary.stdout
+    } else {
+        let fallback = run(
+            git,
+            &[
+                "-C",
+                &node.path,
+                "--no-optional-locks",
+                "diff",
+                "--unified=3",
+            ],
+            None,
+            None,
+            Duration::from_secs(15),
+        )
+        .await?;
+        if !fallback.success {
+            return Err(format!("git diff failed: {}", fallback.stderr.trim()));
+        }
+        fallback.stdout
+    };
+    let truncated = raw.chars().count() > MAX_DIFF_CHARS;
+    let clipped = clip(&raw, MAX_DIFF_CHARS);
+    let files = parse_unified_diff(&clipped, &node.file_writers);
+    Ok(WorktreeDiffView {
+        id: node.id.clone(),
+        path: node.path.clone(),
+        folder: node.folder.clone(),
+        branch: node.branch.clone(),
+        files,
+        truncated,
+    })
+}
+
+pub fn parse_unified_diff(
+    diff_text: &str,
+    writers: &BTreeMap<String, Vec<String>>,
+) -> Vec<DiffFileView> {
+    let mut files: Vec<DiffFileView> = Vec::new();
+    let mut current_file: Option<DiffFileView> = None;
+    let mut current_hunk: Option<(String, u32, Vec<String>)> = None;
+
+    let flush_hunk = |file: &mut Option<DiffFileView>, hunk: &mut Option<(String, u32, Vec<String>)>| {
+        if let (Some(f), Some((header, start_line, lines))) = (file.as_mut(), hunk.take()) {
+            f.hunks.push(DiffHunkView {
+                header,
+                start_line,
+                text: lines.join("\n"),
+            });
+        }
+    };
+
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_hunk(&mut current_file, &mut current_hunk);
+            if let Some(prev) = current_file.take() {
+                files.push(prev);
+            }
+            let path = rest
+                .rsplit_once(" b/")
+                .map(|(_, b)| b.trim())
+                .unwrap_or_else(|| rest.trim());
+            let file_writers = writers.get(path).cloned().unwrap_or_default();
+            current_file = Some(DiffFileView {
+                path: path.to_owned(),
+                writers: file_writers,
+                hunks: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(after) = line.strip_prefix("+++ b/")
+            && let Some(ref mut f) = current_file
+        {
+            let clean = after.trim();
+            if !clean.is_empty() {
+                f.path = clean.to_owned();
+                f.writers = writers.get(&f.path).cloned().unwrap_or_default();
+            }
+            continue;
+        }
+        if line.starts_with("--- ")
+            || line.starts_with("index ")
+            || line.starts_with("new file mode")
+            || line.starts_with("deleted file mode")
+        {
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            flush_hunk(&mut current_file, &mut current_hunk);
+            let start_line = parse_hunk_new_line(line).unwrap_or(1);
+            current_hunk = Some((line.to_owned(), start_line, Vec::new()));
+            continue;
+        }
+        if let Some((_, _, ref mut hunk_lines)) = current_hunk {
+            hunk_lines.push(line.to_owned());
+        }
+    }
+    flush_hunk(&mut current_file, &mut current_hunk);
+    if let Some(prev) = current_file {
+        files.push(prev);
+    }
+    files
+}
+
+fn parse_hunk_new_line(header: &str) -> Option<u32> {
+    let plus = header.find('+')?;
+    let rest = &header[plus + 1..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+fn is_valid_branch_name(branch: &str) -> bool {
+    let b = branch.trim();
+    !b.is_empty()
+        && b.len() <= 120
+        && !b.starts_with('-')
+        && !b.starts_with('/')
+        && !b.ends_with('/')
+        && !b.contains("..")
+        && !b.contains("//")
+        && b.bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'/' | b'.'))
+}
+
+/// Creates a sibling git worktree on `branch` from `source_cwd` and returns
+/// the canonical path of the new worktree.
+pub async fn create_sibling_worktree(
+    git: &Path,
+    source_cwd: &str,
+    branch: &str,
+    target_path: Option<&str>,
+) -> Result<String, String> {
+    let branch = branch.trim();
+    if !is_valid_branch_name(branch) {
+        return Err(format!("invalid branch name {branch:?}"));
+    }
+    if !Path::new(source_cwd).is_dir() {
+        return Err(format!("source directory {source_cwd:?} does not exist"));
+    }
+    let root = git_out(git, source_cwd, &["rev-parse", "--show-toplevel"])
+        .await
+        .ok_or_else(|| format!("{source_cwd:?} is not inside a git repository"))?;
+    let root_path = Path::new(&root);
+
+    let dest = match target_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => {
+            let p = Path::new(explicit);
+            if !p.is_absolute() {
+                return Err("worktree target path must be absolute".into());
+            }
+            p.to_path_buf()
+        }
+        None => {
+            let parent = root_path
+                .parent()
+                .ok_or("repository root has no parent directory")?;
+            let repo_name = root_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("worktree");
+            let slug: String = branch
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            parent.join(format!("{repo_name}-{}", slug.trim_matches('-')))
+        }
+    };
+    if dest.exists() {
+        return Err(format!("destination {} already exists", dest.display()));
+    }
+    let dest_str = dest
+        .to_str()
+        .ok_or("destination path is not valid UTF-8")?
+        .to_owned();
+
+    // Create a new branch `-b <branch>`, falling back to checking out `<branch>`
+    // if that local branch already exists and is not checked out elsewhere.
+    let created = run(
+        git,
+        &["-C", &root, "worktree", "add", "-b", branch, &dest_str],
+        None,
+        None,
+        Duration::from_secs(20),
+    )
+    .await?;
+    if !created.success {
+        let existing = run(
+            git,
+            &["-C", &root, "worktree", "add", &dest_str, branch],
+            None,
+            None,
+            Duration::from_secs(20),
+        )
+        .await?;
+        if !existing.success {
+            return Err(format!(
+                "git worktree add failed: {}",
+                created.stderr.trim()
+            ));
+        }
+    }
+    Ok(std::fs::canonicalize(&dest)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or(dest_str))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -383,5 +673,30 @@ mod tests {
         let sample = parse_porcelain_v2(raw, "/w");
         assert_eq!(sample.head_oid, None);
         assert_eq!(sample.branch.as_deref(), Some("HEAD"));
+    }
+
+    #[test]
+    fn parses_unified_diff_hunks_and_attaches_file_writers() {
+        let diff = "\
+diff --git a/src/wal.rs b/src/wal.rs
+index 1111111..2222222 100644
+--- a/src/wal.rs
++++ b/src/wal.rs
+@@ -40,3 +42,4 @@ fn open_wal() {
+     let header = read();
++    verify_flag(&header)?;
+     Ok(())
+";
+        let writers = BTreeMap::from([("src/wal.rs".to_owned(), vec!["s1".to_owned()])]);
+        let parsed = parse_unified_diff(diff, &writers);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "src/wal.rs");
+        assert_eq!(parsed[0].writers, ["s1"]);
+        assert_eq!(parsed[0].hunks.len(), 1);
+        assert_eq!(parsed[0].hunks[0].start_line, 42);
+        assert!(parsed[0].hunks[0].text.contains("+    verify_flag(&header)?;"));
+        assert!(is_valid_branch_name("feat/wal-handshake"));
+        assert!(!is_valid_branch_name("--upload-pack=bad"));
+        assert!(!is_valid_branch_name("bad..branch"));
     }
 }

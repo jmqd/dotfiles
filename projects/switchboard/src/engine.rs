@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::acp::{self, AcpHub};
 use crate::actions;
+use crate::artifact::{self, ArtifactView};
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
@@ -25,7 +26,7 @@ use crate::store::{
 };
 use crate::think::{Ask, Inference, Narration, PasteFacts};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
-use crate::worktree::{self, Worktree, WorktreeView};
+use crate::worktree::{self, Worktree, WorktreeNodeView, WorktreeView};
 
 pub struct Config {
     pub roots: Vec<Root>,
@@ -466,6 +467,12 @@ pub struct Graph {
     /// Unified actionable triage items awaiting disposition.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inbox: Vec<InboxItemView>,
+    /// First-class git working tree nodes referenced by shown sessions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<WorktreeNodeView>,
+    /// First-class plans, docs, data files and mockups written by shown sessions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactView>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
 }
@@ -474,6 +481,8 @@ pub struct Snapshot {
     pub graph: Graph,
     pub details: BTreeMap<String, ObjectDetail>,
     pub sightings: BTreeMap<String, Vec<SightingRef>>,
+    pub worktrees: BTreeMap<String, WorktreeNodeView>,
+    pub artifacts: BTreeMap<String, ArtifactView>,
     /// Each session's own harness and transcript, by session id.
     pub transcripts: BTreeMap<String, (HarnessKind, PathBuf)>,
     /// The files each session's edit tools wrote, by session id, as
@@ -1584,6 +1593,25 @@ impl Engine {
 
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
+        let worktree_nodes = build_worktree_nodes(&views, &written);
+        let mut worktree_list: Vec<WorktreeNodeView> = worktree_nodes.values().cloned().collect();
+        worktree_list.sort_by(|a, b| {
+            (std::cmp::Reverse(a.dirty_count), &a.folder, &a.id).cmp(&(
+                std::cmp::Reverse(b.dirty_count),
+                &b.folder,
+                &b.id,
+            ))
+        });
+        let artifact_nodes =
+            artifact::collect_artifacts(&views, &transcripts, &written, &self.cfg.home);
+        let mut artifact_list: Vec<ArtifactView> = artifact_nodes.values().cloned().collect();
+        artifact_list.sort_by(|a, b| {
+            (std::cmp::Reverse(a.modified), &a.title, &a.id).cmp(&(
+                std::cmp::Reverse(b.modified),
+                &b.title,
+                &b.id,
+            ))
+        });
         let pending_permissions = self.hosted.permissions.clone();
         let projects: Vec<ProjectRecord> = if thinking == Thinking::Ask {
             self.projects.values().cloned().collect()
@@ -1615,11 +1643,15 @@ impl Engine {
                 muted_overlaps,
                 pending_permissions,
                 inbox,
+                worktrees: worktree_list,
+                artifacts: artifact_list,
                 sessions: views,
                 objects,
             },
             details,
             sightings,
+            worktrees: worktree_nodes,
+            artifacts: artifact_nodes,
             transcripts,
             written,
         })
@@ -2803,4 +2835,64 @@ fn build_inbox(
 
     items.sort_by(|a, b| (a.kind, std::cmp::Reverse(a.at), &a.key).cmp(&(b.kind, std::cmp::Reverse(b.at), &b.key)));
     items
+}
+
+fn build_worktree_nodes(
+    views: &[SessionView],
+    written: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, WorktreeNodeView> {
+    let mut nodes: BTreeMap<String, WorktreeNodeView> = BTreeMap::new();
+    for v in views {
+        let Some(ref wt) = v.worktree else {
+            continue;
+        };
+        let node = nodes.entry(wt.id.clone()).or_insert_with(|| WorktreeNodeView {
+            id: wt.id.clone(),
+            path: wt.path.clone(),
+            folder: wt.folder.clone(),
+            repository: v.repository.clone(),
+            branch: v.branch.clone(),
+            head_oid: wt.head_oid.clone(),
+            ahead: wt.ahead,
+            behind: wt.behind,
+            dirty_count: wt.dirty_count,
+            modified_files: wt.modified_files.clone(),
+            sessions: Vec::new(),
+            file_writers: BTreeMap::new(),
+        });
+        if node.repository.is_none() {
+            node.repository.clone_from(&v.repository);
+        }
+        if node.branch.is_none() {
+            node.branch.clone_from(&v.branch);
+        }
+        if !node.sessions.contains(&v.id) {
+            node.sessions.push(v.id.clone());
+        }
+    }
+
+    for node in nodes.values_mut() {
+        let root_path = Path::new(&node.path);
+        for v in views {
+            let Some(files) = written.get(&v.id) else {
+                continue;
+            };
+            for abs in files {
+                let Ok(rel) = Path::new(abs).strip_prefix(root_path) else {
+                    continue;
+                };
+                let Some(rel_str) = rel.to_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if node.file_writers.len() >= 200 && !node.file_writers.contains_key(rel_str) {
+                    continue;
+                }
+                let entry = node.file_writers.entry(rel_str.to_owned()).or_default();
+                if !entry.contains(&v.id) {
+                    entry.push(v.id.clone());
+                }
+            }
+        }
+    }
+    nodes
 }
