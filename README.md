@@ -425,9 +425,13 @@ comment), `pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or
 merge that GitHub refused still counts. It looks up titles and states with
 `gh` for links graded `viewed` or stronger.
 
-The page reads left to right: the repository or folder a session runs in, the
-session, and the objects it links. A legend names the dots and link colours,
-and the panel on the right shows the selected session or object in full. Two
+The page has a rail on the left and a workspace of one or two slots beside
+it. The rail lists what needs you, overlaps between sessions, the
+workstreams sessions fall into, and the open sessions; a slot shows a
+session's conversation and details, or an object. `Board` lays the
+workstreams out as cards and `Topology` draws sessions and objects as a
+graph. Keys are modal, in the manner of vi: `?` lists them, `SPC` opens the
+leader menu, and `services.switchboard.keymap` picks `hjkl` or `ijkl`. Two
 sessions are related when they link the same object, work on the same
 non-trunk branch, wrote at least three of the same files making up 30% of the
 smaller session's writes, or one continues the other. Housekeeping files such
@@ -457,26 +461,41 @@ extension (`~/.omp/agent/extensions/switchboard`) that connects each
 interactive session to the daemon over a private Unix socket. A session
 started before the extension was installed can be read but not answered
 until it restarts (`omp --resume <id>`); `/switchboard` in a session shows
-whether it is connected.
+whether it is connected. A closed session, and one started from the page,
+runs under the daemon over ACP (`omp acp`, `agy acp`, `gemini --acp`).
+Claude Code, Antigravity, Gemini and Codex sessions are listed and read
+from their own transcripts. Driving a Claude session needs the
+`claude-code-acp` adapter (`services.switchboard.claudeAcpBin`), which
+nothing here installs.
 
 The page can read transcripts and type into agents, so it requires a
-sign-in. Sign each browser in once; the cookie lasts a year:
+sign-in. `switchboard open` opens it signed in: in a Chromium app window
+where one is installed, otherwise in the default browser. On macOS
+`switchboard-desktop` is a window of its own, with a count of waiting
+sessions in the menu bar. To sign in a browser you opened yourself:
 
 ```sh
 open "$(switchboard login-url)"   # xdg-open on Linux
 ```
 
-The token lives in the state directory, readable only by you. The server
-listens on loopback only and refuses requests with a foreign `Host` or a
-cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
+The cookie lasts a year. `login-url` prints the token, and the command above
+puts it among the arguments of `open` for a moment, where other users of the
+machine can read it; `switchboard open` hands over a ticket that works once
+instead. The token lives in the state directory, readable only by you. The
+server listens on loopback only and refuses requests with a foreign `Host`
+or a cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
 
 ```sh
-# Print the graph as JSON once. Without --no-llm a fresh state directory
-# asks the model about every open session again.
-switchboard dump --no-llm --state-dir "$(mktemp -d)"
-switchboard dump --history --state-dir "$(mktemp -d)"   # recent closed sessions
-# Ask the running daemon.
+# Print the graph as JSON once. While the daemon runs, this asks the daemon.
+switchboard dump
+switchboard dump --history   # recent closed sessions
+# Without a daemon it reads the sessions itself; --no-llm keeps it from
+# asking the model what the state directory holds no answer for.
+switchboard dump --no-llm
+# The same over HTTP.
 curl -s -H "Authorization: Bearer $(switchboard login-url | sed 's/.*#token=//')" http://switchboard.localhost:8788/api/graph
+# Pin a link to a session, answer it, or stop its turn; see `switchboard act --help`.
+switchboard act pin <session-id> https://github.com/owner/repo/pull/1
 ```
 
 Home Manager runs `switchboard serve` at login when locally packaged CLIs are
@@ -486,8 +505,8 @@ enabled (`services.switchboard.enable`). State lives in a
 new sign-in. The database cleans itself once a day: it drops rows unused for
 30 days plus the history window, and everything stored about a session whose
 file was deleted.
-Turso lets one process open the file at a time, so `switchboard dump` needs
-its own `--state-dir` while the daemon runs. On macOS the log is
+Turso lets one process open the file at a time, so `switchboard dump` and
+`switchboard act` ask the daemon while it runs. On macOS the log is
 `~/Library/Logs/switchboard.log`, which launchd does not rotate.
 
 Run the tests with

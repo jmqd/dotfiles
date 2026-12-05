@@ -556,7 +556,7 @@ leaving Switchboard.
 3. **Keep the headless daemon + embedded HTML/CSS/JS, hosted in a dedicated
    window.** Step 1 launches a chromeless standalone `--app` window via
    `switchboard open`; Step 2 adds a separate thin WebView binary
-   (`switchboard-desktop`, `tao` + `wry` / `WKWebView`) packaged as its own Nix
+   (`switchboard-desktop`, a `WKWebView` on macOS) packaged as its own Nix
    derivation on `PATH` via Home Manager, loading the same daemon URL with zero
    UI or auth rewrite.
 4. **Modal Vi + `SPC`-leader interface with hover/point detail previews.** `Esc`
@@ -630,14 +630,15 @@ Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
 
 - **`Worktree` entity**: resolved per working directory via
   `git rev-parse --show-toplevel --git-common-dir` and sampled with
-  `git status --porcelain=v2 --branch -uno` (recording `root`, `repo`, `branch`,
-  `ahead_behind`, and uncommitted `modified_paths` in one call).
+  `git --no-optional-locks status --porcelain=v2 --branch -uno -z` (recording
+  `root`, `repo`, `branch`, `ahead_behind`, and uncommitted `modified_paths` in
+  one call, without taking the index lock a running session's git may want).
 - **Batched GitHub GraphQL**: `branch_pull_request` joins the single batched
   alias query in `src/github.rs` instead of running per session. `PullRequest`
   nodes add `headRefName`, `baseRefName` (for stacked-PR detection),
   `reviewDecision`, `mergeStateStatus`, `statusCheckRollup` (failing check names
-  and `detailsUrl`), and `reviewThreads(first: 20)` (unresolved count plus
-  comment `url`, `author`, `path`, `line`, and snippet).
+  and `detailsUrl`), and `reviewThreads(last: 20)`, the newest (unresolved
+  count plus comment `url`, `author`, `path`, `line`, and snippet).
 - **Typed sub-object `ObjectAnchor`s**: replace raw `anchors: Vec<String>` with
   structured records (`PrReviewComment`, `PrReview`, `IssueComment`, `CiCheck`,
   `SlackReply`) carrying deep-link URLs and short labels.
@@ -694,11 +695,12 @@ offers three unforced choices:
 - **Incremental window host**:
   - **Step 1**: `switchboard open` launches a standalone `--app` window, signed
     in by a one-time ticket (`--class=switchboard` on Linux i3).
-  - **Step 2**: `switchboard-desktop`, a separate Cargo crate and Nix derivation
-    installed into `home.packages` (`PATH`) by `services.switchboard` alongside
-    `switchboard`, wraps the daemon URL in a thin native WebView with a global
-    summon hotkey and tray/menu-bar waiting count, keeping the daemon's Cargo
-    closure small.
+  - **Step 2**: `switchboard-desktop`, its own Nix derivation installed into
+    `home.packages` (`PATH`) by `services.switchboard` alongside `switchboard`.
+    On macOS it is an Objective-C `WKWebView` window with a menu-bar count of
+    waiting sessions; it says when the daemon does not answer and loads the
+    dashboard once it does. On Linux it is a script around `switchboard open`.
+    The global summon hotkey is not built.
 
 ### Modal Vi + `SPC`-leader UI & configurable keymaps
 
@@ -748,8 +750,8 @@ offers three unforced choices:
    insert) keymaps wired through `home-module.nix` and `home/switchboard.nix`,
    1/2-slot workspace, hover/`K` cards, chat linkification, and `Consolidate`.
 4. **Phase 4 — `switchboard-desktop` Nix package**: thin native WebView wrapper
-   installed onto `PATH` via `services.switchboard`, with auto-token sign-in,
-   global hotkey, and waiting-session indicator.
+   installed onto `PATH` via `services.switchboard`, with auto-token sign-in
+   and waiting-session indicator. A global hotkey is still to do.
 
 ## To do
 
