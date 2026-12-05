@@ -537,7 +537,8 @@ fn a_pull_request_opened_with_gh_is_linked_as_created_and_described_by_github() 
     assert_eq!(label, "#12 Fix the lease probe so that a moved session i…");
     assert!(label.chars().count() <= 50);
     assert_eq!(edges(&graph, "s1"), [pair(label, "created")]);
-    assert_eq!(graph["sessions"][0]["title"], "LEASE: Fix the lease probe");
+    assert_eq!(graph["sessions"][0]["title"], "Fix the lease probe");
+    assert_eq!(graph["sessions"][0]["topic"], "lease");
     assert_eq!(graph["sessions"][0]["repository"], "acme/widgets");
 }
 
@@ -1904,7 +1905,7 @@ fn what_the_model_wrote_about_a_session_is_deleted_with_the_session() {
         says("a1", "Looking at the migration step."),
     ];
     write_lines(&path, &lines);
-    // A second session with nothing for the model to fill stays throughout.
+    // A second session stays throughout so `clean` sees listed sessions.
     world.session(
         "fresh",
         "Fresh",
@@ -1917,28 +1918,32 @@ fn what_the_model_wrote_about_a_session_is_deleted_with_the_session() {
     world.hold(&["bare", "fresh"]);
     world.model(
         "session-summary",
-        "```json\n{\"name\": \"Staging deploy failure\", \"summary\": \"Finding why the deploy fails.\"}\n```",
+        "```json\n{\"name\": \"Staging deploy failure\", \"shortSummary\": \"Investigating staging deploy\", \"summary\": \"Finding why the deploy fails.\"}\n```",
     );
 
-    // The summary is written once and kept between runs.
+    // Each live session gets a model short summary once and keeps it between runs.
     world.dump();
     world.dump();
-    assert_eq!(world.asked("session-summary"), 1);
+    assert_eq!(world.asked("session-summary"), 2);
 
-    // Deleting the session deletes the summary: a session that comes back
-    // with the same content is asked about again.
+    // Deleting `bare` deletes only `bare`'s summary: when `bare` comes back
+    // with the same content it is asked about again while `fresh` is not.
     fs::remove_file(&path).unwrap();
     world.dump();
     write_lines(&path, &lines);
     let graph = world.dump();
-    assert_eq!(world.asked("session-summary"), 2);
+    assert_eq!(world.asked("session-summary"), 3);
     assert_eq!(session(&graph, "bare")["title"], "Staging deploy failure");
+    assert_eq!(
+        session(&graph, "bare")["shortSummary"],
+        "Investigating staging deploy"
+    );
 }
 
 #[test]
-fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
+fn the_model_writes_short_summaries_for_every_live_session_and_strips_topic_tags() {
     let world = World::new();
-    // No omp title and no recap: the model writes both.
+    // No omp title and no recap: the model writes title, shortSummary, and summary.
     write_lines(
         &world.session_path("bare"),
         &[
@@ -1947,20 +1952,22 @@ fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
             says("a1", "Looking at the migration step."),
         ],
     );
-    // An omp title and a recap written after the latest prompt: nothing to fill.
+    // An omp `TAG: Title` session with a fresh recap: `GEMINI:` is split out as
+    // `topic: "gemini"`, the recap stays as `summary`, and the model still
+    // provides `shortSummary`.
     world.session(
         "fresh",
-        "Fresh",
+        "󰐣 GEMINI: Fix Gemini dmg hash mismatch",
         &[
             user("u1", "hi"),
             says("a1", "done"),
             recap("m1", "2026-01-01T00:05:00.000Z", "All done."),
         ],
     );
-    // An omp title, but the recap predates the latest prompt.
+    // An omp title whose recap predates the latest prompt.
     world.session(
         "stale",
-        "Stale",
+        "GRAPH: Stale",
         &[
             recap("m1", "2026-01-01T00:00:30.000Z", "Old news."),
             user("u1", "now do the next part"),
@@ -1969,7 +1976,7 @@ fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
     world.hold(&["bare", "fresh", "stale"]);
     world.model(
         "session-summary",
-        "```json\n{\"name\": \"Staging deploy failure\", \"summary\": \"Finding why the deploy fails.\"}\n```",
+        "```json\n{\"name\": \"Staging deploy failure\", \"shortSummary\": \"Checking migration step\", \"summary\": \"Finding why the deploy fails.\"}\n```",
     );
 
     let graph = world.dump();
@@ -1978,33 +1985,40 @@ fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
         (&bare["title"], &bare["titleOrigin"]),
         (&json!("Staging deploy failure"), &json!("model"))
     );
+    assert_eq!(bare["shortSummary"], "Checking migration step");
     assert_eq!(
         bare["summary"],
         json!({"text": "Finding why the deploy fails.", "origin": "model", "stale": false})
     );
     let fresh = session(&graph, "fresh");
     assert_eq!(
-        (&fresh["title"], &fresh["titleOrigin"]),
-        (&json!("Fresh"), &json!("omp"))
+        (&fresh["title"], &fresh["titleOrigin"], &fresh["topic"]),
+        (
+            &json!("Fix Gemini dmg hash mismatch"),
+            &json!("omp"),
+            &json!("gemini")
+        )
     );
+    assert_eq!(fresh["shortSummary"], "Checking migration step");
     assert_eq!(
         fresh["summary"],
         json!({"text": "All done.", "origin": "recap", "stale": false})
     );
     let stale = session(&graph, "stale");
     assert_eq!(
-        (&stale["title"], &stale["titleOrigin"]),
-        (&json!("Stale"), &json!("omp"))
+        (&stale["title"], &stale["titleOrigin"], &stale["topic"]),
+        (&json!("Stale"), &json!("omp"), &json!("graph"))
     );
+    assert_eq!(stale["shortSummary"], "Checking migration step");
     assert_eq!(stale["summary"]["origin"], "model");
-    assert_eq!(world.asked("session-summary"), 2);
+    assert_eq!(world.asked("session-summary"), 3);
 
     // The same questions are not asked twice, and history asks none at all.
     world.dump();
     world.hold(&[]);
     let history = world.dump_with(&["--history"]);
     assert_eq!(session(&history, "bare")["title"], "Staging deploy failure");
-    assert_eq!(world.asked("session-summary"), 2);
+    assert_eq!(world.asked("session-summary"), 3);
 
     // A new prompt changes the question.
     world.hold(&["bare", "fresh", "stale"]);
@@ -2013,7 +2027,7 @@ fn the_model_fills_only_the_names_and_summaries_omp_did_not_write() {
         &[user("u2", "and the rollback?")],
     );
     world.dump();
-    assert_eq!(world.asked("session-summary"), 3);
+    assert_eq!(world.asked("session-summary"), 4);
 }
 
 #[test]

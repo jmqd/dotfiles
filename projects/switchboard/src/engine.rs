@@ -20,7 +20,7 @@ use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
 use crate::store::{self, About, PinnedEdge, Store, StoredResolution, Used};
-use crate::think::{Ask, Inference, PasteFacts};
+use crate::think::{Ask, Inference, Narration, PasteFacts};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
 use crate::worktree::{self, Worktree, WorktreeView};
 
@@ -197,6 +197,12 @@ pub struct SessionView {
     pub worktree: Option<WorktreeView>,
     pub title: String,
     pub title_origin: TitleOrigin,
+    /// Optional auto-category tag stripped from a `TAG: Title` prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Concise model-generated short summary prominently shown in session lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_summary: Option<String>,
     pub summary: Option<Summary>,
     /// Name of the model-assigned group the session belongs to.
     pub initiative: Option<String>,
@@ -912,10 +918,8 @@ impl Engine {
             }
         }
 
-        // Names and summaries: omp's own where they exist, the model's in the gaps.
-        let mut titles = Vec::new();
-        let mut summaries = Vec::new();
-        let mut pending_summaries = Vec::new();
+        // Names, topic tags, and Opus-low short summaries.
+        let mut narrations = Vec::new();
         for (index, (session, parts)) in participants.iter().zip(&assembled).enumerate() {
             let strong: Vec<String> = parts
                 .edges
@@ -936,10 +940,7 @@ impl Engine {
             } else {
                 Thinking::StoredOnly
             };
-            let (title, summary, pending) = self.narrate(session, &strong, asking);
-            titles.push(title);
-            summaries.push(summary);
-            pending_summaries.push(pending);
+            narrations.push(self.narrate(session, &strong, asking));
         }
 
         let is_active_pr = |key: &ObjectKey, edge_hint: Option<KindHint>| -> bool {
@@ -993,9 +994,7 @@ impl Engine {
             Thinking::Ask => self.group(
                 participants,
                 &assembled,
-                &titles,
-                &summaries,
-                &pending_summaries,
+                &narrations,
                 &inferences,
             ),
             Thinking::StoredOnly => Vec::new(),
@@ -1034,7 +1033,7 @@ impl Engine {
                 .iter()
                 .map(|(other, reasons)| Related {
                     session: participants[*other].head.header.id.clone(),
-                    title: titles[*other].0.clone(),
+                    title: narrations[*other].title.clone(),
                     live: participants[*other].liveness == Liveness::Live,
                     reasons: reasons.clone(),
                 })
@@ -1050,8 +1049,7 @@ impl Engine {
             let view = self.session_view(
                 session,
                 &parts,
-                titles[index].clone(),
-                summaries[index].clone(),
+                narrations[index].clone(),
                 initiative_of[index].map(str::to_owned),
                 tty,
                 related,
@@ -1770,8 +1768,9 @@ impl Engine {
             .map(|loaded| &loaded.facts)
     }
 
-    /// Native session title, or else the first line of the first prompt.
-    pub(crate) fn base_title(&self, session: &Discovered) -> (String, TitleOrigin) {
+    /// Native session title (with any leading `TAG:` prefix split out), or else
+    /// the first line of the first prompt.
+    pub(crate) fn base_title(&self, session: &Discovered) -> (String, TitleOrigin, Option<String>) {
         let harness = self.cfg.roots[session.file.root].harness;
         let prompt_title = self
             .facts(session)
@@ -1785,23 +1784,22 @@ impl Engine {
                     HarnessKind::Omp | HarnessKind::Pi => TitleOrigin::Omp,
                     _ => TitleOrigin::Session,
                 };
-                (title.clone(), origin)
+                let (topic, clean) = crate::model::split_title_tag(title);
+                (clean, origin, topic)
             }
-            (None, Some(prompt)) => (prompt, TitleOrigin::Prompt),
-            (None, None) => ("Untitled".to_owned(), TitleOrigin::None),
+            (None, Some(prompt)) => {
+                let (topic, clean) = crate::model::split_title_tag(&prompt);
+                (clean, TitleOrigin::Prompt, topic)
+            }
+            (None, None) => ("Untitled".to_owned(), TitleOrigin::None, None),
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one call site; a struct would only rename the list"
-    )]
     fn session_view(
         &self,
         session: &Discovered,
         parts: &Assembled,
-        (title, title_origin): (String, TitleOrigin),
-        summary: Option<Summary>,
+        narration: Narration,
         initiative: Option<String>,
         tty: Option<String>,
         related: Vec<Related>,
@@ -1877,9 +1875,11 @@ impl Engine {
             repository: parts.repository.clone(),
             branch: parts.branch.clone(),
             worktree: parts.worktree.as_ref().map(|wt| wt.view(&self.cfg.home)),
-            title,
-            title_origin,
-            summary,
+            title: narration.title,
+            title_origin: narration.title_origin,
+            topic: narration.topic,
+            short_summary: narration.short_summary,
+            summary: narration.summary,
             initiative,
             liveness: session.liveness,
             activity: derived_activity,

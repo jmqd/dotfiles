@@ -40,6 +40,17 @@ pub(crate) enum Ask {
     },
 }
 
+/// Title, topic tag, and summaries produced for one session.
+#[derive(Clone)]
+pub(crate) struct Narration {
+    pub(crate) title: String,
+    pub(crate) title_origin: TitleOrigin,
+    pub(crate) topic: Option<String>,
+    pub(crate) short_summary: Option<String>,
+    pub(crate) summary: Option<Summary>,
+    pub(crate) pending: bool,
+}
+
 /// What the model said about an object.
 pub(crate) struct Inference {
     pub(crate) title: String,
@@ -152,15 +163,15 @@ impl Engine {
         Ok(())
     }
 
-    /// A session's name and summary, and whether a summary question is still
-    /// waiting for its model reply.
+    /// A session's name, topic tag, short summary, and detail summary, plus
+    /// whether a summary question is still waiting for its model reply.
     pub(crate) fn narrate(
         &mut self,
         session: &Discovered,
         strong_objects: &[String],
         thinking: Thinking,
-    ) -> ((String, TitleOrigin), Option<Summary>, bool) {
-        let (base_title, origin) = self.base_title(session);
+    ) -> Narration {
+        let (base_title, origin, topic) = self.base_title(session);
         let recap = self.facts(session).and_then(|facts| {
             facts.recap.as_ref().map(|recap| Summary {
                 text: recap.text.clone(),
@@ -172,9 +183,7 @@ impl Engine {
         let need_name = !matches!(origin, TitleOrigin::Omp | TitleOrigin::Session);
         let need_summary = recap.as_ref().is_none_or(|recap| recap.stale);
         let question = match (&self.cfg.model, self.facts(session)) {
-            (Some(model), Some(facts))
-                if (need_name || need_summary) && facts.first_prompt.is_some() =>
-            {
+            (Some(model), Some(facts)) if facts.first_prompt.is_some() => {
                 let digest = SessionDigest {
                     title: facts.title.as_deref().or(session.head.title.as_deref()),
                     first_prompt: facts.first_prompt.as_deref(),
@@ -189,7 +198,14 @@ impl Engine {
             _ => None,
         };
         let Some((key, prompt)) = question else {
-            return ((base_title, origin), recap, false);
+            return Narration {
+                title: base_title,
+                title_origin: origin,
+                topic,
+                short_summary: None,
+                summary: recap,
+                pending: false,
+            };
         };
         self.uses_reply(&key);
         let pending = prompt.is_some() && thinking == Thinking::Ask;
@@ -205,13 +221,13 @@ impl Engine {
             .get(&key)
             .and_then(|reply| model::session_summary(reply))
         {
-            Some(written) => (
-                if need_name {
+            Some(written) => {
+                let (title, title_origin) = if need_name {
                     (written.name, TitleOrigin::Model)
                 } else {
                     (base_title, origin)
-                },
-                if need_summary {
+                };
+                let summary = if need_summary {
                     Some(Summary {
                         text: written.summary,
                         origin: SummaryOrigin::Model,
@@ -219,12 +235,26 @@ impl Engine {
                     })
                 } else {
                     recap
-                },
-                false,
-            ),
+                };
+                Narration {
+                    title,
+                    title_origin,
+                    topic,
+                    short_summary: Some(written.short_summary),
+                    summary,
+                    pending: false,
+                }
+            }
             None => {
                 let waiting = pending && recap.is_none();
-                ((base_title, origin), recap, waiting)
+                Narration {
+                    title: base_title,
+                    title_origin: origin,
+                    topic,
+                    short_summary: None,
+                    summary: recap,
+                    pending: waiting,
+                }
             }
         }
     }
@@ -236,9 +266,7 @@ impl Engine {
         &mut self,
         participants: &[&Discovered],
         assembled: &[Assembled],
-        titles: &[(String, TitleOrigin)],
-        summaries: &[Option<Summary>],
-        pending_summaries: &[bool],
+        narrations: &[Narration],
         inferences: &BTreeMap<ObjectKey, Inference>,
     ) -> Vec<Initiative> {
         let Some(model) = self.cfg.model.clone() else {
@@ -266,7 +294,7 @@ impl Engine {
             .collect();
         // Wait for initial per-session summaries before asking the model to
         // group sessions, so the grouping is not cached without them.
-        if pending_summaries.iter().any(|pending| *pending) {
+        if narrations.iter().any(|n| n.pending) {
             return previous;
         }
         let labels: Vec<Vec<String>> = assembled
@@ -287,15 +315,21 @@ impl Engine {
         // The grouping is asked for again when a session comes or goes, is
         // renamed, gains its summary, or links a new object.
         let mut parts: Vec<String> = Vec::new();
-        for (((session, title), summary), parts_of) in participants
+        for ((session, narration), parts_of) in participants
             .iter()
-            .zip(titles)
-            .zip(summaries)
+            .zip(narrations)
             .zip(assembled)
         {
             parts.push(session.head.header.id.clone());
-            parts.push(title.0.clone());
-            parts.push(if summary.is_some() { "1" } else { "0" }.to_owned());
+            parts.push(narration.title.clone());
+            parts.push(
+                if narration.summary.is_some() || narration.short_summary.is_some() {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_owned(),
+            );
             parts.push(parts_of.repository.clone().unwrap_or_default());
             parts.extend(
                 parts_of
@@ -318,10 +352,12 @@ impl Engine {
                     .iter()
                     .enumerate()
                     .map(|(index, _)| Member {
-                        title: &titles[index].0,
-                        summary: summaries[index]
+                        title: &narrations[index].title,
+                        summary: narrations[index]
+                            .summary
                             .as_ref()
-                            .map(|summary| summary.text.as_str()),
+                            .map(|summary| summary.text.as_str())
+                            .or(narrations[index].short_summary.as_deref()),
                         repository: assembled[index].repository.as_deref(),
                         objects: labels[index].iter().map(String::as_str).collect(),
                     })
