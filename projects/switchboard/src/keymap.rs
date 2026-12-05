@@ -26,6 +26,10 @@ pub struct KeymapConfig {
 impl KeymapConfig {
     pub fn from_preset(preset: KeymapPreset) -> KeymapConfig {
         let mut normal = BTreeMap::from([
+            ("ArrowUp".into(), "nav.up".into()),
+            ("ArrowDown".into(), "nav.down".into()),
+            ("ArrowLeft".into(), "nav.left".into()),
+            ("ArrowRight".into(), "nav.right".into()),
             ("gg".into(), "nav.top".into()),
             ("G".into(), "nav.bottom".into()),
             ("Enter".into(), "entity.open".into()),
@@ -35,26 +39,27 @@ impl KeymapConfig {
             ("gx".into(), "entity.openExternal".into()),
             ("m".into(), "mark.toggle".into()),
             ("u".into(), "mark.clear".into()),
-            ("/".into(), "picker.sessions".into()),
+            ("/".into(), "sidebar.filter".into()),
             ("?".into(), "help.toggle".into()),
             (" ".into(), "mode.leader".into()),
         ]);
-        let mut leader = BTreeMap::from([
+        let leader = BTreeMap::from([
             (" ".into(), "picker.all".into()),
-            ("s".into(), "picker.sessions".into()),
-            ("p".into(), "picker.objects".into()),
+            ("s".into(), "sidebar.sessions".into()),
+            ("w".into(), "sidebar.workstreams".into()),
+            ("o".into(), "sidebar.overlaps".into()),
+            ("p".into(), "sidebar.objects".into()),
             ("Tab".into(), "slot.alternate".into()),
             ("g c".into(), "group.consolidate".into()),
             ("g l".into(), "group.pin".into()),
             ("g m".into(), "group.muteOverlap".into()),
             ("a n".into(), "acp.spawn".into()),
             ("a f".into(), "acp.fork".into()),
-            ("a r".into(), "acp.resume".into()),
             ("a x".into(), "acp.abort".into()),
-            ("w v".into(), "slot.split".into()),
-            ("w o".into(), "slot.single".into()),
-            ("w b".into(), "view.board".into()),
-            ("w g".into(), "view.topology".into()),
+            ("v m".into(), "view.workspace".into()),
+            ("v b".into(), "view.board".into()),
+            ("v g".into(), "view.topology".into()),
+            ("?".into(), "help.toggle".into()),
         ]);
 
         match preset {
@@ -65,10 +70,6 @@ impl KeymapConfig {
                 normal.insert("l".into(), "nav.right".into());
                 normal.insert("i".into(), "mode.insert".into());
                 normal.insert("I".into(), "mode.steer".into());
-                leader.insert("w h".into(), "slot.focusLeft".into());
-                leader.insert("w j".into(), "slot.focusMain".into());
-                leader.insert("w k".into(), "slot.focusRail".into());
-                leader.insert("w l".into(), "slot.focusRight".into());
             }
             KeymapPreset::Ijkl => {
                 normal.insert("i".into(), "nav.up".into());
@@ -77,10 +78,6 @@ impl KeymapConfig {
                 normal.insert("l".into(), "nav.right".into());
                 normal.insert("I".into(), "mode.insert".into());
                 normal.insert("S".into(), "mode.steer".into());
-                leader.insert("w i".into(), "slot.focusRail".into());
-                leader.insert("w j".into(), "slot.focusLeft".into());
-                leader.insert("w k".into(), "slot.focusMain".into());
-                leader.insert("w l".into(), "slot.focusRight".into());
             }
         }
 
@@ -170,6 +167,26 @@ mod tests {
         assert_eq!(
             hjkl.normal.get("i").map(String::as_str),
             Some("mode.insert")
+        );
+        assert_eq!(
+            hjkl.leader.get(" ").map(String::as_str),
+            Some("picker.all")
+        );
+        assert_eq!(
+            hjkl.leader.get("s").map(String::as_str),
+            Some("sidebar.sessions")
+        );
+        assert_eq!(
+            hjkl.leader.get("w").map(String::as_str),
+            Some("sidebar.workstreams")
+        );
+        assert_eq!(
+            hjkl.leader.get("o").map(String::as_str),
+            Some("sidebar.overlaps")
+        );
+        assert_eq!(
+            hjkl.leader.get("p").map(String::as_str),
+            Some("sidebar.objects")
         );
 
         let mut ijkl = KeymapConfig::from_preset(KeymapPreset::Ijkl);
