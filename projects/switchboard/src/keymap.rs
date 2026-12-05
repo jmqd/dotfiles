@@ -124,7 +124,8 @@ impl FromStr for BindingOverride {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let Some((lhs, command)) = raw.split_once('=') else {
+        // At the last `=`: a command holds none, and `=` is a key.
+        let Some((lhs, command)) = raw.rsplit_once('=') else {
             return Err(format!(
                 "invalid --bind {raw:?}: expected <mode>:<keys>=<command>"
             ));
@@ -187,5 +188,16 @@ mod tests {
             ijkl.normal.get("h").map(String::as_str),
             Some("mode.insert")
         );
+    }
+
+    #[test]
+    fn the_equals_key_can_be_bound() {
+        let bound: BindingOverride = "normal:==nav.top".parse().expect("parse");
+        assert_eq!(
+            (bound.keys.as_str(), bound.command.as_str()),
+            ("=", "nav.top")
+        );
+        let chord: BindingOverride = "leader:w ==slot.equalize".parse().expect("parse");
+        assert_eq!(chord.keys, "w =");
     }
 }
