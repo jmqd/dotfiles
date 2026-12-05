@@ -429,6 +429,13 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   origin: `Sec-Fetch-Site: none` and a foreign `Origin` are refused. The one
   exception is a `GET` of `/login/<ticket>`, which arrives from the local
   page or the opener and is its own proof.
+- It listens on `127.0.0.1` and `::1`. Some browsers try `::1` first for
+  `switchboard.localhost` and would send the cookie to whoever listens
+  there, so the daemon does not start when its port is taken on `::1`. A
+  machine without `::1` is served on `127.0.0.1` alone. The cookie and the
+  bearer header of `act` and the desktop wrapper still go to whoever holds
+  the port while the daemon is down; a Unix socket for those two and a
+  cookie that lasts one run would close that, and are not built.
 - The extension socket is mode 0600, so only the user's own processes can
   claim to be a session. A claim is a session id; the daemon sends a command
   only to the connection that claimed that id, and the extension refuses a

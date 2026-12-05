@@ -753,13 +753,29 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     engine.attach_runtime(Arc::clone(&links), Arc::clone(&acp));
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    let asked = port;
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, asked)))
         .await
-        .map_err(|err| format!("cannot listen on 127.0.0.1:{port}: {err}"))?;
+        .map_err(|err| format!("cannot listen on 127.0.0.1:{asked}: {err}"))?;
     let port = listener
         .local_addr()
         .map_err(|err| format!("cannot read the listening address: {err}"))?
         .port();
+    // Some browsers try `::1` first for a name under `localhost`, and send
+    // the sign-in cookie to whoever listens there. So a port that was asked
+    // for and that someone else holds on `::1` stops the daemon. A machine
+    // without that address, or a port the system picked, is served on
+    // 127.0.0.1 alone.
+    let other = match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
+        Ok(listener) => Some(listener),
+        Err(err) if asked != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(format!("cannot listen on [::1]:{port}: {err}"));
+        }
+        Err(err) => {
+            eprintln!("not listening on [::1]:{port}: {err}");
+            None
+        }
+    };
     if let Err(err) = actions::write_daemon_info(&state_dir, port) {
         eprintln!("cannot record daemon port: {err}");
     }
@@ -792,10 +808,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         app.clone(),
         stopped.clone(),
     )));
-    // Best effort: some browsers try ::1 first for `*.localhost`.
-    match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
-        Ok(listener) => servers.push(tokio::spawn(serve_on(listener, app, stopped))),
-        Err(err) => eprintln!("not listening on [::1]:{port}: {err}"),
+    if let Some(listener) = other {
+        servers.push(tokio::spawn(serve_on(listener, app, stopped)));
     }
     println!("listening on http://{HOST_NAME}:{port}");
 

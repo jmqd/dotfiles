@@ -881,6 +881,56 @@ fn dump_can_narrow_to_one_session_and_rejects_an_unknown_one() {
 }
 
 #[test]
+fn serve_refuses_a_port_that_is_taken_on_the_other_loopback_address() {
+    // A port that someone holds on `::1` and nobody holds on `127.0.0.1`.
+    // Not every machine has the first address; then there is nothing to
+    // refuse.
+    let held = (0..8).find_map(|_| {
+        let held = std::net::TcpListener::bind("[::1]:0").ok()?;
+        let port = held.local_addr().ok()?.port();
+        std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+        Some((held, port))
+    });
+    let Some((_held, port)) = held else {
+        return;
+    };
+    let world = World::new();
+    let mut child = world
+        .command()
+        .args(["serve", "--poll-seconds", "3600", "--port"])
+        .arg(port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            break exit;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            // Some browsers try `::1` first for a name under `localhost`,
+            // and would send the sign-in cookie to whoever listens there.
+            panic!("serve runs beside whoever holds [::1]:{port}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!exit.success());
+    let mut why = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut why)
+        .unwrap();
+    assert!(why.contains(&format!("[::1]:{port}")), "{why}");
+    // Nothing is left that says a daemon serves this state directory.
+    assert!(!world.path("state/daemon.json").exists());
+}
+
+#[test]
 fn the_api_answers_only_the_loopback_origin_and_same_site_requests() {
     let world = World::new();
     world.session("s1", "One", &[user("u1", "hi")]);
