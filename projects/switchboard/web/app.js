@@ -1439,10 +1439,18 @@ function renderTurnNode(session, scope, turn, running, rerender) {
       el("p", { class: "muted" }, `${plural(turn.earlierSteps, "earlier step")} omitted.`),
     turn.steps.map((step, index) => {
       if (step.kind === "text") {
-        const text = loadedFull ?? step.text;
+        // A turn is named by its first entry, which is the entry of this
+        // text only when the turn is this text alone. In a longer turn the
+        // button loaded another message, in place of every text of the turn.
+        const alone = turn.steps.length === 1 && turn.earlierSteps === 0;
+        const full = alone ? loadedFull : undefined;
         return [
-          el("div", { class: "text" }, ...linkifyText(text)),
-          step.truncated && !loadedFull && expandBtn(),
+          el("div", { class: "text" }, ...linkifyText(full ?? step.text)),
+          step.truncated &&
+            !full &&
+            (alone
+              ? expandBtn()
+              : el("p", { class: "muted" }, "Cut short here. The session holds the rest.")),
         ];
       }
       const key = `${session.id}:${turn.id}:${turn.earlierSteps + index}`;
