@@ -11,6 +11,7 @@ mod engine;
 mod github;
 mod harness;
 mod http;
+mod intent;
 mod keymap;
 mod links;
 mod model;
@@ -1213,6 +1214,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         runner: runner.clone(),
         keymap,
         transforms,
+        suggested: http::Suggested::default(),
         state_dir: state_dir.clone(),
     });
 

@@ -79,7 +79,7 @@ pub fn digest(model: &str, task: &str, parts: &[&str]) -> String {
 }
 
 /// Parses the JSON object in a reply, tolerating a code fence around it.
-fn object<'a, T: Deserialize<'a>>(reply: &'a str) -> Option<T> {
+pub(crate) fn object<'a, T: Deserialize<'a>>(reply: &'a str) -> Option<T> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
     serde_json::from_str(reply.get(start..=end)?).ok()

@@ -4,8 +4,10 @@
 //! to the loopback origin, made by the page itself, and signed in with the
 //! token from the state directory.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
@@ -30,10 +32,14 @@ use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
+use crate::intent::{self, Reading};
 use crate::keymap::KeymapConfig;
 use crate::links::{self, Action, CommandError, Links};
+use crate::model;
 use crate::object::EdgeKind;
-use crate::review::{self, Mark, Owner, Review, Reviewed, Tools, Unavailable, Writer};
+use crate::review::{
+    self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable, Writer,
+};
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
 use crate::transcript::EvidenceError;
@@ -155,9 +161,36 @@ pub struct Shared {
     pub runner: Option<Arc<crate::model::Runner>>,
     pub keymap: KeymapConfig,
     pub transforms: TransformConfig,
+    pub suggested: Suggested,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
     pub state_dir: std::path::PathBuf,
+}
+
+/// Questions whose suggestions are kept; the oldest goes first.
+const SUGGESTED_MAX: usize = 32;
+
+/// Suggestions already made, by the question that led to them, so that
+/// asking again about work that has not changed does not wait on the model.
+#[derive(Default)]
+pub struct Suggested(Mutex<VecDeque<(String, Vec<Suggestion>)>>);
+
+impl Suggested {
+    // A poisoned lock still holds a complete list: entries are added whole.
+    fn get(&self, question: &str) -> Option<Vec<Suggestion>> {
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter()
+            .find(|(asked, _)| asked == question)
+            .map(|(_, suggestions)| suggestions.clone())
+    }
+
+    fn keep(&self, question: String, suggestions: Vec<Suggestion>) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() == SUGGESTED_MAX {
+            kept.pop_front();
+        }
+        kept.push_back((question, suggestions));
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -248,6 +281,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/sessions/{id}/conversation", get(conversation))
         .route("/api/sessions/{id}/entries/{entry_id}", get(session_entry))
         .route("/api/sessions/{id}/review", get(session_review))
+        .route("/api/sessions/{id}/review/plan", post(review_plan))
+        .route(
+            "/api/sessions/{id}/review/suggestions",
+            get(review_suggestions),
+        )
         .route("/api/sessions/{id}/prompt", post(prompt))
         .route("/api/sessions/{id}/abort", post(abort))
         .route("/api/objects/{id}", get(object))
@@ -1213,13 +1251,29 @@ pub async fn deliver_watch_prompt(
     }
 }
 
+#[derive(Deserialize)]
+struct ReviewQuery {
+    #[serde(default)]
+    scope: Scope,
+    /// What to narrow the review to, as JSON in the shape a plan is sent
+    /// in. Absent, the review is of the session's own commits, all of them.
+    plan: Option<String>,
+}
+
 /// The blocks of a session's work that have no approval, or why they
 /// cannot be listed.
 async fn session_review(
     State(shared): State<Arc<Shared>>,
     Path(id): Path<String>,
-    Query(query): Query<EntryQuery>,
+    Query(query): Query<ReviewQuery>,
 ) -> Response {
+    let stated = match query.plan.as_deref() {
+        None => StatedPlan::default(),
+        Some(plan) => match serde_json::from_str(plan) {
+            Ok(stated) => stated,
+            Err(_) => return failure(StatusCode::BAD_REQUEST, "malformed plan"),
+        },
+    };
     let Some(snapshot) = shared.scoped(query.scope) else {
         return failure(StatusCode::NOT_FOUND, "unknown session");
     };
@@ -1237,11 +1291,195 @@ async fn session_review(
                 worktree: &worktree.path,
                 started: view.created.as_deref(),
             };
-            review::review(&tools, &reviewed, &writers(&snapshot, &worktree.path)).await
+            let writers = writers(&snapshot, &worktree.path);
+            review::review(&tools, &reviewed, &writers, stated).await
         }
         None => Review::Unavailable(Unavailable::NoRepository),
     };
     Json(review).into_response()
+}
+
+/// How long a reviewer waits on the model before being told that it gave
+/// no answer.
+const MODEL_WAIT: Duration = Duration::from_secs(45);
+
+async fn ask_model(runner: &model::Runner, prompt: &str) -> Result<String, String> {
+    match tokio::time::timeout(MODEL_WAIT, model::ask(runner, prompt)).await {
+        Ok(reply) => reply,
+        Err(_) => Err(format!(
+            "the model did not answer within {}s",
+            MODEL_WAIT.as_secs()
+        )),
+    }
+}
+
+/// What a model is told of the work of the session `id`, and the session's
+/// title. `None` when the list `scope` names does not hold the session.
+async fn review_brief(
+    shared: &Shared,
+    scope: Scope,
+    id: &str,
+) -> Option<Result<(String, Brief), Unavailable>> {
+    let snapshot = shared.scoped(scope)?;
+    let view = snapshot.graph.sessions.iter().find(|s| s.id == id)?;
+    let Some(worktree) = &view.worktree else {
+        return Some(Err(Unavailable::NoRepository));
+    };
+    let reviewed = Reviewed {
+        session: &view.id,
+        worktree: &worktree.path,
+        started: view.created.as_deref(),
+    };
+    let writers = writers(&snapshot, &worktree.path);
+    let brief = review::brief(&shared.git_bin, &reviewed, &writers, worktree.dirty_count).await;
+    Some(brief.map(|brief| (view.title.clone(), brief)))
+}
+
+#[derive(Deserialize)]
+struct Intent {
+    /// What the reviewer wants to read, in their own words.
+    intent: String,
+}
+
+/// What a reviewer's words came to.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum Planning {
+    Planned {
+        plan: Plan,
+    },
+    /// The words do not settle a plan, or ask for what the working tree
+    /// does not have; `why` says which.
+    Unclear {
+        why: String,
+    },
+    /// The daemon runs without a model, so words cannot be read.
+    Off,
+    /// The model gave no answer that is a plan.
+    Failed {
+        why: String,
+    },
+    Unavailable(Unavailable),
+}
+
+/// Has a model read what a reviewer wants to read of a session's work as a
+/// plan, and checks the plan against the session's working tree. Nothing
+/// is recorded: the plan comes back for the page to ask a review with.
+async fn review_plan(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<EntryQuery>,
+    Json(body): Json<Intent>,
+) -> Response {
+    let words = body.intent.trim();
+    if words.is_empty() || words.chars().count() > intent::WORDS_CHARS {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "an intent holds 1 to 1000 characters",
+        );
+    }
+    let Some(runner) = shared.runner.as_deref() else {
+        return Json(Planning::Off).into_response();
+    };
+    let (title, brief) = match review_brief(&shared, query.scope, &id).await {
+        None => return failure(StatusCode::NOT_FOUND, "unknown session"),
+        Some(Err(why)) => return Json(Planning::Unavailable(why)).into_response(),
+        Some(Ok(found)) => found,
+    };
+    let prompt = intent::plan_prompt(&id, &title, &brief, words);
+    let planning = match ask_model(runner, &prompt).await {
+        Err(why) => Planning::Failed { why },
+        Ok(reply) => match intent::reading(&reply) {
+            None => Planning::Failed {
+                why: "the model's reply was not a plan".to_owned(),
+            },
+            Some(Reading::Unclear(why)) => Planning::Unclear { why },
+            Some(Reading::Plan(stated)) => {
+                match review::plan(&shared.git_bin, &brief.scope, stated).await {
+                    Ok(plan) => Planning::Planned { plan },
+                    Err(Unavailable::Plan { detail }) => Planning::Unclear { why: detail },
+                    Err(
+                        why @ (Unavailable::NoRepository
+                        | Unavailable::NoStart
+                        | Unavailable::Failed { .. }),
+                    ) => Planning::Unavailable(why),
+                }
+            }
+        },
+    };
+    Json(planning).into_response()
+}
+
+/// An answer a reviewer might give when asked what to read, and the plan
+/// it comes to.
+#[derive(Clone, Serialize)]
+struct Suggestion {
+    words: String,
+    plan: Plan,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum Suggestions {
+    /// The likeliest first; there may be none.
+    Ready {
+        suggestions: Vec<Suggestion>,
+    },
+    /// The daemon runs without a model.
+    Off,
+    /// The model gave no answer that is a list of suggestions.
+    Failed {
+        why: String,
+    },
+    Unavailable(Unavailable),
+}
+
+/// What a model expects a reviewer to want to read of a session's work,
+/// each answer with the plan it comes to, so that taking one as it stands
+/// needs no second question.
+async fn review_suggestions(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<EntryQuery>,
+) -> Response {
+    let Some(runner) = shared.runner.as_deref() else {
+        return Json(Suggestions::Off).into_response();
+    };
+    let (title, brief) = match review_brief(&shared, query.scope, &id).await {
+        None => return failure(StatusCode::NOT_FOUND, "unknown session"),
+        Some(Err(why)) => return Json(Suggestions::Unavailable(why)).into_response(),
+        Some(Ok(found)) => found,
+    };
+    let prompt = intent::suggestions_prompt(&id, &title, &brief);
+    // The question holds all that decides the answer: the commits, the
+    // files they change, and who wrote them.
+    let question = model::digest(&runner.model, "review-suggestions", &[&prompt]);
+    if let Some(suggestions) = shared.suggested.get(&question) {
+        return Json(Suggestions::Ready { suggestions }).into_response();
+    }
+    let offered = match ask_model(runner, &prompt).await {
+        Err(why) => return Json(Suggestions::Failed { why }).into_response(),
+        Ok(reply) => intent::offered(&reply),
+    };
+    let Some(offered) = offered else {
+        let why = "the model's reply was not a list of suggestions".to_owned();
+        return Json(Suggestions::Failed { why }).into_response();
+    };
+    let mut suggestions = Vec::with_capacity(intent::SUGGESTIONS);
+    for one in offered {
+        // An answer whose plan cannot be followed here is not suggested.
+        if let Ok(plan) = review::plan(&shared.git_bin, &brief.scope, one.plan).await {
+            suggestions.push(Suggestion {
+                words: one.words,
+                plan,
+            });
+            if suggestions.len() == intent::SUGGESTIONS {
+                break;
+            }
+        }
+    }
+    shared.suggested.keep(question, suggestions.clone());
+    Json(Suggestions::Ready { suggestions }).into_response()
 }
 
 /// The sessions of `snapshot` whose edit tools wrote files, as the review
@@ -1327,6 +1565,7 @@ async fn review_mark(
     shared: &Shared,
     session: String,
     mark: Mark,
+    own: bool,
     id: Option<String>,
     deliver_as: DeliveryMode,
 ) -> Response {
@@ -1357,10 +1596,11 @@ async fn review_mark(
         worktree,
         started: view.created.as_deref(),
     };
-    // The commits under review may hold another session's work, so the
-    // note goes to whoever wrote the file, which need not be `session`.
+    // The review may hold another session's work, so the note goes to
+    // whoever wrote the file, which need not be `session`.
     let writers = writers(&snapshot, worktree);
-    let feedback = match review::owner(&shared.git_bin, &reviewed, &writers, mark.path()).await {
+    let owner = review::owner(&shared.git_bin, &reviewed, &writers, own, mark.path()).await;
+    let feedback = match owner {
         Owner::Session { session: owner } => {
             let recipient = standing_for(shared, owner).await;
             let sent = deliver_prompt(
@@ -1793,6 +2033,7 @@ async fn dispatch_action(
         DaemonAction::ReviewMark {
             session,
             mark,
+            plan,
             id,
             deliver_as,
         } => {
@@ -1802,9 +2043,12 @@ async fn dispatch_action(
             if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
+            // Without a plan the review is of the session's own commits.
+            let own = plan.as_deref().is_none_or(StatedPlan::own);
             match Mark::parse(mark) {
                 Ok(mark) => {
-                    review_mark(&shared, session, mark, id, deliver_as.unwrap_or_default()).await
+                    let deliver_as = deliver_as.unwrap_or_default();
+                    review_mark(&shared, session, mark, own, id, deliver_as).await
                 }
                 Err(why) => failure(StatusCode::BAD_REQUEST, why),
             }

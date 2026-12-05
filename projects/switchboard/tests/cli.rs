@@ -25,7 +25,7 @@ struct World {
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 7] = [
+const MODEL_TASKS: [&str; 9] = [
     "session-summary",
     "initiatives",
     "slack-thread",
@@ -33,6 +33,8 @@ const MODEL_TASKS: [&str; 7] = [
     "watch-compile",
     "watch-evaluate",
     "prompt-transform",
+    "review-plan",
+    "review-suggestions",
 ];
 
 impl World {
@@ -85,6 +87,8 @@ impl World {
         world.model("watch-compile", "{}");
         world.model("watch-evaluate", r#"{"triggered": false}"#);
         world.model("prompt-transform", r#"{"transformed": "unchanged"}"#);
+        world.model("review-plan", r#"{"unclear": "no reply was set"}"#);
+        world.model("review-suggestions", r#"{"suggestions": []}"#);
         world.llm.set(false);
         world
     }
@@ -4040,11 +4044,15 @@ fn review_tools(world: &World) {
         "git",
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{log}'\ncase \"$*\" in\n\
-             *'rev-parse --verify'*) exec cat '{dir}/head' ;;\n\
+             *'--quiet HEAD^{{commit}}'*) exec cat '{dir}/head' ;;\n\
+             *'rev-parse --verify'*) exec cat '{dir}/revision' ;;\n\
              *symbolic-ref*) exec cat '{dir}/branch' ;;\n\
              *for-each-ref*) exec cat '{dir}/trunks' ;;\n\
              *merge-base*) exec cat '{dir}/merge-base' ;;\n\
              *rev-list*) exec cat '{dir}/before' ;;\n\
+             *'diff --numstat'*) exec cat '{dir}/numstat' ;;\n\
+             *ls-files*) exec cat '{dir}/files' ;;\n\
+             *cat-file*) exec cat '{dir}/in-base' ;;\n\
              *rev-parse*) exec cat '{branch}' ;;\n\
              *) exec cat '{remote}' ;;\nesac\n",
             log = at("git.log"),
@@ -4057,6 +4065,7 @@ fn review_tools(world: &World) {
         "trueflow",
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{log}'\ncase \"$*\" in\n\
+             *'--pass focused'*) exec cat trueflow-focused.json ;;\n\
              *' review '*) [ -e trueflow-review.json ] || {{\n\
              printf 'warning: a.bin is not text\\n\\nError: the revision could not be resolved\\n\\nCaused by:\\n    0: x\\n' >&2\n\
              exit 1\n}}\nexec cat trueflow-review.json ;;\n\
@@ -4133,13 +4142,63 @@ fn written_by(session: &str) -> Value {
     json!({"kind": "session", "session": session})
 }
 
-/// Sends an action as the page does; the status and the body come back.
-fn act(server: &Server, action: Value) -> (u16, Value) {
+/// Sends a JSON body as the page does; the status and the body come back.
+fn post(server: &Server, path: &str, body: &Value) -> (u16, Value) {
     let bearer = format!("Bearer {}", server.token);
     let headers = [("Authorization", bearer.as_str())];
-    let reply = server.send("POST", "/api/actions", &headers, &action.to_string());
+    let reply = server.send("POST", path, &headers, &body.to_string());
     let body = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
     (reply.status, body)
+}
+
+/// Sends an action as the page does; the status and the body come back.
+fn act(server: &Server, action: Value) -> (u16, Value) {
+    post(server, "/api/actions", &action)
+}
+
+/// A plan as the daemon sends one: that of a review that is not narrowed,
+/// with `changes` laid over it.
+fn plan(changes: Value) -> Value {
+    let mut plan = json!({"range": {"kind": "session"}, "files": [], "dirs": [], "only": [],
+                          "exclude": [], "pass": {"kind": "full"}});
+    for (part, value) in changes.as_object().unwrap() {
+        plan[part] = value.clone();
+    }
+    plan
+}
+
+/// `text` as it rides in the query of an address.
+fn in_query(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => char::from(byte).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// The review of `session` narrowed to `plan`, as the page asks for it.
+fn planned_review(server: &Server, session: &str, plan: &Value) -> Value {
+    let plan = in_query(&plan.to_string());
+    server.get(&format!("/api/sessions/{session}/review?plan={plan}"))
+}
+
+/// What the daemon makes of a reviewer's words about the work of `session`.
+fn plan_for(server: &Server, session: &str, words: &str) -> Value {
+    let path = format!("/api/sessions/{session}/review/plan");
+    let (status, body) = post(server, &path, &json!({"intent": words}));
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// Sets the files the stand-in git says the session's commits change,
+/// each with the lines added to it and removed from it.
+fn git_counts(world: &World, files: &[(u32, u32, &str)]) {
+    let records: String = files
+        .iter()
+        .map(|(added, removed, path)| format!("{added}\t{removed}\t{path}\0"))
+        .collect();
+    git_says(world, "numstat", Some(&records));
 }
 
 /// A verdict on the block `BLOCK_A` of `src/lib.rs`, as the page sends one.
@@ -4207,19 +4266,24 @@ fn a_session_s_review_lists_the_blocks_of_its_commits_with_what_was_last_said_of
             "state": "ready",
             "scope": {"worktree": world.path("proj"), "branch": "master", "head": HEAD,
                       "basis": "sessionStart", "base": BASE},
+            "plan": plan(json!({})),
+            "asked": ["--target", format!("rev:{BASE}..{HEAD}")],
+            "mixed": true,
+            "focus": null,
             "pending": 3,
             "omitted": 0,
             "files": [
                 {"path": "src/lib.rs", "language": "Rust", "owner": written_by("s1"), "blocks": [
                     {"hash": BLOCK_A, "kind": "function", "startLine": 0, "endLine": 1,
                      "change": "content", "text": "fn a() {}", "cut": false,
-                     "said": said("rejected", "name it", 200)},
+                     "said": said("rejected", "name it", 200), "reading": null},
                     {"hash": BLOCK_B, "kind": "function", "startLine": 4, "endLine": 7,
                      "change": "deleted", "text": "fn b() {}", "cut": false,
-                     "said": said("comment", "why drop it?", 120)}]},
+                     "said": said("comment", "why drop it?", 120), "reading": null}]},
                 {"path": "README.md", "language": "Markdown", "owner": {"kind": "unknown"}, "blocks": [
                     {"hash": BLOCK_A, "kind": "CodeBlock", "startLine": 2, "endLine": 3,
-                     "change": "content", "text": "fn a() {}", "cut": false, "said": null}]},
+                     "change": "content", "text": "fn a() {}", "cut": false, "said": null,
+                     "reading": null}]},
             ],
         })
     );
@@ -5439,4 +5503,507 @@ fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_
 
     let g1 = server.wait_for(|g| !session(g, "s2")["objects"].as_array().unwrap().is_empty());
     assert_eq!(session(&g1, "s2")["objects"][0]["kind"], "pinned");
+}
+
+/// A session `s1` that has run on `master` since before the commit `BASE`,
+/// so that its work is what was committed there since it started.
+fn reviewed_on_master(world: &World, entries: &[Value]) {
+    review_tools(world);
+    world.session("s1", "Tidy the parser", entries);
+    world.hold(&["s1"]);
+    git_says(world, "head", Some(HEAD));
+    git_says(world, "branch", Some("master"));
+    git_says(world, "before", Some(BASE));
+}
+
+#[test]
+fn a_reviewer_s_words_are_read_as_a_plan_and_the_review_follows_the_plan() {
+    let world = World::new();
+    let lib = world.path("proj/src/lib.rs");
+    fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    fs::write(&lib, "fn a() {}\n").unwrap();
+    reviewed_on_master(
+        &world,
+        &[user("u1", "hi"), writes("a1", "c1", lib.to_str().unwrap())],
+    );
+    git_counts(&world, &[(3, 0, "README.md"), (10, 2, "src/lib.rs")]);
+    trueflow_prints(
+        &world,
+        &json!([{"path": "src/lib.rs", "language": "Rust",
+                 "blocks": [block(BLOCK_A, "function", (0, 1), "fn a() {}")]}]),
+        &json!([]),
+    );
+    // The model names the file loosely and wraps its answer in prose.
+    world.model(
+        "review-plan",
+        "Here is the plan:\n```json\n\
+         {\"plan\": {\"files\": [\"./src/lib.rs\"], \"only\": [\"function\"]}}\n```",
+    );
+    let server = world.serve();
+
+    let narrowed = plan(json!({"files": ["src/lib.rs"], "only": ["function"]}));
+    assert_eq!(
+        plan_for(&server, "s1", "just the functions in lib"),
+        json!({"state": "planned", "plan": narrowed})
+    );
+    // The model is told the words, and what the session's commits change:
+    // the most changed file first, each with who wrote it.
+    let asked = fs::read_to_string(world.path("model.log")).unwrap();
+    assert!(asked.contains("Task: review-plan\n"), "{asked}");
+    assert!(
+        asked.contains("Reviewer's words\njust the functions in lib\n"),
+        "{asked}"
+    );
+    assert!(
+        asked
+            .contains("- src/lib.rs (+10 -2; this session's)\n- README.md (+3 -0; no session's)\n"),
+        "{asked}"
+    );
+
+    // The plan comes back with the review, which is of what the plan says.
+    let review = planned_review(&server, "s1", &narrowed);
+    assert_eq!(
+        (&review["state"], &review["plan"]),
+        (&json!("ready"), &narrowed)
+    );
+    let range = format!("rev:{BASE}..{HEAD}");
+    let told = [
+        "--target",
+        &range,
+        "--target",
+        "file:src/lib.rs",
+        "--only",
+        "function",
+    ];
+    assert_eq!(review["asked"], json!(told));
+    assert_eq!(
+        asked_of(&world, "trueflow", " review "),
+        [format!(
+            "--logging-mode stderr review --json {}",
+            told.join(" ")
+        )]
+    );
+}
+
+#[test]
+fn words_that_do_not_come_to_a_plan_say_why_and_trueflow_is_asked_nothing() {
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_counts(&world, &[(1, 0, "src/lib.rs")]);
+    // The daemon is started with a model; each reading sets its reply.
+    world.model("review-plan", "{}");
+    let server = world.serve();
+    let read = |reply: &str| {
+        world.model("review-plan", reply);
+        plan_for(&server, "s1", "the risky parts")
+    };
+
+    // The model says what the words leave open.
+    assert_eq!(
+        read(r#"{"unclear": "Risky in what way: security, or size?"}"#),
+        json!({"state": "unclear", "why": "Risky in what way: security, or size?"})
+    );
+    // A file the working tree does not have, and did not have before the
+    // session's commits: a review of it would list nothing.
+    assert_eq!(
+        read(r#"{"plan": {"files": ["src/nope.rs"]}}"#),
+        json!({"state": "unclear",
+               "why": "`src/nope.rs` is not a file in this working tree"})
+    );
+    assert_eq!(
+        read(r#"{"plan": {"dirs": ["../elsewhere"]}}"#)["why"],
+        "`../elsewhere` is not a path inside the working tree"
+    );
+    // A reply is a plan or says what is unclear, and holds nothing else.
+    for reply in [
+        "I would read all of it.",
+        r#"{"plan": {"files": [], "shell": "rm -rf /"}}"#,
+        r#"{"plan": {}, "unclear": "both at once"}"#,
+        r#"{"unclear": "  "}"#,
+    ] {
+        assert_eq!(
+            read(reply),
+            json!({"state": "failed", "why": "the model's reply was not a plan"}),
+            "{reply}"
+        );
+    }
+    assert_eq!(asked_of(&world, "trueflow", " review ").len(), 0);
+
+    // Words say something, in a thousand characters at most.
+    let plan_path = "/api/sessions/s1/review/plan";
+    for words in ["  ".to_owned(), "x".repeat(1001)] {
+        let (status, _) = post(&server, plan_path, &json!({"intent": words}));
+        assert_eq!(status, 400);
+    }
+    let (status, _) = post(
+        &server,
+        "/api/sessions/nobody/review/plan",
+        &json!({"intent": "all of it"}),
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn without_a_model_words_are_not_read_and_nothing_is_suggested() {
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_counts(&world, &[(1, 0, "src/lib.rs")]);
+    trueflow_prints(&world, &json!([]), &json!([]));
+    let server = world.serve();
+
+    assert_eq!(
+        plan_for(&server, "s1", "only the tests"),
+        json!({"state": "off"})
+    );
+    assert_eq!(
+        server.get("/api/sessions/s1/review/suggestions"),
+        json!({"state": "off"})
+    );
+    assert_eq!(
+        world.asked("review-plan") + world.asked("review-suggestions"),
+        0
+    );
+    // The review itself needs no model.
+    assert_eq!(server.get("/api/sessions/s1/review")["state"], "ready");
+}
+
+#[test]
+fn suggestions_come_with_plans_the_working_tree_can_follow_and_are_asked_for_once() {
+    let world = World::new();
+    let lib = world.path("proj/src/lib.rs");
+    fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    fs::write(&lib, "fn a() {}\n").unwrap();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_counts(&world, &[(10, 2, "src/lib.rs")]);
+    let timed = json!({"pass": {"kind": "focused", "budgetSeconds": 120}});
+    world.model(
+        "review-suggestions",
+        &json!({"suggestions": [
+            {"words": "Everything  it committed", "plan": {}},
+            {"words": "everything it committed", "plan": {}},
+            {"words": "Only the file that is gone", "plan": {"files": ["src/gone.rs"]}},
+            {"words": "Only src/lib.rs", "plan": {"files": ["src/lib.rs"]}},
+            {"words": "Something that is not a plan", "plan": {"nonsense": true}},
+            {"words": "A two-minute pass", "plan": timed},
+            {"words": "One more than is offered", "plan": {}},
+        ]})
+        .to_string(),
+    );
+    let server = world.serve();
+
+    // Three at most, the likeliest first: not one said twice, nor one
+    // whose plan names a file that is not there or is not a plan at all.
+    let path = "/api/sessions/s1/review/suggestions";
+    let suggested = server.get(path);
+    assert_eq!(
+        suggested,
+        json!({"state": "ready", "suggestions": [
+            {"words": "Everything it committed", "plan": plan(json!({}))},
+            {"words": "Only src/lib.rs", "plan": plan(json!({"files": ["src/lib.rs"]}))},
+            {"words": "A two-minute pass", "plan": plan(timed)},
+        ]})
+    );
+    // The model is told what the commits change, and is asked once for
+    // work that stays as it is.
+    assert_eq!(server.get(path), suggested);
+    assert_eq!(world.asked("review-suggestions"), 1);
+    let asked = fs::read_to_string(world.path("model.log")).unwrap();
+    assert!(
+        asked.contains("- src/lib.rs (+10 -2; no session's)\n"),
+        "{asked}"
+    );
+    git_counts(&world, &[(11, 2, "src/lib.rs")]);
+    server.get(path);
+    assert_eq!(world.asked("review-suggestions"), 2);
+
+    // A reply that is not a list of suggestions is no answer.
+    world.model("review-suggestions", "None come to mind.");
+    git_counts(&world, &[(12, 2, "src/lib.rs")]);
+    assert_eq!(
+        server.get(path),
+        json!({"state": "failed",
+               "why": "the model's reply was not a list of suggestions"})
+    );
+}
+
+#[test]
+fn a_plan_decides_what_trueflow_is_told() {
+    let world = World::new();
+    fs::create_dir_all(world.path("proj/src")).unwrap();
+    reviewed_on_master(&world, &[user("u1", "hi")]);
+    git_says(&world, "revision", Some(FORK));
+    trueflow_prints(&world, &json!([]), &json!([]));
+    let server = world.serve();
+    let told = |plan: Value| planned_review(&server, "s1", &plan)["asked"].clone();
+    let range = format!("rev:{BASE}..{HEAD}");
+
+    assert_eq!(told(json!({})), json!(["--target", range]));
+    assert_eq!(
+        told(json!({"range": {"kind": "uncommitted"}})),
+        json!(["--target", "dirty"])
+    );
+    assert_eq!(
+        told(json!({"range": {"kind": "everything"}})),
+        json!(["--all"])
+    );
+    // A folder alone already means the whole of it.
+    assert_eq!(
+        told(json!({"range": {"kind": "everything"}, "dirs": ["src/"]})),
+        json!(["--target", "dir:src"])
+    );
+    assert_eq!(
+        told(json!({"dirs": ["src"], "exclude": ["comment", "gap", "comment"]})),
+        json!([
+            "--target",
+            range,
+            "--target",
+            "dir:src",
+            "--exclude",
+            "comment",
+            "--exclude",
+            "gap"
+        ])
+    );
+    // A revision is resolved when the plan is made, so that the plan the
+    // page holds starts from a commit that does not move.
+    let stated = json!({"range": {"kind": "since", "commit": "HEAD~2"}});
+    let since = planned_review(&server, "s1", &stated);
+    assert_eq!(
+        since["plan"]["range"],
+        json!({"kind": "since", "commit": FORK})
+    );
+    assert_eq!(
+        since["asked"],
+        json!(["--target", format!("rev:{FORK}..{HEAD}")])
+    );
+    let resolved = asked_of(&world, "git", "HEAD~2");
+    assert!(
+        resolved[0].ends_with("rev-parse --verify --quiet HEAD~2^{commit}"),
+        "{resolved:?}"
+    );
+
+    // What cannot be followed is said, and trueflow is not asked.
+    let asked_before = asked_of(&world, "trueflow", " review ").len();
+    let refused = |plan: Value| {
+        let review = planned_review(&server, "s1", &plan);
+        assert_eq!(
+            (&review["state"], &review["reason"]),
+            (&json!("unavailable"), &json!("plan")),
+            "{review}"
+        );
+        review["detail"].as_str().unwrap().to_owned()
+    };
+    let missing = "`src/gone.rs` is not a file in this working tree";
+    assert_eq!(refused(json!({"files": ["src/gone.rs"]})), missing);
+    assert_eq!(
+        refused(json!({"dirs": ["/etc"]})),
+        "`/etc` is not a path inside the working tree"
+    );
+    assert_eq!(
+        refused(json!({"only": ["two words"]})),
+        "`two words` is not a kind of block"
+    );
+    assert_eq!(
+        refused(json!({"pass": {"kind": "focused", "budgetSeconds": 0}})),
+        "a focused pass is given from 1 second to 60 minutes of reading"
+    );
+    // Nothing git would read as an option or as a range reaches it.
+    for revision in ["--upload-pack=x", "a..b", "HEAD; echo"] {
+        assert_eq!(
+            refused(json!({"range": {"kind": "since", "commit": revision}})),
+            format!("`{revision}` is not one git revision")
+        );
+    }
+    git_says(&world, "revision", None);
+    assert_eq!(
+        refused(json!({"range": {"kind": "since", "commit": "v9"}})),
+        "`v9` names no commit here"
+    );
+    assert_eq!(asked_of(&world, "trueflow", " review ").len(), asked_before);
+    let git_log = fs::read_to_string(world.path("git.log")).unwrap();
+    assert!(!git_log.contains("upload-pack") && !git_log.contains("a..b"));
+
+    // A file that is gone may be one the commits remove: it is then in the
+    // commit they start from. A plan that reads the working tree as it is
+    // has no such commit.
+    git_says(&world, "in-base", Some("blob"));
+    assert_eq!(
+        told(json!({"files": ["src/gone.rs"]})),
+        json!(["--target", range, "--target", "file:src/gone.rs"])
+    );
+    assert!(
+        asked_of(&world, "git", "cat-file")[0]
+            .ends_with(&format!("cat-file -e {BASE}:src/gone.rs"))
+    );
+    assert_eq!(
+        refused(json!({"range": {"kind": "everything"}, "files": ["src/gone.rs"]})),
+        missing
+    );
+
+    // A plan is JSON in the shape of a plan.
+    for plan in [
+        "nonsense",
+        r#"{"shell": "x"}"#,
+        r#"{"range": {"kind": "since"}}"#,
+    ] {
+        let path = format!("/api/sessions/s1/review?plan={}", in_query(plan));
+        assert_eq!(server.request("GET", &path, &[]).0, 400, "{plan}");
+    }
+}
+
+#[test]
+fn a_focused_pass_lists_what_trueflow_picks_and_tells_a_removed_block_from_its_text() {
+    let world = World::new();
+    let lib = world.path("proj/src/lib.rs");
+    reviewed_on_master(
+        &world,
+        &[user("u1", "hi"), writes("a1", "c1", lib.to_str().unwrap())],
+    );
+    // The same text is removed in one place and stands in another.
+    let mut gone = block(BLOCK_B, "function", (4, 7), "fn b() {}");
+    gone["change"] = json!("deleted");
+    trueflow_prints(
+        &world,
+        &json!([
+            {"path": "README.md", "language": "Markdown",
+             "blocks": [block(BLOCK_A, "Section", (0, 3), "# A")]},
+            {"path": "src/lib.rs", "language": "Rust", "blocks": [
+                block(BLOCK_A, "function", (0, 1), "fn a() {}"),
+                gone,
+                block(BLOCK_B, "function", (20, 23), "fn b() {}")]},
+        ]),
+        &json!([]),
+    );
+    let card = |path: &str, hash: &str, lines: (usize, usize), seconds: u64, why: &[&str]| {
+        json!({"path": path, "fingerprint": hash, "kind": "function", "start_line": lines.0,
+               "end_line": lines.1, "estimated_seconds": seconds, "why": why,
+               "content": "fn x() {}"})
+    };
+    let picks = |cards: Value| {
+        let pass = json!({"pass": "focused", "source": "heuristic", "budget_seconds": 300,
+                          "estimated_seconds": 58, "remainder": 1, "cards": cards});
+        fs::write(world.path("proj/trueflow-focused.json"), pass.to_string()).unwrap();
+    };
+    picks(json!([
+        card("src/lib.rs", BLOCK_B, (4, 7), 34, &["3 changed lines"]),
+        card("README.md", BLOCK_A, (0, 3), 6, &[]),
+        card("src/lib.rs", BLOCK_A, (0, 1), 18, &["public interface"]),
+    ]));
+    let server = world.serve();
+
+    let focused = plan(json!({"pass": {"kind": "focused", "budgetSeconds": 300}}));
+    let review = planned_review(&server, "s1", &focused);
+    assert_eq!(
+        review["focus"],
+        json!({"budgetSeconds": 300, "estimatedSeconds": 58, "leftOut": 1})
+    );
+    assert_eq!(review["pending"], 3);
+    // Each file is read where the pass first comes to it, with the file
+    // the session wrote ahead of the other. The pass does not say that one
+    // of its blocks is a removal; the full pass, asked alongside, does.
+    let listed: Vec<Value> = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|file| {
+            file["blocks"].as_array().unwrap().iter().map(|block| {
+                json!([
+                    file["path"],
+                    file["language"],
+                    block["hash"],
+                    block["change"],
+                    block["reading"]
+                ])
+            })
+        })
+        .collect();
+    assert_eq!(
+        json!(listed),
+        json!([
+            ["src/lib.rs", "Rust", BLOCK_B, "deleted",
+             {"seconds": 34, "why": ["3 changed lines"]}],
+            ["src/lib.rs", "Rust", BLOCK_A, "content",
+             {"seconds": 18, "why": ["public interface"]}],
+            ["README.md", "Markdown", BLOCK_A, "content", {"seconds": 6, "why": []}],
+        ])
+    );
+    let range = format!("rev:{BASE}..{HEAD}");
+    assert_eq!(
+        review["asked"],
+        json!(["--target", range, "--pass", "focused", "--budget", "300s"])
+    );
+    let mut asked = asked_of(&world, "trueflow", " review ");
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            format!("--logging-mode stderr review --json --target {range}"),
+            format!(
+                "--logging-mode stderr review --json --target {range} --pass focused --budget 300s"
+            ),
+        ]
+    );
+
+    // A block the full pass does not list cannot be told from a removal,
+    // and a verdict on the wrong one would be recorded without complaint.
+    picks(json!([card("src/lib.rs", BLOCK_A, (40, 41), 9, &[])]));
+    let lost = planned_review(&server, "s1", &focused);
+    assert_eq!(
+        (&lost["state"], &lost["program"], &lost["detail"]),
+        (
+            &json!("unavailable"),
+            &json!("trueflow"),
+            &json!("its focused pass lists a block of `src/lib.rs` that its full pass does not")
+        )
+    );
+}
+
+#[test]
+fn a_note_on_what_may_not_be_the_session_s_own_work_waits_for_the_reviewer_to_pick() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("feature"));
+    git_says(&world, "trunks", Some("refs/heads/master"));
+    git_says(&world, "merge-base", Some(FORK));
+    trueflow_prints(
+        &world,
+        &json!([{"path": "src/lib.rs", "language": "Rust",
+                 "blocks": [block(BLOCK_A, "function", (10, 14), "fn a() {}")]}]),
+        &json!([]),
+    );
+    let server = world.serve();
+
+    // On a branch of its own, what no tool is known to have written is the
+    // session's in its commits, but not in a review of all the tree holds.
+    let own = server.get("/api/sessions/s1/review");
+    assert_eq!(
+        (&own["mixed"], owners(&own)),
+        (
+            &json!(false),
+            vec![("src/lib.rs".to_owned(), written_by("s1"))]
+        )
+    );
+    let everything = plan(json!({"range": {"kind": "everything"}}));
+    let all = planned_review(&server, "s1", &everything);
+    assert_eq!(
+        (&all["mixed"], owners(&all)),
+        (
+            &json!(true),
+            vec![("src/lib.rs".to_owned(), json!({"kind": "unknown"}))]
+        )
+    );
+
+    // So a note given in that review is recorded and sent to no one.
+    let mut note = verdict("s1", "comment", Some("whose is this?"));
+    note["plan"] = everything;
+    let (status, body) = act(&server, note);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (&body["feedback"]["state"], &body["feedback"]["owner"]),
+        (&json!("unsent"), &json!({"kind": "unknown"}))
+    );
+    assert_eq!(asked_of(&world, "trueflow", " mark ").len(), 1);
 }

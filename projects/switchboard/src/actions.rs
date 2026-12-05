@@ -17,7 +17,7 @@ use crate::auth::{Ticket, Token};
 use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
-use crate::review::MarkRequest;
+use crate::review::{MarkRequest, StatedPlan};
 use crate::run::run;
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::watch::{WatchRepeat, WatchStatus};
@@ -156,6 +156,10 @@ pub enum DaemonAction {
         session: String,
         #[serde(flatten)]
         mark: MarkRequest,
+        /// The plan of the review the block was listed in; absent when it
+        /// was the session's own commits, all of them.
+        #[serde(default)]
+        plan: Option<Box<StatedPlan>>,
         #[serde(default)]
         id: Option<String>,
         #[serde(default, rename = "deliverAs", alias = "deliver_as")]

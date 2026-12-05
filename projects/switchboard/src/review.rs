@@ -4,6 +4,10 @@
 //! are read in, and what was said of each. This module decides which commits
 //! are a session's work, asks trueflow for the blocks in them that have no
 //! approval, and records a verdict through it. No verdict is stored here.
+//!
+//! A reviewer may narrow what is listed with a [`Plan`], which holds what
+//! `trueflow review` can be told: which changes, which files and kinds of
+//! block, and whether to list all of them or the few most worth reading.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -24,6 +28,13 @@ const TEXT_BYTES: usize = 32 * 1024;
 /// a message, which has its own limit above this one.
 const NOTE_CHARS: usize = 8_000;
 const PATH_BYTES: usize = 4_096;
+/// Files a plan names at most, and as many folders and kinds of block.
+const PLAN_NAMES: usize = 40;
+/// The reading time trueflow takes for a focused pass, in seconds.
+const BUDGET_SECONDS: std::ops::RangeInclusive<u32> = 1..=3_600;
+const REVISION_BYTES: usize = 200;
+/// Files a brief lists at most: the most changed.
+const BRIEF_FILES: usize = 60;
 const GIT_LIMIT: Duration = Duration::from_secs(10);
 const TRUEFLOW_LIMIT: Duration = Duration::from_secs(60);
 /// Branches a session's own branch is measured against.
@@ -87,6 +98,163 @@ pub enum Change {
     Deleted,
 }
 
+/// A file or a folder named as trueflow names it: by its path from the
+/// root of the working tree, with no step out of the tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct TreePath(String);
+
+impl TreePath {
+    pub fn parse(text: &str) -> Option<TreePath> {
+        if text.len() > PATH_BYTES || text.chars().any(char::is_control) {
+            return None;
+        }
+        let mut steps = Vec::new();
+        for part in Path::new(text).components() {
+            match part {
+                std::path::Component::Normal(step) => steps.push(step.to_str()?),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        (!steps.is_empty()).then(|| TreePath(steps.join("/")))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A kind of block as trueflow names it, such as `function`: one word.
+/// Which words name a kind is trueflow's to say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Kind(String);
+
+impl Kind {
+    pub fn parse(text: &str) -> Option<Kind> {
+        let word =
+            (1..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric());
+        word.then(|| Kind(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Which changes a review reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Range {
+    /// The commits that are the session's work.
+    Session,
+    /// The commits after `commit`, up to the one checked out.
+    Since { commit: Oid },
+    /// The files that hold changes not yet committed.
+    Uncommitted,
+    /// All the working tree holds, changed or not.
+    Everything,
+}
+
+impl Range {
+    /// Whether the range is the reviewed session's own work, as far as
+    /// its branch is its own.
+    fn own(&self) -> bool {
+        match self {
+            Range::Session | Range::Uncommitted => true,
+            Range::Since { .. } | Range::Everything => false,
+        }
+    }
+}
+
+/// How much of what has no approval a review lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Pass {
+    /// Every block.
+    Full,
+    /// The blocks trueflow picks as most worth reading in about
+    /// `budget_seconds`, or in its own default when none is given.
+    #[serde(rename_all = "camelCase")]
+    Focused { budget_seconds: Option<u32> },
+}
+
+/// What a review is narrowed to: a reviewer's intent, in the terms
+/// `trueflow review` takes. Every part of it has been checked against the
+/// working tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    pub range: Range,
+    /// Only these files, when any are named.
+    pub files: Vec<TreePath>,
+    /// Only what lies under these folders, when any are named.
+    pub dirs: Vec<TreePath>,
+    /// Only these kinds of block, when any are named.
+    pub only: Vec<Kind>,
+    pub exclude: Vec<Kind>,
+    pub pass: Pass,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum StatedRange {
+    #[default]
+    Session,
+    /// `commit` is any one revision git can name, such as `HEAD~2`.
+    Since {
+        commit: String,
+    },
+    Uncommitted,
+    Everything,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum StatedPass {
+    #[default]
+    Full,
+    #[serde(rename_all = "camelCase")]
+    Focused {
+        #[serde(default)]
+        budget_seconds: Option<u32>,
+    },
+}
+
+/// A plan as a model or the page writes it, in the shape a [`Plan`] is
+/// sent in. Nothing in it is taken as given: a model may name a file that
+/// is not there, and the page may send anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatedPlan {
+    #[serde(default)]
+    range: StatedRange,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    dirs: Vec<String>,
+    #[serde(default)]
+    only: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    pass: StatedPass,
+}
+
+impl StatedPlan {
+    /// Whether the plan reads the reviewed session's own work, as
+    /// [`Range::own`] says of the plan it becomes.
+    pub fn own(&self) -> bool {
+        match self.range {
+            StatedRange::Session | StatedRange::Uncommitted => true,
+            StatedRange::Since { .. } | StatedRange::Everything => false,
+        }
+    }
+}
+
 /// Which commits are taken as the session's work, and why those.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "basis", rename_all = "camelCase")]
@@ -119,8 +287,8 @@ pub enum Program {
     Trueflow,
 }
 
-/// Why there is no review to show. Each is a state of the session's folder
-/// or of the tools, not a fault in the request.
+/// Why there is no review to show: a state of the session's folder or of
+/// the tools, or a plan that cannot be followed there.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "reason", rename_all = "camelCase")]
 pub enum Unavailable {
@@ -131,6 +299,9 @@ pub enum Unavailable {
     NoStart,
     /// `program` could not be run, failed, or printed what is not read here.
     Failed { program: Program, detail: String },
+    /// The plan the review was asked with names what the working tree does
+    /// not have or trueflow cannot be told; `detail` says which.
+    Plan { detail: String },
 }
 
 /// What a program printed about its failure: the first line that names an
@@ -174,6 +345,15 @@ pub struct Said {
     pub at: i64,
 }
 
+/// Why a focused pass picked a block, and how long trueflow takes it to
+/// read, in seconds.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reading {
+    pub seconds: u64,
+    pub why: Vec<String>,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockView {
@@ -188,6 +368,8 @@ pub struct BlockView {
     /// `text` is only the start of the block.
     pub cut: bool,
     pub said: Option<Said>,
+    /// Present in a focused pass.
+    pub reading: Option<Reading>,
 }
 
 /// Who is taken to have written a file of a review. What is known is which
@@ -223,13 +405,33 @@ pub struct FileView {
     pub blocks: Vec<BlockView>,
 }
 
+/// What a focused pass comes to.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Focus {
+    /// The reading time the pass was given: the plan's, or trueflow's own.
+    pub budget_seconds: u64,
+    /// The reading time of the blocks it picked.
+    pub estimated_seconds: u64,
+    /// Blocks without an approval that it does not list.
+    pub left_out: usize,
+}
+
 /// The blocks of a session's work that have no approval, in the order
 /// trueflow reads them.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Queue {
     pub scope: Scope,
-    /// Blocks without an approval, those left out of `files` included.
+    pub plan: Plan,
+    /// What `trueflow review` was told in order to list this, after the
+    /// words that only shape its output.
+    pub asked: Vec<String>,
+    /// The blocks may be other sessions' work as well as this one's.
+    pub mixed: bool,
+    /// Present when the plan asks for a focused pass.
+    pub focus: Option<Focus>,
+    /// Blocks listed, those left out of `files` included.
     pub pending: usize,
     /// Blocks left out of `files`, which holds the first [`BLOCKS_MAX`].
     pub omitted: usize,
@@ -239,7 +441,7 @@ pub struct Queue {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Review {
-    Ready(Queue),
+    Ready(Box<Queue>),
     /// The session has made no commit.
     NoChanges {
         scope: Scope,
@@ -412,13 +614,9 @@ async fn start_basis(git: &Git<'_>, started: Option<&str>) -> Result<Basis, Unav
     }
 }
 
-/// Which commits of `worktree` are the work of a session that started at
-/// `started`.
-async fn scope(git: &Path, worktree: &str, started: Option<&str>) -> Result<Scope, Unavailable> {
-    let git = Git {
-        bin: git,
-        root: worktree,
-    };
+/// Which commits of the working tree `git` is asked about are the work of
+/// a session that started at `started`.
+async fn scope(git: &Git<'_>, started: Option<&str>) -> Result<Scope, Unavailable> {
     let head = git
         .ask(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
         .await?
@@ -430,16 +628,226 @@ async fn scope(git: &Path, worktree: &str, started: Option<&str>) -> Result<Scop
         .ask(&["symbolic-ref", "--quiet", "--short", "HEAD"])
         .await?
         .filter(|branch| !branch.is_empty());
-    let basis = match branch_basis(&git, branch.as_deref(), &head).await? {
+    let basis = match branch_basis(git, branch.as_deref(), &head).await? {
         Some(basis) => basis,
-        None => start_basis(&git, started).await?,
+        None => start_basis(git, started).await?,
     };
     Ok(Scope {
-        worktree: worktree.to_owned(),
+        worktree: git.root.to_owned(),
         branch,
         head,
         basis,
     })
+}
+
+fn unplanned(detail: String) -> Unavailable {
+    Unavailable::Plan { detail }
+}
+
+/// The commit that `revision`, such as `HEAD~2`, names now.
+async fn commit_named(git: &Git<'_>, revision: &str) -> Result<Oid, Unavailable> {
+    // One revision, and nothing git would read as an option or a range.
+    let plain = !revision.is_empty()
+        && revision.len() <= REVISION_BYTES
+        && !revision.starts_with('-')
+        && !revision.contains("..")
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./~^@{}-".contains(&b));
+    if !plain {
+        return Err(unplanned(format!(
+            "`{}` is not one git revision",
+            clip(revision, 80)
+        )));
+    }
+    let commit = format!("{revision}^{{commit}}");
+    git.ask(&["rev-parse", "--verify", "--quiet", &commit])
+        .await?
+        .as_deref()
+        .and_then(Oid::parse)
+        .ok_or_else(|| unplanned(format!("`{revision}` names no commit here")))
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    File,
+    Folder,
+}
+
+/// The files or folders a plan names, each one the working tree has, or
+/// had in the commit `before` that the plan's range starts from. A review
+/// narrowed to a path that was never there lists nothing, and would look
+/// as if all of it had been approved.
+async fn named_paths(
+    git: &Git<'_>,
+    before: Option<&Oid>,
+    stated: Vec<String>,
+    entry: Entry,
+) -> Result<Vec<TreePath>, Unavailable> {
+    if stated.len() > PLAN_NAMES {
+        return Err(unplanned(format!(
+            "a plan names at most {PLAN_NAMES} files and as many folders"
+        )));
+    }
+    let noun = match entry {
+        Entry::File => "file",
+        Entry::Folder => "folder",
+    };
+    let mut named: Vec<TreePath> = Vec::with_capacity(stated.len());
+    for text in stated {
+        let Some(path) = TreePath::parse(&text) else {
+            return Err(unplanned(format!(
+                "`{}` is not a path inside the working tree",
+                clip(&text, 120)
+            )));
+        };
+        let there =
+            std::fs::metadata(Path::new(git.root).join(path.as_str())).is_ok_and(
+                |found| match entry {
+                    Entry::File => found.is_file(),
+                    Entry::Folder => found.is_dir(),
+                },
+            );
+        let known = there
+            || match before {
+                Some(commit) => {
+                    let at = format!("{}:{}", commit.as_str(), path.as_str());
+                    git.ask(&["cat-file", "-e", &at]).await?.is_some()
+                }
+                None => false,
+            };
+        if !known {
+            return Err(unplanned(format!(
+                "`{}` is not a {noun} in this working tree",
+                path.as_str()
+            )));
+        }
+        if !named.contains(&path) {
+            named.push(path);
+        }
+    }
+    Ok(named)
+}
+
+fn named_kinds(stated: Vec<String>) -> Result<Vec<Kind>, Unavailable> {
+    if stated.len() > PLAN_NAMES {
+        return Err(unplanned(format!(
+            "a plan names at most {PLAN_NAMES} kinds of block"
+        )));
+    }
+    let mut named: Vec<Kind> = Vec::with_capacity(stated.len());
+    for text in stated {
+        let kind = Kind::parse(&text)
+            .ok_or_else(|| unplanned(format!("`{}` is not a kind of block", clip(&text, 60))))?;
+        if !named.contains(&kind) {
+            named.push(kind);
+        }
+    }
+    Ok(named)
+}
+
+/// The plan that `stated` describes for the working tree of `scope`.
+async fn resolve(git: &Git<'_>, scope: &Scope, stated: StatedPlan) -> Result<Plan, Unavailable> {
+    let range = match stated.range {
+        StatedRange::Session => Range::Session,
+        StatedRange::Uncommitted => Range::Uncommitted,
+        StatedRange::Everything => Range::Everything,
+        StatedRange::Since { commit } => Range::Since {
+            commit: commit_named(git, &commit).await?,
+        },
+    };
+    // A file gone from the working tree may be one the range removes: it
+    // is then in the commit the range starts from.
+    let before = match (&range, &scope.basis) {
+        (Range::Session, Basis::Branch { base, .. } | Basis::SessionStart { base }) => Some(base),
+        (Range::Since { commit }, _) => Some(commit),
+        (Range::Session, Basis::NewRepository) | (Range::Uncommitted | Range::Everything, _) => {
+            None
+        }
+    };
+    let files = named_paths(git, before, stated.files, Entry::File).await?;
+    let dirs = named_paths(git, before, stated.dirs, Entry::Folder).await?;
+    let only = named_kinds(stated.only)?;
+    let exclude = named_kinds(stated.exclude)?;
+    let pass = match stated.pass {
+        StatedPass::Full => Pass::Full,
+        StatedPass::Focused { budget_seconds } => {
+            if budget_seconds.is_some_and(|seconds| !BUDGET_SECONDS.contains(&seconds)) {
+                return Err(unplanned(
+                    "a focused pass is given from 1 second to 60 minutes of reading".to_owned(),
+                ));
+            }
+            Pass::Focused { budget_seconds }
+        }
+    };
+    Ok(Plan {
+        range,
+        files,
+        dirs,
+        only,
+        exclude,
+        pass,
+    })
+}
+
+/// What `trueflow review` is told, after the words that shape its output,
+/// in order to list every block `plan` asks for of `scope`.
+fn listing(scope: &Scope, plan: &Plan) -> Vec<String> {
+    let head = scope.head.as_str();
+    let range = match (&plan.range, &scope.basis) {
+        (Range::Session, Basis::Branch { base, .. } | Basis::SessionStart { base }) => {
+            Some(format!("rev:{}..{head}", base.as_str()))
+        }
+        (Range::Since { commit }, _) => Some(format!("rev:{}..{head}", commit.as_str())),
+        (Range::Uncommitted, _) => Some("dirty".to_owned()),
+        // All the working tree holds.
+        (Range::Session, Basis::NewRepository) | (Range::Everything, _) => None,
+    };
+    let files = plan
+        .files
+        .iter()
+        .map(|file| format!("file:{}", file.as_str()));
+    let dirs = plan.dirs.iter().map(|dir| format!("dir:{}", dir.as_str()));
+    let targets: Vec<String> = range.into_iter().chain(files).chain(dirs).collect();
+    let mut told = Vec::new();
+    if targets.is_empty() {
+        // trueflow takes no target beside this; a file or a folder alone
+        // already means the whole of it.
+        told.push("--all".to_owned());
+    }
+    for target in targets {
+        told.extend(["--target".to_owned(), target]);
+    }
+    for kind in &plan.only {
+        told.extend(["--only".to_owned(), kind.as_str().to_owned()]);
+    }
+    for kind in &plan.exclude {
+        told.extend(["--exclude".to_owned(), kind.as_str().to_owned()]);
+    }
+    told
+}
+
+/// What `trueflow review` is told besides, for the pass `plan` asks for.
+fn pass_flags(plan: &Plan) -> Vec<String> {
+    match plan.pass {
+        Pass::Full => Vec::new(),
+        Pass::Focused { budget_seconds } => {
+            let mut told = vec!["--pass".to_owned(), "focused".to_owned()];
+            if let Some(seconds) = budget_seconds {
+                told.extend(["--budget".to_owned(), format!("{seconds}s")]);
+            }
+            told
+        }
+    }
+}
+
+/// Whether what a plan lists may be other sessions' work as well as the
+/// reviewed session's: anything but its own work on a branch of its own.
+fn mixed(basis: &Basis, own: bool) -> bool {
+    match basis {
+        Basis::Branch { .. } | Basis::NewRepository => !own,
+        Basis::SessionStart { .. } => true,
+    }
 }
 
 #[derive(Deserialize)]
@@ -451,6 +859,9 @@ struct WireBlock {
     end_line: usize,
     #[serde(default)]
     change: Change,
+    /// Not printed with the block: a focused pass says it of its cards.
+    #[serde(skip)]
+    reading: Option<Reading>,
 }
 
 #[derive(Deserialize)]
@@ -458,6 +869,100 @@ struct WireFile {
     path: String,
     language: String,
     blocks: Vec<WireBlock>,
+}
+
+/// A block of a focused pass as `trueflow review --json --pass focused`
+/// prints it.
+#[derive(Deserialize)]
+struct WireCard {
+    path: String,
+    fingerprint: String,
+    kind: String,
+    start_line: usize,
+    end_line: usize,
+    estimated_seconds: u64,
+    why: Vec<String>,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct WireFocused {
+    budget_seconds: u64,
+    estimated_seconds: u64,
+    remainder: usize,
+    cards: Vec<WireCard>,
+}
+
+/// The blocks a focused pass picked, as files in the order the pass first
+/// reads each, and what the pass comes to.
+///
+/// A card does not say whether it is a block's text or its removal that
+/// is under review, and a verdict on the wrong one is recorded without
+/// complaint. `full` is every block of the same listing, which does say;
+/// a card it cannot place is a fault.
+fn picked(full: Vec<WireFile>, pass: WireFocused) -> Result<(Vec<WireFile>, Focus), String> {
+    let mut language: HashMap<String, String> = HashMap::new();
+    let mut changes: HashMap<(String, String, usize, usize), Vec<Change>> = HashMap::new();
+    for file in full {
+        for block in file.blocks {
+            changes
+                .entry((
+                    file.path.clone(),
+                    block.hash,
+                    block.start_line,
+                    block.end_line,
+                ))
+                .or_default()
+                .push(block.change);
+        }
+        language.insert(file.path, file.language);
+    }
+    let focus = Focus {
+        budget_seconds: pass.budget_seconds,
+        estimated_seconds: pass.estimated_seconds,
+        left_out: pass.remainder,
+    };
+    let mut files: Vec<WireFile> = Vec::new();
+    for card in pass.cards {
+        let place = (card.path, card.fingerprint, card.start_line, card.end_line);
+        let change = match changes.get(&place).map(Vec::as_slice) {
+            Some([change]) => *change,
+            Some(_) => {
+                return Err(format!(
+                    "its focused pass does not say which block of `{}` it means",
+                    place.0
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "its focused pass lists a block of `{}` that its full pass does not",
+                    place.0
+                ));
+            }
+        };
+        let (path, hash, start_line, end_line) = place;
+        let block = WireBlock {
+            hash,
+            content: card.content,
+            kind: card.kind,
+            start_line,
+            end_line,
+            change,
+            reading: Some(Reading {
+                seconds: card.estimated_seconds,
+                why: card.why,
+            }),
+        };
+        match files.iter_mut().find(|file| file.path == path) {
+            Some(file) => file.blocks.push(block),
+            None => files.push(WireFile {
+                language: language.get(&path).cloned().unwrap_or_default(),
+                path,
+                blocks: vec![block],
+            }),
+        }
+    }
+    Ok((files, focus))
 }
 
 #[derive(Deserialize)]
@@ -551,29 +1056,25 @@ fn written_here<'a>(root: &Path, writers: &[Writer<'a>]) -> Vec<(&'a str, BTreeS
     wrote
 }
 
-/// Who wrote the file `path` of a review of `reviewed` made on `basis`.
-fn owner_of(
-    basis: &Basis,
-    reviewed: &str,
-    wrote: &[(&str, BTreeSet<String>)],
-    path: &str,
-) -> Owner {
+/// Who wrote the file `path` of a review of `reviewed`. `mixed` says
+/// whether the review may hold other sessions' work as well as its own.
+fn owner_of(mixed: bool, reviewed: &str, wrote: &[(&str, BTreeSet<String>)], path: &str) -> Owner {
     let by: Vec<&str> = wrote
         .iter()
         .filter(|(_, files)| files.contains(path))
         .map(|(session, _)| *session)
         .collect();
-    match (by.as_slice(), basis) {
-        ([one], _) => Owner::Session {
+    match by.as_slice() {
+        [one] => Owner::Session {
             session: (*one).to_owned(),
         },
-        // The commits are the session's own, so what no tool is known to
-        // have written, a command the session ran did.
-        ([], Basis::Branch { .. } | Basis::NewRepository) => Owner::Session {
+        // The work is the session's own, so what no tool is known to have
+        // written, a command the session ran did.
+        [] if !mixed => Owner::Session {
             session: reviewed.to_owned(),
         },
-        ([], Basis::SessionStart { .. }) => Owner::Unknown,
-        (several, _) => Owner::Shared {
+        [] => Owner::Unknown,
+        several => Owner::Shared {
             sessions: several
                 .iter()
                 .map(|session| (*session).to_owned())
@@ -582,29 +1083,48 @@ fn owner_of(
     }
 }
 
-/// The queue trueflow printed for `scope`. `review` is the output of
-/// `trueflow review --json`, `log` that of `trueflow log --json --all`, and
-/// `wrote` what [`written_here`] gives.
+/// What trueflow printed for one listing.
+struct Printed<'a> {
+    /// `review --json`: every block of the listing.
+    full: &'a str,
+    /// `review --json --pass focused`, when the plan asks for that pass.
+    focused: Option<&'a str>,
+    /// `log --json --all`.
+    log: &'a str,
+}
+
+/// The queue trueflow printed when told `asked`, which is what `plan`
+/// comes to for `scope`. `wrote` is what [`written_here`] gives. The error
+/// says what of the output could not be read.
 fn queue_of(
     scope: Scope,
+    plan: Plan,
+    asked: Vec<String>,
     reviewed: &str,
-    review: &str,
-    log: &str,
+    printed: &Printed<'_>,
     wrote: &[(&str, BTreeSet<String>)],
-) -> Result<Queue, serde_json::Error> {
-    let listed: Vec<WireFile> = serde_json::from_str(review)?;
+) -> Result<Queue, String> {
+    let unread = |err: serde_json::Error| format!("it printed what is not a review: {err}");
+    let full: Vec<WireFile> = serde_json::from_str(printed.full).map_err(unread)?;
+    let (listed, focus) = match printed.focused {
+        Some(pass) => {
+            let (files, focus) = picked(full, serde_json::from_str(pass).map_err(unread)?)?;
+            (files, Some(focus))
+        }
+        None => (full, None),
+    };
+    let mixed = mixed(&scope.basis, plan.range.own());
     let mut listed: Vec<(Owner, WireFile)> = listed
         .into_iter()
-        .map(|file| (owner_of(&scope.basis, reviewed, wrote, &file.path), file))
+        .map(|file| (owner_of(mixed, reviewed, wrote, &file.path), file))
         .collect();
-    // Commits taken only because they were made since the session started
-    // may hold another session's work. The files that are the session's
-    // are read first, each group in trueflow's order, so that a cut queue
-    // keeps what is surely its own.
-    if matches!(scope.basis, Basis::SessionStart { .. }) {
+    // Where other sessions' work may be listed too, the files that are the
+    // session's are read first, each group in trueflow's order, so that a
+    // cut queue keeps what is surely its own.
+    if mixed {
         listed.sort_by_key(|(owner, _)| !owner.is(reviewed));
     }
-    let mut heard = last_said(log)?;
+    let mut heard = last_said(printed.log).map_err(unread)?;
     let pending: usize = listed.iter().map(|(_, file)| file.blocks.len()).sum();
     let mut room = BLOCKS_MAX;
     let mut files = Vec::new();
@@ -643,6 +1163,7 @@ fn queue_of(
                 change: block.change,
                 text,
                 cut,
+                reading: block.reading,
             });
         }
         room -= blocks.len();
@@ -657,6 +1178,10 @@ fn queue_of(
     }
     Ok(Queue {
         scope,
+        plan,
+        asked,
+        mixed,
+        focus,
         pending,
         omitted: pending - (BLOCKS_MAX - room),
         files,
@@ -685,30 +1210,52 @@ async fn trueflow_out(trueflow: &Path, worktree: &str, args: &[&str]) -> Result<
 async fn queue(
     trueflow: &Path,
     scope: Scope,
+    plan: Plan,
     reviewed: &str,
     wrote: &[(&str, BTreeSet<String>)],
 ) -> Result<Queue, Unavailable> {
-    let range = match &scope.basis {
-        Basis::Branch { base, .. } | Basis::SessionStart { base } => {
-            Some(format!("rev:{}..{}", base.as_str(), scope.head.as_str()))
-        }
-        Basis::NewRepository => None,
+    let told = listing(&scope, &plan);
+    let pass = pass_flags(&plan);
+    let full: Vec<&str> = ["review", "--json"]
+        .into_iter()
+        .chain(told.iter().map(String::as_str))
+        .collect();
+    let focused: Option<Vec<&str>> = match plan.pass {
+        Pass::Full => None,
+        Pass::Focused { .. } => Some(
+            full.iter()
+                .copied()
+                .chain(pass.iter().map(String::as_str))
+                .collect(),
+        ),
     };
-    let listing: Vec<&str> = match &range {
-        Some(range) => vec!["review", "--json", "--target", range],
-        None => vec!["review", "--json", "--all"],
-    };
-    let (review, log) = tokio::join!(
-        trueflow_out(trueflow, &scope.worktree, &listing),
-        trueflow_out(trueflow, &scope.worktree, &["log", "--json", "--all"]),
+    let root = scope.worktree.as_str();
+    let (review, log, picked) = tokio::join!(
+        trueflow_out(trueflow, root, &full),
+        trueflow_out(trueflow, root, &["log", "--json", "--all"]),
+        async {
+            match &focused {
+                Some(args) => trueflow_out(trueflow, root, args).await.map(Some),
+                None => Ok(None),
+            }
+        },
     );
     let failed = |detail: String| Unavailable::Failed {
         program: Program::Trueflow,
         detail,
     };
-    let (review, log) = (review.map_err(failed)?, log.map_err(failed)?);
-    queue_of(scope, reviewed, &review, &log, wrote)
-        .map_err(|err| failed(format!("it printed what is not a review: {err}")))
+    let (review, log, picked) = (
+        review.map_err(failed)?,
+        log.map_err(failed)?,
+        picked.map_err(failed)?,
+    );
+    let printed = Printed {
+        full: &review,
+        focused: picked.as_deref(),
+        log: &log,
+    };
+    let asked = told.into_iter().chain(pass).collect();
+    queue_of(scope, plan, asked, reviewed, &printed, wrote).map_err(failed)
 }
 
 /// `path` as trueflow names it, relative to the working tree `root`, when
@@ -730,39 +1277,162 @@ fn inside(root: &Path, real_root: &Path, path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The review of the work of `reviewed`. `writers` are the sessions whose
-/// edit tools may have written the files of its commits.
-pub async fn review(tools: &Tools<'_>, reviewed: &Reviewed<'_>, writers: &[Writer<'_>]) -> Review {
-    let scope = match scope(tools.git, reviewed.worktree, reviewed.started).await {
+/// The review of the work of `reviewed`, narrowed as `stated` asks.
+/// `writers` are the sessions whose edit tools may have written the files
+/// it lists.
+pub async fn review(
+    tools: &Tools<'_>,
+    reviewed: &Reviewed<'_>,
+    writers: &[Writer<'_>],
+    stated: StatedPlan,
+) -> Review {
+    let git = Git {
+        bin: tools.git,
+        root: reviewed.worktree,
+    };
+    let scope = match scope(&git, reviewed.started).await {
         Ok(scope) => scope,
         Err(why) => return Review::Unavailable(why),
     };
-    if let Basis::SessionStart { base } = &scope.basis
+    let plan = match resolve(&git, &scope, stated).await {
+        Ok(plan) => plan,
+        Err(why) => return Review::Unavailable(why),
+    };
+    if plan.range == Range::Session
+        && let Basis::SessionStart { base } = &scope.basis
         && *base == scope.head
     {
         return Review::NoChanges { scope };
     }
     let wrote = written_here(Path::new(reviewed.worktree), writers);
-    match queue(tools.trueflow, scope, reviewed.session, &wrote).await {
-        Ok(queue) => Review::Ready(queue),
+    match queue(tools.trueflow, scope, plan, reviewed.session, &wrote).await {
+        Ok(queue) => Review::Ready(Box::new(queue)),
         Err(why) => Review::Unavailable(why),
     }
 }
 
-/// Who wrote the file `path` of the working tree `reviewed` runs in, as its
-/// review would say now. When the commits that are its work cannot be
-/// told, neither can the owner.
+/// Who wrote the file `path` of the working tree `reviewed` runs in, as a
+/// review of it would say now. `own` is whether that review reads the
+/// session's own work, as [`StatedPlan::own`] says of its plan. When the
+/// commits that are its work cannot be told, neither can the owner.
 pub async fn owner(
     git: &Path,
     reviewed: &Reviewed<'_>,
     writers: &[Writer<'_>],
+    own: bool,
     path: &str,
 ) -> Owner {
-    let Ok(scope) = scope(git, reviewed.worktree, reviewed.started).await else {
+    let git = Git {
+        bin: git,
+        root: reviewed.worktree,
+    };
+    let Ok(scope) = scope(&git, reviewed.started).await else {
         return Owner::Unknown;
     };
     let wrote = written_here(Path::new(reviewed.worktree), writers);
-    owner_of(&scope.basis, reviewed.session, &wrote, path)
+    owner_of(mixed(&scope.basis, own), reviewed.session, &wrote, path)
+}
+
+/// A file the session's commits change.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub path: String,
+    /// Lines added and removed, where git counts them: it does not for a
+    /// file that is not text.
+    pub lines: Option<(u64, u64)>,
+    pub owner: Owner,
+}
+
+/// What a model is told of a session's work, so that it can read a
+/// reviewer's words against it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Brief {
+    pub scope: Scope,
+    /// The files the session's commits change, the most changed first, at
+    /// most [`BRIEF_FILES`] of them.
+    pub changed: Vec<Changed>,
+    /// Changed files left out of `changed`.
+    pub more: usize,
+    /// Tracked files with changes not yet committed.
+    pub uncommitted: usize,
+}
+
+/// The brief of the work of `reviewed`. `uncommitted` is taken as given:
+/// the daemon counts it when it samples the working tree, and asking git
+/// again here would only contend with the session for the index.
+pub async fn brief(
+    git: &Path,
+    reviewed: &Reviewed<'_>,
+    writers: &[Writer<'_>],
+    uncommitted: usize,
+) -> Result<Brief, Unavailable> {
+    let git = Git {
+        bin: git,
+        root: reviewed.worktree,
+    };
+    let scope = scope(&git, reviewed.started).await?;
+    // Each record ends in a NUL, so that a path is printed as it is.
+    let (records, counted) = match &scope.basis {
+        Basis::Branch { base, .. } | Basis::SessionStart { base } => {
+            let diff = [
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                base.as_str(),
+                scope.head.as_str(),
+            ];
+            (git.out(&diff).await?, true)
+        }
+        // No commit is older than the session: every file is its work.
+        Basis::NewRepository => (git.out(&["ls-files", "-z"]).await?, false),
+    };
+    let wrote = written_here(Path::new(reviewed.worktree), writers);
+    let mixed = mixed(&scope.basis, true);
+    let mut changed: Vec<Changed> = records
+        .split('\0')
+        .map(|record| record.trim_matches('\n'))
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            let (lines, path) = if counted {
+                // `added<TAB>removed<TAB>path`, with `-` for a count
+                // git does not make.
+                let mut parts = record.splitn(3, '\t');
+                let (added, removed) = (parts.next()?, parts.next()?);
+                (added.parse().ok().zip(removed.parse().ok()), parts.next()?)
+            } else {
+                (None, record)
+            };
+            Some(Changed {
+                owner: owner_of(mixed, reviewed.session, &wrote, path),
+                path: path.to_owned(),
+                lines,
+            })
+        })
+        .collect();
+    let all = changed.len();
+    // Stable, so files that changed as much stay in git's order, by path.
+    changed.sort_by_key(|file| {
+        std::cmp::Reverse(file.lines.map_or(0, |(added, removed)| added + removed))
+    });
+    changed.truncate(BRIEF_FILES);
+    Ok(Brief {
+        more: all - changed.len(),
+        changed,
+        uncommitted,
+        scope,
+    })
+}
+
+/// The plan that `stated` describes for the working tree of `scope`, each
+/// part checked against it. A plan that cannot be followed there is
+/// [`Unavailable::Plan`].
+pub async fn plan(git: &Path, scope: &Scope, stated: StatedPlan) -> Result<Plan, Unavailable> {
+    let git = Git {
+        bin: git,
+        root: &scope.worktree,
+    };
+    resolve(&git, scope, stated).await
 }
 
 /// A verdict on one block as the page states it: the block's place as the
@@ -804,24 +1474,12 @@ impl Mark {
         if request.fingerprint.len() != 64 || !is_lower_hex(&request.fingerprint) {
             return Err("a block is named by 64 hex digits");
         }
-        let path = Path::new(&request.path);
-        let plain = !request.path.is_empty()
-            && request.path.len() <= PATH_BYTES
-            && !request.path.chars().any(char::is_control)
-            && path
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)));
-        if !plain {
-            return Err("a block's file is a path inside the working tree");
-        }
+        let path = TreePath::parse(&request.path)
+            .ok_or("a block's file is a path inside the working tree")?;
         if request.end_line < request.start_line {
             return Err("a block ends at or after the line it starts on");
         }
-        let named = (1..=40).contains(&request.kind.len())
-            && request.kind.bytes().all(|b| b.is_ascii_alphanumeric());
-        if !named {
-            return Err("a block's kind is one word");
-        }
+        let kind = Kind::parse(&request.kind).ok_or("a block's kind is one word")?;
         let head = Oid::parse(&request.head).ok_or("the reviewed commit is a full commit id")?;
         let note = request
             .note
@@ -838,10 +1496,10 @@ impl Mark {
         }
         Ok(Mark {
             fingerprint: request.fingerprint,
-            path: request.path,
+            path: path.0,
             start_line: request.start_line,
             end_line: request.end_line,
-            kind: request.kind,
+            kind: kind.0,
             change: request.change,
             head,
             verdict: request.verdict,
