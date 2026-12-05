@@ -489,15 +489,10 @@ async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
     // read for as long as its window is open.
     let ticket = auth::Ticket::issue(&cfg.state_dir)
         .map_err(|err| format!("cannot set up the sign-in: {err}"))?;
-    let address = format!(
-        "http://{HOST_NAME}:{port}{}{}",
-        http::TICKET_PATH,
-        ticket.as_str()
-    );
     // A chromeless `--app` window where a Chromium is installed. It is
-    // started with a private page that leads to the address, so that not
-    // even the ticket is among its arguments.
-    let page = actions::write_login_page(&cfg.state_dir, &address)
+    // started with a private page that leads to the ticket's address, so
+    // that not even the ticket is among its arguments.
+    let page = actions::write_login_page(&cfg.state_dir, &ticket, HOST_NAME, port)
         .map_err(|err| format!("cannot write the sign-in page: {err}"))?;
     let app_arg = format!("--app={}", actions::file_url(&page));
     for candidate in ["chromium", "google-chrome", "brave"] {
@@ -511,7 +506,7 @@ async fn open_window(cfg: &Config, port: Option<u16>) -> Result<(), String> {
     // Otherwise the system's opener, which takes an address and may open a
     // page file in something other than a browser.
     actions::remove_login_page(&cfg.state_dir);
-    launch(&cfg.open, &[&address]).await
+    launch(&cfg.open, &[&ticket.address(HOST_NAME, port)]).await
 }
 
 /// Starts `program` and leaves it running. The first instance of a browser

@@ -19,6 +19,9 @@ const BYTES: usize = 32;
 /// How long a ticket can be used. A browser shows it within a second or two
 /// of being started.
 const TICKET_TTL: Duration = Duration::from_secs(120);
+/// Start of the path at which the daemon takes a ticket; the rest is the
+/// ticket.
+pub const TICKET_PATH: &str = "/login/";
 
 fn random_hex() -> io::Result<String> {
     let mut random = [0_u8; BYTES];
@@ -63,8 +66,11 @@ impl Ticket {
         Ok(Ticket(text))
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// The address at which the daemon on `port` takes this ticket. It is
+    /// made of the program's own host name, a port and hex digits, so it
+    /// can be written into a page's script as it is.
+    pub fn address(&self, host_name: &'static str, port: u16) -> String {
+        format!("http://{host_name}:{port}{TICKET_PATH}{}", self.0)
     }
 
     /// Whether `shown` is the ticket of `state_dir` and still in time. A

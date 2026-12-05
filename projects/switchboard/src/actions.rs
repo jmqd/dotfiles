@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::acp::DeliveryMode;
-use crate::auth::Token;
+use crate::auth::{Ticket, Token};
 use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
@@ -263,14 +263,21 @@ pub fn default_open_bin() -> &'static str {
 /// arguments of a process can be read by every user of the machine for as
 /// long as it runs, and the address signs a browser in.
 ///
-/// `address` must be made of this program's own host name, a port and hex
-/// digits, so that nothing in it can end the string or the script.
-pub fn write_login_page(state_dir: &Path, address: &str) -> io::Result<PathBuf> {
+/// The address is the ticket's own, built from the program's host name, a
+/// port and hex digits: nothing a caller passes can end the string or the
+/// script.
+pub fn write_login_page(
+    state_dir: &Path,
+    ticket: &Ticket,
+    host_name: &'static str,
+    port: u16,
+) -> io::Result<PathBuf> {
     let path = state_dir.join(LOGIN_PAGE);
     let fresh = state_dir.join(format!("{LOGIN_PAGE}.{}", std::process::id()));
     let body = format!(
         "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Switchboard</title>\n\
-         <script>location.replace(\"{address}\")</script>\n"
+         <script>location.replace(\"{}\")</script>\n",
+        ticket.address(host_name, port)
     );
     drop(fs::remove_file(&fresh));
     let mut file = fs::OpenOptions::new()

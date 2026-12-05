@@ -26,7 +26,7 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::acp::{AcpHub, DeliveryMode, WorkDir};
 use crate::actions::{self, DaemonAction};
-use crate::auth::{Ticket, Token};
+use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::engine::Snapshot;
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::keymap::KeymapConfig;
@@ -153,7 +153,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))),
         )
         .route("/api/login", post(login))
-        .route("/login/{ticket}", get(redeem))
+        .route(&format!("{TICKET_PATH}{{ticket}}"), get(redeem))
         .route("/api/config", get(ui_config))
         .route("/api/actions", post(dispatch_action))
         .route("/graph.svg", get(graph_svg))
@@ -177,9 +177,6 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
 /// Paths served without signing in: the page itself, which explains how to
 /// sign in, and the request that does it.
 const PUBLIC: [&str; 4] = ["/", "/app.js", "/style.css", "/api/login"];
-/// Start of the address that signs in a browser started by `switchboard
-/// open`; the rest is a ticket that works once.
-pub const TICKET_PATH: &str = "/login/";
 
 /// Refuses requests that a foreign page or a rebound DNS name could make, and
 /// requests for anything private that do not carry the token.
