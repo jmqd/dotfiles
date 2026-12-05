@@ -1145,6 +1145,9 @@ async fn deliver_prompt(
     deliver_as: DeliveryMode,
 ) -> Result<Delivered, Undelivered> {
     let gateway = |why: String| Undelivered::Refused(StatusCode::BAD_GATEWAY, why);
+    // A session the daemon is resuming is neither hosted yet nor closed any
+    // more. Its state is known once the resume is over.
+    shared.acp.settle(&session).await;
     if shared.acp.is_hosted(&session) {
         shared
             .acp

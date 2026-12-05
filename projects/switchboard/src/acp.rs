@@ -5,7 +5,7 @@
 //! cancel, and answer interactive tool-permission requests from Switchboard.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -209,12 +209,29 @@ pub struct AcpHub {
     views: watch::Sender<Arc<AcpStateView>>,
     partials: broadcast::Sender<Partial>,
     changed: Notify,
+    /// Told each time a resume ends, whichever way.
+    resumed: Notify,
+}
+
+/// A resume under way. Dropping it lets the next one for the session start.
+struct Resuming<'a> {
+    hub: &'a AcpHub,
+    id: String,
+}
+
+impl Drop for Resuming<'_> {
+    fn drop(&mut self) {
+        self.hub.lock().resuming.remove(&self.id);
+        self.hub.resumed.notify_waiters();
+    }
 }
 
 #[derive(Default)]
 struct HubState {
     counter: u64,
     sessions: HashMap<String, HostedSession>,
+    /// Sessions a resume is under way for.
+    resuming: HashSet<String>,
     permissions: HashMap<String, PendingPermission>,
 }
 
@@ -345,6 +362,7 @@ impl AcpHub {
             views: watch::Sender::new(Arc::default()),
             partials: broadcast::Sender::new(64),
             changed: Notify::new(),
+            resumed: Notify::new(),
         })
     }
 
@@ -366,6 +384,17 @@ impl AcpHub {
 
     pub fn is_hosted(&self, session_id: &str) -> bool {
         self.lock().sessions.contains_key(session_id)
+    }
+
+    /// Waits out a resume of the session that is under way, if one is.
+    pub async fn settle(&self, session_id: &str) {
+        loop {
+            let settled = self.resumed.notified();
+            if !self.lock().resuming.contains(session_id) {
+                return;
+            }
+            settled.await;
+        }
     }
 
     /// The harnesses a session can be started on, in the order they are
@@ -423,9 +452,25 @@ impl AcpHub {
         cwd: &WorkDir,
     ) -> Result<String, ResumeError> {
         let full_id = harness.format_id(harness.raw_id(session_id));
-        if self.is_hosted(&full_id) {
-            return Ok(full_id);
-        }
+        // One resume of a session at a time. The agent of a resume under way
+        // may hold the session already, and a second resume would take that
+        // agent for a terminal's and refuse.
+        let _resuming = loop {
+            let settled = self.resumed.notified();
+            {
+                let mut state = self.lock();
+                if state.sessions.contains_key(&full_id) {
+                    return Ok(full_id);
+                }
+                if state.resuming.insert(full_id.clone()) {
+                    break Resuming {
+                        hub: self,
+                        id: full_id.clone(),
+                    };
+                }
+            }
+            settled.await;
+        };
         let raw_id = harness.raw_id(&full_id).to_owned();
         // Only omp says who holds a session.
         if harness == HarnessKind::Omp {
@@ -457,8 +502,8 @@ impl AcpHub {
                 .await
                 .map_err(ResumeError::Failed)?;
         }
-        // Not registered when another request resumed the session meanwhile:
-        // then that one hosts it.
+        // Nothing else hosts it by now: resumes of one session take turns,
+        // and only a resume hosts a session under the id it already had.
         self.register(
             full_id.clone(),
             raw_id,

@@ -3515,6 +3515,9 @@ struct AcpAgent {
     refuses_sessions: bool,
     /// Takes a moment to answer `initialize`.
     slow_start: bool,
+    /// Holds a session it resumes, as the lease query then says, and takes
+    /// a second to say that it has resumed it.
+    holds_resumed: bool,
 }
 
 /// What the stand-in agents write.
@@ -3549,7 +3552,9 @@ while IFS= read -r line; do
     reply "$id" '@INIT@'
     ;;
   *'"method":"session/new"'*) @NEW@ ;;
-  *'"method":"session/resume"'*) reply "$id" '{}' ;;
+  *'"method":"session/resume"'*)
+    @RESUME@
+    ;;
   *'"method":"session/fork"'*) reply "$id" '{"sessionId":"acp-fork-1"}' ;;
   # This loop reads a line only when no turn is running.
   *'"method":"_session/steering"'*) reply "$id" '{"outcome":"promptRequired"}' ;;
@@ -3608,7 +3613,14 @@ impl World {
         } else {
             r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#
         };
+        let resume = if agent.holds_resumed {
+            "printf '{\"held\":[\"%s\"],\"unknown\":[]}' \"$sid\" >'@LEASE@.new'\n    \
+             mv '@LEASE@.new' '@LEASE@'\n    sleep 1\n    reply \"$id\" '{}'"
+        } else {
+            "reply \"$id\" '{}'"
+        };
         let script = ACP_AGENT
+            .replace("@RESUME@", resume)
             .replace("@LEASE@", &self.path("lease.json").display().to_string())
             .replace("@LOOKS@", &files.looks.display().to_string())
             .replace("@LOG@", &files.log.display().to_string())
@@ -4099,7 +4111,7 @@ fn an_agent_that_cannot_make_a_session_is_not_left_running() {
 fn two_resumes_of_one_session_at_once_leave_one_agent_running() {
     let world = World::new();
     world.session("s-closed", "Closed work", &[user("u1", "start")]);
-    // Slow enough that the second request finds the session not yet hosted.
+    // Slow enough that the second request comes while the first is resuming.
     let agent = world.acp_agent(AcpAgent {
         slow_start: true,
         ..AcpAgent::default()
@@ -4118,8 +4130,57 @@ fn two_resumes_of_one_session_at_once_leave_one_agent_running() {
         assert_eq!(first.join().unwrap().0, 200);
         assert_eq!(second.join().unwrap().0, 200);
     });
-    // The session has one agent. A second one that was started for it is
-    // ended, not left running where nothing lists it.
+    // The session has one agent: the second resume waited for the first
+    // and found the session hosted.
+    assert_eq!(settled(&written(&agent.pids), 1), 1);
+}
+
+#[test]
+fn a_reply_waits_for_a_resume_under_way_instead_of_forking() {
+    let world = World::new();
+    world.session("s-closed", "Closed work", &[user("u1", "start")]);
+    world.hold(&[]);
+    // Like omp, the agent holds a session from the moment it resumes it,
+    // which is before the daemon hears that it has.
+    let agent = world.acp_agent(AcpAgent {
+        holds_resumed: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+    let closed = server.get("/api/history");
+    assert_eq!(
+        session(&closed, "s-closed")["controlMode"],
+        "resumableViaAcp"
+    );
+
+    std::thread::scope(|scope| {
+        let resumed = scope.spawn(|| {
+            server.post(
+                "/api/actions",
+                json!({"type": "acpResume", "session": "s-closed"}),
+            )
+        });
+        // The daemon's own agent holds the session now. A reply sent at
+        // this moment must not take that agent for a terminal and fork.
+        logged(&world.path("lease.json"), "s-closed");
+        let bearer = format!("Bearer {}", server.token);
+        let reply = server.send(
+            "POST",
+            "/api/actions",
+            &[("Authorization", bearer.as_str())],
+            &json!({"type": "sessionPrompt", "session": "s-closed", "text": "continue"})
+                .to_string(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let told: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(
+            (&told["sessionId"], &told["supersededSessionId"]),
+            (&json!("s-closed"), &Value::Null)
+        );
+        assert_eq!(resumed.join().unwrap().0, 200);
+    });
+    let log = logged(&agent.log, r#""method":"session/prompt""#);
+    assert!(!log.contains(r#""method":"session/fork""#), "{log}");
     assert_eq!(settled(&written(&agent.pids), 1), 1);
 }
 
