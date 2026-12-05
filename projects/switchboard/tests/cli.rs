@@ -2385,10 +2385,11 @@ fn an_object_the_user_pinned_is_always_what_the_session_is_about() {
 
 /// A session whose agent works on a pull request through git. It never runs
 /// `gh` on it, so the pull request is only named in what the agent says.
-fn git_only_session(world: &World) {
-    world.session(
+fn git_only_session(world: &World, header: Value) {
+    world.session_with_header(
         "s1",
         "Fix the foreign keys",
+        header,
         &[
             user("u1", "rebase the foreign key work and fix the review notes"),
             calls("a1", "c1", "read", json!({"path": "pr://3"})),
@@ -2417,7 +2418,7 @@ fn git_only_session(world: &World) {
 #[test]
 fn an_object_a_session_keeps_naming_can_be_what_it_is_about() {
     let world = World::new();
-    git_only_session(&world);
+    git_only_session(&world, json!({}));
     world.github(json!({"data": {"r0": {"t21": {
         "__typename": "PullRequest", "number": 21, "prState": "OPEN", "isDraft": false,
         "title": "Enforce foreign keys",
@@ -2441,8 +2442,16 @@ fn an_object_a_session_keeps_naming_can_be_what_it_is_about() {
 
     // Only the model can say so: a mention is never evidence enough.
     let world = World::new();
-    git_only_session(&world);
+    git_only_session(&world, json!({}));
     assert_eq!(mains(&world.dump(), "s1"), ["acme/widgets#3"]);
+
+    // A session whose directory is gone works in no known repository, so
+    // nothing it names is put to the model.
+    let world = World::new();
+    git_only_session(&world, json!({"cwd": world.path("gone")}));
+    world.model("session-objects", r#"{"main": ["o1"]}"#);
+    assert_eq!(mains(&world.dump(), "s1"), [] as [&str; 0]);
+    assert_eq!(world.asked("session-objects"), 0);
 }
 
 #[test]
