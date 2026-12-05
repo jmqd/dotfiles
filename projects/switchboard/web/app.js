@@ -5062,10 +5062,9 @@ function openActOnUri(uri) {
       openTarget({ type: "session", id: s.id, scope: entity.scope });
       executeCommand("mode.insert");
     });
-    add("r", "Review Commits (trueflow)", s.branch ?? s.folder, () => {
-      state.slot.tab = "review";
-      openTarget({ type: "session", id: s.id, scope: entity.scope });
-    });
+    add("r", "Review Commits (trueflow)…", s.branch ?? s.folder, () =>
+      askReviewIntent({ type: "session", id: s.id, scope: entity.scope }),
+    );
     add("w", "Schedule Free-Flow Watch", "Watch PR/CI/sessions & deliver prompt", () =>
       openWatchSheet({ session: s.id }),
     );
