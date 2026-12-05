@@ -95,6 +95,34 @@ impl AcpBinaries {
     }
 }
 
+/// The directory an agent is started in: the absolute path of a directory
+/// that is there. The protocol wants an absolute path, and the daemon's own
+/// directory is not the asker's: it is `/` under launchd.
+pub struct WorkDir(String);
+
+impl WorkDir {
+    pub fn parse(text: &str) -> Result<WorkDir, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("a working directory is required".into());
+        }
+        let path = Path::new(text);
+        if !path.is_absolute() {
+            return Err(format!(
+                "the working directory {text:?} is not an absolute path"
+            ));
+        }
+        if !path.is_dir() {
+            return Err(format!("the working directory {text:?} is not a directory"));
+        }
+        Ok(WorkDir(text.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub struct AcpHub {
     bins: AcpBinaries,
     state: Mutex<HubState>,
@@ -274,7 +302,7 @@ impl AcpHub {
     pub async fn create_session(
         self: &Arc<Self>,
         harness: HarnessKind,
-        cwd: &str,
+        cwd: &WorkDir,
         initial_prompt: Option<(String, Option<String>)>,
     ) -> Result<String, String> {
         let (starting, caps) = self.spawn_peer(harness, cwd).await?;
@@ -282,7 +310,7 @@ impl AcpHub {
             .peer
             .request(
                 "session/new",
-                json!({ "cwd": cwd, "mcpServers": [] }),
+                json!({ "cwd": cwd.as_str(), "mcpServers": [] }),
                 SESSION_RPC_TIMEOUT,
             )
             .await?;
@@ -296,7 +324,7 @@ impl AcpHub {
             full_id.clone(),
             raw_id,
             harness,
-            cwd.to_owned(),
+            cwd.as_str().to_owned(),
             caps,
             starting,
         ) {
@@ -316,18 +344,17 @@ impl AcpHub {
         self: &Arc<Self>,
         harness: HarnessKind,
         session_id: &str,
-        cwd: &str,
+        cwd: &WorkDir,
     ) -> Result<String, String> {
         let full_id = harness.format_id(harness.raw_id(session_id));
         if self.is_hosted(&full_id) {
             return Ok(full_id);
         }
         let raw_id = harness.raw_id(&full_id).to_owned();
-        let effective_cwd = if cwd.is_empty() { "." } else { cwd };
-        let (starting, caps) = self.spawn_peer(harness, effective_cwd).await?;
+        let (starting, caps) = self.spawn_peer(harness, cwd).await?;
         let params = json!({
             "sessionId": raw_id,
-            "cwd": effective_cwd,
+            "cwd": cwd.as_str(),
             "mcpServers": [],
         });
         if starting
@@ -347,7 +374,7 @@ impl AcpHub {
             full_id.clone(),
             raw_id,
             harness,
-            effective_cwd.to_owned(),
+            cwd.as_str().to_owned(),
             caps,
             starting,
         );
@@ -360,19 +387,18 @@ impl AcpHub {
         self: &Arc<Self>,
         harness: HarnessKind,
         source_session_id: &str,
-        cwd: &str,
+        cwd: &WorkDir,
         initial_prompt: Option<String>,
     ) -> Result<String, String> {
         let raw_source = harness.raw_id(source_session_id).to_owned();
-        let effective_cwd = if cwd.is_empty() { "." } else { cwd };
-        let (starting, caps) = self.spawn_peer(harness, effective_cwd).await?;
+        let (starting, caps) = self.spawn_peer(harness, cwd).await?;
         let reply = starting
             .peer
             .request(
                 "session/fork",
                 json!({
                     "sessionId": raw_source,
-                    "cwd": effective_cwd,
+                    "cwd": cwd.as_str(),
                     "mcpServers": [],
                 }),
                 SESSION_RPC_TIMEOUT,
@@ -388,7 +414,7 @@ impl AcpHub {
             full_id.clone(),
             new_raw,
             harness,
-            effective_cwd.to_owned(),
+            cwd.as_str().to_owned(),
             caps,
             starting,
         ) {
@@ -565,19 +591,17 @@ impl AcpHub {
     async fn spawn_peer(
         self: &Arc<Self>,
         harness: HarnessKind,
-        cwd: &str,
+        cwd: &WorkDir,
     ) -> Result<(Starting, AgentCaps), String> {
         let (bin, args) = self.bins.command_for(harness)?;
         let mut cmd = Command::new(bin);
         cmd.args(args)
+            .current_dir(cwd.as_str())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env("SWITCHBOARD_DISABLED", "1")
             .kill_on_drop(true);
-        if !cwd.is_empty() && Path::new(cwd).is_dir() {
-            cmd.current_dir(cwd);
-        }
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("cannot start {} for ACP: {err}", bin.display()))?;

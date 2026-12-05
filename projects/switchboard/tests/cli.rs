@@ -3296,6 +3296,49 @@ fn an_agent_that_thinks_does_not_make_the_daemon_look_at_every_session_again() {
     assert!(during <= 4, "looked {during} times");
 }
 
+#[test]
+fn an_agent_starts_only_in_a_directory_named_in_full() {
+    let world = World::new();
+    world.session("s-closed", "Closed work", &[user("u1", "start")]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+
+    // The daemon runs somewhere else than whoever asks, in `/` under
+    // launchd. A relative path names another place there, and an agent
+    // started in a directory that is not there works on the wrong files.
+    let gone = world.path("gone");
+    for cwd in ["proj", ".", "", gone.to_str().unwrap()] {
+        for action in [
+            json!({"type": "acpSpawn", "harness": "omp", "cwd": cwd}),
+            json!({"type": "acpResume", "session": "s-closed", "cwd": cwd}),
+            json!({"type": "acpFork", "session": "s-closed", "cwd": cwd}),
+        ] {
+            let asked = action.to_string();
+            assert_eq!(server.post("/api/actions", action).0, 400, "{asked}");
+        }
+    }
+    assert!(!agent.pids.exists(), "an agent was started");
+
+    // `act` runs where the user is, and names the directory in full.
+    let output = world
+        .command()
+        .current_dir(world.dir.path())
+        .args(["act", "spawn", "--cwd", "proj"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let full = fs::canonicalize(world.path("proj")).unwrap();
+    let log = logged(&agent.log, r#""method":"session/new""#);
+    assert!(
+        log.contains(&format!(r#""cwd":"{}""#, full.display())),
+        "{log}"
+    );
+}
+
 /// Whether a permission request waits for the user.
 fn asked(graph: &Value) -> bool {
     graph["pendingPermissions"]

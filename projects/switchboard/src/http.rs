@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
-use crate::acp::{AcpHub, DeliveryMode};
+use crate::acp::{AcpHub, DeliveryMode, WorkDir};
 use crate::actions::{self, DaemonAction};
 use crate::auth::{Ticket, Token};
 use crate::engine::Snapshot;
@@ -642,6 +642,7 @@ async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<()
         && let Some((harness, cwd, ControlMode::ResumableViaAcp)) =
             lookup_session_meta(shared, id).await
     {
+        let cwd = WorkDir::parse(&cwd).map_err(|why| failure(StatusCode::BAD_REQUEST, &why))?;
         let resumed = shared
             .acp
             .resume_session(harness, id, &cwd)
@@ -821,11 +822,12 @@ async fn dispatch_action(
             cwd,
             prompt,
         } => {
-            if cwd.trim().is_empty() {
-                return failure(StatusCode::BAD_REQUEST, "cwd cannot be empty");
-            }
+            let cwd = match WorkDir::parse(&cwd) {
+                Ok(cwd) => cwd,
+                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+            };
             let init = prompt.filter(|p| !p.trim().is_empty()).map(|p| (p, None));
-            match shared.acp.create_session(harness, cwd.trim(), init).await {
+            match shared.acp.create_session(harness, &cwd, init).await {
                 Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
                 Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
             }
@@ -838,12 +840,12 @@ async fn dispatch_action(
                 .await
                 .map(|(h, c, _)| (h, c))
                 .unwrap_or_else(|| (infer_harness_from_id(&session), String::new()));
-            let effective_cwd = cwd.unwrap_or(known_cwd);
-            match shared
-                .acp
-                .resume_session(harness, &session, &effective_cwd)
-                .await
-            {
+            // Where the session ran, unless the caller names another place.
+            let cwd = match WorkDir::parse(&cwd.unwrap_or(known_cwd)) {
+                Ok(cwd) => cwd,
+                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+            };
+            match shared.acp.resume_session(harness, &session, &cwd).await {
                 Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),
                 Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
             }
@@ -860,10 +862,13 @@ async fn dispatch_action(
                 .await
                 .map(|(h, c, _)| (h, c))
                 .unwrap_or_else(|| (infer_harness_from_id(&session), String::new()));
-            let effective_cwd = cwd.unwrap_or(known_cwd);
+            let cwd = match WorkDir::parse(&cwd.unwrap_or(known_cwd)) {
+                Ok(cwd) => cwd,
+                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+            };
             match shared
                 .acp
-                .fork_session(harness, &session, &effective_cwd, prompt)
+                .fork_session(harness, &session, &cwd, prompt)
                 .await
             {
                 Ok(sid) => Json(actions::ok_session_response(sid, None)).into_response(),

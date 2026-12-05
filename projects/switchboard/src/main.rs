@@ -542,6 +542,16 @@ async fn launch(program: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `--cwd` named in full. The daemon that acts on it runs somewhere else,
+/// where a path relative to this command's directory names another place.
+fn full_cwd(cwd: &str) -> Result<String, String> {
+    std::fs::canonicalize(cwd)
+        .map_err(|err| format!("cannot use --cwd {cwd}: {err}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("--cwd {cwd} is not UTF-8"))
+}
+
 async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
     let action = match cmd {
         ActCommand::Pin {
@@ -602,18 +612,21 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             };
             DaemonAction::AcpSpawn {
                 harness: kind,
-                cwd,
+                cwd: full_cwd(&cwd)?,
                 prompt,
             }
         }
-        ActCommand::Resume { session, cwd } => DaemonAction::AcpResume { session, cwd },
+        ActCommand::Resume { session, cwd } => DaemonAction::AcpResume {
+            session,
+            cwd: cwd.as_deref().map(full_cwd).transpose()?,
+        },
         ActCommand::Fork {
             session,
             cwd,
             prompt,
         } => DaemonAction::AcpFork {
             session,
-            cwd,
+            cwd: cwd.as_deref().map(full_cwd).transpose()?,
             prompt,
         },
         ActCommand::CloseSession { session } => DaemonAction::AcpClose { session },
