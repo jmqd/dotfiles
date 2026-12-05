@@ -35,6 +35,7 @@ pub struct Config {
     pub lsof: PathBuf,
     pub gh: PathBuf,
     pub git: PathBuf,
+    pub trueflow: PathBuf,
     pub open: PathBuf,
     pub editor: PathBuf,
     pub keymap: KeymapConfig,
@@ -421,6 +422,9 @@ pub struct Snapshot {
     pub sightings: BTreeMap<String, Vec<SightingRef>>,
     /// Each session's own harness and transcript, by session id.
     pub transcripts: BTreeMap<String, (HarnessKind, PathBuf)>,
+    /// The files each session's edit tools wrote, by session id, as
+    /// absolute paths.
+    pub written: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct CachedHead {
@@ -1025,6 +1029,7 @@ impl Engine {
         let mut details: BTreeMap<String, ObjectDetail> = BTreeMap::new();
         let mut sightings: BTreeMap<String, Vec<SightingRef>> = BTreeMap::new();
         let mut transcripts = BTreeMap::new();
+        let mut written = BTreeMap::new();
         for (index, (session, parts)) in participants.iter().zip(assembled).enumerate() {
             if !shown[index] {
                 continue;
@@ -1099,6 +1104,7 @@ impl Engine {
                     session.file.path.clone(),
                 ),
             );
+            written.insert(view.id.clone(), parts.files);
             views.push(view);
         }
         let initiative_views: Vec<InitiativeView> = initiatives
@@ -1232,6 +1238,7 @@ impl Engine {
             details,
             sightings,
             transcripts,
+            written,
         })
     }
 

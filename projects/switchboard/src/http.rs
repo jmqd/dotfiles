@@ -27,11 +27,12 @@ use tokio_stream::{Stream, StreamExt};
 use crate::acp::{AcpHub, DeliveryMode, WorkDir};
 use crate::actions::{self, DaemonAction};
 use crate::auth::{TICKET_PATH, Ticket, Token};
-use crate::engine::Snapshot;
+use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::keymap::KeymapConfig;
 use crate::links::{self, Action, CommandError, Links};
 use crate::object::EdgeKind;
+use crate::review::{self, Mark, Review, Tools, Unavailable};
 use crate::svg;
 use crate::transcript::EvidenceError;
 
@@ -96,6 +97,9 @@ pub struct Shared {
     pub acp: Arc<AcpHub>,
     pub open_bin: std::path::PathBuf,
     pub editor_bin: std::path::PathBuf,
+    /// Asked which commits are a session's and what in them needs review.
+    pub git_bin: std::path::PathBuf,
+    pub trueflow_bin: std::path::PathBuf,
     pub keymap: KeymapConfig,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
@@ -170,6 +174,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/history", get(history))
         .route("/api/sessions/{id}/conversation", get(conversation))
         .route("/api/sessions/{id}/entries/{entry_id}", get(session_entry))
+        .route("/api/sessions/{id}/review", get(session_review))
         .route("/api/sessions/{id}/prompt", post(prompt))
         .route("/api/sessions/{id}/abort", post(abort))
         .route("/api/objects/{id}", get(object))
@@ -602,16 +607,23 @@ fn infer_harness_from_id(id: &str) -> HarnessKind {
     }
 }
 
+/// Reads `read` off the session `id`, open or in the history list.
+async fn with_session<T>(shared: &Shared, id: &str, read: impl Fn(&SessionView) -> T) -> Option<T> {
+    if let Some(view) = shared.live().graph.sessions.iter().find(|s| s.id == id) {
+        return Some(read(view));
+    }
+    let hist = ensure_history(shared).await?;
+    hist.graph.sessions.iter().find(|s| s.id == id).map(read)
+}
+
 async fn lookup_session_meta(
     shared: &Shared,
     id: &str,
 ) -> Option<(HarnessKind, String, ControlMode)> {
-    if let Some(view) = shared.live().graph.sessions.iter().find(|s| s.id == id) {
-        return Some((view.harness, view.cwd.clone(), view.control_mode));
-    }
-    let hist = ensure_history(shared).await?;
-    let view = hist.graph.sessions.iter().find(|s| s.id == id)?;
-    Some((view.harness, view.cwd.clone(), view.control_mode))
+    with_session(shared, id, |view| {
+        (view.harness, view.cwd.clone(), view.control_mode)
+    })
+    .await
 }
 
 async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<(), Response> {
@@ -666,21 +678,75 @@ async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<()
     Err(failure(StatusCode::NOT_FOUND, "unknown session"))
 }
 
+/// A message that reached a session.
+struct Delivered {
+    /// The session that has it: the one named, or the one that took its place.
+    session: String,
+    /// The terminal session a fork took the place of to take the message.
+    superseded: Option<String>,
+    /// The session was closed and was resumed to take the message.
+    resumed: bool,
+}
+
+impl Delivered {
+    fn to(session: String) -> Delivered {
+        Delivered {
+            session,
+            superseded: None,
+            resumed: false,
+        }
+    }
+
+    fn body(self) -> serde_json::Value {
+        match self.superseded {
+            Some(donor) => actions::ok_superseded_response(self.session, donor),
+            None => actions::ok_session_response(
+                self.session,
+                self.resumed.then(|| "resumed".to_owned()),
+            ),
+        }
+    }
+}
+
+/// Why a message did not reach a session, or may not have.
+enum Undelivered {
+    Refused(StatusCode, String),
+    /// The session took the command and did not say what it did with it.
+    /// Sending again could deliver the message twice, so the caller is told
+    /// the outcome is unknown rather than that it failed.
+    Unanswered,
+}
+
+impl Undelivered {
+    fn response(self) -> Response {
+        match self {
+            Undelivered::Refused(status, why) => failure(status, &why),
+            Undelivered::Unanswered => failure(
+                StatusCode::GATEWAY_TIMEOUT,
+                "the session did not answer; it may or may not have acted",
+            ),
+        }
+    }
+}
+
 /// Delivers a prompt through the session's active channel, automatically
 /// resuming unlocked sessions via ACP or forking-and-superseding an external
 /// live TUI whose file lock is held by another terminal process.
-async fn dispatch_session_prompt(
+async fn deliver_prompt(
     shared: &Shared,
     session: String,
     text: String,
     id: Option<String>,
     deliver_as: DeliveryMode,
-) -> Response {
+) -> Result<Delivered, Undelivered> {
+    let gateway = |why: String| Undelivered::Refused(StatusCode::BAD_GATEWAY, why);
     if shared.acp.is_hosted(&session) {
-        return match shared.acp.prompt(&session, text, id, deliver_as).await {
-            Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
-            Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
-        };
+        shared
+            .acp
+            .prompt(&session, text, id, deliver_as)
+            .await
+            .map_err(gateway)?;
+        return Ok(Delivered::to(session));
     }
     if shared.links.is_connected(&session) {
         match shared
@@ -695,53 +761,55 @@ async fn dispatch_session_prompt(
             )
             .await
         {
-            Ok(()) => return Json(actions::ok_session_response(session, None)).into_response(),
-            Err(CommandError::Unanswered) => {
-                return failure(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "the session did not answer; it may or may not have acted",
-                );
-            }
-            Err(CommandError::Refused(why)) => return failure(StatusCode::BAD_GATEWAY, &why),
+            Ok(()) => return Ok(Delivered::to(session)),
+            Err(CommandError::Unanswered) => return Err(Undelivered::Unanswered),
+            Err(CommandError::Refused(why)) => return Err(gateway(why)),
             Err(CommandError::NotConnected) => {}
         }
     }
     let Some((harness, cwd_raw, control_mode)) = lookup_session_meta(shared, &session).await else {
-        return failure(StatusCode::NOT_FOUND, "unknown session");
+        return Err(Undelivered::Refused(
+            StatusCode::NOT_FOUND,
+            "unknown session".to_owned(),
+        ));
     };
     if !harness.supports_acp_resume() {
-        return failure(
+        return Err(Undelivered::Refused(
             StatusCode::CONFLICT,
-            "the session is not connected to switchboard",
-        );
+            "the session is not connected to switchboard".to_owned(),
+        ));
     }
-    let cwd = match WorkDir::parse(&cwd_raw) {
-        Ok(cwd) => cwd,
-        Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
-    };
+    let cwd = WorkDir::parse(&cwd_raw)
+        .map_err(|why| Undelivered::Refused(StatusCode::BAD_REQUEST, why))?;
     match control_mode {
         ControlMode::ResumableViaAcp | ControlMode::AcpHosted | ControlMode::BridgeAttached => {
-            let resumed = match shared.acp.resume_session(harness, &session, &cwd).await {
-                Ok(sid) => sid,
-                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
-            };
-            match shared.acp.prompt(&resumed, text, id, deliver_as).await {
-                Ok(()) => Json(actions::ok_session_response(
-                    resumed,
-                    Some("resumed".into()),
-                ))
-                .into_response(),
-                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
-            }
+            let resumed = shared
+                .acp
+                .resume_session(harness, &session, &cwd)
+                .await
+                .map_err(gateway)?;
+            shared
+                .acp
+                .prompt(&resumed, text, id, deliver_as)
+                .await
+                .map_err(gateway)?;
+            Ok(Delivered {
+                session: resumed,
+                superseded: None,
+                resumed: true,
+            })
         }
         ControlMode::ExternalLiveTui => {
-            let forked = match shared.acp.fork_session(harness, &session, &cwd, None).await {
-                Ok(sid) => sid,
-                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
-            };
-            if let Err(why) = shared.acp.prompt(&forked, text, id, deliver_as).await {
-                return failure(StatusCode::BAD_GATEWAY, &why);
-            }
+            let forked = shared
+                .acp
+                .fork_session(harness, &session, &cwd, None)
+                .await
+                .map_err(gateway)?;
+            shared
+                .acp
+                .prompt(&forked, text, id, deliver_as)
+                .await
+                .map_err(gateway)?;
             let (reply, answer) = oneshot::channel();
             if shared
                 .jobs
@@ -757,10 +825,127 @@ async fn dispatch_session_prompt(
             {
                 drop(answer.await);
             }
-            Json(actions::ok_superseded_response(forked, session)).into_response()
+            Ok(Delivered {
+                session: forked,
+                superseded: Some(session),
+                resumed: false,
+            })
         }
-        ControlMode::ReadOnly => failure(StatusCode::CONFLICT, "this session is read-only"),
+        ControlMode::ReadOnly => Err(Undelivered::Refused(
+            StatusCode::CONFLICT,
+            "this session is read-only".to_owned(),
+        )),
     }
+}
+
+async fn dispatch_session_prompt(
+    shared: &Shared,
+    session: String,
+    text: String,
+    id: Option<String>,
+    deliver_as: DeliveryMode,
+) -> Response {
+    match deliver_prompt(shared, session, text, id, deliver_as).await {
+        Ok(delivered) => Json(delivered.body()).into_response(),
+        Err(why) => why.response(),
+    }
+}
+
+/// The blocks of a session's work that have no approval, or why they
+/// cannot be listed.
+async fn session_review(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<EntryQuery>,
+) -> Response {
+    let Some(snapshot) = shared.scoped(query.scope) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let Some(view) = snapshot.graph.sessions.iter().find(|s| s.id == id) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let review = match &view.worktree {
+        Some(worktree) => {
+            let tools = Tools {
+                git: &shared.git_bin,
+                trueflow: &shared.trueflow_bin,
+            };
+            review::review(
+                &tools,
+                &worktree.path,
+                view.created.as_deref(),
+                snapshot.written.get(&id),
+            )
+            .await
+        }
+        None => Review::Unavailable(Unavailable::NoRepository),
+    };
+    Json(review).into_response()
+}
+
+/// What became of the message a verdict sends its session.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum Feedback {
+    /// An approval says nothing to the session.
+    None,
+    #[serde(rename_all = "camelCase")]
+    Delivered {
+        session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        superseded_session_id: Option<String>,
+    },
+    /// The session was not told. `text` under `id` is what to send again.
+    Undelivered {
+        reason: String,
+        text: String,
+        id: Option<String>,
+    },
+    /// The session may or may not have the message. Sent again under `id`,
+    /// `text` cannot be said twice.
+    Unknown { text: String, id: Option<String> },
+}
+
+/// Records a verdict on a block of `session`'s review, then tells the
+/// session of a rejection or a comment. The record stands whether or not
+/// the session hears of it, and the answer says which happened.
+async fn review_mark(
+    shared: &Shared,
+    session: String,
+    mark: Mark,
+    id: Option<String>,
+    deliver_as: DeliveryMode,
+) -> Response {
+    let Some(worktree) = with_session(shared, &session, |view| {
+        view.worktree.as_ref().map(|worktree| worktree.path.clone())
+    })
+    .await
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let Some(worktree) = worktree else {
+        return failure(
+            StatusCode::CONFLICT,
+            "the session's folder is not a git working tree",
+        );
+    };
+    if let Err(why) = review::mark(&shared.trueflow_bin, &worktree, &mark).await {
+        return failure(StatusCode::BAD_GATEWAY, &why);
+    }
+    let feedback = match mark.feedback() {
+        None => Feedback::None,
+        Some(text) => {
+            match deliver_prompt(shared, session, text.clone(), id.clone(), deliver_as).await {
+                Ok(delivered) => Feedback::Delivered {
+                    session_id: delivered.session,
+                    superseded_session_id: delivered.superseded,
+                },
+                Err(Undelivered::Refused(_, reason)) => Feedback::Undelivered { reason, text, id },
+                Err(Undelivered::Unanswered) => Feedback::Unknown { text, id },
+            }
+        }
+    };
+    Json(json!({ "ok": true, "feedback": feedback })).into_response()
 }
 
 async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {
@@ -989,6 +1174,25 @@ async fn dispatch_action(
             {
                 Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
                 Err(why) => failure(StatusCode::BAD_REQUEST, &why),
+            }
+        }
+        DaemonAction::ReviewMark {
+            session,
+            mark,
+            id,
+            deliver_as,
+        } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+                return failure(StatusCode::BAD_REQUEST, "malformed message id");
+            }
+            match Mark::parse(mark) {
+                Ok(mark) => {
+                    review_mark(&shared, session, mark, id, deliver_as.unwrap_or_default()).await
+                }
+                Err(why) => failure(StatusCode::BAD_REQUEST, why),
             }
         }
     }

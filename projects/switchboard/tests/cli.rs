@@ -179,7 +179,9 @@ impl World {
             .arg("--gh-bin")
             .arg(self.path("bin/gh"))
             .arg("--git-bin")
-            .arg(self.path("bin/git"));
+            .arg(self.path("bin/git"))
+            .arg("--trueflow-bin")
+            .arg(self.path("bin/trueflow"));
         if !self.llm.get() {
             command.arg("--no-llm");
         }
@@ -4007,4 +4009,576 @@ fn keymap_config_defaults_to_hjkl_and_supports_ijkl_and_overrides() {
     assert_eq!(cfg2["bindings"]["leader"]["w"], "sidebar.workstreams");
     assert_eq!(cfg2["bindings"]["leader"]["o"], "sidebar.overlaps");
     assert_eq!(cfg2["bindings"]["leader"]["p"], "sidebar.objects");
+}
+
+const BASE: &str = "1111111111111111111111111111111111111111";
+const HEAD: &str = "2222222222222222222222222222222222222222";
+const FORK: &str = "3333333333333333333333333333333333333333";
+const BLOCK_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BLOCK_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// When every stand-in session starts, `2026-01-01T00:00:00.000Z`, as the
+/// seconds git is given.
+const STARTED: &str = "--before=1767225600";
+
+/// Replaces git, and adds trueflow, with stand-ins for what a review asks.
+/// git answers each question from the file of `review/` named after it and
+/// says no when there is none. trueflow prints files of the working tree it
+/// is run in. Both log their arguments.
+fn review_tools(world: &World) {
+    fs::create_dir_all(world.path("review")).unwrap();
+    let at = |name: &str| world.path(name).display().to_string();
+    world.program(
+        "git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{log}'\ncase \"$*\" in\n\
+             *'rev-parse --verify'*) exec cat '{dir}/head' ;;\n\
+             *symbolic-ref*) exec cat '{dir}/branch' ;;\n\
+             *for-each-ref*) exec cat '{dir}/trunks' ;;\n\
+             *merge-base*) exec cat '{dir}/merge-base' ;;\n\
+             *rev-list*) exec cat '{dir}/before' ;;\n\
+             *rev-parse*) exec cat '{branch}' ;;\n\
+             *) exec cat '{remote}' ;;\nesac\n",
+            log = at("git.log"),
+            dir = at("review"),
+            branch = at("branch"),
+            remote = at("remote"),
+        ),
+    );
+    world.program(
+        "trueflow",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{log}'\ncase \"$*\" in\n\
+             *' review '*) [ -e trueflow-review.json ] || {{\n\
+             printf '\\nError: the revision could not be resolved\\n\\nCaused by:\\n    0: x\\n' >&2\n\
+             exit 1\n}}\nexec cat trueflow-review.json ;;\n\
+             *' log '*) exec cat trueflow-log.json ;;\n\
+             *' mark '*) [ ! -e trueflow-refuses ] || {{\n\
+             echo 'Error: the store is locked' >&2\nexit 1\n}} ;;\n\
+             *) exit 2 ;;\nesac\n",
+            log = at("trueflow.log"),
+        ),
+    );
+}
+
+/// Sets the stand-in git's answer to one question of a review; without an
+/// answer it says no.
+fn git_says(world: &World, question: &str, answer: Option<&str>) {
+    let path = world.path(&format!("review/{question}"));
+    match answer {
+        Some(answer) => fs::write(path, format!("{answer}\n")).unwrap(),
+        None => drop(fs::remove_file(path)),
+    }
+}
+
+/// Sets what the stand-in trueflow prints, run in the working tree `proj`,
+/// as the blocks without an approval and as the records of the store.
+fn trueflow_prints(world: &World, review: &Value, log: &Value) {
+    fs::write(world.path("proj/trueflow-review.json"), review.to_string()).unwrap();
+    fs::write(world.path("proj/trueflow-log.json"), log.to_string()).unwrap();
+}
+
+/// A block as `trueflow review --json` prints one.
+fn block(hash: &str, kind: &str, lines: (usize, usize), content: &str) -> Value {
+    json!({"hash": hash, "content": content, "kind": kind, "tags": [], "complexity": 0,
+           "start_line": lines.0, "end_line": lines.1, "start_byte": 0, "end_byte": content.len()})
+}
+
+/// A record of a review of a block's text, as `trueflow log --json` prints one.
+fn record(hash: &str, path: &str, verdict: &str, at: i64, note: Option<&str>) -> Value {
+    json!({"id": format!("r{at}"), "version": 5, "target": {"kind": "block", "hash": hash},
+           "check": "review", "verdict": verdict,
+           "identity": {"type": "email", "email": "me@example.test"},
+           "repo_ref": {"type": "vcs", "system": "git", "revision": HEAD},
+           "block_state": "committed", "timestamp": at, "path_hint": path, "line_hint": null,
+           "note": note, "comment_scope": null, "comment_context": null, "tags": null})
+}
+
+/// The lines the stand-in `program` logged that hold `word`.
+fn asked_of(world: &World, program: &str, word: &str) -> Vec<String> {
+    fs::read_to_string(world.path(&format!("{program}.log")))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Sends an action as the page does; the status and the body come back.
+fn act(server: &Server, action: Value) -> (u16, Value) {
+    let bearer = format!("Bearer {}", server.token);
+    let headers = [("Authorization", bearer.as_str())];
+    let reply = server.send("POST", "/api/actions", &headers, &action.to_string());
+    let body = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
+    (reply.status, body)
+}
+
+/// A verdict on the block `BLOCK_A` of `src/lib.rs`, as the page sends one.
+fn verdict(session: &str, verdict: &str, note: Option<&str>) -> Value {
+    json!({"type": "reviewMark", "session": session, "fingerprint": BLOCK_A,
+           "path": "src/lib.rs", "startLine": 10, "endLine": 14, "kind": "function",
+           "head": HEAD, "verdict": verdict, "note": note})
+}
+
+#[test]
+fn a_session_s_review_lists_the_blocks_of_its_commits_with_what_was_last_said_of_each() {
+    let world = World::new();
+    review_tools(&world);
+    let lib = world.path("proj/src/lib.rs");
+    world.session(
+        "s1",
+        "One",
+        &[user("u1", "hi"), writes("a1", "c1", lib.to_str().unwrap())],
+    );
+    world.hold(&["s1"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    git_says(&world, "before", Some(BASE));
+    let mut gone = block(BLOCK_B, "function", (4, 7), "fn b() {}");
+    gone["change"] = json!("deleted");
+    let mut removal = record(BLOCK_B, "src/lib.rs", "comment", 120, Some("why drop it?"));
+    removal["block_deletion"] = json!({"head_revision": HEAD});
+    let mut whole_file = record(BLOCK_A, "src/lib.rs", "rejected", 400, Some("the file"));
+    whole_file["target"]["kind"] = json!("file");
+    let mut other_check = record(BLOCK_A, "src/lib.rs", "rejected", 500, Some("unsafe"));
+    other_check["check"] = json!("security");
+    trueflow_prints(
+        &world,
+        &json!([
+            {"path": "src/lib.rs", "language": "Rust", "blocks": [
+                block(BLOCK_A, "function", (0, 1), "fn a() {}"), gone]},
+            {"path": "README.md", "language": "Markdown", "blocks": [
+                block(BLOCK_A, "CodeBlock", (2, 3), "fn a() {}")]},
+        ]),
+        // Newest first, as trueflow prints them.
+        &json!([
+            other_check,
+            whole_file,
+            record(
+                BLOCK_A,
+                "elsewhere.rs",
+                "rejected",
+                300,
+                Some("another file's copy")
+            ),
+            record(BLOCK_A, "src/lib.rs", "rejected", 200, Some("name it")),
+            // An approval of the text says nothing of its removal.
+            record(BLOCK_B, "src/lib.rs", "approved", 150, None),
+            removal,
+            record(BLOCK_A, "src/lib.rs", "comment", 100, Some("an older word")),
+        ]),
+    );
+    let server = world.serve();
+
+    let said =
+        |verdict: &str, note: &str, at: i64| json!({"verdict": verdict, "note": note, "at": at});
+    assert_eq!(
+        server.get("/api/sessions/s1/review"),
+        json!({
+            "state": "ready",
+            "scope": {"worktree": world.path("proj"), "branch": "master", "head": HEAD,
+                      "basis": "sessionStart", "base": BASE},
+            "pending": 3,
+            "omitted": 0,
+            "files": [
+                {"path": "src/lib.rs", "language": "Rust", "written": true, "blocks": [
+                    {"hash": BLOCK_A, "kind": "function", "startLine": 0, "endLine": 1,
+                     "change": "content", "text": "fn a() {}", "cut": false,
+                     "said": said("rejected", "name it", 200)},
+                    {"hash": BLOCK_B, "kind": "function", "startLine": 4, "endLine": 7,
+                     "change": "deleted", "text": "fn b() {}", "cut": false,
+                     "said": said("comment", "why drop it?", 120)}]},
+                {"path": "README.md", "language": "Markdown", "written": false, "blocks": [
+                    {"hash": BLOCK_A, "kind": "CodeBlock", "startLine": 2, "endLine": 3,
+                     "change": "content", "text": "fn a() {}", "cut": false, "said": null}]},
+            ],
+        })
+    );
+
+    // The commits are those made since the session started, and trueflow
+    // is asked without leaving a log file in the session's folder.
+    let since = asked_of(&world, "git", "rev-list");
+    assert!(
+        since[0].ends_with(&format!("rev-list -1 {STARTED} HEAD")),
+        "{since:?}"
+    );
+    assert_eq!(
+        asked_of(&world, "trueflow", " review "),
+        [format!(
+            "--logging-mode stderr review --json --target rev:{BASE}..{HEAD}"
+        )]
+    );
+    assert_eq!(
+        asked_of(&world, "trueflow", " log "),
+        ["--logging-mode stderr log --json --all"]
+    );
+}
+
+#[test]
+fn a_session_s_work_is_measured_from_its_own_branch_or_from_when_it_started() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    // Half past nine in Tokyo is the same moment as half past midnight UTC.
+    world.session_with_header(
+        "s2",
+        "Two",
+        json!({"timestamp": "2026-01-01T09:30:00.25+09:00"}),
+        &[user("u1", "hi")],
+    );
+    world.hold(&["s1", "s2"]);
+    git_says(&world, "head", Some(HEAD));
+    trueflow_prints(&world, &json!([]), &json!([]));
+    let server = world.serve();
+    let scope = |session: &str| {
+        let review = server.get(&format!("/api/sessions/{session}/review"));
+        (review["state"].clone(), review["scope"].clone())
+    };
+    let ready = json!("ready");
+
+    // A branch of its own: the commits no trunk has, from the newest
+    // commit it shares with any of them.
+    git_says(&world, "branch", Some("feature"));
+    git_says(
+        &world,
+        "trunks",
+        Some("refs/heads/master\nrefs/remotes/origin/master"),
+    );
+    git_says(&world, "merge-base", Some(FORK));
+    let on_branch = json!({"worktree": world.path("proj"), "branch": "feature", "head": HEAD,
+                           "basis": "branch", "trunk": "master", "base": FORK});
+    assert_eq!(scope("s1"), (ready.clone(), on_branch));
+    let merged = asked_of(&world, "git", "merge-base");
+    assert!(
+        merged[0].ends_with("merge-base HEAD refs/heads/master refs/remotes/origin/master"),
+        "{merged:?}"
+    );
+    assert_eq!(
+        asked_of(&world, "trueflow", " review "),
+        [format!(
+            "--logging-mode stderr review --json --target rev:{FORK}..{HEAD}"
+        )]
+    );
+
+    // Once merged the branch has nothing the trunk lacks, so its work is
+    // what was committed since the session started.
+    git_says(&world, "merge-base", Some(HEAD));
+    git_says(&world, "before", Some(BASE));
+    let since_start = |branch: Value| {
+        json!({"worktree": world.path("proj"), "branch": branch, "head": HEAD,
+               "basis": "sessionStart", "base": BASE})
+    };
+    assert_eq!(scope("s1"), (ready.clone(), since_start(json!("feature"))));
+    // The same holds on the trunk, with no branch checked out, and where
+    // the repository has no trunk to measure a branch against.
+    git_says(&world, "branch", Some("main"));
+    assert_eq!(scope("s1"), (ready.clone(), since_start(json!("main"))));
+    git_says(&world, "branch", None);
+    assert_eq!(scope("s1"), (ready.clone(), since_start(Value::Null)));
+    git_says(&world, "branch", Some("feature"));
+    git_says(&world, "trunks", Some(""));
+    assert_eq!(scope("s1"), (ready.clone(), since_start(json!("feature"))));
+
+    // A start written with a zone and a fraction is the same moment.
+    assert_eq!(scope("s2").0, ready);
+    let since: Vec<String> = asked_of(&world, "git", "rev-list")
+        .iter()
+        .map(|line| line.rsplit_once("rev-list ").unwrap().1.to_owned())
+        .collect();
+    assert_eq!(since.first().unwrap(), &format!("-1 {STARTED} HEAD"));
+    assert_eq!(since.last().unwrap(), "-1 --before=1767227400 HEAD");
+
+    // No commit since the start: there is nothing to ask trueflow.
+    git_says(&world, "before", Some(HEAD));
+    let asked = asked_of(&world, "trueflow", " review ").len();
+    assert_eq!(scope("s1").0, json!("noChanges"));
+    assert_eq!(asked_of(&world, "trueflow", " review ").len(), asked);
+
+    // No commit older than the session: all the working tree holds.
+    git_says(&world, "before", Some(""));
+    let fresh = json!({"worktree": world.path("proj"), "branch": "feature", "head": HEAD,
+                       "basis": "newRepository"});
+    assert_eq!(scope("s1"), (ready, fresh));
+    assert_eq!(
+        asked_of(&world, "trueflow", " review ").last().unwrap(),
+        "--logging-mode stderr review --json --all"
+    );
+}
+
+#[test]
+fn a_review_that_cannot_be_shown_says_why() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.session_with_header(
+        "s2",
+        "Two",
+        json!({"timestamp": "soon"}),
+        &[user("u1", "hi")],
+    );
+    world.session_with_header(
+        "s3",
+        "Three",
+        json!({"cwd": "/nowhere"}),
+        &[user("u1", "hi")],
+    );
+    world.hold(&["s1", "s2", "s3"]);
+    let server = world.serve();
+    let review = |session: &str| server.get(&format!("/api/sessions/{session}/review"));
+    let failed = |program: &str, detail: &str| json!({"state": "unavailable", "reason": "failed", "program": program, "detail": detail});
+
+    // No commit to review, and no folder to look in.
+    let nothing = json!({"state": "unavailable", "reason": "noRepository"});
+    assert_eq!(review("s1"), nothing);
+    assert_eq!(review("s3"), nothing);
+
+    // On the trunk, a session that does not say when it started has no
+    // place its work begins.
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    assert_eq!(
+        review("s2"),
+        json!({"state": "unavailable", "reason": "noStart"})
+    );
+
+    // git or trueflow failing is told with the first thing it said.
+    assert_eq!(review("s1")["program"], "git");
+    git_says(&world, "before", Some(BASE));
+    assert_eq!(
+        review("s1"),
+        failed("trueflow", "Error: the revision could not be resolved")
+    );
+
+    // Output that is not a review is not shown as one.
+    trueflow_prints(&world, &json!({"files": []}), &json!([]));
+    let unread = review("s1");
+    assert_eq!(unread["program"], "trueflow");
+    let detail = unread["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("it printed what is not a review"),
+        "{detail}"
+    );
+    let mut odd = block(BLOCK_A, "function", (0, 1), "fn a() {}");
+    odd["change"] = json!("renamed");
+    trueflow_prints(
+        &world,
+        &json!([{"path": "a.rs", "language": "Rust", "blocks": [odd]}]),
+        &json!([]),
+    );
+    assert_eq!(review("s1")["state"], "unavailable");
+
+    assert_eq!(
+        server.request("GET", "/api/sessions/nope/review", &[]).0,
+        404
+    );
+}
+
+#[test]
+fn a_queue_longer_than_the_page_takes_is_cut_and_says_what_is_left_out() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    git_says(&world, "head", Some(HEAD));
+    git_says(&world, "branch", Some("master"));
+    git_says(&world, "before", Some(BASE));
+    // One byte, then two-byte letters: the cut may not fall inside one.
+    let long = format!("x{}", "é".repeat(20_000));
+    let mut first: Vec<Value> = (0..399)
+        .map(|line| block(BLOCK_A, "function", (line, line + 1), "fn a() {}"))
+        .collect();
+    first.push(block(BLOCK_B, "function", (400, 401), &long));
+    trueflow_prints(
+        &world,
+        &json!([
+            {"path": "a.rs", "language": "Rust", "blocks": first},
+            {"path": "b.rs", "language": "Rust", "blocks": [
+                block(BLOCK_A, "function", (0, 1), "fn a() {}"),
+                block(BLOCK_B, "function", (2, 3), "fn b() {}")]},
+        ]),
+        &json!([]),
+    );
+    let server = world.serve();
+
+    let review = server.get("/api/sessions/s1/review");
+    assert_eq!(
+        (&review["pending"], &review["omitted"]),
+        (&json!(402), &json!(2))
+    );
+    let files = review["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    let last = &files[0]["blocks"][399];
+    assert_eq!(last["cut"], true);
+    assert_eq!(last["text"].as_str().unwrap().len(), 32 * 1024 - 1);
+    assert_eq!(files[0]["blocks"][0]["cut"], false);
+}
+
+#[test]
+fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    let server = world.serve();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s1", "working": false}])
+    });
+    let marks = || asked_of(&world, "trueflow", " mark ");
+    let mark =
+        |rest: &str| format!("--logging-mode stderr mark --fingerprint={BLOCK_A} --verdict={rest}");
+
+    // An approval is recorded and says nothing to the session.
+    let approved = act(&server, verdict("s1", "approved", None));
+    assert_eq!(
+        approved,
+        (200, json!({"ok": true, "feedback": {"state": "none"}}))
+    );
+    assert_eq!(
+        marks(),
+        [mark("approved --path=src/lib.rs --line=10 --quiet")]
+    );
+
+    std::thread::scope(|scope| {
+        // A rejection is recorded, then the session is told where the
+        // block is and what was said, under the page's name for the
+        // message. The note may start with a dash.
+        let mut rejected = verdict("s1", "rejected", Some("- name it\n- test it"));
+        rejected["id"] = json!("note-1");
+        let sent = scope.spawn(|| act(&server, rejected));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            command,
+            json!({"type": "command", "requestId": command["requestId"], "session": "s1",
+            "action": "prompt", "promptId": "note-1",
+            "text": format!(
+                "Review feedback on your changes, from trueflow by way of Switchboard.\n\n\
+                 `src/lib.rs`, lines 11-14 (function), as of commit {}\n\
+                 Verdict: rejected\n\n- name it\n- test it",
+                &HEAD[..12]
+            )})
+        );
+        assert_eq!(
+            sent.join().unwrap(),
+            (
+                200,
+                json!({"ok": true, "feedback": {"state": "delivered", "sessionId": "s1"}})
+            )
+        );
+        // The note is one argument, its second line and all.
+        assert_eq!(
+            fs::read_to_string(world.path("trueflow.log"))
+                .unwrap()
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            [
+                mark("rejected --path=src/lib.rs --line=10 --quiet --note=- name it").as_str(),
+                "- test it",
+            ]
+        );
+
+        // A comment on a removal names the commit that removes the block.
+        let mut removal = verdict("s1", "comment", Some("why drop it?"));
+        removal["change"] = json!("deleted");
+        removal["endLine"] = json!(11);
+        let sent = scope.spawn(|| act(&server, removal));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            command["text"],
+            format!(
+                "Review feedback on your changes, from trueflow by way of Switchboard.\n\n\
+                 `src/lib.rs`, line 11 (function) before commit {}, which removes them\n\
+                 Verdict on the removal: comment\n\nwhy drop it?",
+                &HEAD[..12]
+            )
+        );
+        assert_eq!(sent.join().unwrap().1["feedback"]["state"], "delivered");
+        assert_eq!(
+            marks().last().unwrap(),
+            &format!(
+                "{} --note=why drop it? --deleted-in={HEAD}",
+                mark("comment --path=src/lib.rs --line=10 --quiet")
+            )
+        );
+
+        // What trueflow did not record is not sent on.
+        fs::write(world.path("proj/trueflow-refuses"), "").unwrap();
+        let refused = act(&server, verdict("s1", "rejected", Some("not kept")));
+        assert_eq!(
+            refused,
+            (
+                502,
+                json!({"error": "trueflow did not record it: Error: the store is locked"})
+            )
+        );
+        fs::remove_file(world.path("proj/trueflow-refuses")).unwrap();
+
+        // A session that refuses the message leaves the verdict recorded,
+        // and the page is given the message to send again.
+        let mut unheard = verdict("s1", "comment", Some("see the test"));
+        unheard["id"] = json!("note-2");
+        let sent = scope.spawn(|| act(&server, unheard));
+        let command =
+            extension.answer(json!({"ok": false, "error": "Session no longer connected"}));
+        assert_eq!(
+            command["text"].as_str().unwrap().lines().last(),
+            Some("see the test")
+        );
+        let (status, body) = sent.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["feedback"],
+            json!({"state": "undelivered", "reason": "Session no longer connected",
+                   "text": command["text"], "id": "note-2"})
+        );
+        assert!(marks().last().unwrap().ends_with("--note=see the test"));
+
+        // A session that takes the message and does not answer may have it.
+        let sent = scope.spawn(|| act(&server, verdict("s1", "comment", Some("one more"))));
+        let command = extension.hear();
+        drop(extension);
+        assert_eq!(
+            sent.join().unwrap().1["feedback"],
+            json!({"state": "unknown", "text": command["text"], "id": null})
+        );
+    });
+}
+
+#[test]
+fn a_verdict_that_does_not_say_which_block_or_why_is_not_recorded() {
+    let world = World::new();
+    review_tools(&world);
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.session_with_header(
+        "s3",
+        "Three",
+        json!({"cwd": "/nowhere"}),
+        &[user("u1", "hi")],
+    );
+    world.hold(&["s1", "s3"]);
+    let server = world.serve();
+    let changed = |field: &str, value: Value| {
+        let mut action = verdict("s1", "rejected", Some("why"));
+        action[field] = value;
+        act(&server, action).0
+    };
+
+    assert_eq!(changed("fingerprint", json!("aaaa")), 400);
+    assert_eq!(changed("fingerprint", json!(BLOCK_A.to_uppercase())), 400);
+    assert_eq!(changed("path", json!("../outside.rs")), 400);
+    assert_eq!(changed("path", json!("/etc/passwd")), 400);
+    assert_eq!(changed("path", json!("")), 400);
+    assert_eq!(changed("endLine", json!(9)), 400);
+    assert_eq!(changed("kind", json!("function; rm")), 400);
+    assert_eq!(changed("head", json!("2222222")), 400);
+    assert_eq!(changed("id", json!("../1")), 400);
+    assert_eq!(changed("note", json!("  \n")), 400);
+    assert_eq!(changed("note", Value::Null), 400);
+    assert_eq!(changed("note", json!("x".repeat(8_001))), 400);
+    assert_eq!(changed("session", json!("nope")), 404);
+    // A session whose folder is gone has no store to record in.
+    assert_eq!(changed("session", json!("s3")), 409);
+
+    assert_eq!(asked_of(&world, "trueflow", " mark "), Vec::<String>::new());
 }

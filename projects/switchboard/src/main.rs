@@ -16,6 +16,7 @@ mod model;
 mod object;
 mod refs;
 mod relate;
+mod review;
 mod run;
 mod store;
 mod svg;
@@ -105,6 +106,9 @@ struct Common {
     gh_bin: PathBuf,
     #[arg(long, global = true, default_value = "git")]
     git_bin: PathBuf,
+    /// trueflow, asked which blocks of a session's work have no approval
+    #[arg(long, global = true, default_value = "trueflow")]
+    trueflow_bin: PathBuf,
     /// Host opener for external URLs [default: /usr/bin/open on macOS, xdg-open on Linux]
     #[arg(long, global = true)]
     open_bin: Option<PathBuf>,
@@ -329,6 +333,7 @@ fn config(common: Common) -> Result<Config, String> {
         lsof: common.lsof_bin,
         gh: common.gh_bin,
         git: common.git_bin,
+        trueflow: common.trueflow_bin,
         open: common
             .open_bin
             .unwrap_or_else(|| PathBuf::from(actions::default_open_bin())),
@@ -741,6 +746,7 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         | DaemonAction::AcpResume { .. }
         | DaemonAction::AcpFork { .. }
         | DaemonAction::AcpClose { .. }
+        | DaemonAction::ReviewMark { .. }
         | DaemonAction::ResolvePermission { .. } => {
             Err("switchboard serve is not running for this state directory".into())
         }
@@ -762,6 +768,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let state_dir = cfg.state_dir.clone();
     let open_bin = cfg.open.clone();
     let editor_bin = cfg.editor.clone();
+    let git_bin = cfg.git.clone();
+    let trueflow_bin = cfg.trueflow.clone();
     let keymap = cfg.keymap.clone();
     let acp_bins = AcpBinaries {
         omp: cfg.omp.clone(),
@@ -805,6 +813,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         acp: Arc::clone(&acp),
         open_bin,
         editor_bin,
+        git_bin,
+        trueflow_bin,
         keymap,
         state_dir: state_dir.clone(),
     });

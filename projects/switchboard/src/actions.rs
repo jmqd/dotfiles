@@ -17,6 +17,7 @@ use crate::auth::{Ticket, Token};
 use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
+use crate::review::MarkRequest;
 use crate::run::run;
 
 const DAEMON_INFO: &str = "daemon.json";
@@ -113,6 +114,18 @@ pub enum DaemonAction {
         request_id: String,
         #[serde(rename = "optionId", alias = "option_id")]
         option_id: String,
+    },
+    /// Records a verdict on one block of a session's review. A rejection
+    /// or a comment is also sent on to the session as a message, named `id`
+    /// so that sending it again cannot say it twice.
+    ReviewMark {
+        session: String,
+        #[serde(flatten)]
+        mark: MarkRequest,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, rename = "deliverAs", alias = "deliver_as")]
+        deliver_as: Option<DeliveryMode>,
     },
 }
 
