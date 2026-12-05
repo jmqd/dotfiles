@@ -2195,7 +2195,10 @@ function filterPicker() {
   state.pickerItems = (state.pickerAll ?? []).filter((it) =>
     tokens.every((t) => it.hay.includes(t)),
   );
-  state.pickerIndex = Math.min(state.pickerIndex, Math.max(0, state.pickerItems.length - 1));
+  state.pickerIndex = Math.max(
+    0,
+    Math.min(state.pickerIndex, state.pickerItems.length - 1),
+  );
   renderPickerResults();
 }
 
@@ -2760,6 +2763,11 @@ function keyToken(e) {
   return e.key;
 }
 
+/** Keys that are one stroke though their name is long. A binding of several
+ * strokes is written with one character for each. */
+const NAMED_KEY =
+  /^(Enter|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|Arrow(Up|Down|Left|Right)|F\d{1,2})$/;
+
 document.addEventListener("keydown", (e) => {
   // Escape ALWAYS prevents default so browsers never abort EventSource SSE!
   if (e.key === "Escape") {
@@ -2783,7 +2791,10 @@ document.addEventListener("keydown", (e) => {
   if (state.mode === "picker") {
     if (e.key === "ArrowDown" || (e.ctrlKey && (e.key === "n" || e.key === "k"))) {
       e.preventDefault();
-      state.pickerIndex = Math.min(state.pickerItems.length - 1, state.pickerIndex + 1);
+      state.pickerIndex = Math.max(
+        0,
+        Math.min(state.pickerItems.length - 1, state.pickerIndex + 1),
+      );
       renderPickerResults();
     } else if (e.key === "ArrowUp" || (e.ctrlKey && (e.key === "p" || e.key === "i"))) {
       e.preventDefault();
@@ -2838,8 +2849,9 @@ document.addEventListener("keydown", (e) => {
     executeCommand(direct);
     return;
   }
+  // `Enter` and `Tab` are one stroke each, not what follows `E` or `T`.
   const hasPrefix = Object.keys(state.keymap.normal).some(
-    (k) => k.length > candidate.length && k.startsWith(candidate),
+    (k) => !NAMED_KEY.test(k) && k.length > candidate.length && k.startsWith(candidate),
   );
   if (hasPrefix) {
     e.preventDefault();
