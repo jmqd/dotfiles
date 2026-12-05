@@ -176,6 +176,9 @@ const state = {
   ],
   mode: "normal", // "normal" | "insert" | "steer" | "leader" | "picker" | "sheet"
   chord: "",
+  // The chord has run its own command and only waits for a key that goes on
+  // from it: any other key is an ordinary one.
+  chordRan: false,
   view: "workspace", // "workspace" | "board" | "topology"
   railMode: "sessions", // "inbox" | "sessions" | "workstreams" | "overlaps" | "objects" | "watches"
   slot: { target: null, tab: "chat" }, // tab: "chat" | "review" | "details"
@@ -754,11 +757,12 @@ function setRailMode(mode) {
   $("rail-list").focus();
 }
 
-function setMode(next) {
+function setMode(next, chord = "", ran = false) {
   state.mode = next;
-  state.chord = "";
+  state.chord = chord;
+  state.chordRan = ran;
   $("which-key").hidden = next !== "leader";
-  if (next === "leader") renderWhichKey("");
+  if (next === "leader") renderWhichKey(chord);
   updateModeBar();
 }
 
@@ -5957,29 +5961,53 @@ function wkRowButton(keyLabel, title, meta, onActivate, isPrefix = false, isCurr
   );
 }
 
+/**
+ * Takes `key` in the leader menu. False when the key means nothing there
+ * and the chord before it had already run its command: that chord was only
+ * waiting to see whether more would follow, and the key is an ordinary one.
+ */
+function pressLeader(key) {
+  const step = leaderStep(state.keymap.leader, state.chord, key);
+  const waited = state.chordRan;
+  setMode("normal");
+  if (!step) return !waited;
+  if (step.run) executeCommand(step.run);
+  // What can follow is offered, unless the command took the keys for a
+  // dialog of its own.
+  if (step.open && state.mode === "normal") setMode("leader", step.open, Boolean(step.run));
+  return true;
+}
+
 function renderWhichKey(prefix) {
   const box = $("which-key");
   const leader = state.keymap.leader;
+  /** One key of the menu: the command it runs, or the chords it begins. */
+  const row = ({ key, run, more }) => {
+    if (!run) {
+      const group = LEADER_GROUPS[prefix ? `${prefix} ${key}` : key];
+      return wkRowButton(key, group?.title ?? `+${key}`, "›", () => pressLeader(key), true);
+    }
+    const meta = [wkCommandBadge(run), more && "›"].filter(Boolean).join(" ");
+    const shown = run === `sidebar.${state.railMode}`;
+    return wkRowButton(key, COMMAND_TITLES[run] ?? run, meta, () => pressLeader(key), false, shown);
+  };
+  const rows = leaderRows(leader, prefix);
 
   if (prefix) {
-    const groupMeta = LEADER_GROUPS[prefix];
-    const subEntries = Object.entries(leader).filter(([k]) => k.startsWith(`${prefix} `));
+    // A chord that is bound on its own has run by now: the head says what
+    // it did, and the rows what can follow.
+    const ran = Object.hasOwn(leader, prefix) ? leader[prefix] : null;
+    const title = LEADER_GROUPS[prefix]?.title ?? (ran ? (COMMAND_TITLES[ran] ?? ran) : `+${prefix}`);
     fill(
       box,
       el(
         "div",
         { class: "wk-head" },
-        el(
-          "span",
-          { class: "wk-crumb" },
-          el("kbd", {}, "SPC"),
-          "▸",
-          el("kbd", {}, prefix),
-          groupMeta ? groupMeta.title : `+${prefix}`,
-        ),
+        el("span", { class: "wk-crumb" }, el("kbd", {}, "SPC"), "▸", el("kbd", {}, prefix), title),
         el(
           "span",
           { class: "wk-hint" },
+          state.chordRan && "other keys as usual ·",
           el("kbd", {}, "⌫"),
           "back",
           "·",
@@ -5987,21 +6015,7 @@ function renderWhichKey(prefix) {
           "cancel",
         ),
       ),
-      el(
-        "div",
-        { class: "wk-columns" },
-        el(
-          "div",
-          { class: "wk-col" },
-          subEntries.map(([k, cmd]) => {
-            const subKey = k.slice(prefix.length + 1);
-            return wkRowButton(subKey, COMMAND_TITLES[cmd] ?? cmd, null, () => {
-              setMode("normal");
-              executeCommand(cmd);
-            });
-          }),
-        ),
-      ),
+      el("div", { class: "wk-columns" }, el("div", { class: "wk-col" }, rows.map(row))),
     );
     return;
   }
@@ -6009,54 +6023,19 @@ function renderWhichKey(prefix) {
   // Root `SPC` menu grouped into clean, scannable columns
   const sidebarCol = [];
   const navCol = [];
-  const prefixHeads = new Set();
+  const groupCol = [];
   const extraCol = [];
-
-  for (const [k, cmd] of Object.entries(leader)) {
-    if (k.includes(" ")) {
-      prefixHeads.add(k.split(" ")[0]);
-      continue;
-    }
-    const isCurrentSidebar =
-      (cmd === "sidebar.inbox" && state.railMode === "inbox") ||
-      (cmd === "sidebar.sessions" && state.railMode === "sessions") ||
-      (cmd === "sidebar.workstreams" && state.railMode === "workstreams") ||
-      (cmd === "sidebar.overlaps" && state.railMode === "overlaps") ||
-      (cmd === "sidebar.objects" && state.railMode === "objects") ||
-      (cmd === "sidebar.watches" && state.railMode === "watches");
-    const row = wkRowButton(
-      k,
-      COMMAND_TITLES[cmd] ?? cmd,
-      wkCommandBadge(cmd),
-      () => {
-        setMode("normal");
-        executeCommand(cmd);
-      },
-      false,
-      isCurrentSidebar,
-    );
-    if (cmd.startsWith("sidebar.")) sidebarCol.push(row);
-    else if (cmd.startsWith("picker.") || cmd === "slot.alternate" || cmd === "help.toggle") {
-      navCol.push(row);
-    } else {
-      extraCol.push(row);
-    }
+  for (const one of rows) {
+    const cmd = one.run;
+    const column = !cmd
+      ? groupCol
+      : cmd.startsWith("sidebar.")
+        ? sidebarCol
+        : cmd.startsWith("picker.") || cmd === "slot.alternate" || cmd === "help.toggle"
+          ? navCol
+          : extraCol;
+    column.push(row(one));
   }
-
-  const groupRows = [...prefixHeads].map((head) => {
-    const info = LEADER_GROUPS[head];
-    return wkRowButton(
-      head,
-      info ? info.title : `+${head}`,
-      "›",
-      () => {
-        state.chord = head;
-        updateModeBar();
-        renderWhichKey(head);
-      },
-      true,
-    );
-  });
 
   fill(
     box,
@@ -6073,12 +6052,12 @@ function renderWhichKey(prefix) {
         el("div", { class: "wk-col" }, el("div", { class: "wk-col-title" }, "Sidebar Modes"), sidebarCol),
       navCol.length > 0 &&
         el("div", { class: "wk-col" }, el("div", { class: "wk-col-title" }, "Jump & Navigate"), navCol),
-      groupRows.length > 0 &&
+      groupCol.length + extraCol.length > 0 &&
         el(
           "div",
           { class: "wk-col" },
           el("div", { class: "wk-col-title" }, "Actions & Views"),
-          groupRows,
+          groupCol,
           extraCol,
         ),
     ),
@@ -6514,33 +6493,17 @@ document.addEventListener("keydown", (e) => {
   if (key === "Shift" || key === "Control" || key === "Alt" || key === "Meta") return;
 
   if (state.mode === "leader") {
-    e.preventDefault();
     if (key === "Backspace") {
-      if (state.chord) {
-        state.chord = "";
-        updateModeBar();
-        renderWhichKey("");
-      } else {
-        setMode("normal");
-      }
+      e.preventDefault();
+      setMode(state.chord ? "leader" : "normal");
       return;
     }
-    const candidate = state.chord ? `${state.chord} ${key}` : key;
-    const direct = state.keymap.leader[candidate];
-    if (direct) {
-      setMode("normal");
-      executeCommand(direct);
+    if (pressLeader(key)) {
+      e.preventDefault();
       return;
     }
-    const hasPrefix = Object.keys(state.keymap.leader).some((k) => k.startsWith(`${candidate} `));
-    if (hasPrefix) {
-      state.chord = candidate;
-      updateModeBar();
-      renderWhichKey(candidate);
-    } else {
-      setMode("normal");
-    }
-    return;
+    // The chord had run its command and this key does not go on from it:
+    // it is an ordinary key, handled below.
   }
 
   // Single-key permission option disposition (`1`..`3`) in Inbox NORMAL mode

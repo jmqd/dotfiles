@@ -554,16 +554,19 @@
                     "projects/switchboard/web/review.js"
                     "projects/switchboard/web/entities.js"
                     "projects/switchboard/web/textbox.js"
+                    "projects/switchboard/web/keys.js"
                     "projects/switchboard/tests/markdown.test.ts"
                     "projects/switchboard/tests/review.test.ts"
                     "projects/switchboard/tests/entities.test.ts"
                     "projects/switchboard/tests/textbox.test.ts"
+                    "projects/switchboard/tests/keys.test.ts"
                   ]
                 }
                 node --test projects/switchboard/tests/markdown.test.ts \
                   projects/switchboard/tests/review.test.ts \
                   projects/switchboard/tests/entities.test.ts \
-                  projects/switchboard/tests/textbox.test.ts
+                  projects/switchboard/tests/textbox.test.ts \
+                  projects/switchboard/tests/keys.test.ts
                 touch $out
               '';
 

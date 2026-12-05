@@ -270,6 +270,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
             }),
         )
         .route(
+            "/keys.js",
+            get(|| {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/keys.js"),
+                )
+            }),
+        )
+        .route(
             "/app.js",
             get(|| {
                 asset(
@@ -322,12 +331,13 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
 
 /// Paths served without signing in: the page itself, which explains how to
 /// sign in, and the request that does it.
-const PUBLIC: [&str; 8] = [
+const PUBLIC: [&str; 9] = [
     "/",
     "/markdown.js",
     "/review.js",
     "/entities.js",
     "/textbox.js",
+    "/keys.js",
     "/app.js",
     "/style.css",
     "/api/login",
