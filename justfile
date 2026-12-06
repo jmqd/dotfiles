@@ -67,7 +67,7 @@ check-fast:
         nix fmt -- --check
     fi
     sh_files=()
-    while IFS= read -r -d '' f; do sh_files+=("$f"); done < <(git ls-files -z -- '.githooks/pre-push' 'bin/*.sh' 'bin/emacs-handcrafted*' 'bin/linear' 'tests/*.sh')
+    while IFS= read -r -d '' f; do sh_files+=("$f"); done < <(git ls-files -z -- '.githooks/pre-push' 'bin/*.sh' 'bin/emacs-handcrafted*' 'bin/linear' 'home/.pi/agent/skills/*/scripts/*.sh' 'tests/*.sh')
     if [ "${#sh_files[@]}" -gt 0 ]; then
         shellcheck "${sh_files[@]}"
         shfmt -d "${sh_files[@]}"
