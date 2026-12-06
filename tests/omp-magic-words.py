@@ -36,6 +36,7 @@ CUSTOM_WORDS = [
     "prvet",
     "retroaudit",
     "repomaid",
+    "grugship",
 ]
 
 

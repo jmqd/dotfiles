@@ -90,6 +90,14 @@ const REPOMAID_NOTICE = [
 	"- Verify each high-confidence update or fix works (builds and tests pass) and commit changes one by one as you go. Report risky or breaking upgrades as recommendations instead of forcing them.",
 ].join("\n");
 
+const GRUGSHIP_NOTICE = [
+	"The user invoked the `grugship` keyword to prepare and ship this work as a clean draft PR.",
+	"",
+	"- First do a final sweep for readability, simplicity, unnecessary comments, and green checks/tests.",
+	"- Organize changes into clean, logical commits on a feature branch (do not push directly to main/master).",
+	"- Push the feature branch and open a draft PR with a short, plain-English, technical, empirical title and description (concrete facts or tables when measured, no fluff or hype). Follow any repo PR template and any extra branch or label instructions the user gave.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -143,6 +151,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [122, 166],
 		lightness: [48, 38],
 		notice: REPOMAID_NOTICE,
+	},
+	{
+		id: "grugship",
+		word: "grugship",
+		// Vermilion -> tangerine -> warm gold.
+		hue: [14, 46],
+		lightness: [56, 44],
+		notice: GRUGSHIP_NOTICE,
 	},
 ];
 
