@@ -788,16 +788,18 @@ offers three unforced choices:
 - **Modes & configurable keymaps**:
   - Modes: `NORMAL` (`Esc` from anywhere, including composer, keeping drafts),
     `INSERT` (typing in any text box), `LEADER` (`SPC` with
-    `which-key` hints: `SPC s` sessions, `SPC p` PRs/objects, `SPC g`
-    group/consolidate/pin, `SPC w` slots/splits/board, `SPC TAB` last buffer),
-    and `PICKER` (`Orderless`-style space-separated token narrowing with live
-    slot preview).
-  - **Chords (`web/keys.js`)**: a leader key can be bound on its own and
-    also begin longer chords. It then runs at once and leaves the menu open
-    on what can follow: `SPC s` shows the sessions and offers `n`, a new
-    session; `SPC t` shows the watches and offers `w`, a new watch. Any
-    other key closes the menu and is an ordinary key, so nothing waits on a
-    timer to tell the two apart.
+    `which-key` hints: `SPC s s` sessions, `SPC s n` a new session, `SPC p`
+    PRs/objects, `SPC g` group/consolidate/pin, `SPC w` slots/splits/board,
+    `SPC TAB` last buffer), and `PICKER` (`Orderless`-style space-separated
+    token narrowing with live slot preview).
+  - **Chords (`web/keys.js`)**: a key that only begins chords opens what can
+    follow it: `SPC s` waits, then `s` shows the sessions and `n` starts
+    one. A key can also be bound on its own and begin longer chords. It then
+    runs at once and leaves the menu open on what can follow: `SPC t` shows
+    the watches and offers `w`, a new watch. Any other key closes that menu
+    and is an ordinary key, so nothing waits on a timer to tell the two
+    apart. The sessions are not bound that way: `n` would then start a
+    session right after `SPC s` and be the next review block otherwise.
   - **One text box (`web/textbox.js`)**: every place where something is
     typed is the same box, so the keys are the same everywhere: `Enter` does
     what the box is for, `Ctrl+Enter` its second thing (transform a reply,

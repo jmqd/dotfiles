@@ -102,6 +102,7 @@ const LEADER_GROUPS = {
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
   v: { title: "Stage Views", hint: "Workspace, board, topology" },
+  s: { title: "Sessions", hint: "List, new session" },
 };
 
 const SLOT_TABS = [
@@ -137,7 +138,6 @@ const DEFAULT_KEYMAP = {
     " ": "picker.all",
     ".": "entity.act",
     n: "sidebar.inbox",
-    s: "sidebar.sessions",
     w: "sidebar.workstreams",
     o: "sidebar.overlaps",
     p: "sidebar.objects",
@@ -152,6 +152,7 @@ const DEFAULT_KEYMAP = {
     "a w": "acp.spawnWorktree",
     "a f": "acp.fork",
     "a x": "acp.abort",
+    "s s": "sidebar.sessions",
     "s n": "acp.spawn",
     "t w": "watch.add",
     "m p": "batch.prompt",

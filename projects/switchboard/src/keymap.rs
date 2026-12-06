@@ -55,7 +55,6 @@ impl KeymapConfig {
             (" ".into(), "picker.all".into()),
             (".".into(), "entity.act".into()),
             ("n".into(), "sidebar.inbox".into()),
-            ("s".into(), "sidebar.sessions".into()),
             ("w".into(), "sidebar.workstreams".into()),
             ("o".into(), "sidebar.overlaps".into()),
             ("p".into(), "sidebar.objects".into()),
@@ -71,6 +70,7 @@ impl KeymapConfig {
             ("a f".into(), "acp.fork".into()),
             ("a x".into(), "acp.abort".into()),
             ("s n".into(), "acp.spawn".into()),
+            ("s s".into(), "sidebar.sessions".into()),
             ("t w".into(), "watch.add".into()),
             ("m p".into(), "batch.prompt".into()),
             ("m w".into(), "batch.moveWorkstream".into()),
@@ -207,12 +207,13 @@ mod tests {
             hjkl.leader.get(" ").map(String::as_str),
             Some("picker.all")
         );
+        // `s` alone is bound to nothing: the menu waits for the key after
+        // it, so `n` there is never a key of the page.
+        assert_eq!(hjkl.leader.get("s"), None);
         assert_eq!(
-            hjkl.leader.get("s").map(String::as_str),
+            hjkl.leader.get("s s").map(String::as_str),
             Some("sidebar.sessions")
         );
-        // Bound on its own, and the start of a longer chord: the page runs
-        // the one at once and offers the other.
         assert_eq!(
             hjkl.leader.get("s n").map(String::as_str),
             Some("acp.spawn")

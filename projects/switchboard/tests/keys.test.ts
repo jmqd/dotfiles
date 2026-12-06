@@ -52,8 +52,8 @@ test("a key that only begins chords opens what follows it", () => {
 });
 
 test("a key bound on its own that also begins chords does both at once", () => {
-  // `SPC s` shows the sessions without waiting to see whether `n` follows,
-  // and `n` is still there to be pressed.
+  // `s` runs without waiting to see whether `n` follows, and `n` is still
+  // there to be pressed.
   assert.deepEqual(leaderStep(MENU, "", "s"), { run: "sessions", open: "s" });
   assert.deepEqual(leaderStep(MENU, "s", "n"), { run: "session.new", open: null });
 });

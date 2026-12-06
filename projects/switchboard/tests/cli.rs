@@ -4525,7 +4525,7 @@ fn keymap_config_defaults_to_hjkl_and_supports_ijkl_and_overrides() {
     assert_eq!(cfg2["bindings"]["normal"]["I"], "mode.insert");
     assert_eq!(cfg2["bindings"]["normal"]["h"], "mode.insert");
     assert_eq!(cfg2["bindings"]["leader"][" "], "picker.all");
-    assert_eq!(cfg2["bindings"]["leader"]["s"], "sidebar.sessions");
+    assert_eq!(cfg2["bindings"]["leader"]["s s"], "sidebar.sessions");
     assert_eq!(cfg2["bindings"]["leader"]["w"], "sidebar.workstreams");
     assert_eq!(cfg2["bindings"]["leader"]["o"], "sidebar.overlaps");
     assert_eq!(cfg2["bindings"]["leader"]["p"], "sidebar.objects");
