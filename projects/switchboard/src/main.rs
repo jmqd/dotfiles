@@ -1333,23 +1333,23 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     loop {
         tokio::select! {
             _ = ticks.tick() => {
+                start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                start_reviews(&mut engine, &shared, &review_tx);
             }
             // A session finished a message: show it now, not at the next look.
             () = links.changed() => {
+                start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                start_reviews(&mut engine, &shared, &review_tx);
             }
             () = acp.changed() => {
+                start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                start_reviews(&mut engine, &shared, &review_tx);
             }
             Some((session, target)) = async {
                 match pins.as_mut() {
@@ -1359,10 +1359,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             } => {
                 match engine.pin_object(&session, &target, None).await {
                     Ok(_) => {
+                        start_reviews(&mut engine, &shared, &review_tx);
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                        start_reviews(&mut engine, &shared, &review_tx);
                     }
                     Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
                 }
@@ -1372,18 +1372,18 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 if let Err(err) = engine.answered(digest, reply).await {
                     eprintln!("cannot store a model reply: {err}");
                 }
+                start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                start_reviews(&mut engine, &shared, &review_tx);
             }
             Some(done) = watch_rx.recv() => {
                 match engine.complete_watch_eval(done).await {
                     Ok(true) => {
+                        start_reviews(&mut engine, &shared, &review_tx);
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                        start_reviews(&mut engine, &shared, &review_tx);
                     }
                     Ok(false) => {}
                     Err(err) => eprintln!("cannot record watch evaluation: {err}"),
@@ -1406,14 +1406,14 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         true
                     }
                 };
-                if changed {
+                // Also when nothing changed: a scan that ended makes room
+                // for the next.
+                let started = start_reviews(&mut engine, &shared, &review_tx);
+                if changed || started {
                     publish(&mut engine, &shared).await;
                     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                 }
-                // Also when nothing changed: a scan that ended makes room
-                // for the next.
-                start_reviews(&mut engine, &shared, &review_tx);
             }
             Some(job) = pending_jobs.recv() => match job {
                 http::Job::History { reply } => {
@@ -1424,10 +1424,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 http::Job::Mutate { mutation, reply } => {
                     let outcome = apply_mutation(&mut engine, *mutation).await;
                     if outcome.is_ok() {
+                        start_reviews(&mut engine, &shared, &review_tx);
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
-                        start_reviews(&mut engine, &shared, &review_tx);
                     }
                     drop(reply.send(outcome));
                 }
@@ -1654,8 +1654,15 @@ enum ReviewDone {
 }
 
 /// Starts the scans the review queue is due, and the next reading when
-/// none is under way, on background tasks.
-fn start_reviews(engine: &mut Engine, shared: &Arc<http::Shared>, done: &mpsc::Sender<ReviewDone>) {
+/// none is under way, on background tasks. Returns whether a reading was
+/// started. It comes before a publish, so that the graph that goes out
+/// says what is being read; the sessions it goes by are those of the
+/// graph before, which a new session joins one look later.
+fn start_reviews(
+    engine: &mut Engine,
+    shared: &Arc<http::Shared>,
+    done: &mpsc::Sender<ReviewDone>,
+) -> bool {
     let snapshot = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));
     for (session, key) in engine.reviews.due_scans(&snapshot.graph.sessions) {
         let (shared, snapshot, done) = (Arc::clone(shared), Arc::clone(&snapshot), done.clone());
@@ -1672,21 +1679,23 @@ fn start_reviews(engine: &mut Engine, shared: &Arc<http::Shared>, done: &mpsc::S
     let now = u64::try_from(unix_seconds())
         .unwrap_or(0)
         .saturating_mul(1000);
-    if let Some(started) = engine.reviews.next_reading(&snapshot.graph.sessions, now) {
-        let done = done.clone();
-        tokio::spawn(async move {
-            let reading = started
-                .readers
-                .read(&started.job.subject, &started.earlier)
-                .await;
-            let read = ReviewDone::Read {
-                job: started.job,
-                started_at: started.at,
-                reading,
-            };
-            drop(done.send(read).await);
-        });
-    }
+    let Some(started) = engine.reviews.next_reading(&snapshot.graph.sessions, now) else {
+        return false;
+    };
+    let done = done.clone();
+    tokio::spawn(async move {
+        let reading = started
+            .readers
+            .read(&started.job.subject, &started.earlier)
+            .await;
+        let read = ReviewDone::Read {
+            job: started.job,
+            started_at: started.at,
+            reading,
+        };
+        drop(done.send(read).await);
+    });
+    true
 }
 
 /// Starts due edge-triggered watch evaluations on background tasks.
