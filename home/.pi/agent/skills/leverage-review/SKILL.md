@@ -70,14 +70,13 @@ You edit the queue. You are not a third reader adding flags.
    that carry the design: about twenty at most.
 4. **Names and shapes:** the ones others will use, one line each, with the
    ones a reader doubted marked and why.
-5. **Queue:** most leverage first. For each flag:
-   - **Where:** `path:line`, symbol
-   - **Kind:** the brief's heading it falls under
+5. **Queue:** most leverage first. Head each flag with the decision in a few
+   words, where it is (`path:line`, symbol), the brief's heading it falls
+   under, and which readers raised it. Then four lines:
    - **Decided:** the choice made, in one sentence
    - **Rests on it:** what depends on it, with counts where you have them
    - **Instead:** the alternative
    - **Ask:** the one question for the human
-   - **Raised by:** which readers
 6. **Left closed:** what was treated as a black box, in one line.
 
 Then stop and let the human answer. Fix nothing unasked.
