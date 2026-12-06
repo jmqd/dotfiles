@@ -1,7 +1,8 @@
 // Works out what the Review tab shows from the review the daemon sends for
-// a session: the order blocks are read in, where to read on after a
-// verdict, and how a verdict changes the queue before trueflow is asked
-// again. Nothing here touches the page, so tests/review.test.ts runs this
+// a session: the order blocks are read in, and how a verdict changes the
+// queue before trueflow is asked again. Where reading starts and goes on
+// is in web/leverage.js, since a reading's flags are read before the
+// blocks. Nothing here touches the page, so tests/review.test.ts runs this
 // file under Node as the browser loads it, as a classic script whose
 // functions become globals.
 //
@@ -43,29 +44,12 @@ function reviewCards(review, sessionId) {
   );
 }
 
-/** The card to start reading at: the first nothing was said of, else the first. */
-function reviewStart(cards) {
-  return (cards.find((card) => !card.block.said) ?? cards[0])?.key ?? null;
-}
-
 /** The card `step` places from `key`, stopping at the first and the last. */
 function reviewStep(cards, key, step) {
   if (cards.length === 0) return null;
   const at = cards.findIndex((card) => card.key === key);
   if (at < 0) return cards[0].key;
   return cards[Math.min(cards.length - 1, Math.max(0, at + step))].key;
-}
-
-/**
- * Where to read on once a verdict is given on `key`: the next card nothing
- * was said of, looking on from the start after the last. When every other
- * card has been answered it is the card after `key`, and null when `key` is
- * the only card.
- */
-function reviewAfter(cards, key) {
-  const at = Math.max(0, cards.findIndex((card) => card.key === key));
-  const others = [...cards.slice(at + 1), ...cards.slice(0, at)];
-  return (others.find((card) => !card.block.said) ?? others[0])?.key ?? null;
 }
 
 /**

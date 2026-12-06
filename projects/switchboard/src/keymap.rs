@@ -71,6 +71,9 @@ impl KeymapConfig {
             ("a x".into(), "acp.abort".into()),
             ("s n".into(), "acp.spawn".into()),
             ("s r".into(), "review.open".into()),
+            ("s l".into(), "review.leverage".into()),
+            ("s L".into(), "review.leverageAgain".into()),
+            ("s q".into(), "review.queue".into()),
             ("s s".into(), "sidebar.sessions".into()),
             ("t w".into(), "watch.add".into()),
             ("m p".into(), "batch.prompt".into()),
@@ -221,6 +224,14 @@ mod tests {
         assert_eq!(
             hjkl.leader.get("s r").map(String::as_str),
             Some("review.open")
+        );
+        assert_eq!(
+            hjkl.leader.get("s l").map(String::as_str),
+            Some("review.leverage")
+        );
+        assert_eq!(
+            hjkl.leader.get("s q").map(String::as_str),
+            Some("review.queue")
         );
         assert_eq!(
             hjkl.leader.get("w").map(String::as_str),

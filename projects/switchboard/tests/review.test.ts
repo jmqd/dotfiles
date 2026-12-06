@@ -26,9 +26,7 @@ function fromPage(name: string) {
 const cardsOf = fromPage("reviewCards");
 /** The cards of a review of the session `s1`, which every review here is of. */
 const reviewCards = (review: unknown) => cardsOf(review, "s1");
-const reviewStart = fromPage("reviewStart");
 const reviewStep = fromPage("reviewStep");
-const reviewAfter = fromPage("reviewAfter");
 const reviewApplied = fromPage("reviewApplied");
 const reviewCounts = fromPage("reviewCounts");
 const reviewLines = fromPage("reviewLines");
@@ -161,14 +159,6 @@ test("the same text twice in a file, or removed and kept, is a card each", () =>
   assert.equal(new Set(keys).size, 3);
 });
 
-test("reading starts at the first block nothing was said of", () => {
-  const cards = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0, rejected), block("b", 5), block("c", 9)])]));
-  assert.equal(reviewStart(cards), cards[1].key);
-  const answered = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0, rejected)])]));
-  assert.equal(reviewStart(answered), answered[0].key);
-  assert.equal(reviewStart([]), null);
-});
-
 test("moving through the cards stops at the first and the last", () => {
   const cards = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5), block("c", 9)])]));
   const [a, b, c] = cards.map((card: { key: string }) => card.key);
@@ -179,21 +169,6 @@ test("moving through the cards stops at the first and the last", () => {
   // A card that left the queue leaves the reader at the start.
   assert.equal(reviewStep(cards, "gone", 1), a);
   assert.equal(reviewStep([], a, 1), null);
-});
-
-test("after a verdict, reading goes on to the next block nothing was said of, past the end if need be", () => {
-  const cards = reviewCards(
-    review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5, rejected), block("c", 9), block("d", 14, rejected)])]),
-  );
-  const [a, , c, d] = cards.map((card: { key: string }) => card.key);
-  assert.equal(reviewAfter(cards, a), c);
-  assert.equal(reviewAfter(cards, c), a);
-  assert.equal(reviewAfter(cards, d), a);
-  // With every other block answered, it is simply the block after.
-  const done = reviewCards(review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5, rejected), block("c", 9, rejected)])]));
-  assert.equal(reviewAfter(done, done[0].key), done[1].key);
-  assert.equal(reviewAfter(done, done[2].key), done[0].key);
-  assert.equal(reviewAfter([cards[0]], a), null);
 });
 
 test("an approval takes the block out of the queue; a rejection stays as what was last said", () => {

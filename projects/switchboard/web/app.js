@@ -59,7 +59,7 @@ const COMMAND_TITLES = {
   "sidebar.sessions": "Sessions sidebar",
   "sidebar.workstreams": "Sessions grouped by workstream",
   "sidebar.prs": "My Pull Requests sidebar",
-  "sidebar.reviews": "PRs awaiting my review",
+  "sidebar.reviews": "Work to read, and PRs awaiting my review",
   "sidebar.objects": "Objects (Slack, Issues, Worktrees, Artifacts)",
   "sidebar.watches": "Watches & Reactions sidebar",
   "inbox.snooze": "Snooze inbox item until state changes",
@@ -89,12 +89,15 @@ const COMMAND_TITLES = {
   "batch.moveWorkstream": "Move marked sessions to stream",
   "batch.closeAcp": "Close marked ACP sessions",
   "review.open": "Review session commits via trueflow",
+  "review.leverage": "Have models pick what needs my judgment",
+  "review.leverageAgain": "Have models read the commits again",
+  "review.queue": "Next session with work to read",
   "review.next": "Next block in review",
   "review.prev": "Previous block in review",
-  "review.approve": "Approve block / Inbox allow",
-  "review.reject": "Reject block / Inbox seen",
-  "review.comment": "Comment on block",
-  "review.edit": "Open block in editor",
+  "review.approve": "Approve block or decision / Inbox allow",
+  "review.reject": "Reject block or decision / Inbox seen",
+  "review.comment": "Comment on block or decision",
+  "review.edit": "Open block or decision in editor",
   "help.toggle": "Keyboard shortcuts",
 };
 
@@ -103,7 +106,7 @@ const LEADER_GROUPS = {
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
   v: { title: "Views", hint: "Workspace, Graph" },
-  s: { title: "Sessions", hint: "List, new session, local review" },
+  s: { title: "Sessions", hint: "List, new session, review, work to read" },
 };
 
 const SLOT_TABS = [
@@ -156,6 +159,9 @@ const DEFAULT_KEYMAP = {
     "s s": "sidebar.sessions",
     "s n": "acp.spawn",
     "s r": "review.open",
+    "s l": "review.leverage",
+    "s L": "review.leverageAgain",
+    "s q": "review.queue",
     "t w": "watch.add",
     "m p": "batch.prompt",
     "m w": "batch.moveWorkstream",
@@ -954,10 +960,12 @@ function updateModeBar() {
       cp.textContent = String(myPrs.length);
       cp.classList.toggle("has-warn", prWarn);
     }
+    // Sessions' work to read counts with the PRs that await a review.
+    const toReview = (graph.reviewQueue?.length ?? 0) + reviewPrs.length;
     const cr = $("count-reviews");
     if (cr) {
-      cr.textContent = String(reviewPrs.length);
-      cr.classList.toggle("has-warn", reviewPrs.length > 0);
+      cr.textContent = String(toReview);
+      cr.classList.toggle("has-warn", toReview > 0);
     }
     const co = $("count-objects");
     if (co) co.textContent = String(otherObjectsCount);
@@ -1064,7 +1072,7 @@ function renderRailSubbar() {
     bar.hidden = false;
     fill(
       bar,
-      el("span", { class: "muted" }, "PRs awaiting your review (review-requested:@me)"),
+      el("span", { class: "muted" }, "Sessions' work to read, then PRs awaiting your review"),
     );
     return;
   }
@@ -1209,6 +1217,35 @@ function buildRailModel() {
         return a.label.localeCompare(b.label);
       });
 
+    if (isReviews) {
+      // A session's work to read comes first: it is the reviewer's own to
+      // clear, and in the order the daemon reads it in.
+      const due = (graph.reviewQueue ?? []).flatMap((entry) => {
+        const session = sessionsById.get(entry.session);
+        const hay = session && `${session.title} ${session.folder} ${entry.branch ?? ""} ${queueWorkText(entry)}`;
+        return session && matchesTokens(hay) ? [{ entry, session }] : [];
+      });
+      /** Heads a list; says whether the list under it is unfolded. */
+      const section = (key, title, count) => {
+        const folded = state.folded.has(key);
+        items.push({ key, kind: "section", title, count, folded });
+        return !folded;
+      };
+      if (due.length > 0 && section("sec:due", "Work to read", due.length)) {
+        for (const { entry, session } of due) {
+          items.push({
+            key: `due:${session.id}`,
+            uri: `session:${session.id}`,
+            kind: "session",
+            scope: "live",
+            session,
+            objectsById,
+            due: entry,
+          });
+        }
+      }
+      if (prs.length > 0 && !section("sec:review-prs", "PRs awaiting your review", prs.length)) return items;
+    }
     for (const obj of prs) {
       items.push({
         key: `obj:${obj.id}`,
@@ -1475,6 +1512,7 @@ function renderRail() {
     const emptyMsg = {
       inbox: state.filterText ? "No matching inbox items." : "Inbox zero — nothing awaiting disposition.",
       sessions: state.filterText ? "No matching sessions." : "No open sessions.",
+      reviews: state.filterText ? "Nothing matches." : "Nothing waits to be read, and no PR awaits your review.",
       workstreams: state.filterText ? "No matching workstreams." : "No workstreams yet.",
       overlaps: state.filterText ? "No matching overlaps." : "No session overlaps detected.",
       objects: state.filterText ? "No matching objects." : "No PRs, worktrees, or artifacts indexed yet.",
@@ -1549,6 +1587,7 @@ function patchRailNode(node, item, active) {
       prAttention: ["PR", "bad"],
       watchFired: ["watch", "ok"],
       turnUnread: ["unread", ""],
+      reviewDue: ["to read", "ok"],
     }[entry.kind] ?? [entry.kind, ""];
     const sig = JSON.stringify([entry.key, entry.stateDigest, entry.title, entry.detail]);
     if (node.dataset.sig !== sig) {
@@ -1610,7 +1649,7 @@ function patchRailNode(node, item, active) {
       );
       node.onclick = () => {
         state.pointKey = item.key;
-        openEntityUri(entry.targetUri);
+        openInboxEntry(entry);
       };
     }
     return;
@@ -1962,6 +2001,8 @@ function patchRailNode(node, item, active) {
         const o = item.objectsById?.get(e.object);
         return [e.object, o?.state, o?.ciState, o?.reviewDecision, o?.unresolvedThreads];
       });
+    const due = item.due ?? null;
+    const dueBadge = due && queueReadingBadge(due.reading);
     const sig = JSON.stringify([
       s.title,
       s.topic,
@@ -1976,6 +2017,7 @@ function patchRailNode(node, item, active) {
       marked,
       prSig,
       linkInfo?.activeTool,
+      due && [queueWorkText(due), dueBadge, due.mixed],
     ]);
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
@@ -1998,11 +2040,26 @@ function patchRailNode(node, item, active) {
           ...sessionGreyPills(s, item.objectsById, false),
         ),
         headline && el("div", { class: "rail-headline" }, headline),
+        // A row of the review queue says what waits and where its reading
+        // stands.
+        due &&
+          el(
+            "div",
+            { class: "rail-foot" },
+            el("span", { class: "badge" }, queueWorkText(due)),
+            dueBadge && el("span", { class: `badge ${dueBadge.tone}` }, dueBadge.text),
+            due.mixed &&
+              el(
+                "span",
+                { class: "grey-pill", title: "The session has no branch of its own, so these commits may hold other sessions' work" },
+                "shared branch",
+              ),
+          ),
         el("div", { class: "rail-foot" }, el("span", { class: "rail-sub" }, metaBits.join(" · "))),
       );
       node.onclick = () => {
         state.pointKey = item.key;
-        openTarget({ type: "session", id: s.id, scope: item.scope });
+        openSessionItem(item);
       };
     }
   }
@@ -3062,7 +3119,12 @@ function renderReviewTab(body, target, session) {
       review: null, // What the daemon last sent, with verdicts given since applied.
       failed: null, // Why the last request for it failed.
       cards: [],
+      reading: null, // The leverage reading of what the review reads, as the daemon last sent it.
+      readingSeen: null,
+      readingLoading: false,
+      flags: [], // The reading's flags, as cards that are read before the blocks.
       current: null, // Key of the card the review keys act on.
+      moved: false, // The reader has moved from the card the tab started at.
       note: null, // `{key, verdict}` of the card whose note is being written.
       drafts: new Map(), // key -> note text typed so far
       busy: new Set(), // keys with a verdict or a note on its way to the daemon
@@ -3078,16 +3140,93 @@ function renderReviewTab(body, target, session) {
   }
   drawPaneReview(body, session, target.scope);
   void refreshPaneReview(target.scope, session, false);
+  void refreshPaneReading(target.scope, session, false);
 }
 
-/** Takes `review` as what the tab shows, keeping the reader's place while its card is still there. */
+/** Every card of the review on show, in the order they are read in: the flags of its reading, then its blocks. */
+function reviewAll(current) {
+  return [...current.flags, ...current.cards];
+}
+
+/**
+ * Keeps the reader's place while its card is still there. A reader who has
+ * not moved yet starts at the first card nothing was said of, which a
+ * reading that arrives after the blocks can change.
+ */
+function settleReviewCurrent(current) {
+  const all = reviewAll(current);
+  const listed = (key) => all.some((card) => card.key === key);
+  if (!current.moved || !listed(current.current)) current.current = leverageStart(all);
+  if (current.note && !listed(current.note.key)) current.note = null;
+  current.version += 1;
+}
+
+/** Takes `review` as what the tab shows. */
 function adoptReview(current, review) {
   current.review = review;
   current.cards = review.state === "ready" ? reviewCards(review, current.session) : [];
-  const listed = (key) => current.cards.some((card) => card.key === key);
-  if (!listed(current.current)) current.current = reviewStart(current.cards);
-  if (current.note && !listed(current.note.key)) current.note = null;
-  current.version += 1;
+  settleReviewCurrent(current);
+}
+
+/** Takes `reading` as the leverage reading the tab shows. */
+function adoptReading(current, reading) {
+  current.reading = reading;
+  current.flags = leverageFlagCards(reading);
+  settleReviewCurrent(current);
+}
+
+/** Asks the daemon where the leverage reading of the review on show stands, when that may have moved. */
+async function refreshPaneReading(scope, session, force) {
+  const current = paneReview;
+  const plan = current?.asked?.plan ?? null;
+  const stamp = leverageStamp(session, plan, state.graph?.reviewSeq);
+  if (!current || current.readingLoading || (!force && current.readingSeen === stamp)) return;
+  current.readingLoading = true;
+  let reading = null;
+  try {
+    const query = new URLSearchParams({ scope });
+    if (plan) query.set("plan", JSON.stringify(plan));
+    const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/leverage?${query}`);
+    if (response.ok) reading = await response.json();
+  } catch {
+    // The daemon did not answer. The review itself says so.
+  }
+  current.readingLoading = false;
+  current.readingSeen = stamp;
+  if (reading) adoptReading(current, reading);
+  if (paneReview === current) renderWorkspace();
+}
+
+/**
+ * Asks the daemon to have models read what the review of the session
+ * `target` names reads, and shows that review. A change that was read is
+ * read `again` only when asked to, or when its reading came to no report.
+ */
+async function askLeverageReading(target, again) {
+  const session = scopeData(target.scope)?.sessions.find((s) => s.id === target.id);
+  if (!session) return;
+  const key = `${target.scope}:${session.id}`;
+  if (state.slot.tab !== "review" || !sameTarget(currentTarget(), target)) {
+    state.slot.tab = "review";
+    openTarget(target);
+  }
+  const held = paneReview?.key === key ? paneReview.reading : null;
+  const fruitless = held?.state === "read" && held.record.outcome.state !== "ready";
+  const res = await daemonAction({
+    type: "leverageRead",
+    session: session.id,
+    plan: reviewAsked.get(key)?.plan ?? null,
+    again: again || fruitless,
+  });
+  if (!res.ok) return;
+  const againKeys = leaderKeyCaps("review.leverageAgain");
+  const said = {
+    waiting: null,
+    reading: "The readers are at it already.",
+    kept: `These commits were read already.${againKeys ? ` ${againKeys} reads them again.` : ""}`,
+    off: "No model reads here: the daemon was started without --review-model.",
+  }[res.data.asked];
+  if (said) notifyError(said);
 }
 
 async function refreshPaneReview(scope, session, force) {
@@ -3136,7 +3275,137 @@ function drawPaneReview(body, session, scope) {
   if (typing) body.querySelector(".review-note-text")?.focus();
 }
 
+/** A line that names the review keys beside what each does. */
+function reviewKeysNode() {
+  const keys = REVIEW_KEYS.flatMap(([command, label]) => {
+    const key = Object.keys(state.keymap.normal).find((k) => state.keymap.normal[k] === command);
+    return key ? [el("span", {}, el("kbd", {}, formatKeyCap(key)), ` ${label}`)] : [];
+  });
+  return keys.length > 0 && el("div", { class: "review-keys" }, keys);
+}
+
+/** The keys of a leader command, as they are pressed; null when it has none. */
+function leaderKeyCaps(command) {
+  const keys = Object.keys(state.keymap.leader).find((k) => state.keymap.leader[k] === command);
+  return keys ? `SPC ${formatKeyCap(keys)}` : null;
+}
+
+/**
+ * What the Review tab shows: the review's head, the leverage reading of
+ * what it reads, then the cards the review keys act on, the reading's
+ * flags before trueflow's blocks.
+ */
 function reviewNodes(current, session, scope) {
+  const flags = current.flags.map((card) => leverageFlagNode(current, session, card));
+  const blocks = reviewBlockNodes(current, session);
+  const cards = flags.length > 0 || blocks.length > 0;
+  const next = queueNext(state.graph?.reviewQueue ?? [], session.id);
+  const onward = next && leaderKeyCaps("review.queue");
+  return [
+    reviewHeadNode(current, session, scope),
+    leverageNodes(current, session, scope),
+    cards && reviewKeysNode(),
+    flags.length > 0 && el("h3", { class: "review-group" }, "Decisions for you"),
+    flags,
+    flags.length > 0 && blocks.length > 0 && el("h3", { class: "review-group" }, "Blocks"),
+    blocks,
+    onward &&
+      el(
+        "p",
+        { class: "muted review-onward" },
+        el("kbd", {}, onward),
+        ` opens the next session with work to read: ${reviewSessionName(next)}`,
+      ),
+  ];
+}
+
+/**
+ * The leverage reading of the review on show: where it stands, and the
+ * map of the code its flags are read against. Null when there is nothing
+ * a model could read.
+ */
+function leverageNodes(current, session, scope) {
+  const reading = current.reading;
+  const status = reading && leverageStatus(reading, Date.now() / 1000);
+  if (!status) return null;
+  const again = status.ask === "again";
+  const keys = status.ask && leaderKeyCaps(again ? "review.leverageAgain" : "review.leverage");
+  const record = reading.state === "read" ? reading.record : null;
+  const when = record && ago(record.finishedAt * 1000);
+  const report = leverageReport(reading);
+  return el(
+    "section",
+    { class: "leverage" },
+    el(
+      "div",
+      { class: "review-scope" },
+      el("strong", {}, "What needs your judgment"),
+      when && el("span", { class: "muted" }, when === "now" ? "read just now" : `read ${when} ago`),
+      status.ask &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: keys,
+            onclick: () => void askLeverageReading({ type: "session", id: session.id, scope }, again),
+          },
+          again ? "Read again" : "Read",
+        ),
+    ),
+    el(
+      "p",
+      { class: "muted m0" },
+      status.text,
+      keys && [" ", el("kbd", {}, keys), again ? " reads them again." : " has them read."],
+    ),
+    report && leverageMapNodes(report, record.subject.worktree.replace(/\/$/, "")),
+  );
+}
+
+/** The map a reading gives: the story of the code bottom first, its names and shapes, and what calls what. */
+function leverageMapNodes(report, root) {
+  const cited = (place) => place && [" ", editorLink(`${root}/${place.path}`, place.line, leveragePlaceText(place))];
+  return [
+    report.story.length > 0 && [
+      el("h4", { class: "leverage-part" }, "Story, bottom first"),
+      el(
+        "ol",
+        { class: "leverage-story" },
+        report.story.map((line) => el("li", {}, line)),
+      ),
+    ],
+    report.names.length > 0 && [
+      el("h4", { class: "leverage-part" }, "Names and shapes"),
+      el(
+        "ul",
+        { class: "leverage-names" },
+        report.names.map((name) =>
+          el(
+            "li",
+            { class: name.doubt ? "is-doubted" : null },
+            el("code", {}, name.name),
+            name.shape && el("span", { class: "mono muted" }, ` ${name.shape}`),
+            cited(name.place),
+            name.doubt && el("div", { class: "leverage-doubt" }, `Doubt: ${name.doubt}`),
+          ),
+        ),
+      ),
+    ],
+    report.calls.length > 0 && [
+      el("h4", { class: "leverage-part" }, "Calls, from the top down"),
+      el(
+        "ul",
+        { class: "leverage-calls mono" },
+        leverageCallLines(report.calls).map(({ from, to }) => el("li", {}, `${from} → ${to.join(", ")}`)),
+      ),
+    ],
+    report.leftClosed && el("p", { class: "muted leverage-closed" }, `Left closed: ${report.leftClosed}`),
+  ];
+}
+
+/** The head of the Review tab: what the review reads and how much of it is left, or why there is none. */
+function reviewHeadNode(current, session, scope) {
   const review = current.review;
   if (!review) {
     return el("p", { class: "muted" }, current.failed ?? "Asking trueflow what needs review…");
@@ -3213,16 +3482,17 @@ function reviewNodes(current, session, scope) {
     );
   if (review.state === "noChanges") return head("This session has made no commit since it started.");
   if (current.cards.length === 0) return head(reviewNothingText(review));
+  return head(reviewSummaryText(review, current.cards));
+}
 
-  const keys = REVIEW_KEYS.flatMap(([command, label]) => {
-    const key = Object.keys(state.keymap.normal).find((k) => state.keymap.normal[k] === command);
-    return key ? [el("span", {}, el("kbd", {}, formatKeyCap(key)), ` ${label}`)] : [];
-  });
-
-  const root = covered.worktree.replace(/\/$/, "");
+/** The blocks of a ready review as cards, under the file each is in. */
+function reviewBlockNodes(current, session) {
+  const review = current.review;
+  if (review?.state !== "ready") return [];
+  const root = review.scope.worktree.replace(/\/$/, "");
   // Told apart wherever the review may hold another session's work, even
   // when a cut queue shows only this session's files.
-  const others = plan.range.kind === "session" ? "Also changed since it started" : "Other files";
+  const others = review.plan.range.kind === "session" ? "Also changed since it started" : "Other files";
   const cards = [];
   let own = null;
   let path = null;
@@ -3249,11 +3519,7 @@ function reviewNodes(current, session, scope) {
     }
     cards.push(reviewCardNode(current, session, card, file));
   }
-  return [
-    head(reviewSummaryText(review, current.cards)),
-    keys.length > 0 && el("div", { class: "review-keys" }, keys),
-    cards,
-  ];
+  return cards;
 }
 
 /** The session `id` wherever it is listed: among the open ones, else in the history. */
@@ -3344,7 +3610,7 @@ function reviewNoteHint(owner, session) {
  * be picked, the one under review first.
  */
 function reviewRecipientPicker(current, session, key, among) {
-  const root = current.review.scope.worktree;
+  const root = current.review?.scope?.worktree ?? current.reading?.record?.subject.worktree;
   const here = (state.graph?.sessions ?? [])
     .filter((s) => s.id !== session.id && s.worktree?.path === root)
     .map((s) => s.id);
@@ -3374,13 +3640,122 @@ function reviewRecipientPicker(current, session, key, among) {
   ];
 }
 
+/**
+ * What became of the note said of the card `key`: whether it reached a
+ * session, with the means to send it again, or to pick who gets it. Null
+ * when nothing was sent.
+ */
+function reviewSentNode(current, session, key) {
+  const outcome = current.outcomes.get(key);
+  const sent = outcome ? reviewOutcome(outcome, session.id, reviewSessionName) : null;
+  if (!sent) return null;
+  return el(
+    "p",
+    { class: `review-outcome${sent.again ? " is-bad" : ""}` },
+    sent.text,
+    sent.again &&
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn",
+          disabled: current.busy.has(key),
+          onclick: (e) => {
+            e.stopPropagation();
+            void sendReviewNote(current, key, outcome.sessionId);
+          },
+        },
+        "Send again",
+      ),
+    sent.among && reviewRecipientPicker(current, session, key, sent.among),
+  );
+}
+
+/**
+ * A flag of the leverage reading as a card: the decision, where it is,
+ * what rests on it, what could be done instead, and the one question for
+ * the reviewer, with what was answered.
+ */
+function leverageFlagNode(current, session, card) {
+  const { key, index, flag, answer } = card;
+  const busy = current.busy.has(key);
+  const error = current.errors.get(key);
+  const root = current.reading.record.subject.worktree.replace(/\/$/, "");
+  const answerButton = (verdict, label, tone) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: `btn ${tone}`,
+        disabled: busy,
+        onclick: (e) => {
+          e.stopPropagation();
+          setReviewCurrent(current, key, false);
+          giveReviewVerdict(verdict);
+        },
+      },
+      label,
+    );
+  const part = (label, text) => el("p", { class: "leverage-line" }, el("span", { class: "leverage-label" }, label), text);
+  return el(
+    "section",
+    {
+      class: `review-card leverage-flag${answer ? " is-answered" : ""}`,
+      "data-review-key": key,
+      onclick: () => setReviewCurrent(current, key, false),
+    },
+    el(
+      "div",
+      { class: "review-card-head" },
+      el("span", { class: "badge" }, `${index + 1} of ${current.flags.length}`),
+      el("strong", { class: "leverage-title" }, flag.title),
+      flag.kind && el("span", { class: "grey-pill" }, flag.kind),
+      answer &&
+        el(
+          "span",
+          { class: `badge ${answer.verdict === "approved" ? "ok" : answer.verdict === "rejected" ? "bad" : "warn"}` },
+          leverageAnswerText(answer).toLowerCase(),
+        ),
+    ),
+    (flag.place || flag.symbol || card.raisedBy.length > 0) &&
+      el(
+        "p",
+        { class: "leverage-where muted" },
+        flag.place && editorLink(`${root}/${flag.place.path}`, flag.place.line, leveragePlaceText(flag.place)),
+        flag.symbol && el("code", {}, flag.symbol),
+        card.raisedBy.length > 0 && el("span", {}, `raised by ${leverageList(card.raisedBy)}`),
+      ),
+    part("Decided", flag.decided),
+    part("Rests on it", flag.restsOn),
+    part("Instead", flag.instead),
+    el("p", { class: "leverage-ask" }, flag.ask),
+    answer &&
+      el(
+        "div",
+        { class: `review-said is-${answer.verdict}` },
+        el("div", { class: "who" }, `${leverageAnswerText(answer)} · ${ago(answer.at * 1000)}`),
+        answer.note && renderMarkdown(answer.note),
+      ),
+    reviewSentNode(current, session, key),
+    error && el("p", { class: "review-outcome is-bad" }, error),
+    current.note?.key === key
+      ? reviewNoteForm(current, session, card)
+      : el(
+          "div",
+          { class: "review-actions" },
+          answerButton("approved", "It stands", "ok"),
+          answerButton("rejected", "Change it…", "bad"),
+          answerButton("comment", "Comment…", ""),
+          busy && el("span", { class: "muted" }, "Keeping…"),
+        ),
+  );
+}
+
 function reviewCardNode(current, session, card, file) {
   const { key, block } = card;
   const busy = current.busy.has(key);
   const error = current.errors.get(key);
   const said = block.said;
-  const outcome = current.outcomes.get(key);
-  const sent = outcome ? reviewOutcome(outcome, session.id, reviewSessionName) : null;
   const verdictButton = (verdict, label, tone) =>
     el(
       "button",
@@ -3440,27 +3815,7 @@ function reviewCardNode(current, session, card, file) {
         ),
         said.note && renderMarkdown(said.note),
       ),
-    sent &&
-      el(
-        "p",
-        { class: `review-outcome${sent.again ? " is-bad" : ""}` },
-        sent.text,
-        sent.again &&
-          el(
-            "button",
-            {
-              type: "button",
-              class: "btn",
-              disabled: busy,
-              onclick: (e) => {
-                e.stopPropagation();
-                void sendReviewNote(current, key, outcome.sessionId);
-              },
-            },
-            "Send again",
-          ),
-        sent.among && reviewRecipientPicker(current, session, key, sent.among),
-      ),
+    reviewSentNode(current, session, key),
     error && el("p", { class: "review-outcome is-bad" }, error),
     current.note?.key === key
       ? reviewNoteForm(current, session, card)
@@ -3489,7 +3844,9 @@ function reviewNoteForm(current, session, card) {
     cancel: "cancel",
     onSubmit: (text) => {
       const note = text.trim();
-      if (note) void sendReviewVerdict(current, session, card, verdict, note);
+      if (!note) return;
+      if (card.flag) void sendFlagAnswer(current, session, card, verdict, note);
+      else void sendReviewVerdict(current, session, card, verdict, note);
     },
     onCancel: () => {
       current.note = null;
@@ -3499,7 +3856,11 @@ function reviewNoteForm(current, session, card) {
     onInput: (text) => current.drafts.set(card.key, text),
   });
   box.input.classList.add("review-note-text");
-  box.status(reviewNoteHint(card.owner, session));
+  box.status(
+    card.flag
+      ? "The answer is kept, and its note is sent to the session that wrote the flagged file."
+      : reviewNoteHint(card.owner, session),
+  );
   return el("div", { class: "review-note", onclick: (e) => e.stopPropagation() }, box.node);
 }
 
@@ -3520,17 +3881,18 @@ function markReviewCurrent(body, current, reveal) {
 
 function setReviewCurrent(current, key, reveal) {
   current.current = key;
+  current.moved = true;
   const body = reviewBody(current);
   if (body) markReviewCurrent(body, current, reveal);
 }
 
-/** The review on show and the card its keys act on, when there is one. */
+/** The review on show and the card its keys act on, a flag or a block, when there is one. */
 function shownReview() {
   const current = paneReview;
   const session = activeSession();
   if (state.view !== "workspace" || state.slot.tab !== "review" || !current || !session) return null;
   const body = reviewBody(current);
-  const card = current.cards.find((c) => c.key === current.current);
+  const card = reviewAll(current).find((c) => c.key === current.current);
   return body && card ? { current, body, card, session } : null;
 }
 
@@ -3538,7 +3900,7 @@ function stepReview(step) {
   const shown = shownReview();
   if (!shown) return;
   const { current } = shown;
-  setReviewCurrent(current, reviewStep(current.cards, current.current, step), true);
+  setReviewCurrent(current, reviewStep(reviewAll(current), current.current, step), true);
 }
 
 /** Gives `verdict` on the current card: an approval at once, a rejection or a comment once its note is written. */
@@ -3547,13 +3909,74 @@ function giveReviewVerdict(verdict) {
   if (!shown) return;
   const { current, body, card, session } = shown;
   if (verdict === "approved") {
-    void sendReviewVerdict(current, session, card, verdict, null);
+    if (card.flag) void sendFlagAnswer(current, session, card, verdict, null);
+    else void sendReviewVerdict(current, session, card, verdict, null);
     return;
   }
   current.note = { key: card.key, verdict };
   current.version += 1;
   renderWorkspace();
   body.querySelector(".review-note-text")?.focus();
+}
+
+/**
+ * Keeps what the reviewer says of a flag of the reading on show. The
+ * daemon sends the note of a rejection or a comment on to the session
+ * that wrote the flagged file.
+ */
+async function sendFlagAnswer(current, session, card, verdict, note) {
+  const { key, index } = card;
+  const reading = current.reading;
+  if (current.busy.has(key) || reading?.state !== "read") return;
+  current.busy.add(key);
+  current.errors.delete(key);
+  current.version += 1;
+  renderWorkspace();
+  const res = await daemonAction(
+    {
+      type: "leverageAnswer",
+      session: session.id,
+      // Who a note goes to depends on what the review reads.
+      plan: current.asked?.plan ?? null,
+      // The reading as it is shown: one made again since has other flags.
+      reading: reading.id,
+      readAt: reading.record.finishedAt,
+      flag: index,
+      verdict,
+      note,
+      // Names the message the note becomes, so sending it again cannot say it twice.
+      id: note === null ? null : crypto.randomUUID(),
+    },
+    { quiet: true },
+  );
+  current.busy.delete(key);
+  current.version += 1;
+  if (res.ok) {
+    const next = leverageAfter(reviewAll(current), key);
+    current.outcomes.delete(key);
+    if (res.data.feedback.state !== "none") current.outcomes.set(key, res.data.feedback);
+    current.drafts.delete(key);
+    if (current.note?.key === key) current.note = null;
+    // The daemon may have been asked again meanwhile: the answer is laid
+    // over what is shown now, when that is still the reading it was given on.
+    const shown = current.reading;
+    if (shown?.state === "read" && shown.record.finishedAt === reading.record.finishedAt) {
+      adoptReading(current, leverageAnswered(shown, index, verdict, note, Math.floor(Date.now() / 1000)));
+    }
+    if (reviewAll(current).some((c) => c.key === next)) current.current = next;
+  } else {
+    // The daemon refusing says the answer is not kept. Its silence does not.
+    current.errors.set(
+      key,
+      res.error === "unreachable"
+        ? "The daemon did not answer, so the answer may not be kept."
+        : `Not kept: ${res.error ?? "the daemon gave no reason"}`,
+    );
+  }
+  if (paneReview !== current) return;
+  renderWorkspace();
+  const body = reviewBody(current);
+  if (body && res.ok) markReviewCurrent(body, current, true);
 }
 
 async function sendReviewVerdict(current, session, card, verdict, note) {
@@ -3586,7 +4009,7 @@ async function sendReviewVerdict(current, session, card, verdict, note) {
   current.busy.delete(key);
   current.version += 1;
   if (res.ok) {
-    const next = reviewAfter(current.cards, key);
+    const next = leverageAfter(reviewAll(current), key);
     current.outcomes.delete(key);
     if (res.data.feedback.state !== "none") current.outcomes.set(key, res.data.feedback);
     current.drafts.delete(key);
@@ -3595,7 +4018,7 @@ async function sendReviewVerdict(current, session, card, verdict, note) {
     if (current.review.state === "ready") {
       adoptReview(current, reviewApplied(current.review, key, verdict, note, Math.floor(Date.now() / 1000)));
     }
-    if (current.cards.some((c) => c.key === next)) current.current = next;
+    if (reviewAll(current).some((c) => c.key === next)) current.current = next;
   } else {
     // The daemon refusing says the verdict is not recorded. Its silence does not.
     current.errors.set(
@@ -5746,7 +6169,7 @@ function showHoverCard(uri, pinned) {
             class: "btn primary",
             onclick: () => {
               hideHoverCard(true);
-              openEntityUri(entry.targetUri);
+              openInboxEntry(entry);
             },
           },
           "Open",
@@ -6006,6 +6429,18 @@ function closePicker() {
 }
 
 // --- Triage Inbox Disposition, @-Mentions & Embark Act-at-Point (`.` / `SPC .`) ---
+
+/** Opens the session a rail row names: on its review, when the row is one of work to read. */
+function openSessionItem(item) {
+  if (item.due) state.slot.tab = "review";
+  openTarget({ type: "session", id: item.session.id, scope: item.scope });
+}
+
+/** Opens what an inbox item points at: for work to read, the session's review. */
+function openInboxEntry(entry) {
+  if (entry.kind === "reviewDue") state.slot.tab = "review";
+  openEntityUri(entry.targetUri);
+}
 
 function openEntityUri(uri) {
   if (!uri || typeof uri !== "string") return;
@@ -6285,7 +6720,7 @@ function openActOnUri(uri) {
 
   if (entity.kind === "inbox") {
     const entry = entity.data;
-    add("Enter", "Open Target", entry.title, () => openEntityUri(entry.targetUri));
+    add("Enter", "Open Target", entry.title, () => openInboxEntry(entry));
     const opt = inboxPrimaryOption(entry);
     if (opt) {
       add("a", `Approve (${opt.name})`, entry.title, () => void resolveInboxOption(entry, opt.optionId));
@@ -7146,7 +7581,8 @@ function wkCommandBadge(cmd) {
     );
   }
   if (cmd === "sidebar.reviews") {
-    return String(g.objects.filter((o) => o.kind === "pullRequest" && o.reviewRequested).length);
+    const prs = g.objects.filter((o) => o.kind === "pullRequest" && o.reviewRequested).length;
+    return String((g.reviewQueue?.length ?? 0) + prs);
   }
   if (cmd === "sidebar.workstreams") return String((g.workstreams ?? []).length);
   if (cmd === "sidebar.objects") {
@@ -7311,7 +7747,7 @@ function activateRailItem(item) {
   } else if (item.kind === "section") {
     toggleSectionFold(item.key);
   } else if (item.kind === "session") {
-    openTarget({ type: "session", id: item.session.id, scope: item.scope });
+    openSessionItem(item);
   } else if (item.kind === "workstream") {
     openTarget({ type: "workstream", id: item.ws.id, scope: "live" });
   } else if (item.kind === "overlap") {
@@ -7331,7 +7767,7 @@ function activateRailItem(item) {
       scope: "live",
     });
   } else if (item.kind === "inbox") {
-    openEntityUri(item.entry.targetUri);
+    openInboxEntry(item.entry);
   } else if (item.kind === "perm") {
     openTarget({ type: "session", id: item.perm.session, scope: "live" });
   }
@@ -7673,6 +8109,32 @@ function executeCommand(cmd) {
       if (target) askReviewIntent(target);
       break;
     }
+    case "review.leverage":
+    case "review.leverageAgain": {
+      // The session whose review is on show, since a reading costs money
+      // and the point may rest elsewhere. Else the one at point.
+      const shown = currentTarget();
+      const target =
+        shown?.type === "session" && state.slot.tab === "review"
+          ? shown
+          : item?.kind === "session"
+            ? { type: "session", id: item.session.id, scope: item.scope }
+            : shown?.type === "session"
+              ? shown
+              : null;
+      if (target) void askLeverageReading(target, cmd === "review.leverageAgain");
+      break;
+    }
+    case "review.queue": {
+      const next = queueNext(state.graph?.reviewQueue ?? [], activeSession()?.id ?? null);
+      if (next) {
+        state.slot.tab = "review";
+        openTarget({ type: "session", id: next, scope: "live" });
+      } else {
+        notifyError("No other session has work that waits to be read.");
+      }
+      break;
+    }
     case "review.next":
       stepReview(1);
       break;
@@ -7683,13 +8145,13 @@ function executeCommand(cmd) {
       if (state.focusPane === "rail" && state.railMode === "inbox" && item?.kind === "inbox") {
         const opt = inboxPrimaryOption(item.entry);
         if (opt) void resolveInboxOption(item.entry, opt.optionId);
-        else openEntityUri(item.entry.targetUri);
+        else openInboxEntry(item.entry);
       } else if (shownReview()) {
         giveReviewVerdict("approved");
       } else if (state.railMode === "inbox" && item?.kind === "inbox") {
         const opt = inboxPrimaryOption(item.entry);
         if (opt) void resolveInboxOption(item.entry, opt.optionId);
-        else openEntityUri(item.entry.targetUri);
+        else openInboxEntry(item.entry);
       }
       break;
     case "review.reject":
@@ -7708,7 +8170,11 @@ function executeCommand(cmd) {
       break;
     case "review.edit": {
       const shown = shownReview();
-      if (shown) {
+      if (shown?.card.flag) {
+        const place = shown.card.flag.place;
+        const root = shown.current.reading.record.subject.worktree.replace(/\/$/, "");
+        if (place) openEditorPath(`${root}/${place.path}`, place.line);
+      } else if (shown) {
         const { card, current } = shown;
         const root = current.review.scope.worktree.replace(/\/$/, "");
         const removed = card.block.change === "deleted";
