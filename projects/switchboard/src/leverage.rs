@@ -236,12 +236,21 @@ pub struct Answer {
 }
 
 /// A flag of an earlier reading of the same work, with the human's answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answered {
     pub title: String,
     pub decided: String,
     pub verdict: Verdict,
     pub note: Option<String>,
+}
+
+/// A later reading of the same change that came to no report, so that the
+/// report before it stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fruitless {
+    /// Seconds since 1970.
+    pub at: i64,
+    pub why: String,
 }
 
 /// A reading as it is kept: what was read, for whom, what came of it, and
@@ -260,6 +269,29 @@ pub struct Record {
     /// By each flag's place in the report.
     #[serde(default)]
     pub answers: BTreeMap<usize, Answer>,
+    /// What the human said of the flags of earlier readings of the same
+    /// work, the latest first. A reading takes the place of the one before
+    /// it, and what was answered there is kept here: it is not asked again,
+    /// and not forgotten.
+    #[serde(default)]
+    pub settled: Vec<Answered>,
+    /// The last time the change was read again and no report came of it.
+    #[serde(default)]
+    pub again: Option<Fruitless>,
+}
+
+impl Outcome {
+    /// Why no report came of a reading; none when one did.
+    pub fn why_not(&self) -> Option<String> {
+        match self {
+            Outcome::Ready { .. } => None,
+            Outcome::Empty => Some("the change holds nothing a model could read".to_owned()),
+            Outcome::TooLarge { bytes, limit } => Some(format!(
+                "the change is {bytes} bytes, more than the {limit} a reader is given whole"
+            )),
+            Outcome::Failed { why } => Some(why.clone()),
+        }
+    }
 }
 
 impl Record {
@@ -277,9 +309,11 @@ impl Record {
             .count()
     }
 
-    /// The flags the human answered, the latest answer first.
+    /// What the human has said of this work: the answers to this reading's
+    /// flags, the latest first, then those to the flags of the readings
+    /// before it. Past [`ANSWERED_MAX`] the oldest are left out.
     pub fn answered(&self) -> Vec<Answered> {
-        let mut answered: Vec<(i64, Answered)> = self
+        let mut own: Vec<(i64, Answered)> = self
             .answers
             .iter()
             .filter_map(|(at, answer)| {
@@ -295,8 +329,12 @@ impl Record {
                 ))
             })
             .collect();
-        answered.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        answered.into_iter().map(|(_, answered)| answered).collect()
+        own.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        own.into_iter()
+            .map(|(_, answered)| answered)
+            .chain(self.settled.iter().cloned())
+            .take(ANSWERED_MAX)
+            .collect()
     }
 }
 

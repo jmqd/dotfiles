@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
-use crate::leverage::{self, Answer, Answered, Outcome, Readers, Reading, Record, Subject};
+use crate::leverage::{
+    self, Answer, Answered, Fruitless, Outcome, Readers, Reading, Record, Said, Subject,
+};
 use crate::review::{self, Program, Queue, Review, Reviewed, StatedPlan, Tools, Unavailable};
 use crate::store::{self, Store};
 
@@ -30,6 +32,10 @@ const SCAN_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long a session must have been quiet before its work is read without
 /// being asked: a session that is answered at once makes its reading moot.
 const QUIET_MILLIS: u64 = 3 * 60 * 1000;
+/// How long after work was read it is left alone, unless a reading is
+/// asked for. A session that commits before every pause would otherwise be
+/// read at each of them, and every reading is paid for.
+const READ_SPACING_SECONDS: i64 = 30 * 60;
 /// trueflow's own measure of a block: a look, and each of its lines.
 const SECONDS_A_BLOCK: u64 = 10;
 const SECONDS_A_LINE: u64 = 2;
@@ -308,6 +314,12 @@ fn shown(session: &SessionView) -> bool {
     session.liveness == Liveness::Live && session.superseded_by.is_none()
 }
 
+/// Whether two changes are the same work at whatever head: the commits of
+/// one working tree after one commit, narrowed alike.
+fn same_work(a: &Subject, b: &Subject) -> bool {
+    a.worktree == b.worktree && a.base == b.base && a.paths == b.paths
+}
+
 impl ReviewQueue {
     pub fn new(settings: Settings) -> ReviewQueue {
         let models = settings
@@ -499,30 +511,41 @@ impl ReviewQueue {
         Asked::Waiting
     }
 
-    /// The flags of the latest earlier reading of the same work as
-    /// `subject`, at another head, that the human has answered.
+    /// What the human has said of the same work as `subject`: the answers
+    /// kept with the reading of `subject` itself, when it was read before,
+    /// else with the latest reading of the same work at another head. A
+    /// reading holds the answers of those before it, so one is enough.
     fn earlier(&self, subject: &Subject) -> Vec<Answered> {
+        if let Some(held) = self.published.records.get(&subject.id()) {
+            return held.answered();
+        }
         self.published
             .records
             .values()
-            .filter(|record| {
-                let theirs = &record.subject;
-                theirs.worktree == subject.worktree
-                    && theirs.base == subject.base
-                    && theirs.paths == subject.paths
-                    && theirs.head != subject.head
-                    && !record.answers.is_empty()
-            })
-            .max_by_key(|record| record.finished_at)
-            .map(|record| record.answered())
+            .filter(|record| same_work(&record.subject, subject))
+            .map(|record| (record.finished_at, record.answered()))
+            // Two readings that ended in one second are told apart by how
+            // much they hold: the later one holds what the earlier held.
+            .max_by_key(|(at, answered)| (*at, answered.len()))
+            .map(|(_, answered)| answered)
             .unwrap_or_default()
+    }
+
+    /// Whether the same work as `subject` was read, at whatever head, in
+    /// the [`READ_SPACING_SECONDS`] before `now`, in seconds since 1970.
+    fn read_lately(&self, subject: &Subject, now: i64) -> bool {
+        self.published.records.values().any(|record| {
+            same_work(&record.subject, subject)
+                && now.saturating_sub(record.finished_at) < READ_SPACING_SECONDS
+        })
     }
 
     /// The reading to start now, if any: one at a time, what was asked for
     /// first. Then, when readings start by themselves, the work of a
-    /// session of `sessions` that is its own, has not been read, and whose
-    /// session has been quiet since before `now`, in milliseconds since
-    /// 1970. It is taken as started.
+    /// session of `sessions` that is its own, has not been read at this
+    /// head nor at any other lately, and whose session has been quiet
+    /// since before `now`, in milliseconds since 1970. It is taken as
+    /// started.
     pub fn next_reading(&mut self, sessions: &[SessionView], now: u64) -> Option<Started> {
         let readers = Arc::clone(self.settings.readers.as_ref()?);
         if self.reading.is_some() {
@@ -536,11 +559,13 @@ impl ReviewQueue {
                 .iter()
                 .map(|session| (session.id.as_str(), session))
                 .collect();
+            let seconds = i64::try_from(now / 1000).unwrap_or(i64::MAX);
             let entry = self.entries(sessions).into_iter().find(|entry| {
                 entry.reading == Glance::Unread
                     && by_id.get(entry.session.as_str()).is_some_and(|session| {
                         entry.due(session) && now.saturating_sub(session.modified) >= QUIET_MILLIS
                     })
+                    && !self.read_lately(&entry.work.subject, seconds)
             })?;
             Some(Job {
                 subject: entry.work.subject,
@@ -562,7 +587,10 @@ impl ReviewQueue {
 
     /// Keeps what came of the reading `job`, which started at `started_at`
     /// and ended at `now`, in seconds since 1970. It takes the place of an
-    /// earlier reading of the same change, answers and all.
+    /// earlier reading of the same change, and holds what was answered
+    /// there. A reading that came to no report does not take the place of
+    /// one that did: the report stands, with its answers, and says that
+    /// reading it again came to nothing.
     pub async fn finished(
         &mut self,
         store: &Store,
@@ -573,14 +601,43 @@ impl ReviewQueue {
     ) -> Result<(), store::Error> {
         self.reading = None;
         let id = job.subject.id();
-        let record = Record {
-            subject: job.subject,
-            session: job.session,
-            started_at,
-            finished_at: now,
-            readers: reading.readers,
-            outcome: reading.outcome,
-            answers: BTreeMap::new(),
+        // As it stands now: an answer given while the models read counts.
+        let settled = self.earlier(&job.subject);
+        let report = self
+            .published
+            .records
+            .get(&id)
+            .filter(|held| matches!(held.outcome, Outcome::Ready { .. }));
+        let record = match (report, reading.outcome.why_not()) {
+            (Some(report), Some(why)) => {
+                let lost: Vec<String> = reading
+                    .readers
+                    .iter()
+                    .filter_map(|reader| match &reader.said {
+                        Said::Failed { why } => Some(format!("{}: {why}", reader.model)),
+                        Said::Answered { .. } => None,
+                    })
+                    .collect();
+                let why = match lost.as_slice() {
+                    [] => why,
+                    lost => format!("{why} ({})", lost.join("; ")),
+                };
+                Record {
+                    again: Some(Fruitless { at: now, why }),
+                    ..Record::clone(report)
+                }
+            }
+            (Some(_) | None, Some(_) | None) => Record {
+                subject: job.subject,
+                session: job.session,
+                started_at,
+                finished_at: now,
+                readers: reading.readers,
+                outcome: reading.outcome,
+                answers: BTreeMap::new(),
+                settled,
+                again: None,
+            },
         };
         // A struct of strings, numbers and enums cannot fail to encode.
         let text = serde_json::to_string(&record).unwrap_or_default();

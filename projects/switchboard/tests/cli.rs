@@ -7214,14 +7214,11 @@ fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
     let world = World::new();
     stopped_on_a_branch(&world);
     two_blocks(&world);
-    world.model("leverage-read", READER_SAYS);
     world.model("leverage-merge", &merged().to_string());
     // omp prints why its provider refused where the answer would be.
-    world.model_as(
-        "leverage-read",
-        "first",
-        "\nRESOURCE_EXHAUSTED (code 429): no capacity\nmore\n",
-    );
+    let refused = "\nRESOURCE_EXHAUSTED (code 429): no capacity\nmore\n";
+    world.model_as("leverage-read", "first", refused);
+    world.model_as("leverage-read", "second", "");
     let server = serve_with_readers(&world, &[]);
     let read = |again: bool| {
         let before = world.asked("leverage-read");
@@ -7238,31 +7235,26 @@ fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
             .map(|reader| json!([reader["state"], reader["why"]]))
             .collect()
     };
+    let quota = json!(["failed", "RESOURCE_EXHAUSTED (code 429): no capacity"]);
 
-    // One reader failed: the report rests on the other, which also edits,
-    // and a flag is raised by no reader that did not answer.
+    // No reader answered: each says why, and nothing is merged.
     let reading = read(false);
     assert_eq!(
+        reading["record"]["outcome"],
+        json!({"state": "failed", "why": "no reader answered"})
+    );
+    assert_eq!(
         states(&reading),
-        [
-            json!(["failed", "RESOURCE_EXHAUSTED (code 429): no capacity"]),
-            json!(["answered", null])
-        ]
+        [quota.clone(), json!(["failed", "it gave no answer"])]
     );
-    let flags = &reading["record"]["outcome"]["report"]["flags"];
-    assert_eq!(
-        (&flags[0]["raisedBy"], &flags[1]["raisedBy"]),
-        (&json!([1]), &json!([1]))
-    );
-    assert_eq!(
-        models_asked(&world, "leverage-merge"),
-        ["second".to_owned()]
-    );
-    let prompt = world.prompt("leverage-merge", "second");
-    assert!(!prompt.contains("# Reader 1 (first)"), "{prompt}");
-    assert!(prompt.contains("# Reader 2 (second)"), "{prompt}");
+    assert_eq!(world.asked("leverage-merge"), 0);
+    // The queue shows that it failed, and the inbox item says only what
+    // trueflow counts.
+    let graph = server.wait_for(|graph| glance(graph)["state"] == "failed");
+    assert_eq!(work_to_read(&graph)[0]["detail"], "2 blocks, about 34 s");
 
     // An editor's reply that is not a report is no report.
+    world.model_as("leverage-read", "second", READER_SAYS);
     world.model("leverage-merge", "I could not decide.");
     let reading = read(true);
     assert_eq!(
@@ -7270,20 +7262,44 @@ fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
         json!({"state": "failed", "why": "the editor's reply was not a report"})
     );
 
-    // No reader answered: nothing is merged.
-    world.model_as("leverage-read", "second", "");
-    let merges = world.asked("leverage-merge");
+    // One reader failed: the report rests on the other, which also edits,
+    // and a flag is raised by no reader that did not answer.
+    world.model("leverage-merge", &merged().to_string());
     let reading = read(true);
+    assert_eq!(states(&reading), [quota, json!(["answered", null])]);
+    let flags = &reading["record"]["outcome"]["report"]["flags"];
     assert_eq!(
-        reading["record"]["outcome"],
-        json!({"state": "failed", "why": "no reader answered"})
+        (&flags[0]["raisedBy"], &flags[1]["raisedBy"]),
+        (&json!([1]), &json!([1]))
     );
-    assert_eq!(states(&reading)[1], json!(["failed", "it gave no answer"]));
-    assert_eq!(world.asked("leverage-merge"), merges);
-    // The queue shows that it failed, and the inbox item says only what
-    // trueflow counts.
-    let graph = server.wait_for(|graph| glance(graph)["state"] == "failed");
-    assert_eq!(work_to_read(&graph)[0]["detail"], "2 blocks, about 34 s");
+    assert_eq!(
+        models_asked(&world, "leverage-merge"),
+        ["second".to_owned(), "second".to_owned()]
+    );
+    let prompt = world.prompt("leverage-merge", "second");
+    assert!(!prompt.contains("# Reader 1 (first)"), "{prompt}");
+    assert!(prompt.contains("# Reader 2 (second)"), "{prompt}");
+
+    // The reviewer answers a flag, then has the change read again, and no
+    // reader answers. The report stands, with the answer, and says that
+    // reading it again came to nothing.
+    let answer = json!({"type": "leverageAnswer", "session": "s1", "reading": reading["id"],
+                        "readAt": reading["record"]["finishedAt"], "flag": 1,
+                        "verdict": "approved", "note": null});
+    assert_eq!(act(&server, answer).0, 200);
+    world.model_as("leverage-read", "second", "");
+    let stood = read(true);
+    assert_eq!(stood["record"]["outcome"], reading["record"]["outcome"]);
+    assert_eq!(
+        stood["record"]["finishedAt"],
+        reading["record"]["finishedAt"]
+    );
+    assert_eq!(stood["record"]["answers"]["1"]["verdict"], "approved");
+    assert_eq!(
+        stood["record"]["again"]["why"],
+        "no reader answered (first: RESOURCE_EXHAUSTED (code 429): no capacity; \
+         second: it gave no answer)"
+    );
 }
 
 #[test]
@@ -7427,7 +7443,7 @@ fn an_answer_to_a_flag_is_kept_and_a_rejection_is_sent_to_the_session() {
         act(&server, json!({"type": "leverageRead", "session": "s1"})).1["asked"],
         "waiting"
     );
-    answer_when(&server, "/api/sessions/s1/leverage", |reading| {
+    let later = answer_when(&server, "/api/sessions/s1/leverage", |reading| {
         reading["state"] == "read" && reading["subject"]["head"] == next
     });
     let merge = world.prompt("leverage-merge", "first");
@@ -7439,6 +7455,43 @@ fn an_answer_to_a_flag_is_kept_and_a_rejection_is_sent_to_the_session() {
     ] {
         assert!(merge.contains(part), "{part:?} in {merge}");
     }
+    // The new reading holds what was answered on the one before it.
+    let settled = |reading: &Value| -> Vec<Value> {
+        let settled = reading["record"]["settled"].as_array().unwrap();
+        settled
+            .iter()
+            .map(|said| json!([said["title"], said["verdict"], said["note"]]))
+            .collect()
+    };
+    let earlier = [
+        json!([
+            "Token ids are array positions",
+            "rejected",
+            "Use a stable id."
+        ]),
+        json!(["The parser owns the cache", "approved", null]),
+    ];
+    assert_eq!(settled(&later), earlier);
+
+    // Reading the same commits again takes the place of their reading:
+    // what was said of its flags is kept as well, the latest first.
+    let stands = json!({"type": "leverageAnswer", "session": "s1", "reading": later["id"],
+                        "readAt": later["record"]["finishedAt"], "flag": 1,
+                        "verdict": "approved", "note": null});
+    assert_eq!(act(&server, stands).0, 200);
+    let again = json!({"type": "leverageRead", "session": "s1", "again": true});
+    assert_eq!(act(&server, again).1["asked"], "waiting");
+    let reread = answer_when(&server, "/api/sessions/s1/leverage", |reading| {
+        reading["state"] == "read" && reading["record"]["answers"] == json!({})
+    });
+    assert_eq!(
+        settled(&reread),
+        [
+            json!(["The parser owns the cache", "approved", null]),
+            earlier[0].clone(),
+            earlier[1].clone()
+        ]
+    );
 }
 
 /// Sets the last write of the session `s1` to `minutes` ago.
@@ -7485,6 +7538,29 @@ fn a_quiet_session_s_own_work_is_read_without_being_asked() {
         "ready"
     );
     assert_eq!(world.asked("leverage-read"), 2);
+
+    // The session commits again. Its branch was read a moment ago, so the
+    // new commit waits: a session that commits before every pause would be
+    // read at each of them. A verdict has the daemon look at the commits
+    // again.
+    let next = "4444444444444444444444444444444444444444";
+    git_says(&world, "head", Some(next));
+    assert_eq!(act(&server, verdict("s1", "approved", None)).0, 200);
+    server.wait_for(|graph| {
+        queue(graph)
+            .first()
+            .is_some_and(|entry| entry["subject"]["head"] == next)
+    });
+    assert_eq!(
+        queue(&after_another_look(&server))[0]["reading"],
+        json!({"state": "unread"})
+    );
+    assert_eq!(world.asked("leverage-read"), 2);
+    // Asked for, it is read at once.
+    let ask = json!({"type": "leverageRead", "session": "s1"});
+    assert_eq!(act(&server, ask).1["asked"], "waiting");
+    server.wait_for(|graph| glance(graph)["state"] == "ready");
+    assert_eq!(world.asked("leverage-read"), 4);
     drop(server);
 
     // One that stopped a moment ago may be answered at once: its work is
