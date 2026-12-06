@@ -1,0 +1,757 @@
+//! The review queue: what of each open session's work waits to be read,
+//! and the leverage readings of it.
+//!
+//! Two things are worked out in the background, never while a request
+//! waits. A scan says what a session's commits come to: git and trueflow
+//! are asked, no model is. A reading has models pick the decisions in them
+//! that a human should judge; see [`crate::leverage`]. The daemon's loop
+//! hands out both kinds of work from here and brings back what came of
+//! them, so all of it is one task's to change. Readings are kept in the
+//! store, by the change they are of. Scans are not: they are made again.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
+use crate::leverage::{self, Answer, Answered, Outcome, Readers, Reading, Record, Subject};
+use crate::review::{self, Program, Queue, Review, Reviewed, StatedPlan, Tools, Unavailable};
+use crate::store::{self, Store};
+
+/// Scans under way at most, so that a daemon with many sessions does not
+/// start as many trueflow processes at once.
+const SCANS_AT_ONCE: usize = 3;
+/// How long a count of blocks is trusted. A verdict given outside the
+/// page, in trueflow's own interface, shows up once this has passed.
+const SCAN_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a session must have been quiet before its work is read without
+/// being asked: a session that is answered at once makes its reading moot.
+const QUIET_MILLIS: u64 = 3 * 60 * 1000;
+/// trueflow's own measure of a block: a look, and each of its lines.
+const SECONDS_A_BLOCK: u64 = 10;
+const SECONDS_A_LINE: u64 = 2;
+
+/// How the queue is kept, as the daemon was started.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Look at open sessions' commits in the background. Without it the
+    /// queue stays empty, and a reading is made only when asked for.
+    pub scan: bool,
+    /// Who reads. None turns readings off.
+    pub readers: Option<Arc<Readers>>,
+    /// Read a session's own work once it has gone quiet, without being
+    /// asked.
+    pub auto: bool,
+}
+
+/// What trueflow says is left to read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum Blocks {
+    /// Blocks without an approval, and about how long they take to read.
+    Counted { pending: usize, seconds: u64 },
+    /// trueflow did not say; `why` is what it printed.
+    Unknown { why: String },
+}
+
+/// The size of a change, as git counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Changed {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// What a session's commits come to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Work {
+    /// The commits, as a reading of all of them names them.
+    pub subject: Subject,
+    pub branch: Option<String>,
+    /// The commits may hold other sessions' work as well: the session has
+    /// no branch of its own.
+    pub mixed: bool,
+    /// Absent when git did not say.
+    pub commits: Option<u64>,
+    pub changed: Option<Changed>,
+    pub blocks: Blocks,
+}
+
+/// The reading of a session's work, at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum Glance {
+    /// The daemon was started without models that read.
+    Off,
+    Unread,
+    Waiting,
+    Reading,
+    /// `open` of its `flags` have no answer.
+    Ready {
+        flags: usize,
+        open: usize,
+    },
+    Empty,
+    TooLarge,
+    Failed,
+}
+
+/// A session with work that waits to be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub session: String,
+    #[serde(flatten)]
+    pub work: Work,
+    pub reading: Glance,
+}
+
+impl Entry {
+    /// Whether the work is the session's own and the session has stopped:
+    /// the moment to say that there is something to read.
+    pub fn due(&self, session: &SessionView) -> bool {
+        !self.work.mixed && matches!(session.activity, Activity::Idle | Activity::WaitingOnUser)
+    }
+
+    /// What waits, in one line.
+    pub fn summary(&self) -> String {
+        let count = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let mut parts = Vec::new();
+        if let Glance::Ready { open, .. } = self.reading
+            && open > 0
+        {
+            parts.push(format!("{} to answer", count(open as u64, "decision")));
+        }
+        match &self.work.blocks {
+            Blocks::Counted { pending, seconds } if *pending > 0 => {
+                let time = match *seconds {
+                    seconds if seconds < 90 => format!("{seconds} s"),
+                    seconds => format!("{} min", (seconds + 30) / 60),
+                };
+                parts.push(format!("{}, about {time}", count(*pending as u64, "block")));
+            }
+            Blocks::Counted { .. } => {}
+            // trueflow gave no count, so git's is all there is.
+            Blocks::Unknown { .. } => {
+                let commits = self.work.commits.map(|n| count(n, "commit"));
+                let files = self
+                    .work
+                    .changed
+                    .map(|changed| count(changed.files, "file"));
+                let size: Vec<String> = commits.into_iter().chain(files).collect();
+                parts.push(if size.is_empty() {
+                    "commits to read".to_owned()
+                } else {
+                    size.join(", ")
+                });
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+/// What decides when a session's commits are looked at again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanKey {
+    worktree: String,
+    head: Option<String>,
+    started: Option<String>,
+}
+
+struct Scanned {
+    key: ScanKey,
+    at: Instant,
+    /// A verdict was recorded since: the count of blocks is out of date.
+    /// The scan stays on show until the next one takes its place, so that
+    /// a session does not leave the queue and come back.
+    stale: bool,
+    /// None when the session has no commits that are its work, or nothing
+    /// says which are.
+    work: Option<Work>,
+}
+
+/// A reading to make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub subject: Subject,
+    /// The session whose review it is read for.
+    pub session: String,
+}
+
+/// A reading that was taken as started: what to read, who reads it, the
+/// answers to earlier readings of the same work, and when it started, in
+/// seconds since 1970.
+pub struct Started {
+    pub job: Job,
+    pub readers: Arc<Readers>,
+    pub earlier: Vec<Answered>,
+    pub at: i64,
+}
+
+/// What became of asking for a reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Asked {
+    /// It will start once the reading under way is over.
+    Waiting,
+    /// It is under way.
+    Reading,
+    /// The change was read before and that reading stands.
+    Kept,
+    /// The daemon was started without models that read.
+    Off,
+}
+
+/// The state of the reading of one change.
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum State<'a> {
+    Off,
+    Unread,
+    Waiting,
+    /// `since` is when it started, in seconds since 1970.
+    Reading {
+        since: i64,
+    },
+    Read {
+        record: &'a Record,
+    },
+}
+
+/// The readings as requests look them up: what is kept, and what is under
+/// way.
+#[derive(Debug, Default)]
+pub struct Published {
+    records: BTreeMap<String, Arc<Record>>,
+    waiting: Vec<String>,
+    reading: Option<(String, i64)>,
+    /// The models that read. Empty when readings are off.
+    pub models: Vec<String>,
+    /// Grows whenever a reading is asked for, starts, ends or is answered.
+    pub seq: u64,
+}
+
+impl Published {
+    pub fn state(&self, subject: &Subject) -> State<'_> {
+        let id = subject.id();
+        if let Some((reading, since)) = &self.reading
+            && *reading == id
+        {
+            return State::Reading { since: *since };
+        }
+        if self.waiting.contains(&id) {
+            return State::Waiting;
+        }
+        match self.records.get(&id) {
+            Some(record) => State::Read { record },
+            None if self.models.is_empty() => State::Off,
+            None => State::Unread,
+        }
+    }
+
+    pub fn record(&self, id: &str) -> Option<&Arc<Record>> {
+        self.records.get(id)
+    }
+
+    fn glance(&self, subject: &Subject) -> Glance {
+        match self.state(subject) {
+            State::Off => Glance::Off,
+            State::Unread => Glance::Unread,
+            State::Waiting => Glance::Waiting,
+            State::Reading { .. } => Glance::Reading,
+            State::Read { record } => match &record.outcome {
+                Outcome::Ready { report } => Glance::Ready {
+                    flags: report.flags.len(),
+                    open: record.open(),
+                },
+                Outcome::Empty => Glance::Empty,
+                Outcome::TooLarge { .. } => Glance::TooLarge,
+                Outcome::Failed { .. } => Glance::Failed,
+            },
+        }
+    }
+}
+
+pub struct ReviewQueue {
+    settings: Settings,
+    /// By session.
+    scans: HashMap<String, Scanned>,
+    scanning: HashSet<String>,
+    /// Sessions whose scan under way began before a verdict was recorded:
+    /// what it finds is out of date when it ends.
+    overtaken: HashSet<String>,
+    /// Readings asked for and not started, the oldest first.
+    asked: VecDeque<Job>,
+    reading: Option<Job>,
+    published: Arc<Published>,
+}
+
+/// Whether something of `work` waits on the human, given its reading.
+fn waits(work: &Work, reading: Glance) -> bool {
+    let answered = matches!(reading, Glance::Ready { open: 0, .. });
+    match work.blocks {
+        Blocks::Counted { pending, .. } => {
+            pending > 0 || matches!(reading, Glance::Ready { open, .. } if open > 0)
+        }
+        // With no count of blocks, the reading's flags are all there is to
+        // go by: answered, the work is read.
+        Blocks::Unknown { .. } => !answered,
+    }
+}
+
+fn shown(session: &SessionView) -> bool {
+    session.liveness == Liveness::Live && session.superseded_by.is_none()
+}
+
+impl ReviewQueue {
+    pub fn new(settings: Settings) -> ReviewQueue {
+        let models = settings
+            .readers
+            .as_ref()
+            .map(|readers| readers.models.clone())
+            .unwrap_or_default();
+        ReviewQueue {
+            settings,
+            scans: HashMap::new(),
+            scanning: HashSet::new(),
+            overtaken: HashSet::new(),
+            asked: VecDeque::new(),
+            reading: None,
+            published: Arc::new(Published {
+                models,
+                ..Published::default()
+            }),
+        }
+    }
+
+    /// Takes the readings the store keeps as the ones known. A row that
+    /// does not read as a record was written by another version of the
+    /// daemon: it is left where it is and not shown.
+    pub async fn load(&mut self, store: &Store) -> Result<(), store::Error> {
+        let mut records = BTreeMap::new();
+        for (id, text) in store.raw_readings().await? {
+            match serde_json::from_str::<Record>(&text) {
+                Ok(record) => {
+                    records.insert(id, Arc::new(record));
+                }
+                Err(err) => eprintln!("cannot read the leverage reading {id}: {err}"),
+            }
+        }
+        self.publish(|published| published.records = records);
+        Ok(())
+    }
+
+    /// Changes what requests see. Every change moves `seq`, which is how
+    /// the page learns that a reading it shows is not the latest.
+    fn publish(&mut self, change: impl FnOnce(&mut Published)) {
+        let held = &*self.published;
+        let mut next = Published {
+            records: held.records.clone(),
+            waiting: self.asked.iter().map(|job| job.subject.id()).collect(),
+            reading: held.reading.clone(),
+            models: held.models.clone(),
+            seq: held.seq + 1,
+        };
+        change(&mut next);
+        self.published = Arc::new(next);
+    }
+
+    pub fn published(&self) -> Arc<Published> {
+        Arc::clone(&self.published)
+    }
+
+    /// The sessions among `sessions` whose commits are to be looked at:
+    /// never yet, or since their head moved, or long enough ago that
+    /// blocks may have been approved since. Each is taken as started.
+    pub fn due_scans(&mut self, sessions: &[SessionView]) -> Vec<(String, ScanKey)> {
+        if !self.settings.scan {
+            return Vec::new();
+        }
+        let open: HashSet<&str> = sessions
+            .iter()
+            .filter(|session| shown(session))
+            .map(|session| session.id.as_str())
+            .collect();
+        self.scans
+            .retain(|session, _| open.contains(session.as_str()));
+        let mut due = Vec::new();
+        for session in sessions.iter().filter(|session| shown(session)) {
+            if self.scanning.len() >= SCANS_AT_ONCE {
+                break;
+            }
+            let Some(worktree) = &session.worktree else {
+                continue;
+            };
+            if self.scanning.contains(&session.id) {
+                continue;
+            }
+            let key = ScanKey {
+                worktree: worktree.path.clone(),
+                head: worktree.head_oid.clone(),
+                started: session.created.clone(),
+            };
+            let fresh = self.scans.get(&session.id).is_some_and(|scanned| {
+                let counted = scanned.work.as_ref().is_some_and(
+                    |work| matches!(work.blocks, Blocks::Counted { pending, .. } if pending > 0),
+                );
+                let old = counted && scanned.at.elapsed() > SCAN_TTL;
+                scanned.key == key && !scanned.stale && !old
+            });
+            if !fresh {
+                self.scanning.insert(session.id.clone());
+                due.push((session.id.clone(), key));
+            }
+        }
+        due
+    }
+
+    /// Takes in what a scan of `session` found. Returns whether that
+    /// changes what the queue shows.
+    pub fn scanned(&mut self, session: String, key: ScanKey, work: Option<Work>) -> bool {
+        self.scanning.remove(&session);
+        let stale = self.overtaken.remove(&session);
+        let changed = self
+            .scans
+            .get(&session)
+            .is_none_or(|held| held.work != work);
+        self.scans.insert(
+            session,
+            Scanned {
+                key,
+                at: Instant::now(),
+                stale,
+                work,
+            },
+        );
+        changed
+    }
+
+    /// Marks what is known of the commits in `worktree`, where a verdict
+    /// was just recorded, as out of date, so that they are looked at
+    /// again.
+    pub fn touch(&mut self, worktree: &str) {
+        for scanned in self.scans.values_mut() {
+            scanned.stale |= scanned.key.worktree == worktree;
+        }
+        // Which working tree a scan under way is of is not kept; one scan
+        // too many costs little.
+        self.overtaken.extend(self.scanning.iter().cloned());
+    }
+
+    /// The sessions among `sessions` with work that waits to be read, in
+    /// the order they are read in: by working tree, the fewest commits
+    /// first, since sessions on one branch hold each other's work and the
+    /// one that started last holds the least.
+    pub fn entries(&self, sessions: &[SessionView]) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = sessions
+            .iter()
+            .filter(|session| shown(session))
+            .filter_map(|session| {
+                let work = self.scans.get(&session.id)?.work.as_ref()?;
+                let reading = self.published.glance(&work.subject);
+                waits(work, reading).then(|| Entry {
+                    session: session.id.clone(),
+                    work: work.clone(),
+                    reading,
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let key = |entry: &Entry| {
+                (
+                    entry.work.subject.worktree.clone(),
+                    entry.work.commits.unwrap_or(u64::MAX),
+                    entry.session.clone(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        entries
+    }
+
+    /// Asks for a reading of `subject` for the review of `session`. A
+    /// change that was read is read `again` only when asked to.
+    pub fn ask(&mut self, subject: Subject, session: String, again: bool) -> Asked {
+        if self.settings.readers.is_none() {
+            return Asked::Off;
+        }
+        let id = subject.id();
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|job| job.subject.id() == id)
+        {
+            return Asked::Reading;
+        }
+        if self.asked.iter().any(|job| job.subject.id() == id) {
+            return Asked::Waiting;
+        }
+        if !again && self.published.records.contains_key(&id) {
+            return Asked::Kept;
+        }
+        self.asked.push_back(Job { subject, session });
+        self.publish(|_| {});
+        Asked::Waiting
+    }
+
+    /// The flags of the latest earlier reading of the same work as
+    /// `subject`, at another head, that the human has answered.
+    fn earlier(&self, subject: &Subject) -> Vec<Answered> {
+        self.published
+            .records
+            .values()
+            .filter(|record| {
+                let theirs = &record.subject;
+                theirs.worktree == subject.worktree
+                    && theirs.base == subject.base
+                    && theirs.paths == subject.paths
+                    && theirs.head != subject.head
+                    && !record.answers.is_empty()
+            })
+            .max_by_key(|record| record.finished_at)
+            .map(|record| record.answered())
+            .unwrap_or_default()
+    }
+
+    /// The reading to start now, if any: one at a time, what was asked for
+    /// first. Then, when readings start by themselves, the work of a
+    /// session of `sessions` that is its own, has not been read, and whose
+    /// session has been quiet since before `now`, in milliseconds since
+    /// 1970. It is taken as started.
+    pub fn next_reading(&mut self, sessions: &[SessionView], now: u64) -> Option<Started> {
+        let readers = Arc::clone(self.settings.readers.as_ref()?);
+        if self.reading.is_some() {
+            return None;
+        }
+        let job = self.asked.pop_front().or_else(|| {
+            if !self.settings.auto {
+                return None;
+            }
+            let by_id: HashMap<&str, &SessionView> = sessions
+                .iter()
+                .map(|session| (session.id.as_str(), session))
+                .collect();
+            let entry = self.entries(sessions).into_iter().find(|entry| {
+                entry.reading == Glance::Unread
+                    && by_id.get(entry.session.as_str()).is_some_and(|session| {
+                        entry.due(session) && now.saturating_sub(session.modified) >= QUIET_MILLIS
+                    })
+            })?;
+            Some(Job {
+                subject: entry.work.subject,
+                session: entry.session,
+            })
+        })?;
+        let earlier = self.earlier(&job.subject);
+        let at = unix_seconds();
+        self.reading = Some(job.clone());
+        let started = (job.subject.id(), at);
+        self.publish(|published| published.reading = Some(started));
+        Some(Started {
+            job,
+            readers,
+            earlier,
+            at,
+        })
+    }
+
+    /// Keeps what came of the reading `job`, which started at `started_at`
+    /// and ended at `now`, in seconds since 1970. It takes the place of an
+    /// earlier reading of the same change, answers and all.
+    pub async fn finished(
+        &mut self,
+        store: &Store,
+        job: Job,
+        started_at: i64,
+        reading: Reading,
+        now: i64,
+    ) -> Result<(), store::Error> {
+        self.reading = None;
+        let id = job.subject.id();
+        let record = Record {
+            subject: job.subject,
+            session: job.session,
+            started_at,
+            finished_at: now,
+            readers: reading.readers,
+            outcome: reading.outcome,
+            answers: BTreeMap::new(),
+        };
+        // A struct of strings, numbers and enums cannot fail to encode.
+        let text = serde_json::to_string(&record).unwrap_or_default();
+        let stored = store.put_raw_reading(&id, &text, now).await;
+        // Shown even when it could not be stored: the models were paid for.
+        self.publish(|published| {
+            published.reading = None;
+            published.records.insert(id, Arc::new(record));
+        });
+        stored
+    }
+
+    /// Records what the human said of the flag at `flag` of the reading
+    /// `id`, as that reading stood when it ended at `read_at`. A change
+    /// that was read again since has other flags, so an answer to the
+    /// reading before it is refused.
+    pub async fn answer(
+        &mut self,
+        store: &Store,
+        id: &str,
+        read_at: i64,
+        flag: usize,
+        answer: Answer,
+    ) -> Result<(), String> {
+        let held = self
+            .published
+            .records
+            .get(id)
+            .filter(|held| held.finished_at == read_at)
+            .ok_or("the change was read again: answer the flags it has now")?;
+        if flag >= held.flags().len() {
+            return Err("the reading has no such flag".to_owned());
+        }
+        let mut record = Record::clone(held);
+        let at = answer.at;
+        record.answers.insert(flag, answer);
+        let text = serde_json::to_string(&record).unwrap_or_default();
+        store
+            .put_raw_reading(id, &text, at)
+            .await
+            .map_err(|err| format!("cannot store the answer: {err}"))?;
+        let id = id.to_owned();
+        self.publish(|published| {
+            published.records.insert(id, Arc::new(record));
+        });
+        Ok(())
+    }
+}
+
+/// What trueflow lists of a review, as a count and a reading time. A
+/// queue longer than the page is sent holds blocks whose lines are not
+/// known here: they are taken to be as long as the ones that are.
+fn counted(queue: &Queue) -> Blocks {
+    let listed: Vec<u64> = queue
+        .files
+        .iter()
+        .flat_map(|file| &file.blocks)
+        .map(|block| {
+            let lines = block.end_line.saturating_sub(block.start_line).max(1);
+            SECONDS_A_BLOCK + SECONDS_A_LINE * lines as u64
+        })
+        .collect();
+    let seconds: u64 = listed.iter().sum();
+    let seconds = match listed.len() {
+        0 => 0,
+        count => seconds * queue.pending as u64 / count as u64,
+    };
+    Blocks::Counted {
+        pending: queue.pending,
+        seconds,
+    }
+}
+
+/// How many commits `subject` holds and how much they change, each absent
+/// when git does not say.
+async fn size(git: &Path, subject: &Subject) -> (Option<u64>, Option<Changed>) {
+    let worktree = subject.worktree.as_str();
+    let head = subject.head.as_str();
+    let Some(base) = &subject.base else {
+        // No commit is older than the work: every commit is part of it, and
+        // there is nothing to count the change against.
+        let commits = leverage::git(git, worktree, &["rev-list", "--count", head]).await;
+        return (commits.ok().and_then(|n| n.trim().parse().ok()), None);
+    };
+    let range = format!("{}..{head}", base.as_str());
+    let count = ["rev-list", "--count", range.as_str()];
+    let numstat = [
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        base.as_str(),
+        head,
+    ];
+    let (commits, records) = tokio::join!(
+        leverage::git(git, worktree, &count),
+        leverage::git(git, worktree, &numstat),
+    );
+    // Each record is `added<TAB>removed<TAB>path` and ends in a NUL; a
+    // count git does not make, for a file that is not text, is `-`.
+    let changed = records.ok().map(|records| {
+        let mut changed = Changed {
+            files: 0,
+            added: 0,
+            removed: 0,
+        };
+        for record in records.split('\0').map(|record| record.trim_matches('\n')) {
+            let mut parts = record.splitn(3, '\t');
+            let (Some(added), Some(removed), Some(_)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            changed.files += 1;
+            changed.added += added.parse::<u64>().unwrap_or(0);
+            changed.removed += removed.parse::<u64>().unwrap_or(0);
+        }
+        changed
+    });
+    (commits.ok().and_then(|n| n.trim().parse().ok()), changed)
+}
+
+/// What the commits of the session `session` of `snapshot` come to. `None`
+/// when it has made none, or nothing says which are its own: it is not in
+/// a repository, or has no branch of its own and no recorded start.
+pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Option<Work> {
+    let view = snapshot.graph.sessions.iter().find(|s| s.id == session)?;
+    let worktree = view.worktree.as_ref()?;
+    let reviewed = Reviewed {
+        session: &view.id,
+        worktree: &worktree.path,
+        started: view.created.as_deref(),
+    };
+    let writers = snapshot.writers(&worktree.path);
+    let (scope, blocks) =
+        match review::review(tools, &reviewed, &writers, StatedPlan::default()).await {
+            Review::Ready(queue) => {
+                let blocks = counted(&queue);
+                (queue.scope, blocks)
+            }
+            Review::NoChanges { .. } => return None,
+            // git can still say which commits are the session's.
+            Review::Unavailable(Unavailable::Failed {
+                program: Program::Trueflow,
+                detail,
+            }) => {
+                let scope = review::scope_of(tools.git, &reviewed).await.ok()?;
+                (scope, Blocks::Unknown { why: detail })
+            }
+            Review::Unavailable(
+                Unavailable::NoRepository
+                | Unavailable::NoStart
+                | Unavailable::Plan { .. }
+                | Unavailable::Failed {
+                    program: Program::Git,
+                    ..
+                },
+            ) => return None,
+        };
+    let subject = Subject {
+        worktree: scope.worktree.clone(),
+        base: scope.base().cloned(),
+        head: scope.head.clone(),
+        paths: Vec::new(),
+    };
+    let (commits, changed) = size(tools.git, &subject).await;
+    Some(Work {
+        mixed: scope.mixed(),
+        branch: scope.branch,
+        subject,
+        commits,
+        changed,
+        blocks,
+    })
+}
