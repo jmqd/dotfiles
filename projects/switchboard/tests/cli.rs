@@ -89,9 +89,10 @@ impl World {
         for task in MODEL_TASKS {
             let reply = world.path(&format!("model-{task}")).display().to_string();
             let asked = world.path(&format!("asked-{task}")).display().to_string();
-            // The log is written by several processes at once, which can
-            // break a long prompt in two: the last prompt of each task is
-            // also kept whole, by the model it was put to.
+            // Model processes that run at the same time write the log a
+            // line at a time, so their prompts come out interleaved there.
+            // The last prompt of each task is therefore also kept by
+            // itself, whole, by the model it was put to.
             omp.push_str(&format!(
                 "*'Task: {task}'*) printf '%s\\n' \"$prompt\" >'{asked}'@\"$model\"\n\
                  [ ! -e '{reply}'@\"$model\" ] || exec cat '{reply}'@\"$model\"\n\
