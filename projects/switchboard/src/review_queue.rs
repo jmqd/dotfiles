@@ -521,13 +521,15 @@ impl ReviewQueue {
         }
         self.published
             .records
-            .values()
-            .filter(|record| same_work(&record.subject, subject))
-            .map(|record| (record.finished_at, record.answered()))
+            .iter()
+            .filter(|(_, record)| same_work(&record.subject, subject))
+            .map(|(id, record)| (record.finished_at, record.answered(), id))
             // Two readings that ended in one second are told apart by how
-            // much they hold: the later one holds what the earlier held.
-            .max_by_key(|(at, answered)| (*at, answered.len()))
-            .map(|(_, answered)| answered)
+            // much they hold, since the later one holds what the earlier
+            // held, and past that by their ids, so that the choice is the
+            // same every time.
+            .max_by_key(|(at, answered, id)| (*at, answered.len(), *id))
+            .map(|(_, answered, _)| answered)
             .unwrap_or_default()
     }
 
