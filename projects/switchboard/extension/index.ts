@@ -48,15 +48,19 @@ function listed(text: string): string {
 }
 
 export default function switchboard(pi: ExtensionAPI): void {
-  const stateDir = process.env.SWITCHBOARD_STATE_DIR ?? join(
-    process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "switchboard",
+  const xdgState = process.env.XDG_STATE_HOME?.trim();
+  const stateDir = process.env.SWITCHBOARD_STATE_DIR?.trim() || join(
+    xdgState && xdgState.startsWith("/") ? xdgState : join(homedir(), ".local", "state"),
+    "switchboard",
   );
   let ctx: ExtensionContext | undefined;
   let socket: Socket | undefined;
   let stopped = true;
+  let timerStarted = false;
   let connectStarted = 0;
   let nextConnect = 0;
   let working = false;
+  let activeTools: string[] = [];
   let activeTool: string | undefined;
   let queued: string[] = [];
   let partial = "";
@@ -124,7 +128,7 @@ export default function switchboard(pi: ExtensionAPI): void {
           const mode = message.deliverAs === "steer" || message.deliverAs === "aside"
             ? message.deliverAs
             : "followUp";
-          if (ctx.isIdle() && mode === "followUp") {
+          if (ctx.isIdle()) {
             pi.sendUserMessage(message.text, undefined);
           } else {
             pi.sendUserMessage(message.text, { deliverAs: mode as "steer" | "followUp" });
@@ -203,18 +207,22 @@ export default function switchboard(pi: ExtensionAPI): void {
     stopped = false;
     ctx = context;
     working = !context.isIdle();
-    context.setInterval(() => {
-      if (stopped) return;
-      if (socket?.connecting && Date.now() - connectStarted > 10_000) socket.destroy();
-      connect();
-      flush();
-    }, 250);
+    if (!timerStarted) {
+      timerStarted = true;
+      context.setInterval(() => {
+        if (stopped) return;
+        if (socket?.connecting && Date.now() - connectStarted > 10_000) socket.destroy();
+        connect();
+        flush();
+      }, 250);
+    }
     connect();
   });
   const sessionChanged = (_event: unknown, context: ExtensionContext): void => {
     if (stopped) return;
     ctx = context;
     working = !context.isIdle();
+    activeTools = [];
     activeTool = undefined;
     queued = [];
     partial = "";
@@ -234,6 +242,7 @@ export default function switchboard(pi: ExtensionAPI): void {
   pi.on("agent_end", (event, context) => {
     if (stopped) return;
     ctx = context;
+    activeTools = [];
     activeTool = undefined;
     if (!event.willContinue && !context.hasPendingMessages()) {
       working = false;
@@ -247,13 +256,21 @@ export default function switchboard(pi: ExtensionAPI): void {
     if (stopped) return;
     const name = record(event)?.toolName;
     if (typeof name === "string" && name) {
+      activeTools.push(name);
       activeTool = name;
       flush();
     }
   });
-  pi.on("tool_execution_end", () => {
+  pi.on("tool_execution_end", event => {
     if (stopped) return;
-    activeTool = undefined;
+    const name = record(event)?.toolName;
+    if (typeof name === "string" && name) {
+      const idx = activeTools.lastIndexOf(name);
+      if (idx !== -1) activeTools.splice(idx, 1);
+    } else {
+      activeTools.pop();
+    }
+    activeTool = activeTools[activeTools.length - 1];
     flush();
   });
   pi.on("message_update", event => {

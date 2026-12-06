@@ -30,7 +30,7 @@ use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -139,6 +139,17 @@ CREATE TABLE watch_events (
     record     TEXT NOT NULL
 );
 ",
+    "
+CREATE TABLE node_edges (
+    a_uri      TEXT NOT NULL,
+    b_uri      TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    note       TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (a_uri, b_uri, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_watch_events_fired ON watch_events (fired_at DESC, id);
+",
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -207,6 +218,18 @@ pub struct PinnedEdge {
     pub key: ObjectKey,
     pub hint: Option<KindHint>,
     pub note: Option<String>,
+}
+
+/// A manual bidirectional edge connecting any two Switchboard node URIs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeEdgeRecord {
+    pub a_uri: String,
+    pub b_uri: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
 }
 
 /// A durable top-level project grouping workstreams.
@@ -326,11 +349,18 @@ pub struct Pruned {
     pub objects: u64,
     pub branches: u64,
     pub model_replies: u64,
+    pub triage_states: u64,
+    pub watch_events: u64,
 }
 
 impl Pruned {
     pub fn total(&self) -> u64 {
-        self.transcripts + self.objects + self.branches + self.model_replies
+        self.transcripts
+            + self.objects
+            + self.branches
+            + self.model_replies
+            + self.triage_states
+            + self.watch_events
     }
 }
 
@@ -361,7 +391,15 @@ impl Store {
         let mut conn = db.connect()?;
         migrate(&mut conn, now).await?;
         // The directory may be one the user already had; the files are ours.
-        for file in [path.to_owned(), path.with_extension("db-wal")] {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut shm = path.as_os_str().to_owned();
+        shm.push("-shm");
+        for file in [
+            path.to_owned(),
+            std::path::PathBuf::from(wal),
+            std::path::PathBuf::from(shm),
+        ] {
             use std::os::unix::fs::PermissionsExt;
             if file.exists() {
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
@@ -935,6 +973,68 @@ impl Store {
         Ok(())
     }
 
+    pub async fn node_edges(&self) -> Result<Vec<NodeEdgeRecord>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT a_uri, b_uri, kind, note, created_at FROM node_edges ORDER BY created_at DESC",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(NodeEdgeRecord {
+                a_uri: row.get(0)?,
+                b_uri: row.get(1)?,
+                kind: row.get(2)?,
+                note: row.get(3)?,
+                created_at: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn put_node_edge(
+        &self,
+        a_uri: &str,
+        b_uri: &str,
+        kind: &str,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<(), Error> {
+        let (first, second) = if a_uri <= b_uri {
+            (a_uri, b_uri)
+        } else {
+            (b_uri, a_uri)
+        };
+        self.conn
+            .execute(
+                "INSERT INTO node_edges (a_uri, b_uri, kind, note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (a_uri, b_uri, kind) DO UPDATE SET
+                     note = COALESCE(excluded.note, node_edges.note)",
+                (first, second, kind, note, now),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_node_edge(&self, a_uri: &str, b_uri: &str) -> Result<bool, Error> {
+        let (first, second) = if a_uri <= b_uri {
+            (a_uri, b_uri)
+        } else {
+            (b_uri, a_uri)
+        };
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM node_edges WHERE (a_uri = ?1 AND b_uri = ?2) OR (a_uri = ?2 AND b_uri = ?1)",
+                (first, second),
+            )
+            .await?;
+        Ok(removed > 0)
+    }
+
     pub async fn put_reply(
         &self,
         digest: &str,
@@ -1066,8 +1166,13 @@ impl Store {
                 )
                 .await?;
         }
-        self.conn
+        let triage_states = self
+            .conn
             .execute("DELETE FROM triage_states WHERE updated_at < ?1", (cutoff,))
+            .await?;
+        let watch_events = self
+            .conn
+            .execute("DELETE FROM watch_events WHERE fired_at < ?1", (cutoff,))
             .await?;
         Ok(Pruned {
             transcripts,
@@ -1090,6 +1195,8 @@ impl Store {
                     |_, session, used_at| unused(used_at) || of_deleted(session),
                 )
                 .await?,
+            triage_states,
+            watch_events,
         })
     }
 
@@ -1434,6 +1541,8 @@ mod tests {
                 objects: 1,
                 branches: 2,
                 model_replies: 2,
+                triage_states: 0,
+                watch_events: 0,
             }
         );
         let keys = |rows: Vec<(String, Option<String>)>| -> Vec<String> {

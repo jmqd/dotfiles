@@ -72,6 +72,9 @@ pub struct Source {
     /// Failing checks and unresolved review comments reported by GitHub.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<ObjectAnchor>,
+    /// Issues this pull request closes (`owner/repo`, number).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_issues: Vec<(String, u64)>,
     /// The GraphQL node as returned.
     pub record: Value,
 }
@@ -89,6 +92,10 @@ pub type BranchLookup = ((String, String), Option<(ObjectKey, Source)>);
 pub struct BatchResult {
     pub objects: Vec<(ObjectKey, Resolution)>,
     pub branches: Vec<BranchLookup>,
+    /// Open PRs discovered via `author:@me` when `discover_prs` is enabled.
+    pub authored_prs: Vec<(ObjectKey, Source)>,
+    /// Open PRs discovered via `review-requested:@me` when `discover_prs` is enabled.
+    pub review_requested_prs: Vec<(ObjectKey, Source)>,
 }
 
 /// Items (objects + branch queries) per GraphQL request.
@@ -98,7 +105,9 @@ pub const BATCH: usize = 40;
 // mostly the newest, so the first 20 of a long review are all resolved.
 const PULL_REQUEST_FIELDS: &str = "__typename number title prState: state isDraft url \
     createdAt updatedAt headRefName baseRefName reviewDecision mergeStateStatus \
+    repository { nameWithOwner } \
     author { login } \
+    closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } } \
     reviewThreads(last: 20) { totalCount nodes { isResolved isOutdated \
         comments(first: 1) { nodes { url path line bodyText author { login } } } } } \
     commits(last: 1) { nodes { commit { statusCheckRollup { state \
@@ -116,8 +125,8 @@ fn thread_fields() -> String {
 const COMMIT_FIELDS: &str = "__typename \
     ... on Commit { oid messageHeadline url committedDate author { name user { login } } }";
 
-/// Runs one GraphQL query and returns its `data`.
-async fn graphql(gh: &Path, query: &str) -> Result<Value, String> {
+/// Runs one GraphQL query and returns its `(data, top_level_errors)`.
+async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), String> {
     let output = run(
         gh,
         &["api", "graphql", "-f", &format!("query={query}")],
@@ -138,11 +147,22 @@ async fn graphql(gh: &Path, query: &str) -> Result<Value, String> {
             })
         )
     })?;
+    let errors: Vec<String> = body
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     match body.get_mut("data").map(Value::take) {
-        Some(data) if data.is_object() => Ok(data),
+        Some(data) if data.is_object() => Ok((data, errors)),
         _ => Err(format!(
             "gh api graphql returned no data: {}",
-            first_line(&body.to_string())
+            errors
+                .first()
+                .map_or_else(|| first_line(&body.to_string()).to_owned(), Clone::clone)
         )),
     }
 }
@@ -152,13 +172,15 @@ enum RepoItem<'a> {
     Branch(String, &'a str),
 }
 
-/// Looks up `keys` and `branches` (`(repo, branch)`) in one GraphQL request.
+/// Looks up `keys`, `branches` (`(repo, branch)`), and optionally open PRs
+/// (`author:@me` + `review-requested:@me`) in one GraphQL request.
 /// Keys that are not GitHub objects are ignored. `Err` means the whole request
 /// failed and nothing was learned.
 pub async fn resolve_batch(
     gh: &Path,
     keys: &[ObjectKey],
     branches: &[(String, String)],
+    discover_prs: bool,
 ) -> Result<BatchResult, String> {
     let mut by_repo: BTreeMap<&str, Vec<RepoItem<'_>>> = BTreeMap::new();
     for key in keys {
@@ -184,10 +206,12 @@ pub async fn resolve_batch(
             .or_default()
             .push(RepoItem::Branch(format!("b{idx}"), branch.as_str()));
     }
-    if by_repo.is_empty() {
+    if by_repo.is_empty() && !discover_prs {
         return Ok(BatchResult {
             objects: Vec::new(),
             branches: Vec::new(),
+            authored_prs: Vec::new(),
+            review_requested_prs: Vec::new(),
         });
     }
 
@@ -215,7 +239,7 @@ pub async fn resolve_batch(
                     ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } | ObjectKey::Link { .. },
                 ) => {}
                 RepoItem::Branch(alias, branch) => query.push_str(&format!(
-                    " {alias}: pullRequests(headRefName: {}, first: 1, \
+                    " {alias}: pullRequests(headRefName: {}, first: 5, \
                      orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {PULL_REQUEST_FIELDS} }} }}",
                     Value::from(*branch)
                 )),
@@ -223,9 +247,34 @@ pub async fn resolve_batch(
         }
         query.push_str(" }");
     }
+    if discover_prs {
+        query.push_str(&format!(
+            " authored: search(query: \"is:pr is:open author:@me\", type: ISSUE, first: 30) \
+             {{ nodes {{ ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} }} }} \
+             reviewRequested: search(query: \"is:pr is:open review-requested:@me\", type: ISSUE, first: 30) \
+             {{ nodes {{ ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} }} }}"
+        ));
+    }
     query.push_str(" }");
 
-    let data = graphql(gh, &query).await?;
+    let (data, errors) = graphql(gh, &query).await?;
+    // If GitHub returned rate-limit / SAML / auth errors alongside all-null data,
+    // fail the batch instead of caching transient errors as "not found" for 30m.
+    let transient_error = errors.iter().find(|e| {
+        let lower = e.to_ascii_lowercase();
+        lower.contains("rate limit")
+            || lower.contains("saml")
+            || lower.contains("sso")
+            || lower.contains("abuse")
+            || lower.contains("timeout")
+    });
+    if let Some(err) = transient_error
+        && data
+            .as_object()
+            .is_some_and(|obj| obj.values().all(Value::is_null))
+    {
+        return Err(format!("gh api graphql error: {err}"));
+    }
 
     let mut objects = Vec::new();
     let mut branch_out = Vec::new();
@@ -242,7 +291,9 @@ pub async fn resolve_batch(
                 RepoItem::Object(alias, key) => {
                     let resolution = if repository.is_null() {
                         Resolution::Unresolved {
-                            reason: "repository not found or not accessible".into(),
+                            reason: transient_error
+                                .cloned()
+                                .unwrap_or_else(|| "repository not found or not accessible".into()),
                         }
                     } else {
                         match source(&repository[alias]) {
@@ -260,26 +311,79 @@ pub async fn resolve_batch(
                     } else {
                         &repository["pullRequests"]
                     };
-                    let node = &conn["nodes"][0];
-                    let found = source(node).and_then(|src| {
-                        let number = node["number"].as_u64()?;
-                        Some((
+                    let nodes = conn["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+                    // Prefer an open or draft PR over a newer closed/merged PR on a reused branch.
+                    let chosen = nodes
+                        .iter()
+                        .filter_map(|node| {
+                            let src = source(node)?;
+                            let number = node["number"].as_u64()?;
+                            Some((number, src))
+                        })
+                        .max_by_key(|(_, src)| {
+                            matches!(src.state, Some(State::Open | State::Draft))
+                        });
+                    let found = chosen.map(|(number, src)| {
+                        (
                             ObjectKey::GitHub {
                                 repo: (*repo).to_owned(),
                                 number,
                             },
                             src,
-                        ))
+                        )
                     });
                     branch_out.push((((*repo).to_owned(), (*branch).to_owned()), found));
                 }
             }
         }
     }
+
+    let authored_prs = parse_search_prs(&data["authored"]);
+    let review_requested_prs = parse_search_prs(&data["reviewRequested"]);
+
     Ok(BatchResult {
         objects,
         branches: branch_out,
+        authored_prs,
+        review_requested_prs,
     })
+}
+
+fn parse_search_prs(conn: &Value) -> Vec<(ObjectKey, Source)> {
+    let Some(nodes) = conn["nodes"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for node in nodes {
+        let Some(src) = source(node) else {
+            continue;
+        };
+        let Some(number) = node["number"].as_u64() else {
+            continue;
+        };
+        let repo = node["repository"]["nameWithOwner"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .or_else(|| repo_from_github_url(&src.url));
+        let Some(repo) = repo else {
+            continue;
+        };
+        out.push((ObjectKey::GitHub { repo, number }, src));
+    }
+    out
+}
+
+fn repo_from_github_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{name}").to_ascii_lowercase())
 }
 
 fn source(node: &Value) -> Option<Source> {
@@ -306,6 +410,7 @@ fn source(node: &Value) -> Option<Source> {
             let mut anchors = Vec::new();
             let ci_state = parse_ci(node, &mut anchors);
             let unresolved_threads = parse_review_threads(node, &mut anchors);
+            let closing_issues = parse_closing_issues(node);
             Some(Source {
                 kind: SourceKind::PullRequest,
                 title: text(&node["title"])?,
@@ -321,6 +426,7 @@ fn source(node: &Value) -> Option<Source> {
                 merge_state,
                 unresolved_threads,
                 anchors,
+                closing_issues,
                 record: node.clone(),
             })
         }
@@ -344,6 +450,7 @@ fn source(node: &Value) -> Option<Source> {
                 merge_state: None,
                 unresolved_threads: 0,
                 anchors: Vec::new(),
+                closing_issues: Vec::new(),
                 record: node.clone(),
             })
         }
@@ -363,6 +470,7 @@ fn source(node: &Value) -> Option<Source> {
             merge_state: None,
             unresolved_threads: 0,
             anchors: Vec::new(),
+            closing_issues: Vec::new(),
             record: node.clone(),
         }),
         _ => None,
@@ -399,6 +507,8 @@ fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
                             kind: AnchorKind::CheckRun,
                             url: url.to_owned(),
                             label: Some(ellipsize(&format!("check failed: {name}"), 60)),
+                            path: None,
+                            line: None,
                         });
                     }
                 }
@@ -411,6 +521,8 @@ fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
                             kind: AnchorKind::CheckRun,
                             url: url.to_owned(),
                             label: Some(ellipsize(&format!("check failed: {name}"), 60)),
+                            path: None,
+                            line: None,
                         });
                     }
                 }
@@ -421,13 +533,38 @@ fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
     Some(state)
 }
 
+fn parse_closing_issues(node: &Value) -> Vec<(String, u64)> {
+    let Some(nodes) = node["closingIssuesReferences"]["nodes"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in nodes {
+        let Some(number) = item["number"].as_u64().filter(|n| *n > 0) else {
+            continue;
+        };
+        let Some(repo) = item["repository"]["nameWithOwner"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        if !out.contains(&(repo.clone(), number)) {
+            out.push((repo, number));
+        }
+    }
+    out
+}
+
 fn parse_review_threads(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> u32 {
     let Some(threads) = node["reviewThreads"]["nodes"].as_array() else {
         return 0;
     };
     let mut unresolved = 0;
     for thread in threads {
-        if thread["isResolved"].as_bool() == Some(true) {
+        if thread["isResolved"].as_bool() == Some(true)
+            || thread["isOutdated"].as_bool() == Some(true)
+        {
             continue;
         }
         unresolved += 1;
@@ -436,8 +573,11 @@ fn parse_review_threads(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> u32 {
             continue;
         };
         let author = comment["author"]["login"].as_str();
-        let path = comment["path"].as_str();
-        let line = comment["line"].as_u64();
+        let path = comment["path"].as_str().filter(|p| !p.is_empty());
+        let line = comment["line"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0);
         let snippet = comment["bodyText"]
             .as_str()
             .map(|b| b.lines().next().unwrap_or_default().trim())
@@ -459,6 +599,8 @@ fn parse_review_threads(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> u32 {
             kind: AnchorKind::ReviewComment,
             url: url.to_owned(),
             label: (!parts.is_empty()).then(|| ellipsize(&parts.join(" · "), 70)),
+            path: path.map(str::to_owned),
+            line,
         });
     }
     unresolved

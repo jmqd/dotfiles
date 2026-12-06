@@ -57,9 +57,10 @@ const COMMAND_TITLES = {
   "sidebar.filter": "Filter current sidebar",
   "sidebar.inbox": "Triage Inbox sidebar",
   "sidebar.sessions": "Sessions sidebar",
-  "sidebar.workstreams": "Workstreams sidebar",
-  "sidebar.overlaps": "Overlaps sidebar",
-  "sidebar.objects": "PRs, Worktrees & Artifacts",
+  "sidebar.workstreams": "Sessions grouped by workstream",
+  "sidebar.prs": "My Pull Requests sidebar",
+  "sidebar.reviews": "PRs awaiting my review",
+  "sidebar.objects": "Objects (Slack, Issues, Worktrees, Artifacts)",
   "sidebar.watches": "Watches & Reactions sidebar",
   "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
@@ -72,9 +73,9 @@ const COMMAND_TITLES = {
   "picker.objects": "Jump to PR / issue / Slack",
   "slot.alternate": "Previous viewed item",
   "view.workspace": "Main workspace pane",
-  "view.board": "Workstream board",
-  "view.topology": "Topology map",
+  "view.topology": "Interactive object graph",
   "group.consolidate": "Consolidate overlapping sessions",
+  "entity.link": "Link focused object to another object or URL",
   "group.pin": "Pin PR or URL to session",
   "group.muteOverlap": "Mute intentional overlap",
   "workstream.new": "Create or curate durable workstream",
@@ -87,28 +88,28 @@ const COMMAND_TITLES = {
   "batch.prompt": "Prompt all marked sessions",
   "batch.moveWorkstream": "Move marked sessions to stream",
   "batch.closeAcp": "Close marked ACP sessions",
-  "review.open": "Review a session: say what to read",
+  "review.open": "Review session commits via trueflow",
   "review.next": "Next block in review",
   "review.prev": "Previous block in review",
-  "review.approve": "Approve block",
-  "review.reject": "Reject block with a note",
+  "review.approve": "Approve block / Inbox allow",
+  "review.reject": "Reject block / Inbox seen",
   "review.comment": "Comment on block",
   "review.edit": "Open block in editor",
   "help.toggle": "Keyboard shortcuts",
 };
 
 const LEADER_GROUPS = {
-  g: { title: "Groups & Streams", hint: "Consolidate, pin, streams" },
+  g: { title: "Graph & Streams", hint: "Link nodes, consolidate, streams" },
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
-  v: { title: "Stage Views", hint: "Workspace, board, topology" },
-  s: { title: "Sessions", hint: "List, new session" },
+  v: { title: "Views", hint: "Workspace, Graph" },
+  s: { title: "Sessions", hint: "List, new session, local review" },
 };
 
 const SLOT_TABS = [
-  ["chat", "Conversation", null],
-  ["review", "Review", "The review of this session's work (SPC r asks what to read)"],
-  ["details", "Details", null],
+  ["chat", "Chat", null],
+  ["details", "Graph", "Focus graph, linked PRs, worktree & details"],
+  ["review", "Review", "Review local session commits (SPC s r)"],
 ];
 
 /** The review commands, as the Review tab names them beside their keys. */
@@ -138,14 +139,14 @@ const DEFAULT_KEYMAP = {
     " ": "picker.all",
     ".": "entity.act",
     n: "sidebar.inbox",
+    p: "sidebar.prs",
+    r: "sidebar.reviews",
+    o: "sidebar.objects",
     w: "sidebar.workstreams",
-    o: "sidebar.overlaps",
-    p: "sidebar.objects",
     t: "sidebar.watches",
-    r: "review.open",
     Tab: "slot.alternate",
     "g c": "group.consolidate",
-    "g l": "group.pin",
+    "g l": "entity.link",
     "g m": "group.muteOverlap",
     "g w": "workstream.new",
     "a n": "acp.spawn",
@@ -154,12 +155,12 @@ const DEFAULT_KEYMAP = {
     "a x": "acp.abort",
     "s s": "sidebar.sessions",
     "s n": "acp.spawn",
+    "s r": "review.open",
     "t w": "watch.add",
     "m p": "batch.prompt",
     "m w": "batch.moveWorkstream",
     "m x": "batch.closeAcp",
     "v m": "view.workspace",
-    "v b": "view.board",
     "v g": "view.topology",
     "?": "help.toggle",
   },
@@ -169,6 +170,7 @@ const state = {
   graph: null,
   history: null,
   historyLoading: false,
+  graphLoadSeq: 0,
   keymap: DEFAULT_KEYMAP,
   transforms: [],
   pipelines: [
@@ -184,17 +186,27 @@ const state = {
   // The harnesses a session can be started on, as the daemon reports them:
   // each with the command that starts it, and why that cannot run if so.
   harnesses: ["omp", "claude", "gemini", "agy"].map((harness) => ({ harness, program: null, missing: null })),
-  view: "workspace", // "workspace" | "board" | "topology"
-  railMode: "sessions", // "inbox" | "sessions" | "workstreams" | "overlaps" | "objects" | "watches"
-  slot: { target: null, tab: "chat" }, // tab: "chat" | "review" | "details"
+  view: "workspace", // "workspace" | "topology"
+  graphMode: "focus", // "focus" | "global"
+  graphDepth: 2,
+  graphIncludeMentioned: false,
+  railMode: "sessions", // "inbox" | "sessions" | "prs" | "reviews" | "objects" | "watches"
+  sessionsGrouped: false,
+  prsFilter: "mine", // "mine" | "all"
+  objectsFilter: "all", // "all" | "slackThread" | "issue" | "worktree" | "artifact" | "commit" | "link"
+  focusPane: "rail", // "rail" | "stage"
+  slot: { target: null, tab: "chat" }, // tab: "chat" | "details" | "review"
   lastTarget: null,
+  navStack: [],
   pointKey: null,
   railItems: [],
   folded: new Set(["sec:history", "sec:superseded"]),
   marked: new Set(),
   filterText: "",
+  railFilters: new Map(),
   links: new Map(), // sessionId -> LinkView
   acp: { sessions: [], permissions: [] },
+  acpLoaded: false,
   partials: new Map(), // sessionId -> string
   entities: new Map(), // uri -> Entity record
   hoverPinned: false,
@@ -203,6 +215,7 @@ const state = {
   pickerItems: [],
   pickerIndex: 0,
   pickerBadge: "JUMP",
+  sheetTag: null,
 };
 
 let paneChat = null;
@@ -725,39 +738,143 @@ function rebuildEntityIndex() {
 }
 
 function currentPermissions() {
-  const fromAcp = state.acp?.permissions ?? [];
-  if (fromAcp.length > 0) return fromAcp;
+  if (state.acpLoaded) return state.acp?.permissions ?? [];
   return state.graph?.pendingPermissions ?? [];
 }
 
-// --- Selection & Single Wide Main Pane ---
+// --- Selection, Focus Ring & Breadcrumb Navigation History ---
 
 function defaultTarget() {
   const active = state.graph?.sessions.find((s) => !s.supersededBy) ?? state.graph?.sessions[0];
-  return active ? { type: "session", id: active.id, scope: "live" } : null;
+  if (active) return { type: "session", id: active.id, scope: "live" };
+  const pr = state.graph?.objects.find((o) => o.kind === "pullRequest");
+  return pr ? { type: "object", id: pr.id, scope: "live" } : null;
 }
 
 function currentTarget() {
   return state.slot.target ?? defaultTarget();
 }
 
-function openTarget(target) {
-  if (!target) return;
-  const prev = currentTarget();
-  if (prev && (prev.type !== target.type || prev.id !== target.id || prev.scope !== target.scope)) {
-    state.lastTarget = prev;
+function sameTarget(a, b) {
+  return Boolean(a && b && a.type === b.type && a.id === b.id && (a.scope ?? "live") === (b.scope ?? "live"));
+}
+
+function targetLabel(target) {
+  if (!target) return "";
+  const data = scopeData(target.scope ?? "live") ?? state.graph;
+  if (target.type === "session") {
+    return data?.sessions.find((s) => s.id === target.id)?.title ?? target.id;
   }
-  state.slot.target = target;
-  const hash = `#${target.type}=${encodeURIComponent(target.id)}${target.scope === "history" ? "&history" : ""}`;
+  if (target.type === "object") {
+    return data?.objects.find((o) => o.id === target.id)?.label ?? target.id;
+  }
+  if (target.type === "worktree") {
+    return data?.worktrees?.find((w) => w.id === target.id)?.folder ?? target.id;
+  }
+  if (target.type === "artifact") {
+    return data?.artifacts?.find((a) => a.id === target.id)?.title ?? target.id;
+  }
+  if (target.type === "workstream") {
+    return data?.workstreams?.find((w) => w.id === target.id)?.name ?? target.id;
+  }
+  return target.id;
+}
+
+function openTarget(target, opts = {}) {
+  if (!target) return;
+  const normalized = { type: target.type, id: target.id, scope: target.scope ?? "live" };
+  const prev = currentTarget();
+  if (prev && !sameTarget(prev, normalized)) {
+    state.lastTarget = prev;
+    if (!opts.fromHistory) {
+      const top = state.navStack[state.navStack.length - 1];
+      if (!sameTarget(top, prev)) {
+        state.navStack.push(prev);
+        if (state.navStack.length > 20) state.navStack.shift();
+      }
+    }
+  }
+  state.slot.target = normalized;
+  const hash = `#${normalized.type}=${encodeURIComponent(normalized.id)}${normalized.scope === "history" ? "&history" : ""}`;
   if (location.hash !== hash) history.replaceState(null, "", hash);
-  if (state.view !== "workspace") state.view = "workspace";
+  if (!opts.keepView && state.view !== "workspace") state.view = "workspace";
   render();
 }
 
-function setRailMode(mode) {
-  if (!["inbox", "sessions", "workstreams", "overlaps", "objects", "watches"].includes(mode)) return;
+function goBackTarget() {
+  while (state.navStack.length > 0) {
+    const prev = state.navStack.pop();
+    if (prev && !sameTarget(prev, currentTarget())) {
+      openTarget(prev, { fromHistory: true });
+      return true;
+    }
+  }
+  if (state.lastTarget && !sameTarget(state.lastTarget, currentTarget())) {
+    openTarget(state.lastTarget, { fromHistory: true });
+    return true;
+  }
+  return false;
+}
+
+function renderBreadcrumbs(target) {
+  const recent = state.navStack.slice(-4);
+  if (recent.length === 0) return null;
+  const nodes = [
+    el(
+      "button",
+      {
+        type: "button",
+        class: "crumb-btn",
+        title: "Back (SPC Tab)",
+        onclick: () => goBackTarget(),
+      },
+      "← Back",
+    ),
+  ];
+  for (let i = 0; i < recent.length; i += 1) {
+    const crumb = recent[i];
+    const stackIdx = state.navStack.length - recent.length + i;
+    nodes.push(el("span", { class: "crumb-sep" }, "›"));
+    nodes.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "crumb-btn",
+          title: targetLabel(crumb),
+          onclick: () => {
+            state.navStack.splice(stackIdx);
+            openTarget(crumb, { fromHistory: true });
+          },
+        },
+        targetLabel(crumb),
+      ),
+    );
+  }
+  nodes.push(el("span", { class: "crumb-sep" }, "›"));
+  nodes.push(el("span", { class: "crumb-btn is-current" }, targetLabel(target)));
+  return el("div", { class: "breadcrumbs", "aria-label": "Navigation trail" }, nodes);
+}
+
+function setFocusPane(pane) {
+  if (pane !== "rail" && pane !== "stage") return;
+  state.focusPane = pane;
+  $("rail")?.classList.toggle("is-pane-focused", pane === "rail");
+  $("stage")?.classList.toggle("is-pane-focused", pane === "stage");
+}
+
+function setRailMode(mode, opts = {}) {
+  if (!["inbox", "sessions", "prs", "reviews", "objects", "watches"].includes(mode)) return;
+  // Save & restore per-tab filter text so switching tabs never leaves stale hidden lists.
+  state.railFilters.set(state.railMode, state.filterText);
   state.railMode = mode;
+  if (typeof opts.sessionsGrouped === "boolean") state.sessionsGrouped = opts.sessionsGrouped;
+  state.filterText = state.railFilters.get(mode) ?? "";
+  if (typeof railFilterBox !== "undefined" && railFilterBox) {
+    railFilterBox.set(state.filterText);
+  }
   state.pointKey = null;
+  setFocusPane("rail");
   render();
   $("rail-list").focus();
 }
@@ -774,7 +891,7 @@ function setMode(next, chord = "", ran = false) {
 function updateModeBar() {
   const pill = $("mode-pill");
   const labels = {
-    normal: "NORMAL",
+    normal: state.chord ? `NORMAL ${state.chord}` : "NORMAL",
     insert: "INSERT",
     steer: "STEER",
     leader: state.chord ? `SPC ${state.chord}` : "SPC …",
@@ -783,13 +900,13 @@ function updateModeBar() {
   };
   pill.textContent = labels[state.mode] ?? "NORMAL";
   pill.className = `mode-pill mode-${state.mode}`;
-  $("keymap-pill").textContent = state.keymap.preset ?? "hjkl";
   const markPill = $("mark-pill");
   markPill.hidden = state.marked.size === 0;
   markPill.textContent = `${state.marked.size} marked`;
   $("btn-view-workspace").setAttribute("aria-pressed", String(state.view === "workspace"));
-  $("btn-view-board").setAttribute("aria-pressed", String(state.view === "board"));
   $("btn-view-topology").setAttribute("aria-pressed", String(state.view === "topology"));
+  $("rail")?.classList.toggle("is-pane-focused", state.focusPane === "rail");
+  $("stage")?.classList.toggle("is-pane-focused", state.focusPane === "stage");
 
   for (const btn of document.querySelectorAll(".rail-mode-btn")) {
     const on = btn.dataset.railMode === state.railMode;
@@ -800,13 +917,27 @@ function updateModeBar() {
   const graph = state.graph;
   if (graph) {
     const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
-    const waiting = activeSessions.filter((s) => s.activity === "waitingOnUser").length + currentPermissions().length;
+    const waiting =
+      activeSessions.filter((s) => s.activity === "waitingOnUser").length +
+      currentPermissions().length;
     const inboxCount = (graph.inbox ?? []).length;
-    const wsCount = (graph.workstreams ?? []).length;
-    const ovCount = (graph.overlaps ?? []).length;
-    const objCount =
-      graph.objects.length + (graph.worktrees?.length ?? 0) + (graph.artifacts?.length ?? 0);
-    const watchCount = (graph.watches ?? []).filter((w) => w.status === "active").length;
+    const myPrs = graph.objects.filter(
+      (o) =>
+        (o.kind === "pullRequest" || o.kind === "issueOrPullRequest") &&
+        (o.authored || !o.reviewRequested),
+    );
+    const prWarn = myPrs.some(
+      (o) =>
+        (o.state === "open" || o.state === "draft") &&
+        (o.ciState === "failure" || o.reviewDecision === "changesRequested" || o.unresolvedThreads > 0),
+    );
+    const reviewPrs = graph.objects.filter(
+      (o) => o.kind === "pullRequest" && o.reviewRequested && (o.state === "open" || o.state === "draft"),
+    );
+    const otherObjectsCount =
+      graph.objects.filter((o) => o.kind !== "pullRequest").length +
+      (graph.worktrees?.length ?? 0) +
+      (graph.artifacts?.length ?? 0);
 
     const ci = $("count-inbox");
     if (ci) {
@@ -814,18 +945,22 @@ function updateModeBar() {
       ci.classList.toggle("has-warn", inboxCount > 0);
     }
     const cs = $("count-sessions");
-    cs.textContent = String(activeSessions.length);
-    cs.classList.toggle("has-warn", waiting > 0);
-    $("count-workstreams").textContent = String(wsCount);
-    const co = $("count-overlaps");
-    co.textContent = String(ovCount);
-    co.classList.toggle("has-warn", ovCount > 0);
-    $("count-objects").textContent = String(objCount);
-    const cw = $("count-watches");
-    if (cw) {
-      cw.textContent = String((graph.watches ?? []).length);
-      cw.classList.toggle("has-warn", watchCount > 0);
+    if (cs) {
+      cs.textContent = String(activeSessions.length);
+      cs.classList.toggle("has-warn", waiting > 0);
     }
+    const cp = $("count-prs");
+    if (cp) {
+      cp.textContent = String(myPrs.length);
+      cp.classList.toggle("has-warn", prWarn);
+    }
+    const cr = $("count-reviews");
+    if (cr) {
+      cr.textContent = String(reviewPrs.length);
+      cr.classList.toggle("has-warn", reviewPrs.length > 0);
+    }
+    const co = $("count-objects");
+    if (co) co.textContent = String(otherObjectsCount);
   }
 }
 
@@ -855,13 +990,145 @@ function matchesSessionFilter(session, objectsById) {
   );
 }
 
+function prActionRank(o) {
+  if (o.state === "merged") return 50;
+  if (o.state === "closed") return 60;
+  if (o.ciState === "failure") return 0;
+  if (o.reviewDecision === "changesRequested") return 1;
+  if (o.unresolvedThreads > 0) return 2;
+  if (o.mergeState === "dirty") return 3;
+  if (o.state === "draft") return 10;
+  if (o.reviewDecision === "approved") return 15;
+  return 5;
+}
+
+function renderRailSubbar() {
+  const bar = $("rail-subbar");
+  if (!bar) return;
+  const pill = (label, active, onclick) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: "sub-pill",
+        "aria-pressed": String(active),
+        onclick,
+      },
+      label,
+    );
+
+  if (state.railMode === "sessions") {
+    bar.hidden = false;
+    fill(
+      bar,
+      pill("Flat", !state.sessionsGrouped, () => {
+        state.sessionsGrouped = false;
+        renderRail();
+      }),
+      pill("By Stream", state.sessionsGrouped, () => {
+        state.sessionsGrouped = true;
+        renderRail();
+      }),
+      state.sessionsGrouped &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "sub-pill",
+            style: "margin-left:auto",
+            onclick: () => openWorkstreamSheet(null),
+          },
+          "+ Stream",
+        ),
+    );
+    return;
+  }
+
+  if (state.railMode === "prs") {
+    bar.hidden = false;
+    fill(
+      bar,
+      pill("Mine", state.prsFilter === "mine", () => {
+        state.prsFilter = "mine";
+        renderRail();
+      }),
+      pill("All PRs", state.prsFilter === "all", () => {
+        state.prsFilter = "all";
+        renderRail();
+      }),
+    );
+    return;
+  }
+
+  if (state.railMode === "reviews") {
+    bar.hidden = false;
+    fill(
+      bar,
+      el("span", { class: "muted" }, "PRs awaiting your review (review-requested:@me)"),
+    );
+    return;
+  }
+
+  if (state.railMode === "objects") {
+    bar.hidden = false;
+    const kinds = [
+      ["all", "All"],
+      ["slackThread", "Slack"],
+      ["issue", "Issues"],
+      ["worktree", "Worktrees"],
+      ["artifact", "Artifacts"],
+      ["commit", "Commits"],
+    ];
+    fill(
+      bar,
+      kinds.map(([k, lbl]) =>
+        pill(lbl, state.objectsFilter === k, () => {
+          state.objectsFilter = k;
+          renderRail();
+        }),
+      ),
+    );
+    return;
+  }
+
+  if (state.railMode === "watches") {
+    bar.hidden = false;
+    fill(
+      bar,
+      el("strong", { class: "grow" }, "Watches & Reactions"),
+      el("button", { type: "button", class: "sub-pill", onclick: () => openWatchSheet() }, "+ Watch"),
+      el("button", { type: "button", class: "sub-pill", onclick: () => setRailMode("sessions") }, "Done"),
+    );
+    return;
+  }
+
+  bar.hidden = true;
+  fill(bar);
+}
+
 function buildRailModel() {
   const graph = state.graph;
   if (!graph) return [];
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
   const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
-  const projectsById = new Map((graph.projects ?? []).map((p) => [p.id, p]));
   const items = [];
+
+  // Precompute live session counts & matching local worktrees per object.
+  const sessionCounts = new Map();
+  for (const s of graph.sessions) {
+    if (s.supersededBy) continue;
+    for (const e of s.objects) {
+      if (ORDER.indexOf(e.kind) >= ORDER.indexOf("viewed")) {
+        sessionCounts.set(e.object, (sessionCounts.get(e.object) ?? 0) + 1);
+      }
+    }
+  }
+  const prWorktree = new Map();
+  for (const edge of graph.edges ?? []) {
+    if (edge.kind === "checkedOutIn" && edge.from.startsWith("object:") && edge.to.startsWith("worktree:")) {
+      prWorktree.set(edge.from.slice("object:".length), edge.to.slice("worktree:".length));
+    }
+  }
 
   if (state.railMode === "inbox") {
     for (const entry of graph.inbox ?? []) {
@@ -878,13 +1145,6 @@ function buildRailModel() {
   }
 
   if (state.railMode === "watches") {
-    items.push({
-      key: "bar:watches",
-      kind: "bar",
-      buttons: [
-        { label: "+ Schedule Watch", primary: true, run: () => openWatchSheet() },
-      ],
-    });
     for (const w of graph.watches ?? []) {
       const sess = sessionsById.get(w.targetSession);
       const hay = `${w.rawText} ${w.trigger.condition} ${w.trigger.subjectLabel ?? ""} ${w.status} ${sess?.title ?? w.targetSession}`;
@@ -923,20 +1183,46 @@ function buildRailModel() {
     return items;
   }
 
-  if (state.railMode === "sessions") {
-    const perms = currentPermissions();
-    for (const perm of perms) {
-      const s = sessionsById.get(perm.session);
-      if (!matchesTokens(`${perm.title} ${s?.title ?? perm.session}`)) continue;
+  if (state.railMode === "prs" || state.railMode === "reviews") {
+    const isReviews = state.railMode === "reviews";
+    const prs = graph.objects
+      .filter((o) => {
+        if (isReviews) {
+          return o.kind === "pullRequest" && o.reviewRequested;
+        }
+        if (o.kind !== "pullRequest" && o.kind !== "issueOrPullRequest") return false;
+        if (state.prsFilter === "mine") {
+          return o.authored || (!o.reviewRequested && (sessionCounts.get(o.id) ?? 0) > 0) || (!o.reviewRequested && !graph.objects.some((x) => x.authored));
+        }
+        return true;
+      })
+      .filter((o) =>
+        matchesTokens(
+          `${o.label} ${o.repository ?? ""} ${o.headBranch ?? ""} ${o.baseBranch ?? ""} ${o.author ?? ""} ${o.state} ${o.ciState ?? ""} ${o.reviewDecision ?? ""}`,
+        ),
+      )
+      .sort((a, b) => {
+        const ar = prActionRank(a) - prActionRank(b);
+        if (ar !== 0) return ar;
+        const sc = (sessionCounts.get(b.id) ?? 0) - (sessionCounts.get(a.id) ?? 0);
+        if (sc !== 0) return sc;
+        return a.label.localeCompare(b.label);
+      });
+
+    for (const obj of prs) {
       items.push({
-        key: `perm:${perm.requestId}`,
-        uri: `perm:${perm.requestId}`,
-        kind: "perm",
-        perm,
-        session: s,
+        key: `obj:${obj.id}`,
+        uri: `object:${obj.id}`,
+        kind: "object",
+        object: obj,
+        sessionCount: sessionCounts.get(obj.id) ?? 0,
+        hasWorktree: prWorktree.has(obj.id),
       });
     }
+    return items;
+  }
 
+  if (state.railMode === "sessions") {
     const activeLive = graph.sessions.filter(
       (s) => !s.supersededBy && matchesSessionFilter(s, objectsById),
     );
@@ -944,15 +1230,70 @@ function buildRailModel() {
       (s) => s.supersededBy && matchesSessionFilter(s, objectsById),
     );
 
-    for (const s of activeLive) {
-      items.push({
-        key: `live:${s.id}`,
-        uri: `session:${s.id}`,
-        kind: "session",
-        scope: "live",
-        session: s,
-        objectsById,
-      });
+    if (state.sessionsGrouped) {
+      const groupedIds = new Set();
+      for (const ws of graph.workstreams ?? []) {
+        const members = ws.sessions
+          .map((id) => sessionsById.get(id))
+          .filter((s) => s && !s.supersededBy && matchesSessionFilter(s, objectsById));
+        for (const m of members) groupedIds.add(m.id);
+        const wsMatches = matchesTokens(`${ws.name} ${ws.summary ?? ""}`);
+        if (members.length === 0 && !wsMatches) continue;
+        items.push({
+          key: `ws:${ws.id}`,
+          uri: `workstream:${ws.id}`,
+          kind: "workstream",
+          ws,
+          project: null,
+          members,
+          objectsById,
+        });
+        for (const s of members) {
+          items.push({
+            key: `live:${s.id}`,
+            uri: `session:${s.id}`,
+            kind: "session",
+            scope: "live",
+            session: s,
+            objectsById,
+          });
+        }
+      }
+      const solo = activeLive.filter((s) => !groupedIds.has(s.id));
+      if (solo.length > 0) {
+        const secKey = "sec:solo";
+        const folded = state.folded.has(secKey);
+        items.push({
+          key: secKey,
+          kind: "section",
+          title: "Ungrouped",
+          count: solo.length,
+          folded,
+        });
+        if (!folded) {
+          for (const s of solo) {
+            items.push({
+              key: `live:${s.id}`,
+              uri: `session:${s.id}`,
+              kind: "session",
+              scope: "live",
+              session: s,
+              objectsById,
+            });
+          }
+        }
+      }
+    } else {
+      for (const s of activeLive) {
+        items.push({
+          key: `live:${s.id}`,
+          uri: `session:${s.id}`,
+          kind: "session",
+          scope: "live",
+          session: s,
+          objectsById,
+        });
+      }
     }
 
     if (supersededLive.length > 0) {
@@ -1007,171 +1348,97 @@ function buildRailModel() {
     return items;
   }
 
-  if (state.railMode === "workstreams") {
-    items.push({
-      key: "bar:workstreams",
-      kind: "bar",
-      buttons: [
-        { label: "+ Stream", primary: true, run: () => openWorkstreamSheet(null) },
-        { label: "+ Project", primary: false, run: () => openProjectSheet(null) },
-      ],
-    });
-    for (const ws of graph.workstreams ?? []) {
-      const members = ws.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
-      const proj = ws.projectId ? projectsById.get(ws.projectId) : null;
-      const hay = [
-        ws.name,
-        proj?.name ?? "",
-        ws.status ?? "",
-        ws.summary ?? "",
-        ws.decisions ?? "",
-        ...members.map((m) => `${m.title} ${m.shortSummary ?? ""}`),
-      ].join(" ");
-      if (!matchesTokens(hay)) continue;
-      items.push({
-        key: `ws:${ws.id}`,
-        uri: `workstream:${ws.id}`,
-        kind: "workstream",
-        ws,
-        project: proj,
-        members,
-        objectsById,
-      });
-    }
-    const grouped = new Set((graph.workstreams ?? []).flatMap((w) => w.sessions));
-    const solo = graph.sessions.filter(
-      (s) => !s.supersededBy && !grouped.has(s.id) && matchesSessionFilter(s, objectsById),
-    );
-    if (solo.length > 0) {
-      const secKey = "sec:solo";
-      const folded = state.folded.has(secKey);
-      items.push({
-        key: secKey,
-        kind: "section",
-        title: "Ungrouped Sessions",
-        count: solo.length,
-        folded,
-      });
-      if (!folded) {
-        for (const s of solo) {
-          items.push({
-            key: `live:${s.id}`,
-            uri: `session:${s.id}`,
-            kind: "session",
-            scope: "live",
-            session: s,
-            objectsById,
-          });
-        }
-      }
-    }
-    return items;
-  }
-
-  if (state.railMode === "overlaps") {
-    for (const ov of graph.overlaps ?? []) {
-      const sA = sessionsById.get(ov.sessions[0]);
-      const sB = sessionsById.get(ov.sessions[1]);
-      const why = ov.details.map(overlapLabel).join(", ");
-      const hay = `${sA?.title ?? ""} ${sB?.title ?? ""} ${why} ${ov.severity}`;
-      if (!matchesTokens(hay)) continue;
-      const id = overlapId(ov);
-      items.push({
-        key: `overlap:${id}`,
-        uri: `overlap:${id}`,
-        kind: "overlap",
-        overlapId: id,
-        overlap: ov,
-        sessionsById,
-      });
-    }
-    return items;
-  }
-
   if (state.railMode === "objects") {
-    // Count live sessions touching each object (at viewed+ or pinned)
-    const sessionCounts = new Map();
-    for (const s of graph.sessions) {
-      if (s.supersededBy) continue;
-      for (const e of s.objects) {
-        if (ORDER.indexOf(e.kind) >= ORDER.indexOf("viewed")) {
-          sessionCounts.set(e.object, (sessionCounts.get(e.object) ?? 0) + 1);
-        }
-      }
-    }
+    const f = state.objectsFilter;
     const kindRank = {
-      pullRequest: 0,
-      issueOrPullRequest: 1,
-      issue: 2,
-      slackThread: 3,
-      commit: 4,
-      link: 5,
+      slackThread: 0,
+      issue: 1,
+      commit: 2,
+      link: 3,
+      pullRequest: 4,
+      issueOrPullRequest: 5,
     };
-    const sorted = [...graph.objects].sort((a, b) => {
-      const kr = (kindRank[a.kind] ?? 9) - (kindRank[b.kind] ?? 9);
-      if (kr !== 0) return kr;
-      const sc = (sessionCounts.get(b.id) ?? 0) - (sessionCounts.get(a.id) ?? 0);
-      if (sc !== 0) return sc;
-      return a.label.localeCompare(b.label);
-    });
-    for (const obj of sorted) {
-      const hay = `${obj.label} ${obj.kind} ${obj.state} ${obj.headBranch ?? ""} ${obj.url ?? ""}`;
-      if (!matchesTokens(hay)) continue;
-      items.push({
-        key: `obj:${obj.id}`,
-        uri: `object:${obj.id}`,
-        kind: "object",
-        object: obj,
-        sessionCount: sessionCounts.get(obj.id) ?? 0,
-      });
+    if (f !== "worktree" && f !== "artifact") {
+      const objs = [...graph.objects]
+        .filter((o) => {
+          if (f === "all") return o.kind !== "pullRequest";
+          return o.kind === f;
+        })
+        .sort((a, b) => {
+          const kr = (kindRank[a.kind] ?? 9) - (kindRank[b.kind] ?? 9);
+          if (kr !== 0) return kr;
+          const sc = (sessionCounts.get(b.id) ?? 0) - (sessionCounts.get(a.id) ?? 0);
+          if (sc !== 0) return sc;
+          return a.label.localeCompare(b.label);
+        });
+      for (const obj of objs) {
+        const hay = `${obj.label} ${obj.kind} ${obj.repository ?? ""} ${obj.state} ${obj.headBranch ?? ""} ${obj.url ?? ""}`;
+        if (!matchesTokens(hay)) continue;
+        items.push({
+          key: `obj:${obj.id}`,
+          uri: `object:${obj.id}`,
+          kind: "object",
+          object: obj,
+          sessionCount: sessionCounts.get(obj.id) ?? 0,
+          hasWorktree: prWorktree.has(obj.id),
+        });
+      }
     }
 
-    const worktrees = (graph.worktrees ?? []).filter((wt) =>
-      matchesTokens(`${wt.folder} ${wt.path} ${wt.branch ?? ""} ${(wt.modifiedFiles ?? []).join(" ")}`),
-    );
-    if (worktrees.length > 0) {
-      const secKey = "sec:worktrees";
-      const folded = state.folded.has(secKey);
-      items.push({
-        key: secKey,
-        kind: "section",
-        title: "Git Worktrees",
-        count: worktrees.length,
-        folded,
-      });
-      if (!folded) {
-        for (const wt of worktrees) {
+    if (f === "all" || f === "worktree") {
+      const worktrees = (graph.worktrees ?? []).filter((wt) =>
+        matchesTokens(`${wt.folder} ${wt.path} ${wt.branch ?? ""} ${wt.repository ?? ""} ${(wt.modifiedFiles ?? []).join(" ")}`),
+      );
+      if (worktrees.length > 0) {
+        const secKey = "sec:worktrees";
+        const folded = f === "all" && state.folded.has(secKey);
+        if (f === "all") {
           items.push({
-            key: `wt:${wt.id}`,
-            uri: `worktree:${wt.id}`,
-            kind: "worktree",
-            worktree: wt,
+            key: secKey,
+            kind: "section",
+            title: "Git Worktrees",
+            count: worktrees.length,
+            folded,
           });
+        }
+        if (!folded) {
+          for (const wt of worktrees) {
+            items.push({
+              key: `wt:${wt.id}`,
+              uri: `worktree:${wt.id}`,
+              kind: "worktree",
+              worktree: wt,
+            });
+          }
         }
       }
     }
 
-    const artifacts = (graph.artifacts ?? []).filter((art) =>
-      matchesTokens(`${art.title} ${art.kind} ${art.displayPath} ${art.path}`),
-    );
-    if (artifacts.length > 0) {
-      const secKey = "sec:artifacts";
-      const folded = state.folded.has(secKey);
-      items.push({
-        key: secKey,
-        kind: "section",
-        title: "Artifacts & Plans",
-        count: artifacts.length,
-        folded,
-      });
-      if (!folded) {
-        for (const art of artifacts) {
+    if (f === "all" || f === "artifact") {
+      const artifacts = (graph.artifacts ?? []).filter((art) =>
+        matchesTokens(`${art.title} ${art.kind} ${art.displayPath} ${art.path}`),
+      );
+      if (artifacts.length > 0) {
+        const secKey = "sec:artifacts";
+        const folded = f === "all" && state.folded.has(secKey);
+        if (f === "all") {
           items.push({
-            key: `art:${art.id}`,
-            uri: `artifact:${art.id}`,
-            kind: "artifact",
-            artifact: art,
+            key: secKey,
+            kind: "section",
+            title: "Artifacts & Plans",
+            count: artifacts.length,
+            folded,
           });
+        }
+        if (!folded) {
+          for (const art of artifacts) {
+            items.push({
+              key: `art:${art.id}`,
+              uri: `artifact:${art.id}`,
+              kind: "artifact",
+              artifact: art,
+            });
+          }
         }
       }
     }
@@ -1182,6 +1449,7 @@ function buildRailModel() {
 }
 
 function renderRail() {
+  renderRailSubbar();
   const container = $("rail-list");
   const items = buildRailModel();
   state.railItems = items;
@@ -1384,6 +1652,7 @@ function patchRailNode(node, item, active) {
   if (item.kind === "watchEvent") {
     const ev = item.event;
     node.className = ["rail-item", isPoint && "is-point"].filter(Boolean).join(" ");
+    const failed = typeof ev.deliveryStatus === "string" && ev.deliveryStatus.startsWith("failed");
     const sig = `${ev.id}:${ev.deliveryStatus}`;
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
@@ -1392,7 +1661,7 @@ function patchRailNode(node, item, active) {
         el(
           "div",
           { class: "rail-row" },
-          el("span", { class: "badge ok" }, ev.deliveryStatus),
+          el("span", { class: `badge ${failed ? "bad" : "ok"}` }, ev.deliveryStatus),
           el("span", { class: "rail-title" }, ev.reason),
         ),
         el("div", { class: "rail-summary" }, ev.promptSent),
@@ -1613,20 +1882,21 @@ function patchRailNode(node, item, active) {
     node.className = ["rail-item", isActive && "is-active", isPoint && "is-point"]
       .filter(Boolean)
       .join(" ");
-    const dotClass =
-      o.ciState === "failure"
-        ? "ci-failure"
-        : o.ciState === "success"
-          ? "ci-success"
-          : o.state;
+    const dotClass = objectDotClass(o);
     const sig = JSON.stringify([
       o.label,
       o.kind,
+      o.repository,
+      o.author,
       o.state,
       o.ciState,
       o.reviewDecision,
+      o.mergeState,
       o.unresolvedThreads,
+      o.authored,
+      o.reviewRequested,
       item.sessionCount,
+      item.hasWorktree,
     ]);
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
@@ -1637,22 +1907,28 @@ function patchRailNode(node, item, active) {
           { class: "rail-row" },
           el("span", { class: `dot ${dotClass}` }),
           el("span", { class: "rail-title" }, o.label),
-          el("span", { class: "grey-pill" }, KIND[o.kind] ?? o.kind),
+          o.kind !== "pullRequest" && el("span", { class: "grey-pill" }, KIND[o.kind] ?? o.kind),
+          o.reviewRequested && el("span", { class: "badge warn" }, "review"),
         ),
         el(
           "div",
           { class: "rail-foot" },
-          el("span", { class: "rail-sub" }, o.state),
+          o.repository && el("span", { class: "rail-sub mono" }, o.repository.split("/").pop()),
+          o.author && o.reviewRequested && el("span", { class: "rail-sub" }, `@${o.author}`),
+          o.state !== "open" && o.state !== "unknown" && el("span", { class: "rail-sub" }, o.state),
           o.ciState &&
             el(
               "span",
               { class: `badge ${o.ciState === "failure" ? "bad" : o.ciState === "success" ? "ok" : "warn"}` },
-              `CI: ${o.ciState}`,
+              `CI ${o.ciState}`,
             ),
+          o.reviewDecision === "changesRequested" && el("span", { class: "badge bad" }, "changes"),
+          o.reviewDecision === "approved" && el("span", { class: "badge ok" }, "approved"),
           o.unresolvedThreads > 0 &&
             el("span", { class: "badge warn" }, `${o.unresolvedThreads} threads`),
           item.sessionCount > 0 &&
             el("span", { class: "grey-pill" }, plural(item.sessionCount, "session")),
+          item.hasWorktree && item.sessionCount === 0 && el("span", { class: "grey-pill" }, "worktree"),
         ),
       );
       node.onclick = () => {
@@ -1680,6 +1956,12 @@ function patchRailNode(node, item, active) {
     const headline = sessionHeadline(s);
     const dirtyCount = s.worktree?.dirtyCount ?? 0;
     const linkInfo = state.links.get(s.id);
+    const prSig = s.objects
+      .filter((e) => e.main)
+      .map((e) => {
+        const o = item.objectsById?.get(e.object);
+        return [e.object, o?.state, o?.ciState, o?.reviewDecision, o?.unresolvedThreads];
+      });
     const sig = JSON.stringify([
       s.title,
       s.topic,
@@ -1692,7 +1974,7 @@ function patchRailNode(node, item, active) {
       s.unread,
       s.supersededBy,
       marked,
-      s.objects.map((e) => [e.object, e.main]),
+      prSig,
       linkInfo?.activeTool,
     ]);
     if (node.dataset.sig !== sig) {
@@ -1801,15 +2083,10 @@ function objectChip(object, edge, scope) {
 
 function renderWorkspace() {
   $("slots").hidden = state.view !== "workspace";
-  $("board-view").hidden = state.view !== "board";
   $("topology-view").hidden = state.view !== "topology";
 
-  if (state.view === "board") {
-    renderBoard($("board-view"));
-    return;
-  }
   if (state.view === "topology") {
-    void loadGraphDrawing();
+    renderTopologyView();
     return;
   }
 
@@ -1895,8 +2172,11 @@ function renderMainPane(container) {
   patchComposerNode(composer, session, target.scope);
 
   if (state.slot.tab === "details") {
-    body.dataset.mode = "details";
-    fill(body, renderSessionDetailsTab(session, target.scope, data));
+    const detailSig = `details:${target.scope}:${session.id}:${data.version}:${state.graphDepth}:${state.graphIncludeMentioned}`;
+    if (body.dataset.mode !== detailSig) {
+      body.dataset.mode = detailSig;
+      fill(body, renderSessionDetailsTab(session, target.scope, data));
+    }
     return;
   }
   if (state.slot.tab === "review") {
@@ -1941,13 +2221,16 @@ function patchSessionHead(head, session, scope, data) {
       ? (state.graph?.overlaps ?? []).filter((ov) => ov.sessions.includes(session.id))
       : [];
   const headline = sessionHeadline(session);
-  const fullSummary = session.summary?.text ?? null;
+  const shownEdges = session.objects.filter((e) => e.main);
+  const edgeStates = shownEdges.map((e) => {
+    const o = objectsById.get(e.object);
+    return [e.object, e.kind, o?.label, o?.state, o?.ciState, o?.reviewDecision, o?.unresolvedThreads];
+  });
   const sig = JSON.stringify([
     session.id,
     session.title,
     session.topic,
     headline,
-    fullSummary,
     session.activity,
     session.controlMode,
     session.harness,
@@ -1956,12 +2239,12 @@ function patchSessionHead(head, session, scope, data) {
     session.branch,
     session.worktree,
     session.unread,
-    session.workstreamId,
     session.supersededBy,
-    session.objects,
+    edgeStates,
+    session.objects.length,
     sessionOverlaps.length,
     state.slot.tab,
-    state.lastTarget,
+    state.navStack.map((c) => `${c.type}:${c.id}`),
   ]);
   if (head.dataset.sig === sig) return;
   head.dataset.sig = sig;
@@ -1970,47 +2253,26 @@ function patchSessionHead(head, session, scope, data) {
   const wtInfo = wt
     ? [
         wt.folder,
-        wt.branch && `on ${wt.branch}`,
+        session.branch && `on ${session.branch}`,
         wt.ahead > 0 && `↑${wt.ahead}`,
         wt.behind > 0 && `↓${wt.behind}`,
-        wt.dirtyCount > 0 && `${wt.dirtyCount} uncommitted`,
+        wt.dirtyCount > 0 && `${wt.dirtyCount} dirty`,
       ]
         .filter(Boolean)
         .join(" · ")
     : `${session.repository ?? session.folder}${session.branch ? ` · ${session.branch}` : ""}`;
 
-  // The objects the session is about. The rest are evidence, under Details.
-  const shownEdges = session.objects.filter((e) => e.main);
   const otherEdges = session.objects.length - shownEdges.length;
-
-  const deepAnchors = [];
-  for (const edge of shownEdges) {
-    const obj = objectsById.get(edge.object);
-    for (const anchor of [...(edge.anchorDetails ?? []), ...(obj?.anchors ?? [])].slice(0, 3)) {
-      if (!deepAnchors.some((a) => a.url === anchor.url)) deepAnchors.push(anchor);
-    }
-  }
 
   fill(
     head,
+    renderBreadcrumbs({ type: "session", id: session.id, scope }),
     el(
       "div",
       { class: "slot-head-top" },
-      state.lastTarget &&
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn",
-            title: "Back to previous item (SPC Tab)",
-            onclick: () => openTarget(state.lastTarget),
-          },
-          "← Back",
-        ),
       el("span", { class: `dot is-${session.activity}`, title: ACTIVITY[session.activity] }),
       el("h2", { "data-entity": `${scope === "history" ? "history" : "session"}:${session.id}` }, session.title),
       ...sessionGreyPills(session, null, false),
-      el("span", { class: "grey-pill" }, CONTROL_LABELS[session.controlMode] ?? session.controlMode),
       session.supersededBy &&
         el(
           "button",
@@ -2019,7 +2281,7 @@ function patchSessionHead(head, session, scope, data) {
             class: "btn warn",
             onclick: () => openTarget({ type: "session", id: session.supersededBy, scope: "live" }),
           },
-          `Superseded → open active`,
+          "Superseded → active",
         ),
       sessionOverlaps.length > 0 &&
         el(
@@ -2034,46 +2296,14 @@ function patchSessionHead(head, session, scope, data) {
                 scope: "live",
               }),
           },
-          `${plural(sessionOverlaps.length, "overlap")} · Inspect`,
-        ),
-      session.unread &&
-        scope === "live" &&
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn ok",
-            title: "Mark latest turn seen",
-            onclick: () => void markSessionSeen(session),
-          },
-          "✓ Seen",
+          `${plural(sessionOverlaps.length, "overlap")}`,
         ),
       el(
         "button",
         {
           type: "button",
           class: "btn",
-          title: "Schedule free-flow watch on this session (SPC t w)",
-          onclick: () => openWatchSheet({ session: session.id }),
-        },
-        "+ Watch",
-      ),
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn",
-          title: "Pin a PR, issue, Slack thread or URL (SPC g l)",
-          onclick: () => openPinSheet(session.id),
-        },
-        "+ Link",
-      ),
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn",
-          title: "Contextual actions (SPC .)",
+          title: "Actions: link, watch, fork, mark seen (SPC .)",
           onclick: () => openActOnUri(`session:${session.id}`),
         },
         "⋯",
@@ -2092,15 +2322,11 @@ function patchSessionHead(head, session, scope, data) {
         ),
       ),
     ),
-    // Prominent Claude Opus low Short Summary + Full Summary Block
-    (headline || fullSummary) &&
+    headline &&
       el(
         "div",
-        { class: "session-summary-card" },
-        headline && el("p", { class: "session-short-summary" }, headline),
-        fullSummary &&
-          fullSummary !== headline &&
-          el("p", { class: "session-full-summary" }, fullSummary),
+        { class: "session-headline-row" },
+        el("p", { class: "session-headline-text", title: session.summary?.text ?? headline }, headline),
       ),
     el(
       "div",
@@ -2112,7 +2338,7 @@ function patchSessionHead(head, session, scope, data) {
               type: "button",
               class: "chip",
               "data-entity": `worktree:${wt.id}`,
-              title: "Open worktree status & diff buffer",
+              title: "Open worktree focus & diff buffer",
               onclick: () => openTarget({ type: "worktree", id: wt.id, scope: "live" }),
             },
             el("span", { class: `dot sm ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
@@ -2120,30 +2346,16 @@ function patchSessionHead(head, session, scope, data) {
           )
         : el("span", { class: "slot-meta" }, wtInfo),
       shownEdges.map((edge) => objectChip(objectsById.get(edge.object), edge, scope)),
-      deepAnchors.slice(0, 4).map((anchor) =>
-        el(
-          "button",
-          {
-            type: "button",
-            class: `chip ${anchor.kind === "checkRun" ? "bad" : ""}`,
-            "data-entity": `anchor:${encodeURIComponent(JSON.stringify({ session: session.id, ...anchor }))}`,
-            title: `Deep link: ${anchor.url} (press . for actions)`,
-            onclick: () => openExternalUrl(anchor.url),
-          },
-          el("span", { class: `dot sm ${anchor.kind === "checkRun" ? "ci-failure" : "open"}` }),
-          el("span", { class: "label" }, anchor.label ?? anchor.kind),
-        ),
-      ),
       otherEdges > 0 &&
         el(
           "button",
           {
             type: "button",
             class: "chip",
-            title: `${plural(otherEdges, "more object")} this session came by, listed under Details`,
+            title: `${plural(otherEdges, "more object")} in this session's Graph tab`,
             onclick: () => showSlotTab("details"),
           },
-          `+${otherEdges}`,
+          `+${otherEdges} in Graph`,
         ),
     ),
   );
@@ -2190,14 +2402,21 @@ async function refreshPaneChat(target, session) {
   const current = paneChat;
   if (!current || current.loading || current.seen === session.modified) return;
   current.loading = true;
-  const response = await fetch(
-    `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}`,
-  );
-  const page = response.ok ? await response.json() : null;
-  current.loading = false;
+  let response = null;
+  let page = null;
+  try {
+    response = await fetch(
+      `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}`,
+    );
+    page = response.ok ? await response.json() : null;
+  } catch {
+    page = null;
+  } finally {
+    current.loading = false;
+  }
   if (paneChat !== current) return;
   current.seen = session.modified;
-  current.failed = page ? null : response.status;
+  current.failed = page ? null : response?.status ?? "network";
   const at = current.turns?.findIndex((t) => t.id === page?.turns[0]?.id) ?? -1;
   if (page && at > 0) {
     current.turns = [...current.turns.slice(0, at), ...page.turns];
@@ -2216,11 +2435,17 @@ async function loadEarlierTurns(target, session) {
   const current = paneChat;
   if (!current?.earlier || current.loading) return;
   current.loading = true;
-  const response = await fetch(
-    `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}&before=${encodeURIComponent(current.earlier)}`,
-  );
-  const page = response.ok ? await response.json() : null;
-  current.loading = false;
+  let page = null;
+  try {
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}&before=${encodeURIComponent(current.earlier)}`,
+    );
+    page = response.ok ? await response.json() : null;
+  } catch {
+    page = null;
+  } finally {
+    current.loading = false;
+  }
   if (paneChat !== current) return;
   if (page) {
     current.turns = [...page.turns, ...current.turns];
@@ -2348,23 +2573,27 @@ function renderTurnNode(session, scope, turn, running, rerender) {
         ];
       }
       const key = `${session.id}:${turn.id}:${turn.earlierSteps + index}`;
+      const failed = Boolean(step.failed ?? step.isError);
+      const detail = step.detail ?? step.argument ?? "";
+      const output = step.result ?? step.output ?? null;
+      const pending = output === null || output === undefined;
       const toolNode = el(
         "details",
         {
-          class: `tool${step.isError ? " failed" : ""}`,
+          class: `tool${failed ? " failed" : ""}`,
           open: unfoldedTools.has(key),
         },
         el(
           "summary",
           {},
           el("span", { class: "tool-name" }, step.name),
-          step.argument && el("span", { class: "mono" }, step.argument),
-          step.isError && el("span", { class: "badge bad" }, "error"),
+          step.intent && el("span", { class: "muted" }, step.intent),
+          detail && el("span", { class: "mono" }, detail),
+          failed && el("span", { class: "badge bad" }, "error"),
         ),
-        step.output
-          ? el("pre", {}, ...linkifyText(step.output))
-          : step.pending &&
-              el("p", { class: "muted" }, running ? "Running…" : "No result recorded."),
+        !pending
+          ? el("pre", {}, ...linkifyText(String(output)))
+          : el("p", { class: "muted" }, running ? "Running…" : "No result recorded."),
       );
       toolNode.addEventListener("toggle", () => {
         if (toolNode.open) unfoldedTools.add(key);
@@ -2372,12 +2601,19 @@ function renderTurnNode(session, scope, turn, running, rerender) {
       });
       return toolNode;
     }),
-    turn.aborted && el("p", { class: "muted" }, "Stopped."),
-    turn.error && el("p", { class: "muted" }, turn.error),
+    turn.stopReason &&
+      turn.stopReason !== "stop" &&
+      turn.stopReason !== "toolUse" &&
+      el(
+        "p",
+        { class: "muted" },
+        turn.stopReason === "aborted" ? "Stopped." : `Ended: ${turn.stopReason}`,
+      ),
   );
 }
 
 function drawPanePartial(body, session) {
+  if (state.slot.tab !== "chat" || !body?.dataset.mode?.startsWith("chat:")) return;
   const node = partialNode;
   const text = state.partials.get(session.id) ?? "";
   const linkWorking = state.links.get(session.id)?.working === true;
@@ -2455,7 +2691,8 @@ function buildComposerNode() {
   const runTransform = async () => {
     const sid = textarea.dataset.sessionId;
     const draft = textarea.value.trim();
-    if (!sid || !draft || transformBtn.disabled) return;
+    if (!sid || !draft || form.dataset.transformBusy === "1" || transformBtn.disabled) return;
+    form.dataset.transformBusy = "1";
     transformBtn.disabled = true;
     statusEl.textContent = "Transforming draft with graph context…";
     try {
@@ -2469,8 +2706,9 @@ function buildComposerNode() {
         }),
       });
       const data = await resp.json().catch(() => ({}));
+      const stillShown = textarea.dataset.sessionId === sid;
       if (!resp.ok) {
-        statusEl.textContent = data.error ?? `Transform failed (${resp.status})`;
+        if (stillShown) statusEl.textContent = data.error ?? `Transform failed (${resp.status})`;
       } else {
         const prevOriginal = transformHistory.get(sid)?.original ?? draft;
         transformHistory.set(sid, {
@@ -2478,15 +2716,20 @@ function buildComposerNode() {
           transformed: data.transformed,
           steps: data.steps ?? [],
         });
-        box.set(data.transformed);
         drafts.set(sid, data.transformed);
-        statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
-        renderTransformPreview(transformBox, revertBtn, sid);
+        if (stillShown) {
+          box.set(data.transformed);
+          statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
+          renderTransformPreview(transformBox, revertBtn, sid);
+        }
       }
     } catch {
-      statusEl.textContent = "Transform failed: daemon unreachable.";
+      if (textarea.dataset.sessionId === sid) {
+        statusEl.textContent = "Transform failed: daemon unreachable.";
+      }
     } finally {
-      transformBtn.disabled = false;
+      form.dataset.transformBusy = "";
+      transformBtn.disabled = textarea.disabled;
     }
   };
 
@@ -2559,44 +2802,48 @@ function buildComposerNode() {
         e.preventDefault();
         const sid = textarea.dataset.sessionId;
         const text = textarea.value;
-        if (!sid || !text.trim() || sendBtn.disabled) return;
+        if (!sid || !text.trim() || form.dataset.sendBusy === "1" || sendBtn.disabled) return;
+        form.dataset.sendBusy = "1";
         sendBtn.disabled = true;
         statusEl.textContent = "Sending…";
 
-        // Wait for any background ACP warm initiated on Insert focus first.
-        const inflightWarm = warmingSessions.get(sid);
-        if (inflightWarm) await inflightWarm;
+        try {
+          // Wait for any background ACP warm initiated on Insert focus first.
+          const inflightWarm = warmingSessions.get(sid);
+          if (inflightWarm) await inflightWarm;
 
-        let att = attempts.get(sid);
-        if (!att || att.text !== text) {
-          att = { text, id: crypto.randomUUID() };
-          attempts.set(sid, att);
-        }
-        const res = await daemonAction({
-          type: "sessionPrompt",
-          session: sid,
-          text,
-          id: att.id,
-          deliverAs: modeSelect.value,
-        });
-        const shown = textarea.dataset.sessionId === sid;
-        if (shown) sendBtn.disabled = false;
-        if (res.ok) {
-          attempts.delete(sid);
-          drafts.delete(sid);
-          transformHistory.delete(sid);
-          if (shown) {
-            box.set("");
-            statusEl.textContent = "";
-            renderTransformPreview(transformBox, revertBtn, sid);
+          let att = attempts.get(sid);
+          if (!att || att.text !== text) {
+            att = { text, id: crypto.randomUUID() };
+            attempts.set(sid, att);
           }
-          // When an unbridged terminal TUI was automatically forked & superseded
-          // over ACP, follow the newly hosted session immediately.
-          if (res.data?.sessionId && res.data.sessionId !== sid) {
-            openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+          const res = await daemonAction({
+            type: "sessionPrompt",
+            session: sid,
+            text,
+            id: att.id,
+            deliverAs: modeSelect.hidden ? "followUp" : modeSelect.value,
+          });
+          const shown = textarea.dataset.sessionId === sid;
+          if (res.ok) {
+            attempts.delete(sid);
+            drafts.delete(sid);
+            transformHistory.delete(sid);
+            if (shown) {
+              box.set("");
+              statusEl.textContent = "";
+              renderTransformPreview(transformBox, revertBtn, sid);
+            }
+            if (res.data?.sessionId && res.data.sessionId !== sid) {
+              await untilListed(res.data.sessionId);
+              openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+            }
+          } else if (shown) {
+            statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
           }
-        } else if (shown) {
-          statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
+        } finally {
+          form.dataset.sendBusy = "";
+          sendBtn.disabled = textarea.disabled;
         }
       },
     },
@@ -2684,18 +2931,32 @@ function patchComposerNode(form, session, scope) {
 
   const replyable = canDriveSession(session);
   textarea.disabled = !replyable;
-  sendBtn.disabled = !replyable;
-  if (transformBtn) transformBtn.disabled = !replyable;
-  // A session in a terminal that is not connected cannot be typed into:
-  // sending forks it. The button says so before it is pressed.
-  const forks = replyable && session.controlMode === "externalLiveTui";
-  sendBtn.textContent = forks ? "Fork & send" : desiredMode === "steer" ? "Steer" : "Send";
-
+  sendBtn.disabled = !replyable || form.dataset.sendBusy === "1";
+  if (transformBtn) {
+    transformBtn.disabled = !replyable || form.dataset.transformBusy === "1";
+  }
+  if (pipeSelect) pipeSelect.disabled = !replyable;
   const working =
     session.activity === "working" ||
     state.links.get(session.id)?.working === true ||
     state.acp.sessions.some((s) => s.session === session.id && s.working);
-  stopBtn.hidden = !working || (session.controlMode !== "acpHosted" && session.controlMode !== "bridgeAttached");
+  const canSteer =
+    session.controlMode === "bridgeAttached" ||
+    state.acp.sessions.some((s) => s.session === session.id && s.supportsSteering);
+  // Hide delivery-mode selector unless the session is actively running and supports steering.
+  modeSelect.hidden = !replyable || !working || !canSteer;
+  modeSelect.disabled = !replyable;
+  // A session in a terminal that is not connected cannot be typed into:
+  // sending forks it. The button says so before it is pressed.
+  const forks = replyable && session.controlMode === "externalLiveTui";
+  sendBtn.textContent = forks
+    ? "Fork & send"
+    : !modeSelect.hidden && desiredMode === "steer"
+      ? "Steer"
+      : "Send";
+
+  stopBtn.hidden =
+    !working || (session.controlMode !== "acpHosted" && session.controlMode !== "bridgeAttached");
 
   if (!replyable) {
     statusEl.textContent =
@@ -3386,10 +3647,522 @@ async function sendReviewNote(current, key, to) {
 
 // --- Session Details, Workstream Detail, Overlap Detail & Full Object Backtrace ---
 
+// --- Unified Focus / Pivot Re-Topological Graph & Bidirectional Linking ---
+
+function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(typeof child === "string" || typeof child === "number" ? document.createTextNode(String(child)) : child);
+  }
+  return node;
+}
+
+function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
+  if (!focusUri || !graph || typeof retopologizeAround !== "function") return null;
+  const layout = retopologizeAround(graph, focusUri, {
+    maxDepth: state.graphDepth,
+    includeMentioned: state.graphIncludeMentioned,
+  });
+  if (!layout) return null;
+
+  const directCount = layout.neighbors.totalDirect;
+  const transitiveCount = layout.neighbors.totalTransitive;
+  const countLabel =
+    directCount === 0
+      ? "0 direct edges"
+      : transitiveCount > 0
+        ? `${directCount} direct · ${transitiveCount} 2-hop`
+        : `${directCount} direct`;
+
+  const head = el(
+    "div",
+    { class: "focus-graph-head" },
+    el("h3", {}, opts.title ?? "Relationship Graph"),
+    el("span", { class: "grey-pill" }, countLabel),
+    el(
+      "div",
+      { class: "seg-group", role: "group", "aria-label": "Graph depth" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: `sub-pill${state.graphDepth === 1 ? " is-active" : ""}`,
+          onclick: () => {
+            state.graphDepth = 1;
+            render();
+          },
+        },
+        "1-hop",
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: `sub-pill${state.graphDepth === 2 ? " is-active" : ""}`,
+          onclick: () => {
+            state.graphDepth = 2;
+            render();
+          },
+        },
+        "2-hop",
+      ),
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: `sub-pill${state.graphIncludeMentioned ? " is-active" : ""}`,
+        title: "Include low-signal text mentions",
+        onclick: () => {
+          state.graphIncludeMentioned = !state.graphIncludeMentioned;
+          render();
+        },
+      },
+      state.graphIncludeMentioned ? "✓ mentions" : "+ mentions",
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        title: "Link this node to any session, PR, Slack thread, issue, or URL (SPC g l)",
+        onclick: () => openLinkNodesSheet(focusUri),
+      },
+      "+ Link…",
+    ),
+    opts.showOpenWorkspace &&
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: () => {
+            const parsed = parseNodeUri(focusUri);
+            if (parsed) openTarget({ ...parsed, scope });
+          },
+        },
+        "Open in Workspace",
+      ),
+  );
+
+  if (layout.links.length === 0) {
+    return el(
+      "section",
+      { class: "focus-graph-card" },
+      head,
+      el(
+        "p",
+        { class: "muted m0" },
+        "No cataloged edges yet. Click “+ Link…” (SPC g l) to connect this to a session, PR, Slack thread, issue, or worktree.",
+      ),
+    );
+  }
+
+  const showLabels = layout.links.length <= 16;
+  const colHeads = layout.columns.map((c) =>
+    svgEl("text", { class: "fg-col-head", x: c.x, y: 18 }, `${c.label} (${c.count})`),
+  );
+
+  const edgeNodes = [];
+  for (const lk of layout.links) {
+    const mx = (lk.x1 + lk.x2) / 2;
+    const d = `M ${lk.x1} ${lk.y1} C ${mx} ${lk.y1}, ${mx} ${lk.y2}, ${lk.x2} ${lk.y2}`;
+    edgeNodes.push(
+      svgEl("path", {
+        class: `fg-edge color-${lk.color} hop-${lk.hop}`,
+        d,
+      }),
+    );
+    if (showLabels && lk.hop === 1 && lk.label) {
+      edgeNodes.push(
+        svgEl(
+          "text",
+          {
+            class: "fg-edge-label",
+            x: mx,
+            y: (lk.y1 + lk.y2) / 2 - 4,
+            "text-anchor": "middle",
+          },
+          clipText(lk.label, 14),
+        ),
+      );
+    }
+  }
+
+  const nodeGroups = layout.placed.map((p) => {
+    const isFocus = p.col === "focus";
+    const pivot = () => {
+      if (p.uri === focusUri) return;
+      const parsed = parseNodeUri(p.uri);
+      if (!parsed) return;
+      const nextScope = parsed.type === "session" && !p.node.live ? "history" : scope;
+      openTarget({ ...parsed, scope: nextScope }, { keepView: Boolean(opts.keepView) });
+    };
+    const edgeDesc = p.edge
+      ? ` — ${p.edge.label || RELATION_LABEL[p.edge.kind] || p.edge.kind}`
+      : "";
+    return svgEl(
+      "g",
+      {
+        class: `fg-node${isFocus ? " is-focus" : ""}`,
+        "data-entity": p.uri,
+        tabindex: "0",
+        role: "button",
+        "aria-label": `${p.node.badge ?? p.node.type}: ${p.node.label}`,
+        onclick: pivot,
+        onkeydown: (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            pivot();
+          }
+        },
+      },
+      svgEl("title", {}, `${p.node.label}${p.node.sub ? ` (${p.node.sub})` : ""}${edgeDesc}`),
+      svgEl("rect", { x: p.x, y: p.y, width: p.w, height: p.h, rx: 7, ry: 7 }),
+      svgEl("circle", {
+        class: `fg-dot is-${p.node.dotClass}`,
+        cx: p.x + 12,
+        cy: p.y + (isFocus ? 20 : 16),
+        r: 4,
+      }),
+      p.node.badge &&
+        svgEl(
+          "text",
+          {
+            class: "fg-node-badge",
+            x: p.x + p.w - 8,
+            y: p.y + (isFocus ? 21 : 17),
+            "text-anchor": "end",
+          },
+          clipText(p.node.badge, 10),
+        ),
+      svgEl(
+        "text",
+        {
+          class: "fg-node-title",
+          x: p.x + 22,
+          y: p.y + (isFocus ? 22 : 18),
+        },
+        clipText(p.node.label, isFocus ? 22 : 18),
+      ),
+      p.node.sub &&
+        svgEl(
+          "text",
+          {
+            class: "fg-node-sub",
+            x: p.x + 22,
+            y: p.y + (isFocus ? 41 : 33),
+          },
+          clipText(p.node.sub, isFocus ? 30 : 26),
+        ),
+    );
+  });
+
+  const svg = svgEl(
+    "svg",
+    {
+      class: "focus-graph-svg",
+      viewBox: `0 0 ${layout.width} ${layout.height}`,
+      width: layout.width,
+      height: layout.height,
+      role: "img",
+      "aria-label": `Graph centered on ${layout.focus.label}`,
+    },
+    colHeads,
+    edgeNodes,
+    nodeGroups,
+  );
+
+  const hiddenTotal = layout.truncated.left + layout.truncated.right + layout.truncated.outer;
+  return el(
+    "section",
+    { class: "focus-graph-card" },
+    head,
+    el("div", { class: "focus-graph-wrap" }, svg),
+    el(
+      "div",
+      { class: "slot-meta" },
+      [
+        "Click any node to pivot the graph around it.",
+        hiddenTotal > 0 && `${hiddenTotal} additional neighbor(s) listed in cards below.`,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    ),
+  );
+}
+
+function openLinkNodesSheet(sourceUri) {
+  const resolvedSource = sourceUri || nodeUriOf(currentTarget()) || resolveUriAtPoint();
+  if (!resolvedSource || !parseNodeUri(resolvedSource)) {
+    notifyError("Focus a session, PR, object, worktree, artifact, or workstream first.");
+    return;
+  }
+  const graph = state.graph;
+  const nodes = typeof indexGraphNodes === "function" ? indexGraphNodes(graph) : new Map();
+  const sourceNode = nodes.get(resolvedSource);
+  const candidates = [...nodes.values()]
+    .filter((n) => n.uri !== resolvedSource && !n.superseded)
+    .map((n) => ({
+      uri: n.uri,
+      label: n.label,
+      badge: n.badge,
+      sub: n.sub,
+      hay: `${n.label} ${n.sub} ${n.badge} ${n.uri} ${n.url ?? ""}`.toLowerCase(),
+    }));
+
+  let selectedUri = "";
+  const listNode = el("ul", { class: "plain" });
+  const link = async (explicitTarget = null) => {
+    const target = (explicitTarget || selectedUri || targetBox.value()).trim();
+    if (!target) {
+      targetBox.status("Pick a cataloged node below or enter a URL / owner/repo#N.", "bad");
+      return;
+    }
+    const res = await daemonAction({
+      type: "linkNodes",
+      a: resolvedSource,
+      b: target,
+      note: noteBox.value().trim() || null,
+    });
+    if (res.ok) closeSheet();
+  };
+
+  const renderCandidates = () => {
+    const q = targetBox.value().trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/) : [];
+    const hits = candidates.filter((c) => tokens.every((t) => c.hay.includes(t))).slice(0, 12);
+    selectedUri = hits.length === 1 ? hits[0].uri : "";
+    fill(
+      listNode,
+      hits.length === 0
+        ? el(
+            "li",
+            { class: "muted" },
+            q
+              ? "No cataloged node matches — press Enter to link as a URL or owner/repo#N reference."
+              : "No other cataloged nodes yet.",
+          )
+        : hits.map((c) =>
+            el(
+              "li",
+              {},
+              el(
+                "button",
+                {
+                  type: "button",
+                  class: "wk-row",
+                  onclick: () => void link(c.uri),
+                },
+                el("span", { class: "grey-pill" }, c.badge || "node"),
+                el("span", { class: "wk-label" }, c.label),
+                c.sub && el("span", { class: "wk-meta" }, clipText(c.sub, 32)),
+              ),
+            ),
+          ),
+    );
+  };
+
+  const targetBox = textBox({
+    label: "Search node or paste URL / owner/repo#N",
+    placeholder: "Filter sessions, PRs, Slack, issues… or paste https://… / owner/repo#42",
+    submit: "link",
+    cancel: "close",
+    onInput: () => {
+      selectedUri = "";
+      renderCandidates();
+    },
+    onSubmit: () => void link(),
+  });
+  const noteBox = textBox({
+    label: "Note (optional)",
+    placeholder: "Why these are linked (optional)",
+    submit: "link",
+    cancel: "close",
+    onSubmit: () => void link(),
+  });
+
+  renderCandidates();
+  openSheet([
+    el("h3", { class: "m0" }, `Link “${sourceNode?.label ?? resolvedSource}”`),
+    el("p", { class: "muted m0" }, "Creates a bidirectional graph edge visible from both objects."),
+    el("label", { class: "field-group" }, "Target node, URL, or owner/repo#N", targetBox.node),
+    el("label", { class: "field-group" }, "Note", noteBox.node),
+    listNode,
+    el(
+      "div",
+      { class: "chips" },
+      el("button", { type: "button", class: "btn primary", onclick: () => void link() }, "Link"),
+      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+    ),
+  ]);
+  targetBox.focus();
+}
+
+function drivePrInSession(detail, data) {
+  const graph = data ?? state.graph;
+  const worktrees = graph?.worktrees ?? [];
+  const sessions = graph?.sessions ?? [];
+  const edges = graph?.edges ?? [];
+  const objUri = `object:${detail.id}`;
+
+  // 1. Prefer a worktree already checked out on this PR's headBranch (or linked via CheckedOutIn).
+  let matchedWt = null;
+  for (const e of edges) {
+    if (e.kind !== "checkedOutIn") continue;
+    const other = e.from === objUri ? e.to : e.to === objUri ? e.from : null;
+    if (other?.startsWith("worktree:")) {
+      matchedWt = worktrees.find((w) => w.id === other.slice(9)) ?? null;
+      if (matchedWt) break;
+    }
+  }
+  if (!matchedWt && detail.headBranch) {
+    matchedWt =
+      worktrees.find(
+        (w) =>
+          w.branch === detail.headBranch &&
+          (!detail.repository || !w.repository || w.repository === detail.repository),
+      ) ?? null;
+  }
+
+  // 2. Otherwise locate any local worktree / session in the same repository for a sibling worktree.
+  let repoCwd = null;
+  if (!matchedWt && detail.repository) {
+    const repoShort = detail.repository.split("/").pop();
+    const sameRepoWt = worktrees.find(
+      (w) => w.repository === detail.repository || (repoShort && w.folder === repoShort),
+    );
+    const sameRepoSess = sessions.find(
+      (s) => s.repository === detail.repository || (repoShort && s.folder === repoShort),
+    );
+    repoCwd = sameRepoWt?.path ?? sameRepoSess?.cwd ?? null;
+  }
+
+  const refLabel = shortObjectRef(detail) || detail.label;
+  let prompt;
+  if (detail.reviewRequested && !detail.authored) {
+    prompt = `Review PR ${detail.label}${detail.url ? ` (${detail.url})` : ""} on branch \`${detail.headBranch ?? "HEAD"}\` against \`${detail.baseBranch ?? "main"}\`. Inspect the diff for correctness, edge cases, and test coverage, and summarize concrete review feedback.`;
+  } else {
+    const focus = [];
+    if (detail.ciState === "failure") {
+      const checks = (detail.anchors ?? [])
+        .filter((a) => a.kind === "checkRun")
+        .map((a) => a.label)
+        .filter(Boolean)
+        .slice(0, 4);
+      focus.push(checks.length > 0 ? `failing CI (${checks.join(", ")})` : "failing CI checks");
+    }
+    if (detail.reviewDecision === "changesRequested") focus.push("requested changes");
+    if (detail.unresolvedThreads > 0) {
+      const files = [...new Set((detail.anchors ?? []).map((a) => a.path).filter(Boolean))].slice(0, 4);
+      focus.push(
+        `${plural(detail.unresolvedThreads, "unresolved review thread")}${files.length > 0 ? ` (${files.join(", ")})` : ""}`,
+      );
+    }
+    prompt = `Drive PR ${detail.label}${detail.url ? ` (${detail.url})` : ""} forward to merge.${focus.length > 0 ? ` Focus on: ${focus.join("; ")}.` : ""} Inspect the current branch state, address open items, and verify tests pass.`;
+  }
+
+  if (matchedWt) {
+    chooseHarness(`Drive ${refLabel}`, (harness) =>
+      openSpawnSheet({
+        harness,
+        cwd: matchedWt.path,
+        prompt,
+        autoLinkUri: objUri,
+      }),
+    );
+  } else if (repoCwd && detail.headBranch) {
+    chooseHarness(`Worktree for ${refLabel}`, (harness) =>
+      openSpawnWorktreeSheet({
+        harness,
+        sourceCwd: repoCwd,
+        branch: detail.headBranch,
+        prompt,
+        autoLinkUri: objUri,
+      }),
+    );
+  } else {
+    chooseHarness(`Drive ${refLabel}`, (harness) =>
+      openSpawnSheet({
+        harness,
+        cwd: activeSession()?.cwd ?? "",
+        prompt,
+        autoLinkUri: objUri,
+      }),
+    );
+  }
+}
+
 function renderSessionDetailsTab(session, scope, data) {
   const objectsById = new Map(data.objects.map((o) => [o.id, o]));
   const wt = session.worktree;
+  const sessionOverlaps =
+    scope === "live"
+      ? (data.overlaps ?? []).filter((ov) => ov.sessions.includes(session.id))
+      : [];
+  const summaryText = session.summary?.text ?? null;
+
   return [
+    renderFocusGraphSection(`session:${session.id}`, scope, data, {
+      title: "Session Relationship Graph",
+    }),
+    summaryText &&
+      el(
+        "div",
+        { class: "detail-section meta-card" },
+        el("h3", {}, "Summary"),
+        el("p", { class: "m0" }, summaryText),
+      ),
+    scope === "live" &&
+      el(
+        "div",
+        { class: "detail-section" },
+        el(
+          "div",
+          { class: "chips" },
+          el(
+            "button",
+            { type: "button", class: "btn", onclick: () => openLinkNodesSheet(`session:${session.id}`) },
+            "+ Link PR / Object…",
+          ),
+          el(
+            "button",
+            { type: "button", class: "btn", onclick: () => openWatchSheet({ session: session.id }) },
+            "+ Watch",
+          ),
+          session.unread &&
+            el(
+              "button",
+              { type: "button", class: "btn", onclick: () => void markSessionSeen(session) },
+              "Mark Seen",
+            ),
+          sessionOverlaps.length > 0 &&
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn warn",
+                onclick: () => openTarget({ type: "overlap", id: overlapId(sessionOverlaps[0]), scope: "live" }),
+              },
+              `⚠ ${plural(sessionOverlaps.length, "overlap")}`,
+            ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () => openMoveWorkstreamSheet([session.id]),
+            },
+            "Move Stream…",
+          ),
+        ),
+      ),
     el(
       "div",
       { class: "detail-section meta-card" },
@@ -3493,14 +4266,18 @@ function renderSessionDetailsTab(session, scope, data) {
 function renderWorkstreamInPane(container, target) {
   const graph = state.graph;
   const ws = (graph?.workstreams ?? []).find((w) => w.id === target.id);
-  container.dataset.kind = `workstream:${target.id}`;
+  const sig = `workstream:${target.id}:${graph?.version ?? 0}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
+  if (container.dataset.kind === sig) return;
+  const sameEntity = container.dataset.entityKey === `workstream:${target.id}`;
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
+  container.dataset.kind = sig;
+  container.dataset.entityKey = `workstream:${target.id}`;
   if (!ws) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Workstream is no longer active.")));
     return;
   }
   const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
-  const project = ws.projectId ? (graph.projects ?? []).find((p) => p.id === ws.projectId) : null;
   const members = ws.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
   const wsOverlaps = (graph.overlaps ?? []).filter(
     (ov) => ws.sessions.includes(ov.sessions[0]) && ws.sessions.includes(ov.sessions[1]),
@@ -3511,13 +4288,11 @@ function renderWorkstreamInPane(container, target) {
     el(
       "div",
       { class: "slot-head" },
+      renderBreadcrumbs(target),
       el(
         "div",
         { class: "slot-head-top" },
-        state.lastTarget &&
-          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
         el("h2", { "data-entity": `workstream:${ws.id}` }, ws.name),
-        project && el("span", { class: "grey-pill" }, project.name),
         el("span", { class: "badge" }, ws.status ?? "active"),
         ws.durable && el("span", { class: "grey-pill" }, "durable"),
         ws.inferred && el("span", { class: "grey-pill" }, "model grouped"),
@@ -3562,6 +4337,9 @@ function renderWorkstreamInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
+      renderFocusGraphSection(`workstream:${ws.id}`, "live", graph, {
+        title: "Workstream Graph",
+      }),
       ws.decisions &&
         el(
           "div",
@@ -3645,22 +4423,37 @@ function renderWorkstreamInPane(container, target) {
         ),
     ),
   );
+  if (sameEntity && prevScroll > 0) {
+    const body = container.querySelector(":scope > .slot-body");
+    if (body) body.scrollTop = prevScroll;
+  }
 }
 
 async function renderWorktreeInPane(container, target) {
   const graph = state.graph;
   const wt = (graph?.worktrees ?? []).find((w) => w.id === target.id);
-  const key = `worktree:${target.id}:${graph?.version ?? 0}`;
+  const entityKey = `worktree:${target.id}`;
+  const key = `${entityKey}:${graph?.version ?? 0}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
   if (container.dataset.kind === key) return;
+  const sameEntity = container.dataset.entityKey === entityKey;
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = key;
+  container.dataset.entityKey = entityKey;
   if (!wt) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Worktree is no longer active.")));
     return;
   }
-  fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Reading uncommitted diff hunks…")));
-  const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`);
-  if (container.dataset.kind !== key) return;
-  const diff = resp.ok ? await resp.json() : null;
+  if (!sameEntity) {
+    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Reading uncommitted diff hunks…")));
+  }
+  let diff = null;
+  try {
+    const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`);
+    if (container.dataset.kind !== key) return;
+    diff = resp.ok ? await resp.json() : null;
+  } catch {
+    if (container.dataset.kind !== key) return;
+  }
   const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
   const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
   const wtSessions = (wt.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
@@ -3671,11 +4464,10 @@ async function renderWorktreeInPane(container, target) {
     el(
       "div",
       { class: "slot-head" },
+      renderBreadcrumbs(target),
       el(
         "div",
         { class: "slot-head-top" },
-        state.lastTarget &&
-          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
         el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
         el("h2", { class: "mono", "data-entity": `worktree:${wt.id}` }, wt.folder),
         wt.branch && el("span", { class: "grey-pill" }, wt.branch),
@@ -3714,6 +4506,9 @@ async function renderWorktreeInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
+      renderFocusGraphSection(`worktree:${wt.id}`, "live", graph, {
+        title: "Worktree Graph",
+      }),
       wtSessions.length > 0 &&
         el(
           "div",
@@ -3772,22 +4567,37 @@ async function renderWorktreeInPane(container, target) {
       ),
     ),
   );
+  if (sameEntity && prevScroll > 0) {
+    const body = container.querySelector(":scope > .slot-body");
+    if (body) body.scrollTop = prevScroll;
+  }
 }
 
 async function renderArtifactInPane(container, target) {
   const graph = state.graph;
   const art = (graph?.artifacts ?? []).find((a) => a.id === target.id);
-  const key = `artifact:${target.id}:${art?.modified ?? 0}`;
+  const entityKey = `artifact:${target.id}`;
+  const key = `${entityKey}:${art?.modified ?? 0}:${graph?.version ?? 0}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
   if (container.dataset.kind === key) return;
+  const sameEntity = container.dataset.entityKey === entityKey;
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = key;
+  container.dataset.entityKey = entityKey;
   if (!art) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Artifact no longer listed.")));
     return;
   }
-  fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading artifact…")));
-  const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
-  if (container.dataset.kind !== key) return;
-  const detail = resp.ok ? await resp.json() : null;
+  if (!sameEntity) {
+    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading artifact…")));
+  }
+  let detail = null;
+  try {
+    const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
+    if (container.dataset.kind !== key) return;
+    detail = resp.ok ? await resp.json() : null;
+  } catch {
+    if (container.dataset.kind !== key) return;
+  }
   const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
   const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
   const writers = (art.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
@@ -3797,11 +4607,10 @@ async function renderArtifactInPane(container, target) {
     el(
       "div",
       { class: "slot-head" },
+      renderBreadcrumbs(target),
       el(
         "div",
         { class: "slot-head-top" },
-        state.lastTarget &&
-          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
         el("h2", { "data-entity": `artifact:${art.id}` }, art.title),
         el("span", { class: "grey-pill" }, art.kind),
         el(
@@ -3824,6 +4633,9 @@ async function renderArtifactInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
+      renderFocusGraphSection(`artifact:${art.id}`, "live", graph, {
+        title: "Artifact Graph",
+      }),
       writers.length > 0 &&
         el(
           "div",
@@ -3846,12 +4658,22 @@ async function renderArtifactInPane(container, target) {
       ),
     ),
   );
+  if (sameEntity && prevScroll > 0) {
+    const body = container.querySelector(":scope > .slot-body");
+    if (body) body.scrollTop = prevScroll;
+  }
 }
 
 function renderWatchInPane(container, target) {
   const graph = state.graph;
   const w = (graph?.watches ?? []).find((x) => x.id === target.id);
-  container.dataset.kind = `watch:${target.id}:${graph?.version ?? 0}`;
+  const entityKey = `watch:${target.id}`;
+  const sig = `${entityKey}:${graph?.version ?? 0}:${state.navStack.length}`;
+  if (container.dataset.kind === sig) return;
+  const sameEntity = container.dataset.entityKey === entityKey;
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
+  container.dataset.kind = sig;
+  container.dataset.entityKey = entityKey;
   if (!w) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Watch has been removed.")));
     return;
@@ -3867,15 +4689,16 @@ function renderWatchInPane(container, target) {
     el(
       "div",
       { class: "slot-head" },
+      renderBreadcrumbs(target),
       el(
         "div",
         { class: "slot-head-top" },
-        state.lastTarget &&
-          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
         el("span", { class: `badge ${tone}` }, w.status),
         el("h2", { "data-entity": `watch:${w.id}` }, w.trigger.condition),
         el("span", { class: "grey-pill" }, w.repeat),
-        w.trigger.compiledByModel && el("span", { class: "grey-pill" }, "LLM compiled"),
+        w.trigger.predicate
+          ? el("span", { class: "badge ok" }, `fast rule: ${w.trigger.predicate}`)
+          : w.trigger.compiledByModel && el("span", { class: "grey-pill" }, "LLM evaluated"),
         el(
           "button",
           {
@@ -3916,7 +4739,7 @@ function renderWatchInPane(container, target) {
       el(
         "div",
         { class: "session-summary-card" },
-        el("p", { class: "session-short-summary" }, `Free-flow watch: “${w.rawText}”`),
+        el("p", { class: "session-short-summary" }, `Watch: “${w.rawText}”`),
         el("p", { class: "session-full-summary" }, `Action prompt template: ${w.trigger.promptTemplate}`),
       ),
     ),
@@ -3932,6 +4755,7 @@ function renderWatchInPane(container, target) {
           { class: "kv m0" },
           el("dt", {}, "Events"),
           el("dd", {}, w.trigger.on.join(", ")),
+          w.trigger.predicate && [el("dt", {}, "Predicate"), el("dd", { class: "mono" }, w.trigger.predicate)],
           w.trigger.subjectUri && [
             el("dt", {}, "Watched Subject"),
             el(
@@ -3966,29 +4790,37 @@ function renderWatchInPane(container, target) {
         el("h3", {}, `Fired Reactions (${firedEvents.length})`),
         firedEvents.length === 0
           ? el("p", { class: "muted" }, "No reactions fired yet.")
-          : firedEvents.map((ev) =>
-              el(
+          : firedEvents.map((ev) => {
+              const failed = ev.deliveryStatus?.startsWith("failed:");
+              return el(
                 "div",
                 { class: "watch-card" },
                 el(
                   "div",
                   { class: "rail-row" },
-                  el("span", { class: "badge ok" }, ev.deliveryStatus),
+                  el("span", { class: `badge ${failed ? "bad" : "ok"}` }, ev.deliveryStatus),
                   el("strong", {}, ev.reason),
                   el("span", { class: "muted" }, ago(ev.firedAt * 1000)),
                 ),
                 renderMarkdown(ev.promptSent),
-              ),
-            ),
+              );
+            }),
       ),
     ),
   );
+  if (sameEntity && prevScroll > 0) {
+    const body = container.querySelector(":scope > .slot-body");
+    if (body) body.scrollTop = prevScroll;
+  }
 }
 
 function renderOverlapInPane(container, target) {
   const graph = state.graph;
   const ov = (graph?.overlaps ?? []).find((o) => overlapId(o) === target.id);
-  container.dataset.kind = `overlap:${target.id}`;
+  const sig = `overlap:${target.id}:${graph?.version ?? 0}:${state.navStack.length}`;
+  if (container.dataset.kind === sig) return;
+  container.dataset.kind = sig;
+  container.dataset.entityKey = `overlap:${target.id}`;
   if (!ov) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "This overlap has been resolved or muted.")));
     return;
@@ -4003,11 +4835,10 @@ function renderOverlapInPane(container, target) {
     el(
       "div",
       { class: "slot-head" },
+      renderBreadcrumbs(target),
       el(
         "div",
         { class: "slot-head-top" },
-        state.lastTarget &&
-          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
         el("span", { class: `badge ${ov.severity === "high" ? "bad" : "warn"}` }, ov.severity),
         el("h2", {}, members.map((m) => m.title).join(" ↔ ")),
         el(
@@ -4081,61 +4912,82 @@ function renderSessionSummaryCard(s, objectsById, scope, extraTag = null) {
   );
 }
 
-/** Backtraces an Object (`SPC p` -> Enter) to its self metadata, external link,
- * status/checks/threads, every connected session, and all co-referenced or
- * stacked sibling objects. */
+/** Backtraces an Object (`SPC p` / `SPC r` / `SPC o` -> Enter) with an
+ * interactive focus-centered relationship graph, self metadata, external link,
+ * status/checks/threads, every connected session, worktree, and sibling object. */
 async function renderObjectInPane(container, target) {
-  const graphVer = scopeData(target.scope)?.version ?? 0;
-  const key = `object:${target.scope}:${target.id}:${graphVer}`;
+  const data = scopeData(target.scope) ?? state.graph;
+  const graphVer = data?.version ?? 0;
+  const entityKey = `object:${target.scope}:${target.id}`;
+  const key = `${entityKey}:${graphVer}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
   if (container.dataset.kind === key) return;
+  const sameEntity = container.dataset.entityKey === entityKey;
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = key;
-  fill(
-    container,
-    el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object backtrace…")),
-  );
-  const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
-  if (container.dataset.kind !== key) return;
-  if (!resp.ok) {
+  container.dataset.entityKey = entityKey;
+  if (!sameEntity) {
     fill(
       container,
-      el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Object no longer linked.")),
+      el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object backtrace…")),
     );
+  }
+  let detail = null;
+  try {
+    const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
+    if (container.dataset.kind !== key) return;
+    if (!resp.ok) {
+      fill(
+        container,
+        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Object no longer linked.")),
+      );
+      return;
+    }
+    detail = await resp.json();
+  } catch {
+    if (container.dataset.kind !== key) return;
+    if (!sameEntity) {
+      fill(
+        container,
+        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Could not reach Switchboard daemon.")),
+      );
+    }
     return;
   }
-  const detail = await resp.json();
   if (container.dataset.kind !== key) return;
 
-  const data = scopeData(target.scope) ?? state.graph;
-  const sessionsById = new Map((data?.sessions ?? []).map((s) => [s.id, s]));
-  const objectsById = new Map((data?.objects ?? []).map((o) => [o.id, o]));
+  const liveData = scopeData(target.scope) ?? state.graph;
+  const sessionsById = new Map((liveData?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((liveData?.objects ?? []).map((o) => [o.id, o]));
   const source = detail.resolution?.resolved;
+  const unresolvedReason = detail.resolution?.unresolved?.reason;
   const inference = detail.inference;
+  const focusUri = `object:${detail.id}`;
+  const layout =
+    typeof retopologizeAround === "function"
+      ? retopologizeAround(liveData, focusUri, {
+          maxDepth: state.graphDepth,
+          includeMentioned: state.graphIncludeMentioned,
+        })
+      : null;
 
-  // Backtrace 1-hop connected objects:
-  // 1) Stacked / parent PRs sharing branch lineage (`baseBranch` <-> `headBranch`)
-  // 2) Co-referenced PRs, issues, Slack threads, and commits touched by the same sessions
-  const connectedMap = new Map(); // objectId -> { obj, reasons: Set<string> }
-  const noteConnected = (otherObj, why) => {
+  // Build unified connected objects list: direct graph edges first (stacked PRs,
+  // closes issue, Slack discussedIn, manual links), then session co-references.
+  const connectedMap = new Map(); // objectId -> { obj, reasons: Set<string>, manual: boolean }
+  const noteConnected = (otherObj, why, manual = false) => {
     if (!otherObj || otherObj.id === detail.id) return;
     let entry = connectedMap.get(otherObj.id);
     if (!entry) {
-      entry = { obj: otherObj, reasons: new Set() };
+      entry = { obj: otherObj, reasons: new Set(), manual: false };
       connectedMap.set(otherObj.id, entry);
     }
-    entry.reasons.add(why);
+    if (why) entry.reasons.add(why);
+    if (manual) entry.manual = true;
   };
 
-  if (detail.headBranch || detail.baseBranch) {
-    for (const o of data?.objects ?? []) {
-      if (o.id === detail.id) continue;
-      if (detail.headBranch && o.baseBranch === detail.headBranch) {
-        noteConnected(o, `stacked on ${detail.headBranch}`);
-      } else if (detail.baseBranch && o.headBranch === detail.baseBranch) {
-        noteConnected(o, `base PR (${detail.baseBranch})`);
-      }
-    }
+  for (const item of [...(layout?.neighbors.prs ?? []), ...(layout?.neighbors.objects ?? [])]) {
+    const label = item.edge.label || RELATION_LABEL[item.edge.kind] || item.edge.kind;
+    noteConnected(item.node.data, label, Boolean(item.edge.manual));
   }
-
   for (const os of detail.sessions) {
     if (ORDER.indexOf(os.kind) < ORDER.indexOf("viewed")) continue;
     const sess = sessionsById.get(os.session);
@@ -4144,16 +4996,34 @@ async function renderObjectInPane(container, target) {
       if (edge.object === detail.id) continue;
       if (ORDER.indexOf(edge.kind) < ORDER.indexOf("viewed")) continue;
       const other = objectsById.get(edge.object);
-      if (other) noteConnected(other, `via ${sess.title}`);
+      if (other) noteConnected(other, `via ${sess.title}`, false);
     }
   }
   const connectedObjects = [...connectedMap.values()];
 
-  // Collect any local worktree cwd among touching sessions so file:line review
-  // thread anchors can also open directly in emacsclient!
-  const firstSessionCwd = detail.sessions
-    .map((os) => sessionsById.get(os.session)?.cwd)
-    .find((cwd) => cwd?.startsWith("/"));
+  // Merge detail.sessions with any manual node_edges sessions.
+  const manualSessionIds = new Set(
+    (layout?.neighbors.sessions ?? [])
+      .filter((e) => e.edge.manual)
+      .map((e) => e.node.id),
+  );
+  const seenSessionIds = new Set(detail.sessions.map((s) => s.session));
+  const extraManualSessions = (layout?.neighbors.sessions ?? []).filter(
+    (e) => !seenSessionIds.has(e.node.id),
+  );
+
+  // Locate a local worktree root (checked-out worktree first, else touching session cwd)
+  // so PR review-thread file:line anchors open directly in emacsclient.
+  const checkedOutWt = layout?.neighbors.worktrees?.[0]?.node?.data ?? null;
+  const firstSessionCwd =
+    checkedOutWt?.path ??
+    detail.sessions
+      .map((os) => sessionsById.get(os.session)?.cwd)
+      .find((cwd) => cwd?.startsWith("/"));
+
+  const isPr = detail.kind === "pullRequest" || detail.kind === "issueOrPullRequest";
+  const driveLabel =
+    isPr && detail.reviewRequested && !detail.authored ? "+ Review in Session" : "+ Drive in Session";
 
   let eager = 3;
   fill(
@@ -4161,15 +5031,17 @@ async function renderObjectInPane(container, target) {
     el(
       "div",
       { class: "slot-head" },
+      renderBreadcrumbs(target),
       el(
         "div",
         { class: "slot-head-top" },
-        state.lastTarget &&
-          el("button", { type: "button", class: "btn", onclick: () => openTarget(state.lastTarget) }, "← Back"),
-        el("span", { class: `dot ${detail.state}` }),
+        el("span", { class: `dot ${objectDotClass(detail)}` }),
         el("h2", {}, detail.title),
         el("span", { class: "grey-pill" }, KIND[detail.kind] ?? detail.kind),
+        detail.repository && el("span", { class: "grey-pill mono" }, detail.repository),
         el("span", { class: "grey-pill" }, detail.state),
+        detail.authored && el("span", { class: "grey-pill" }, "mine"),
+        detail.reviewRequested && el("span", { class: "badge warn" }, "review requested"),
         detail.inferred && el("span", { class: "badge warn" }, "inferred"),
         detail.ciState &&
           el(
@@ -4178,6 +5050,45 @@ async function renderObjectInPane(container, target) {
             `CI: ${detail.ciState}`,
           ),
         detail.reviewDecision && el("span", { class: "badge" }, detail.reviewDecision),
+        isPr
+          ? el(
+              "button",
+              {
+                type: "button",
+                class: "btn primary",
+                title: "Start a backlinked local session to drive or review this PR",
+                onclick: () => drivePrInSession(detail, liveData),
+              },
+              driveLabel,
+            )
+          : el(
+              "button",
+              {
+                type: "button",
+                class: "btn primary",
+                title: "Start a local session linked to this object",
+                onclick: () =>
+                  chooseHarness(`Work on ${detail.label}`, (harness) =>
+                    openSpawnSheet({
+                      harness,
+                      cwd: firstSessionCwd ?? activeSession()?.cwd ?? "",
+                      prompt: `Context: ${detail.label}${detail.url ? ` (${detail.url})` : ""}\n\n`,
+                      autoLinkUri: focusUri,
+                    }),
+                  ),
+              },
+              "+ Start Session",
+            ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: "Link to any session, PR, Slack thread, issue, or URL (SPC g l)",
+            onclick: () => openLinkNodesSheet(focusUri),
+          },
+          "+ Link…",
+        ),
         el(
           "button",
           {
@@ -4186,7 +5097,7 @@ async function renderObjectInPane(container, target) {
             onclick: () =>
               openWatchSheet({
                 session: detail.sessions[0]?.session ?? activeSession()?.id ?? null,
-                text: `When CI finishes or review changes on ${shortObjectRef(detail) || detail.label}, then inspect the update and follow up`,
+                text: `When CI finishes or review changes on ${shortObjectRef(detail) || detail.label}, inspect the update and follow up`,
               }),
           },
           "+ Watch",
@@ -4198,10 +5109,7 @@ async function renderObjectInPane(container, target) {
             class: "btn",
             onclick: () => {
               const num = /^#(\d+)\b/.exec(detail.label);
-              const tok =
-                num && (detail.kind === "pullRequest" || detail.kind === "issueOrPullRequest")
-                  ? `@pr#${num[1]}`
-                  : `@object:${detail.id}`;
+              const tok = num && isPr ? `@pr#${num[1]}` : `@object:${detail.id}`;
               insertMentionIntoActiveComposer(tok);
             },
           },
@@ -4210,11 +5118,19 @@ async function renderObjectInPane(container, target) {
         detail.url &&
           el(
             "button",
-            { type: "button", class: "btn primary", onclick: () => openExternalUrl(detail.url) },
+            { type: "button", class: "btn", onclick: () => openExternalUrl(detail.url) },
             "Open in Browser (o)",
           ),
       ),
       detail.url && el("div", { class: "slot-meta" }, externalLink(detail.url, detail.url)),
+      unresolvedReason &&
+        el(
+          "div",
+          { class: "slot-meta" },
+          el("span", { class: "badge warn" }, "unresolved"),
+          " ",
+          unresolvedReason,
+        ),
       detail.anchors?.length > 0 &&
         el(
           "div",
@@ -4250,7 +5166,199 @@ async function renderObjectInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
-      // 1. Self Metadata Card
+      // 1. Focus-centered Re-Topological Relationship Graph
+      renderFocusGraphSection(focusUri, target.scope, liveData, {
+        title: "Relationship Graph",
+      }),
+
+      // 2. Backtraced & Linked Sessions
+      el(
+        "div",
+        { class: "detail-section" },
+        el("h3", {}, `Linked & Backtraced Sessions (${detail.sessions.length + extraManualSessions.length})`),
+        detail.sessions.length === 0 && extraManualSessions.length === 0
+          ? el("p", { class: "muted" }, "No local sessions linked yet — click “+ Drive in Session” or “+ Link…” above.")
+          : el(
+              "div",
+              { class: "entity-grid" },
+              detail.sessions.map((entry) => {
+                const fullSess = sessionsById.get(entry.session);
+                const isManual = entry.kind === "pinned" || manualSessionIds.has(entry.session);
+                const relTag = el(
+                  "span",
+                  { class: "rail-row" },
+                  el("span", { class: `tag ${entry.kind}` }, LINKS[entry.kind]?.tag ?? entry.kind),
+                  isManual &&
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        class: "grey-pill",
+                        title: "Unlink session",
+                        onclick: (e) => {
+                          e.stopPropagation();
+                          void daemonAction({
+                            type: "unlinkNodes",
+                            a: `session:${entry.session}`,
+                            b: focusUri,
+                          });
+                        },
+                      },
+                      "× unlink",
+                    ),
+                );
+                if (fullSess) {
+                  return renderSessionSummaryCard(fullSess, objectsById, target.scope, relTag);
+                }
+                return el(
+                  "div",
+                  {
+                    class: "entity-card is-clickable",
+                    onclick: () =>
+                      openTarget({ type: "session", id: entry.session, scope: target.scope }),
+                  },
+                  el("div", { class: "rail-row" }, el("strong", { class: "rail-title" }, entry.title), relTag),
+                );
+              }),
+              extraManualSessions.map((entry) => {
+                const s = entry.node.data;
+                const relTag = el(
+                  "span",
+                  { class: "rail-row" },
+                  el("span", { class: "tag pinned" }, entry.edge.label || "linked"),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "grey-pill",
+                      onclick: (e) => {
+                        e.stopPropagation();
+                        void daemonAction({ type: "unlinkNodes", a: entry.node.uri, b: focusUri });
+                      },
+                    },
+                    "× unlink",
+                  ),
+                );
+                return renderSessionSummaryCard(s, objectsById, target.scope, relTag);
+              }),
+            ),
+      ),
+
+      // 3. Connected Objects (Stacked PRs, Closed Issues, Slack Threads, Manual Links, Co-referenced)
+      el(
+        "div",
+        { class: "detail-section" },
+        el("h3", {}, `Connected Objects (${connectedObjects.length})`),
+        connectedObjects.length === 0
+          ? el("p", { class: "muted" }, "No sibling PRs, issues, or threads connected yet.")
+          : el(
+              "div",
+              { class: "entity-grid" },
+              connectedObjects.map(({ obj, reasons, manual }) =>
+                el(
+                  "div",
+                  {
+                    class: "entity-card is-clickable",
+                    "data-entity": `object:${obj.id}`,
+                    onclick: () => openTarget({ type: "object", id: obj.id, scope: target.scope }),
+                  },
+                  el(
+                    "div",
+                    { class: "rail-row" },
+                    el("span", { class: `dot ${objectDotClass(obj)}` }),
+                    el("strong", { class: "rail-title" }, obj.label),
+                    el("span", { class: "grey-pill" }, KIND[obj.kind] ?? obj.kind),
+                    manual &&
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          class: "grey-pill",
+                          title: "Remove manual link",
+                          onclick: (e) => {
+                            e.stopPropagation();
+                            void daemonAction({
+                              type: "unlinkNodes",
+                              a: focusUri,
+                              b: `object:${obj.id}`,
+                            });
+                          },
+                        },
+                        "× unlink",
+                      ),
+                    obj.url &&
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          class: "grey-pill",
+                          title: "Open externally",
+                          onclick: (e) => {
+                            e.stopPropagation();
+                            openExternalUrl(obj.url);
+                          },
+                        },
+                        "↗",
+                      ),
+                  ),
+                  el("div", { class: "slot-meta" }, [...reasons].slice(0, 3).join(" · ")),
+                ),
+              ),
+            ),
+      ),
+
+      // 4. Local Worktrees & Artifacts connected to this object
+      ((layout?.neighbors.worktrees?.length ?? 0) > 0 ||
+        (layout?.neighbors.artifacts?.length ?? 0) > 0) &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, "Local Worktrees & Artifacts"),
+          el(
+            "div",
+            { class: "entity-grid" },
+            (layout?.neighbors.worktrees ?? []).map((entry) => {
+              const wt = entry.node.data;
+              return el(
+                "div",
+                {
+                  class: "entity-card is-clickable",
+                  "data-entity": entry.node.uri,
+                  onclick: () => openTarget({ type: "worktree", id: wt.id, scope: "live" }),
+                },
+                el(
+                  "div",
+                  { class: "rail-row" },
+                  el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
+                  el("strong", { class: "rail-title mono" }, wt.folder),
+                  wt.branch && el("span", { class: "grey-pill" }, wt.branch),
+                  el("span", { class: "grey-pill" }, entry.edge.label || RELATION_LABEL[entry.edge.kind] || "worktree"),
+                ),
+                el("div", { class: "slot-meta mono" }, wt.path),
+              );
+            }),
+            (layout?.neighbors.artifacts ?? []).map((entry) => {
+              const art = entry.node.data;
+              return el(
+                "div",
+                {
+                  class: "entity-card is-clickable",
+                  "data-entity": entry.node.uri,
+                  onclick: () => openTarget({ type: "artifact", id: art.id, scope: "live" }),
+                },
+                el(
+                  "div",
+                  { class: "rail-row" },
+                  el("strong", { class: "rail-title" }, art.title),
+                  el("span", { class: "grey-pill" }, art.kind),
+                ),
+                el("div", { class: "slot-meta mono" }, art.displayPath),
+              );
+            }),
+          ),
+        ),
+
+      // 5. Self Metadata Card
       el(
         "div",
         { class: "detail-section meta-card" },
@@ -4260,6 +5368,7 @@ async function renderObjectInPane(container, target) {
           { class: "kv m0" },
           el("dt", {}, "Key"),
           el("dd", { class: "mono" }, detail.key),
+          detail.repository && [el("dt", {}, "Repository"), el("dd", { class: "mono" }, detail.repository)],
           el("dt", {}, "Status"),
           el(
             "dd",
@@ -4281,8 +5390,14 @@ async function renderObjectInPane(container, target) {
             el("dt", {}, "Review threads"),
             el("dd", {}, `${detail.unresolvedThreads} unresolved`),
           ],
-          source?.author && [el("dt", {}, "Author"), el("dd", {}, source.author)],
-          source?.updatedAt && [el("dt", {}, "Updated"), el("dd", {}, when(source.updatedAt))],
+          (detail.author ?? source?.author) && [
+            el("dt", {}, "Author"),
+            el("dd", {}, detail.author ?? source.author),
+          ],
+          (detail.updatedAt ?? source?.updatedAt) && [
+            el("dt", {}, "Updated"),
+            el("dd", {}, when(detail.updatedAt ?? source.updatedAt)),
+          ],
           inference?.channel && [el("dt", {}, "Slack channel"), el("dd", {}, inference.channel)],
           inference?.participants?.length > 0 && [
             el("dt", {}, "Participants"),
@@ -4293,156 +5408,87 @@ async function renderObjectInPane(container, target) {
         ),
       ),
 
-      // 2. Backtraced Sessions Touching This Object
-      el(
-        "div",
-        { class: "detail-section" },
-        el("h3", {}, `Backtraced Sessions (${detail.sessions.length})`),
-        detail.sessions.length === 0
-          ? el("p", { class: "muted" }, "No sessions currently reference this object.")
-          : el(
-              "div",
-              { class: "entity-grid" },
-              detail.sessions.map((entry) => {
-                const fullSess = sessionsById.get(entry.session);
-                const relTag = el(
-                  "span",
-                  { class: `tag ${entry.kind}` },
-                  LINKS[entry.kind]?.tag ?? entry.kind,
-                );
-                if (fullSess) {
-                  return renderSessionSummaryCard(fullSess, objectsById, target.scope, relTag);
-                }
-                return el(
-                  "div",
-                  {
-                    class: "entity-card is-clickable",
-                    onclick: () =>
-                      openTarget({ type: "session", id: entry.session, scope: target.scope }),
-                  },
-                  el("div", { class: "rail-row" }, el("strong", { class: "rail-title" }, entry.title), relTag),
-                );
-              }),
-            ),
-      ),
-
-      // 3. Backtraced Connected Objects (Stack & Co-referenced Neighborhood)
-      el(
-        "div",
-        { class: "detail-section" },
-        el("h3", {}, `Connected Objects (${connectedObjects.length})`),
-        connectedObjects.length === 0
-          ? el("p", { class: "muted" }, "No sibling PRs, issues, or threads connected through these sessions.")
-          : el(
-              "div",
-              { class: "entity-grid" },
-              connectedObjects.map(({ obj, reasons }) =>
-                el(
-                  "div",
-                  {
-                    class: "entity-card is-clickable",
-                    "data-entity": `object:${obj.id}`,
-                    onclick: () => openTarget({ type: "object", id: obj.id, scope: target.scope }),
-                  },
-                  el(
-                    "div",
-                    { class: "rail-row" },
-                    el("span", { class: `dot ${obj.state}` }),
-                    el("strong", { class: "rail-title" }, obj.label),
-                    el("span", { class: "grey-pill" }, KIND[obj.kind] ?? obj.kind),
-                    obj.url &&
-                      el(
-                        "button",
-                        {
-                          type: "button",
-                          class: "grey-pill",
-                          title: "Open externally",
-                          onclick: (e) => {
-                            e.stopPropagation();
-                            openExternalUrl(obj.url);
-                          },
-                        },
-                        "↗",
-                      ),
-                  ),
-                  el("div", { class: "slot-meta" }, [...reasons].slice(0, 2).join(" · ")),
-                ),
-              ),
-            ),
-      ),
-
-      // 4. Transcript Evidence & Unpin Controls
-      el(
-        "div",
-        { class: "detail-section" },
-        el("h3", {}, "Transcript Evidence"),
-        detail.sessions.map((entry) => [
-          el(
-            "div",
-            { class: "rail-row mt6" },
+      // 6. Transcript Evidence & Unpin Controls
+      detail.sessions.length > 0 &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, "Transcript Evidence"),
+          detail.sessions.map((entry) => [
             el(
-              "button",
-              {
-                type: "button",
-                class: "inline-link",
-                onclick: () => openTarget({ type: "session", id: entry.session, scope: target.scope }),
-              },
-              entry.title,
-            ),
-            el("span", { class: `tag ${entry.kind}` }, LINKS[entry.kind]?.tag ?? entry.kind),
-            entry.kind === "pinned" &&
+              "div",
+              { class: "rail-row mt6" },
               el(
                 "button",
                 {
                   type: "button",
-                  class: "btn",
-                  onclick: async () => {
-                    await daemonAction({
-                      type: "unpinObject",
-                      session: entry.session,
-                      object: detail.id,
-                    });
-                  },
+                  class: "inline-link",
+                  onclick: () => openTarget({ type: "session", id: entry.session, scope: target.scope }),
                 },
-                "Unpin",
+                entry.title,
               ),
-          ),
-          entry.note && el("p", { class: "muted m0" }, entry.note),
-          el(
-            "ul",
-            { class: "plain" },
-            entry.sightings.map((s) =>
-              renderSightingItem(detail.id, target.scope, s, eager-- > 0),
+              el("span", { class: `tag ${entry.kind}` }, LINKS[entry.kind]?.tag ?? entry.kind),
+              entry.kind === "pinned" &&
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn",
+                    onclick: async () => {
+                      await daemonAction({
+                        type: "unpinObject",
+                        session: entry.session,
+                        object: detail.id,
+                      });
+                    },
+                  },
+                  "Unpin",
+                ),
             ),
-          ),
-        ]),
-      ),
+            entry.note && el("p", { class: "muted m0" }, entry.note),
+            el(
+              "ul",
+              { class: "plain" },
+              entry.sightings.map((s) =>
+                renderSightingItem(detail.id, target.scope, s, eager-- > 0),
+              ),
+            ),
+          ]),
+        ),
     ),
   );
+  if (sameEntity && prevScroll > 0) {
+    const body = container.querySelector(":scope > .slot-body");
+    if (body) body.scrollTop = prevScroll;
+  }
 }
 
 function renderSightingItem(objectId, scope, sighting, eager) {
   const holder = el("div", {});
   const load = async (full) => {
     fill(holder, el("span", { class: "muted" }, "Loading…"));
-    const resp = await fetch(
-      `/api/objects/${encodeURIComponent(objectId)}/sightings/${sighting.index}?scope=${scope}${full ? "&full=true" : ""}`,
-    );
-    if (!resp.ok) {
-      fill(holder, el("span", { class: "muted" }, "Entry unavailable."));
-      return;
+    try {
+      const resp = await fetch(
+        `/api/objects/${encodeURIComponent(objectId)}/sightings/${sighting.index}?scope=${scope}${full ? "&full=true" : ""}`,
+      );
+      if (!resp.ok) {
+        fill(holder, el("span", { class: "muted" }, "Entry unavailable."));
+        return;
+      }
+      const entry = await resp.json();
+      fill(
+        holder,
+        el("pre", {}, ...linkifyText(entry.text)),
+        entry.partial &&
+          el(
+            "button",
+            { type: "button", class: "btn", onclick: () => void load(true) },
+            "Show whole entry",
+          ),
+      );
+    } catch {
+      fill(holder, el("span", { class: "muted" }, "Could not reach daemon."));
     }
-    const entry = await resp.json();
-    fill(
-      holder,
-      el("pre", {}, ...linkifyText(entry.text)),
-      entry.partial &&
-        el(
-          "button",
-          { type: "button", class: "btn", onclick: () => void load(true) },
-          "Show whole entry",
-        ),
-    );
   };
   if (eager) void load(false);
   else {
@@ -4464,120 +5510,67 @@ function renderSightingItem(objectId, scope, sighting, eager) {
   );
 }
 
-// --- Workstream Summarization Board (SPC v b) ---
+// --- Interactive Topology View (SPC v g): Focused Re-Topological Graph + Global SVG Map ---
 
-function renderBoard(container) {
-  const graph = state.graph;
-  if (!graph) return;
-  const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
-  const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
-  const cards = [];
+let graphDrawSeq = 0;
 
-  for (const ws of graph.workstreams ?? []) {
-    const wsOverlaps = (graph.overlaps ?? []).filter(
-      (ov) => ws.sessions.includes(ov.sessions[0]) && ws.sessions.includes(ov.sessions[1]),
-    );
-    cards.push(
-      el(
-        "section",
-        { class: "ws-card", "data-entity": `workstream:${ws.id}` },
-        el(
-          "h3",
-          {},
-          el("span", { class: "grow" }, ws.name),
-          ws.inferred && el("span", { class: "grey-pill" }, "inferred"),
-          wsOverlaps.length > 0 &&
-            el(
-              "button",
-              {
-                type: "button",
-                class: "btn warn",
-                onclick: () => openConsolidateSheet(wsOverlaps[0].sessions),
-              },
-              `${wsOverlaps.length} overlap · Consolidate`,
-            ),
-        ),
-        ws.summary && el("p", { class: "slot-summary" }, ws.summary),
-        ws.objects.length > 0 &&
-          el(
-            "div",
-            { class: "chips" },
-            ws.objects.slice(0, 6).map((oid) => objectChip(objectsById.get(oid), null, "live")),
-          ),
-        ws.sessions.map((sid) => {
-          const s = sessionsById.get(sid);
-          if (!s) return null;
-          const headline = sessionHeadline(s);
-          return el(
-            "div",
-            {
-              class: "ws-session-row",
-              "data-entity": `session:${s.id}`,
-              onclick: () => openTarget({ type: "session", id: s.id, scope: "live" }),
-            },
-            el(
-              "div",
-              { class: "rail-row" },
-              el("span", { class: `dot is-${s.activity}` }),
-              el("span", { class: "rail-title" }, s.title),
-              ...sessionGreyPills(s, objectsById, false),
-            ),
-            headline && el("div", { class: "rail-summary" }, headline),
-          );
-        }),
-      ),
-    );
+function renderTopologyView() {
+  const focusBtn = $("btn-graph-focus");
+  const globalBtn = $("btn-graph-global");
+  const globalControls = $("global-graph-controls");
+  if (focusBtn) focusBtn.setAttribute("aria-pressed", String(state.graphMode === "focus"));
+  if (globalBtn) globalBtn.setAttribute("aria-pressed", String(state.graphMode === "global"));
+  if (globalControls) globalControls.hidden = state.graphMode !== "global";
+
+  const host = $("graph");
+  if (!state.graph) {
+    fill(host, el("p", { class: "muted" }, "Loading…"));
+    return;
   }
 
-  const grouped = new Set((graph.workstreams ?? []).flatMap((w) => w.sessions));
-  const solo = graph.sessions.filter((s) => !s.supersededBy && !grouped.has(s.id));
-  if (solo.length > 0) {
-    cards.push(
-      el(
-        "section",
-        { class: "ws-card" },
-        el("h3", {}, "Independent Sessions", el("span", { class: "grey-pill" }, String(solo.length))),
-        solo.map((s) => {
-          const headline = sessionHeadline(s);
-          return el(
-            "div",
-            {
-              class: "ws-session-row",
-              "data-entity": `session:${s.id}`,
-              onclick: () => openTarget({ type: "session", id: s.id, scope: "live" }),
-            },
-            el(
-              "div",
-              { class: "rail-row" },
-              el("span", { class: `dot is-${s.activity}` }),
-              el("span", { class: "rail-title" }, s.title),
-              ...sessionGreyPills(s, objectsById, false),
-            ),
-            headline && el("div", { class: "rail-summary" }, headline),
-          );
-        }),
-      ),
-    );
+  if (state.graphMode === "global") {
+    void loadGraphDrawing();
+    return;
   }
 
+  const target = currentTarget() ?? defaultTarget();
+  const focusUri = nodeUriOf(target);
+  if (!target || !focusUri) {
+    fill(host, el("p", { class: "muted" }, emptyWorkspaceExplanation()));
+    return;
+  }
+  const data = scopeData(target.scope ?? "live") ?? state.graph;
+  const graphCard = renderFocusGraphSection(focusUri, target.scope ?? "live", data, {
+    title: `Focused Graph — ${targetLabel(target)}`,
+    keepView: true,
+    showOpenWorkspace: true,
+  });
   fill(
-    container,
-    cards.length > 0 ? cards : el("p", { class: "muted" }, emptyWorkspaceExplanation()),
+    host,
+    renderBreadcrumbs(target),
+    graphCard ?? el("p", { class: "muted" }, "Selected item is not in the live graph."),
   );
 }
 
-// --- SVG Topology Map (SPC v g) ---
-
 async function loadGraphDrawing() {
   if (!state.graph) return;
+  const seq = ++graphDrawSeq;
   const query = new URLSearchParams({
     min: $("strength").value,
     group: $("folder").value,
     cluster: $("cluster-mode").value,
   });
-  const response = await fetch(`/graph.svg?${query}`);
-  if (!response.ok) return;
-  const parsed = new DOMParser().parseFromString(await response.text(), "image/svg+xml");
+  let text;
+  try {
+    const response = await fetch(`/graph.svg?${query}`);
+    if (seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global") return;
+    if (!response.ok) return;
+    text = await response.text();
+  } catch {
+    return;
+  }
+  if (seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global") return;
+  const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
   if (parsed.querySelector("parsererror")) {
     fill($("graph"), el("p", { class: "muted" }, "Could not draw topology SVG."));
     return;
@@ -4586,6 +5579,8 @@ async function loadGraphDrawing() {
   for (const node of svg.querySelectorAll(".node")) {
     if (node.dataset.session) node.dataset.entity = `session:${node.dataset.session}`;
     else if (node.dataset.object) node.dataset.entity = `object:${node.dataset.object}`;
+    node.setAttribute("tabindex", "0");
+    node.setAttribute("role", "button");
   }
   fill($("graph"), svg);
   markTopologySelection();
@@ -4676,7 +5671,7 @@ function showHoverCard(uri, pinned) {
       el(
         "div",
         { class: "rail-row" },
-        el("span", { class: `dot ${o.state}` }),
+        el("span", { class: `dot ${objectDotClass(o)}` }),
         el("h3", { class: "grow m0" }, o.label),
         closeBtn,
       ),
@@ -4685,6 +5680,7 @@ function showHoverCard(uri, pinned) {
         { class: "slot-meta mt6" },
         [
           KIND[o.kind] ?? o.kind,
+          o.repository,
           o.state,
           o.ciState && `CI: ${o.ciState}`,
           o.reviewDecision,
@@ -4707,7 +5703,7 @@ function showHoverCard(uri, pinned) {
               openTarget({ type: "object", id: o.id, scope: entity.scope });
             },
           },
-          "Inspect Backtrace",
+          "Inspect Graph",
         ),
         o.url &&
           el("button", { type: "button", class: "btn", onclick: () => openExternalUrl(o.url) }, "Open URL"),
@@ -4724,6 +5720,50 @@ function showHoverCard(uri, pinned) {
             ),
           ),
         ),
+    );
+    return;
+  }
+
+  if (entity.kind === "inbox") {
+    const entry = entity.data;
+    fill(
+      card,
+      el(
+        "div",
+        { class: "rail-row" },
+        el("span", { class: `badge ${entry.severity === "high" ? "bad" : "warn"}` }, entry.kind),
+        el("h3", { class: "grow m0" }, entry.title),
+        closeBtn,
+      ),
+      entry.detail && el("p", { class: "mt6 m0" }, entry.detail),
+      el(
+        "div",
+        { class: "chips mt6" },
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn primary",
+            onclick: () => {
+              hideHoverCard(true);
+              openEntityUri(entry.targetUri);
+            },
+          },
+          "Open",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: () => {
+              hideHoverCard(true);
+              void markTriageItem(entry, "seen");
+            },
+          },
+          "Mark Seen (x)",
+        ),
+      ),
     );
     return;
   }
@@ -4902,13 +5942,16 @@ function showPickerItems(badgeText, placeholder, items) {
   pickerBox.focus();
 }
 
+const PICKER_VISIBLE_CAP = 32;
+
 function filterPicker() {
   const q = pickerBox.value().trim().toLowerCase();
   const tokens = q ? q.split(/\s+/) : [];
   state.pickerItems = (state.pickerAll ?? []).filter((it) =>
     tokens.every((t) => it.hay.includes(t)),
   );
-  state.pickerIndex = Math.min(state.pickerIndex, Math.max(0, state.pickerItems.length - 1));
+  const maxIdx = Math.max(0, Math.min(state.pickerItems.length, PICKER_VISIBLE_CAP) - 1);
+  state.pickerIndex = Math.min(state.pickerIndex, maxIdx);
   renderPickerResults();
 }
 
@@ -4921,9 +5964,10 @@ function runPicked() {
 
 function renderPickerResults() {
   const list = $("picker-results");
+  const visible = state.pickerItems.slice(0, PICKER_VISIBLE_CAP);
   fill(
     list,
-    state.pickerItems.slice(0, 32).map((item, idx) =>
+    visible.map((item, idx) =>
       el(
         "li",
         {
@@ -4944,6 +5988,7 @@ function renderPickerResults() {
       ),
     ),
   );
+  list.children[state.pickerIndex]?.scrollIntoView({ block: "nearest" });
 }
 
 /** Takes the caret out of `dialog` as it closes: left in a box that is no
@@ -4977,18 +6022,25 @@ function openEntityUri(uri) {
 }
 
 function insertMentionIntoActiveComposer(token) {
-  const s = activeSession() ?? state.graph?.sessions.find((x) => !x.supersededBy);
+  const lastSess =
+    state.lastTarget?.type === "session" && state.lastTarget.scope === "live"
+      ? state.graph?.sessions.find((x) => x.id === state.lastTarget.id && !x.supersededBy)
+      : null;
+  const s = activeSession() ?? lastSess ?? state.graph?.sessions.find((x) => !x.supersededBy);
   if (!s) {
     notifyError("Open a session first to insert an @-mention.");
     return;
   }
   const existing = drafts.get(s.id) ?? "";
   const sep = existing && !existing.endsWith(" ") && !existing.endsWith("\n") ? " " : "";
-  draftInto(s.id, `${sep}${token} `);
+  drafts.set(s.id, `${existing}${sep}${token} `);
   state.slot.tab = "chat";
   openTarget({ type: "session", id: s.id, scope: "live" });
   const ta = $("slot-0")?.querySelector(".composer textarea");
-  if (ta && !ta.disabled) ta.focus();
+  if (ta && !ta.disabled) {
+    ta.value = drafts.get(s.id) ?? "";
+    ta.focus();
+  }
 }
 
 async function markTriageItem(entry, disposition) {
@@ -5103,11 +6155,13 @@ function openActOnUri(uri) {
     add("m", "Move Session to Workstream…", s.workstreamId ?? "unassigned", () =>
       openMoveWorkstreamSheet([s.id]),
     );
-    add("l", "Pin PR / Issue / Slack Link…", "Attach external object", () => openPinSheet(s.id));
+    add("l", "Link to Another Object / PR / URL…", "Bidirectional graph edge (SPC g l)", () =>
+      openLinkNodesSheet(`session:${s.id}`),
+    );
     add("f", "Fork Session via ACP", s.harness, () => {
       void daemonAction({ type: "acpFork", session: s.id }).then((res) => {
         if (res.ok && res.data?.sessionId) {
-          openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+          void showStarted(res.data.sessionId, "");
         }
       });
     });
@@ -5122,12 +6176,21 @@ function openActOnUri(uri) {
   if (entity.kind === "object") {
     const o = entity.data;
     const num = /^#(\d+)\b/.exec(o.label);
-    const tok =
-      num && (o.kind === "pullRequest" || o.kind === "issueOrPullRequest")
-        ? `@pr#${num[1]}`
-        : `@object:${o.id}`;
-    add("Enter", "Inspect Object Backtrace", o.label, () =>
+    const isPr = o.kind === "pullRequest" || o.kind === "issueOrPullRequest";
+    const tok = num && isPr ? `@pr#${num[1]}` : `@object:${o.id}`;
+    add("Enter", "Inspect Object Graph & Details", o.label, () =>
       openTarget({ type: "object", id: o.id, scope: entity.scope }),
+    );
+    if (isPr) {
+      add(
+        "d",
+        o.reviewRequested && !o.authored ? "Review PR in New Session" : "Drive PR in New Session",
+        "Spawns backlinked local session",
+        () => drivePrInSession(o, state.graph),
+      );
+    }
+    add("l", "Link to Session / Object / URL…", "Bidirectional graph edge (SPC g l)", () =>
+      openLinkNodesSheet(`object:${o.id}`),
     );
     if (o.url) add("o", "Open in Browser", o.url, () => openExternalUrl(o.url));
     add("@", `Insert ${tok} Mention in Composer`, "Auto-expands & pins on send", () =>
@@ -5135,13 +6198,13 @@ function openActOnUri(uri) {
     );
     add("w", "Schedule Watch on This Object", o.label, () =>
       openWatchSheet({
-        text: `When CI finishes or review changes on ${shortObjectRef(o) || o.label}, then inspect the update and follow up`,
+        text: `When CI finishes or review changes on ${shortObjectRef(o) || o.label}, inspect the update and follow up`,
       }),
     );
     const curSess = activeSession();
-    if (curSess && o.url) {
-      add("p", `Pin to “${curSess.title}”`, curSess.id, () =>
-        void daemonAction({ type: "pinObject", session: curSess.id, target: o.url }),
+    if (curSess) {
+      add("p", `Link to “${curSess.title}”`, curSess.id, () =>
+        void daemonAction({ type: "linkNodes", a: `session:${curSess.id}`, b: `object:${o.id}` }),
       );
     }
     showPickerItems("ACT", `Act on ${o.label}…`, actions);
@@ -5154,6 +6217,9 @@ function openActOnUri(uri) {
       openTarget({ type: "worktree", id: wt.id, scope: "live" }),
     );
     add("b", "Spawn Sibling Worktree + ACP Session", wt.path, () => newWorktreeSession(wt.path));
+    add("l", "Link to Another Object / PR…", "Bidirectional graph edge (SPC g l)", () =>
+      openLinkNodesSheet(`worktree:${wt.id}`),
+    );
     add("@", "Insert @worktree Mention in Composer", `@worktree:${wt.id}`, () =>
       insertMentionIntoActiveComposer(`@worktree:${wt.id}`),
     );
@@ -5167,6 +6233,9 @@ function openActOnUri(uri) {
     add("Enter", "Read Artifact", art.title, () =>
       openTarget({ type: "artifact", id: art.id, scope: "live" }),
     );
+    add("l", "Link to Another Object / PR…", "Bidirectional graph edge (SPC g l)", () =>
+      openLinkNodesSheet(`artifact:${art.id}`),
+    );
     add("@", "Insert @artifact Mention in Composer", `@artifact:${art.id}`, () =>
       insertMentionIntoActiveComposer(`@artifact:${art.id}`),
     );
@@ -5179,6 +6248,9 @@ function openActOnUri(uri) {
     const ws = entity.data;
     add("Enter", "Open Workstream Overview", ws.name, () =>
       openTarget({ type: "workstream", id: ws.id, scope: "live" }),
+    );
+    add("l", "Link to Another Object / PR…", "Bidirectional graph edge (SPC g l)", () =>
+      openLinkNodesSheet(`workstream:${ws.id}`),
     );
     add("e", "Edit Stream Memory & Decisions…", ws.status, () => openWorkstreamSheet(ws));
     add("n", "Spawn ACP Session in This Stream…", "Inherits decisions & linked PRs", () =>
@@ -5229,9 +6301,10 @@ function openActOnUri(uri) {
 /** Told when the sheet on show closes, however it does. */
 let sheetClosed = null;
 
-function openSheet(nodes, closed = null) {
+function openSheet(nodes, closed = null, tag = null) {
   sheetClosed?.();
   sheetClosed = closed;
+  state.sheetTag = tag;
   const modal = $("sheet-modal");
   fill(modal, nodes);
   $("sheet-backdrop").hidden = false;
@@ -5241,6 +6314,7 @@ function openSheet(nodes, closed = null) {
 function closeSheet() {
   const closed = sheetClosed;
   sheetClosed = null;
+  state.sheetTag = null;
   leaveDialog($("sheet-modal"));
   $("sheet-backdrop").hidden = true;
   if (state.mode === "sheet") setMode("normal");
@@ -5640,6 +6714,12 @@ function openSpawnSheet(seed) {
       { quiet: true },
     );
     if (res.ok && res.data?.sessionId) {
+      if (seed.autoLinkUri) {
+        await daemonAction(
+          { type: "linkNodes", a: `session:${res.data.sessionId}`, b: seed.autoLinkUri },
+          { quiet: true },
+        );
+      }
       await showStarted(res.data.sessionId, prompt);
       return;
     }
@@ -5658,10 +6738,13 @@ function openSpawnSheet(seed) {
     lines: "many",
     rows: 3,
     label: "First prompt",
+    value: seed.prompt ?? "",
     placeholder: "What it should do first. Leave empty to say it in the session.",
   });
   openSheet([
     el("h3", { class: "m0" }, `New ${seed.harness} session`),
+    seed.autoLinkUri &&
+      el("p", { class: "muted m0" }, `Will be bidirectionally linked to ${seed.autoLinkUri}.`),
     el("label", { class: "field-group" }, "Working directory", cwdBox.node),
     el("label", { class: "field-group" }, "First prompt", promptBox.node),
     el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
@@ -5677,7 +6760,7 @@ function openSpawnSheet(seed) {
   (cwdBox.value() ? promptBox : cwdBox).focus();
 }
 
-function openSpawnWorktreeSheet({ harness, sourceCwd }) {
+function openSpawnWorktreeSheet({ harness, sourceCwd, branch: seedBranch = "", prompt: seedPrompt = "", autoLinkUri = null }) {
   const current = activeSession();
   let starting = false;
   const spawn = async () => {
@@ -5692,8 +6775,15 @@ function openSpawnWorktreeSheet({ harness, sourceCwd }) {
       harness,
       prompt: prompt || null,
     });
-    if (res.ok && res.data?.sessionId) await showStarted(res.data.sessionId, prompt);
-    else starting = false;
+    if (res.ok && res.data?.sessionId) {
+      if (autoLinkUri) {
+        await daemonAction(
+          { type: "linkNodes", a: `session:${res.data.sessionId}`, b: autoLinkUri },
+          { quiet: true },
+        );
+      }
+      await showStarted(res.data.sessionId, prompt);
+    } else starting = false;
   };
   const field = { submit: "spawn", cancel: "close", onSubmit: spawn };
   const srcBox = textBox({
@@ -5701,17 +6791,25 @@ function openSpawnWorktreeSheet({ harness, sourceCwd }) {
     label: "Source repository path",
     value: sourceCwd || current?.cwd || "",
   });
-  const branchBox = textBox({ ...field, label: "Branch name", placeholder: "feat/isolated-task" });
+  const branchBox = textBox({
+    ...field,
+    label: "Branch name",
+    value: seedBranch,
+    placeholder: "feat/isolated-task",
+  });
   const promptBox = textBox({
     ...field,
     lines: "many",
     rows: 3,
     label: "Initial prompt",
+    value: seedPrompt,
     placeholder: "Optional initial task prompt…",
   });
   openSheet([
     el("h3", { class: "m0" }, `New ${harness} session in a sibling worktree`),
     el("p", { class: "muted m0" }, "Creates a sibling git worktree on a new or existing branch so concurrent agents never collide on index.lock or uncommitted files."),
+    autoLinkUri &&
+      el("p", { class: "muted m0" }, `Will be bidirectionally linked to ${autoLinkUri}.`),
     el("label", { class: "field-group" }, "Source repository path", srcBox.node),
     el("label", { class: "field-group" }, "Branch name", branchBox.node),
     el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
@@ -5722,7 +6820,7 @@ function openSpawnWorktreeSheet({ harness, sourceCwd }) {
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
-  branchBox.focus();
+  (branchBox.value() ? promptBox : branchBox).focus();
 }
 
 function openWatchSheet(seed = {}) {
@@ -5998,31 +7096,39 @@ function formatKeyCap(k) {
 }
 
 function openHelpSheet() {
+  if (state.mode === "sheet" && state.sheetTag === "help") {
+    closeSheet();
+    return;
+  }
   const norm = Object.entries(state.keymap.normal);
   const lead = Object.entries(state.keymap.leader);
-  openSheet([
-    el("h3", { class: "m0" }, `Keyboard Shortcuts (${state.keymap.preset} preset)`),
-    el("p", { class: "muted m0" }, "Esc always returns to NORMAL mode without dropping live streams."),
-    el("strong", {}, "NORMAL mode"),
-    el(
-      "dl",
-      { class: "kv" },
-      norm.flatMap(([k, cmd]) => [
-        el("dt", {}, el("kbd", {}, formatKeyCap(k))),
-        el("dd", {}, COMMAND_TITLES[cmd] ?? cmd),
-      ]),
-    ),
-    el("strong", {}, "SPC Leader"),
-    el(
-      "dl",
-      { class: "kv" },
-      lead.flatMap(([k, cmd]) => [
-        el("dt", {}, el("kbd", {}, `SPC ${k === " " ? "SPC" : k}`)),
-        el("dd", {}, COMMAND_TITLES[cmd] ?? cmd),
-      ]),
-    ),
-    el("div", { class: "chips" }, el("button", { type: "button", class: "btn primary", onclick: closeSheet }, "Done")),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `Keyboard Shortcuts (${state.keymap.preset} preset)`),
+      el("p", { class: "muted m0" }, "Esc always returns to NORMAL mode without dropping live streams."),
+      el("strong", {}, "NORMAL mode"),
+      el(
+        "dl",
+        { class: "kv" },
+        norm.flatMap(([k, cmd]) => [
+          el("dt", {}, el("kbd", {}, formatKeyCap(k))),
+          el("dd", {}, COMMAND_TITLES[cmd] ?? cmd),
+        ]),
+      ),
+      el("strong", {}, "SPC Leader"),
+      el(
+        "dl",
+        { class: "kv" },
+        lead.flatMap(([k, cmd]) => [
+          el("dt", {}, el("kbd", {}, `SPC ${k === " " ? "SPC" : k}`)),
+          el("dd", {}, COMMAND_TITLES[cmd] ?? cmd),
+        ]),
+      ),
+      el("div", { class: "chips" }, el("button", { type: "button", class: "btn primary", onclick: closeSheet }, "Done")),
+    ],
+    null,
+    "help",
+  );
 }
 
 // --- Polished SPC Leader Popup Menu & Modal Command Dispatch ---
@@ -6032,10 +7138,23 @@ function wkCommandBadge(cmd) {
   if (!g) return null;
   if (cmd === "sidebar.inbox") return String((g.inbox ?? []).length);
   if (cmd === "sidebar.sessions") return String(g.sessions.filter((s) => !s.supersededBy).length);
+  if (cmd === "sidebar.prs") {
+    return String(
+      g.objects.filter(
+        (o) => o.kind === "pullRequest" && (o.authored || o.state === "open" || o.state === "draft"),
+      ).length,
+    );
+  }
+  if (cmd === "sidebar.reviews") {
+    return String(g.objects.filter((o) => o.kind === "pullRequest" && o.reviewRequested).length);
+  }
   if (cmd === "sidebar.workstreams") return String((g.workstreams ?? []).length);
-  if (cmd === "sidebar.overlaps") return String((g.overlaps ?? []).length);
   if (cmd === "sidebar.objects") {
-    return String(g.objects.length + (g.worktrees?.length ?? 0) + (g.artifacts?.length ?? 0));
+    return String(
+      g.objects.filter((o) => o.kind !== "pullRequest").length +
+        (g.worktrees?.length ?? 0) +
+        (g.artifacts?.length ?? 0),
+    );
   }
   if (cmd === "sidebar.watches") return String((g.watches ?? []).length);
   return null;
@@ -6222,39 +7341,74 @@ function executeCommand(cmd) {
   const item = pointItem();
   switch (cmd) {
     case "nav.down":
-      movePoint(1);
+      if (state.focusPane === "stage") {
+        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        if (scroller) scroller.scrollBy({ top: 96, behavior: "smooth" });
+      } else {
+        movePoint(1);
+      }
       break;
     case "nav.up":
-      movePoint(-1);
+      if (state.focusPane === "stage") {
+        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        if (scroller) scroller.scrollBy({ top: -96, behavior: "smooth" });
+      } else {
+        movePoint(-1);
+      }
       break;
     case "nav.top":
-      if (state.railItems.length > 0) {
+      if (state.focusPane === "stage") {
+        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        if (scroller) scroller.scrollTo({ top: 0, behavior: "smooth" });
+      } else if (state.railItems.length > 0) {
         state.pointKey = state.railItems[0].key;
         renderRail();
         $("rail-list").firstElementChild?.scrollIntoView({ block: "nearest" });
       }
       break;
     case "nav.bottom":
-      if (state.railItems.length > 0) {
+      if (state.focusPane === "stage") {
+        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+      } else if (state.railItems.length > 0) {
         state.pointKey = state.railItems[state.railItems.length - 1].key;
         renderRail();
         $("rail-list").lastElementChild?.scrollIntoView({ block: "nearest" });
       }
       break;
     case "nav.left":
-      if (item?.kind === "section" && !item.folded) {
+      if (state.focusPane === "stage") {
+        setFocusPane("rail");
+        $("rail-list").focus();
+      } else if (item?.kind === "section" && !item.folded) {
         toggleSectionFold(item.key);
-      } else if (state.lastTarget) {
-        openTarget(state.lastTarget);
+      } else {
+        goBackTarget();
       }
       break;
     case "nav.right":
+      if (item?.kind === "section") {
+        if (item.folded) toggleSectionFold(item.key);
+      } else if (state.focusPane === "rail" && item) {
+        activateRailItem(item);
+        setFocusPane("stage");
+      }
+      break;
     case "entity.open":
       activateRailItem(item);
       break;
     case "entity.act":
       openActAtPoint();
       break;
+    case "entity.link": {
+      const uri =
+        (state.focusPane === "stage" ? nodeUriOf(currentTarget()) : null) ||
+        (item?.uri && parseNodeUri(item.uri) ? item.uri : null) ||
+        nodeUriOf(currentTarget()) ||
+        resolveUriAtPoint();
+      openLinkNodesSheet(uri);
+      break;
+    }
     case "section.toggle":
       if (item?.kind === "section") toggleSectionFold(item.key);
       break;
@@ -6266,13 +7420,19 @@ function executeCommand(cmd) {
       setRailMode("inbox");
       break;
     case "sidebar.sessions":
-      setRailMode("sessions");
+      setRailMode("sessions", { sessionsGrouped: false });
       break;
     case "sidebar.workstreams":
-      setRailMode("workstreams");
+      setRailMode("sessions", { sessionsGrouped: true });
+      break;
+    case "sidebar.prs":
+      setRailMode("prs");
+      break;
+    case "sidebar.reviews":
+      setRailMode("reviews");
       break;
     case "sidebar.overlaps":
-      setRailMode("overlaps");
+      setRailMode("inbox");
       break;
     case "sidebar.objects":
       setRailMode("objects");
@@ -6287,6 +7447,8 @@ function executeCommand(cmd) {
     case "mode.steer": {
       if (state.railMode === "inbox" && item?.kind === "inbox" && item.entry.sessionId) {
         openTarget({ type: "session", id: item.entry.sessionId, scope: "live" });
+      } else if (!activeSession() && item?.kind === "session") {
+        openTarget({ type: "session", id: item.session.id, scope: item.scope });
       }
       state.view = "workspace";
       state.slot.tab = "chat";
@@ -6299,55 +7461,89 @@ function executeCommand(cmd) {
           sel.value = cmd === "mode.steer" ? "steer" : "followUp";
           if (ta.dataset.sessionId) deliveryModes.set(ta.dataset.sessionId, sel.value);
         }
+        setFocusPane("stage");
         ta.focus();
       }
       break;
     }
     case "hover.toggle":
       if (state.hoverPinned) hideHoverCard(true);
-      else if (item?.uri) showHoverCard(item.uri, true);
+      else {
+        const uri = state.focusPane === "stage" ? nodeUriOf(currentTarget()) : item?.uri;
+        if (uri) showHoverCard(uri, true);
+      }
       break;
     case "entity.openExternal": {
-      const t = currentTarget();
-      if (t?.type === "object") {
-        const obj = scopeData(t.scope)?.objects.find((o) => o.id === t.id);
-        if (obj?.url) {
-          openExternalUrl(obj.url);
-          break;
+      const openFromTarget = () => {
+        const t = currentTarget();
+        if (t?.type === "object") {
+          const obj = scopeData(t.scope)?.objects.find((o) => o.id === t.id);
+          if (obj?.url) {
+            openExternalUrl(obj.url);
+            return true;
+          }
         }
-      }
-      if (t?.type === "worktree") {
-        const wt = (state.graph?.worktrees ?? []).find((w) => w.id === t.id);
-        if (wt) {
-          openEditorPath(wt.path, null);
-          break;
+        if (t?.type === "worktree") {
+          const wt = (state.graph?.worktrees ?? []).find((w) => w.id === t.id);
+          if (wt) {
+            openEditorPath(wt.path, null);
+            return true;
+          }
         }
-      }
-      if (t?.type === "artifact") {
-        const art = (state.graph?.artifacts ?? []).find((a) => a.id === t.id);
-        if (art) {
-          openEditorPath(art.path, null);
-          break;
+        if (t?.type === "artifact") {
+          const art = (state.graph?.artifacts ?? []).find((a) => a.id === t.id);
+          if (art) {
+            openEditorPath(art.path, null);
+            return true;
+          }
         }
-      }
-      if (item?.kind === "object" && item.object.url) {
-        openExternalUrl(item.object.url);
-      } else if (item?.kind === "worktree") {
-        openEditorPath(item.worktree.path, null);
-      } else if (item?.kind === "artifact") {
-        openEditorPath(item.artifact.path, null);
-      } else if (item?.kind === "session") {
-        const objectsById = item.objectsById;
-        const firstUrl = item.session.objects
-          .map((e) => e.deepUrl ?? objectsById.get(e.object)?.url)
-          .find(Boolean);
-        if (firstUrl) openExternalUrl(firstUrl);
-        else if (item.session.cwd?.startsWith("/")) openEditorPath(item.session.cwd, null);
+        if (t?.type === "session") {
+          const s = scopeData(t.scope)?.sessions.find((x) => x.id === t.id);
+          if (s?.cwd?.startsWith("/")) {
+            openEditorPath(s.cwd, null);
+            return true;
+          }
+        }
+        return false;
+      };
+      const openFromPoint = () => {
+        if (item?.kind === "object" && item.object.url) {
+          openExternalUrl(item.object.url);
+          return true;
+        }
+        if (item?.kind === "worktree") {
+          openEditorPath(item.worktree.path, null);
+          return true;
+        }
+        if (item?.kind === "artifact") {
+          openEditorPath(item.artifact.path, null);
+          return true;
+        }
+        if (item?.kind === "session") {
+          const objectsById = item.objectsById;
+          const firstUrl = item.session.objects
+            .map((e) => e.deepUrl ?? objectsById.get(e.object)?.url)
+            .find(Boolean);
+          if (firstUrl) {
+            openExternalUrl(firstUrl);
+            return true;
+          }
+          if (item.session.cwd?.startsWith("/")) {
+            openEditorPath(item.session.cwd, null);
+            return true;
+          }
+        }
+        return false;
+      };
+      if (state.focusPane === "rail") {
+        if (!openFromPoint()) openFromTarget();
+      } else {
+        if (!openFromTarget()) openFromPoint();
       }
       break;
     }
     case "mark.toggle":
-      if (item?.kind === "session") {
+      if (item?.kind === "session" && item.scope === "live" && !item.session.supersededBy) {
         if (state.marked.has(item.session.id)) state.marked.delete(item.session.id);
         else state.marked.add(item.session.id);
         updateModeBar();
@@ -6373,14 +7569,10 @@ function executeCommand(cmd) {
       openPicker("objects");
       break;
     case "slot.alternate":
-      if (state.lastTarget) openTarget(state.lastTarget);
+      goBackTarget();
       break;
     case "view.workspace":
       state.view = "workspace";
-      render();
-      break;
-    case "view.board":
-      state.view = state.view === "board" ? "workspace" : "board";
       render();
       break;
     case "view.topology":
@@ -6402,7 +7594,8 @@ function executeCommand(cmd) {
     }
     case "group.pin": {
       const s = activeSession() ?? (item?.kind === "session" ? item.session : null);
-      if (s) openPinSheet(s.id);
+      if (s) openLinkNodesSheet(`session:${s.id}`);
+      else openLinkNodesSheet(nodeUriOf(currentTarget()));
       break;
     }
     case "group.muteOverlap": {
@@ -6414,16 +7607,9 @@ function executeCommand(cmd) {
       }
       break;
     }
-    case "workstream.new": {
-      const curWs =
-        item?.kind === "workstream"
-          ? item.ws
-          : currentTarget()?.type === "workstream"
-            ? (state.graph?.workstreams ?? []).find((w) => w.id === currentTarget().id)
-            : null;
-      openWorkstreamSheet(curWs ?? null);
+    case "workstream.new":
+      openWorkstreamSheet(null);
       break;
-    }
     case "acp.spawn":
       newSession();
       break;
@@ -6459,7 +7645,7 @@ function executeCommand(cmd) {
       if (s) {
         void daemonAction({ type: "acpFork", session: s.id }).then((res) => {
           if (res.ok && res.data?.sessionId) {
-            openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+            void showStarted(res.data.sessionId, "");
           }
         });
       }
@@ -6494,7 +7680,11 @@ function executeCommand(cmd) {
       stepReview(-1);
       break;
     case "review.approve":
-      if (shownReview()) {
+      if (state.focusPane === "rail" && state.railMode === "inbox" && item?.kind === "inbox") {
+        const opt = inboxPrimaryOption(item.entry);
+        if (opt) void resolveInboxOption(item.entry, opt.optionId);
+        else openEntityUri(item.entry.targetUri);
+      } else if (shownReview()) {
         giveReviewVerdict("approved");
       } else if (state.railMode === "inbox" && item?.kind === "inbox") {
         const opt = inboxPrimaryOption(item.entry);
@@ -6503,7 +7693,9 @@ function executeCommand(cmd) {
       }
       break;
     case "review.reject":
-      if (shownReview()) {
+      if (state.focusPane === "rail" && state.railMode === "inbox" && item?.kind === "inbox") {
+        void markTriageItem(item.entry, "seen");
+      } else if (shownReview()) {
         giveReviewVerdict("rejected");
       } else if (state.railMode === "inbox" && item?.kind === "inbox") {
         void markTriageItem(item.entry, "seen");
@@ -6564,14 +7756,15 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.mode === "picker") {
-    if (e.key === "ArrowDown" || (e.ctrlKey && (e.key === "n" || e.key === "k"))) {
+    const isIjkl = state.keymap.preset === "ijkl";
+    const downCtrl = isIjkl ? e.key === "n" || e.key === "k" : e.key === "n" || e.key === "j";
+    const upCtrl = isIjkl ? e.key === "p" || e.key === "i" : e.key === "p" || e.key === "k";
+    const maxIdx = Math.max(0, Math.min(state.pickerItems.length, PICKER_VISIBLE_CAP) - 1);
+    if (e.key === "ArrowDown" || (e.ctrlKey && downCtrl)) {
       e.preventDefault();
-      state.pickerIndex = Math.max(
-        0,
-        Math.min(state.pickerItems.length - 1, state.pickerIndex + 1),
-      );
+      state.pickerIndex = Math.max(0, Math.min(maxIdx, state.pickerIndex + 1));
       renderPickerResults();
-    } else if (e.key === "ArrowUp" || (e.ctrlKey && (e.key === "p" || e.key === "i"))) {
+    } else if (e.key === "ArrowUp" || (e.ctrlKey && upCtrl)) {
       e.preventDefault();
       state.pickerIndex = Math.max(0, state.pickerIndex - 1);
       renderPickerResults();
@@ -6583,7 +7776,19 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  if (state.mode === "sheet") return;
+  if (state.mode === "sheet") {
+    if (
+      state.sheetTag === "help" &&
+      e.key === "?" &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey
+    ) {
+      e.preventDefault();
+      closeSheet();
+    }
+    return;
+  }
   const tag = document.activeElement?.tagName;
   if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -6594,7 +7799,14 @@ document.addEventListener("keydown", (e) => {
   if (state.mode === "leader") {
     if (key === "Backspace") {
       e.preventDefault();
-      setMode(state.chord ? "leader" : "normal");
+      if (!state.chord) {
+        setMode("normal");
+      } else {
+        const parent = state.chord.includes(" ")
+          ? state.chord.slice(0, state.chord.lastIndexOf(" "))
+          : "";
+        setMode("leader", parent);
+      }
       return;
     }
     if (pressLeader(key)) {
@@ -6621,7 +7833,10 @@ document.addEventListener("keydown", (e) => {
   const direct = state.keymap.normal[candidate];
   if (direct) {
     e.preventDefault();
-    state.chord = "";
+    if (state.chord) {
+      state.chord = "";
+      updateModeBar();
+    }
     executeCommand(direct);
     return;
   }
@@ -6631,8 +7846,10 @@ document.addEventListener("keydown", (e) => {
   if (hasPrefix) {
     e.preventDefault();
     state.chord = candidate;
-  } else {
+    updateModeBar();
+  } else if (state.chord) {
     state.chord = "";
+    updateModeBar();
   }
 });
 
@@ -6705,6 +7922,8 @@ function render() {
     notice.hidden = true;
   }
 
+  const clearBtn = $("rail-filter-clear");
+  if (clearBtn) clearBtn.hidden = !state.filterText;
   renderRail();
   renderWorkspace();
 }
@@ -6727,7 +7946,17 @@ async function loadConfig() {
 }
 
 async function loadGraph() {
-  const response = await fetch("/api/graph");
+  const seq = ++state.graphLoadSeq;
+  let response;
+  try {
+    response = await fetch("/api/graph");
+  } catch {
+    if (seq === state.graphLoadSeq) {
+      $("status").textContent = "Reconnecting to daemon…";
+    }
+    return;
+  }
+  if (seq !== state.graphLoadSeq) return;
   if (response.status === 401) {
     $("status").textContent = "Not signed in.";
     $("notice").hidden = false;
@@ -6739,8 +7968,15 @@ async function loadGraph() {
     $("status").textContent = `Could not load graph (${response.status}).`;
     return;
   }
+  let nextGraph;
+  try {
+    nextGraph = await response.json();
+  } catch {
+    return;
+  }
+  if (seq !== state.graphLoadSeq) return;
   const beforeHist = state.graph?.historyCount;
-  state.graph = await response.json();
+  state.graph = nextGraph;
   if (
     !state.folded.has("sec:history") &&
     beforeHist !== undefined &&
@@ -6753,23 +7989,33 @@ async function loadGraph() {
 }
 
 async function loadHistory() {
+  if (state.historyLoading) return;
   state.historyLoading = true;
-  const response = await fetch("/api/history");
-  state.historyLoading = false;
-  if (!response.ok) return;
-  state.history = await response.json();
-  render();
+  try {
+    const response = await fetch("/api/history");
+    if (!response.ok) return;
+    state.history = await response.json();
+    render();
+  } catch {
+    // Retry on next expand/update.
+  } finally {
+    state.historyLoading = false;
+  }
 }
 
 async function signInFromHash() {
   const match = /^#token=([0-9a-f]+)$/.exec(location.hash);
   if (!match) return;
   history.replaceState(null, "", location.pathname);
-  await fetch("/api/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: match[1] }),
-  });
+  try {
+    await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: match[1] }),
+    });
+  } catch {
+    // Daemon may still be starting; loadGraph will surface status.
+  }
 }
 
 function adoptLocationHash() {
@@ -6793,12 +8039,23 @@ function adoptLocationHash() {
 
 // Toolbar, modal sidebar tabs & static event wiring
 $("btn-view-workspace").onclick = () => executeCommand("view.workspace");
-$("btn-view-board").onclick = () => executeCommand("view.board");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
 $("btn-picker").onclick = () => openPicker("all");
-$("btn-watch").onclick = () => openWatchSheet();
 $("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();
+$("btn-graph-focus").onclick = () => {
+  state.graphMode = "focus";
+  render();
+};
+$("btn-graph-global").onclick = () => {
+  state.graphMode = "global";
+  render();
+};
+$("rail").addEventListener("mousedown", () => setFocusPane("rail"));
+$("rail").addEventListener("focusin", () => setFocusPane("rail"));
+$("stage").addEventListener("mousedown", () => setFocusPane("stage"));
+$("stage").addEventListener("focusin", () => setFocusPane("stage"));
+
 for (const btn of document.querySelectorAll(".rail-mode-btn")) {
   btn.addEventListener("click", () => setRailMode(btn.dataset.railMode));
 }
@@ -6809,11 +8066,32 @@ const railFilterBox = textBox({
   submit: "to the list",
   onInput: (text) => {
     state.filterText = text;
+    const clearBtn = $("rail-filter-clear");
+    if (clearBtn) clearBtn.hidden = !text;
     renderRail();
   },
   onSubmit: () => $("rail-list").focus(),
 });
-$("rail-filter-bar").append(railFilterBox.node);
+const railFilterClear = el(
+  "button",
+  {
+    type: "button",
+    id: "rail-filter-clear",
+    class: "filter-clear",
+    title: "Clear filter",
+    "aria-label": "Clear filter",
+    hidden: true,
+    onclick: () => {
+      state.filterText = "";
+      railFilterBox.set("");
+      railFilterClear.hidden = true;
+      renderRail();
+      $("rail-list").focus();
+    },
+  },
+  "×",
+);
+$("rail-filter-bar").append(railFilterBox.node, railFilterClear);
 // The one list to choose from: places to jump to, things to do with what is
 // at point, harnesses to start a session on.
 const pickerBox = textBox({
@@ -6836,11 +8114,20 @@ $("sheet-backdrop").addEventListener("click", (e) => {
 $("strength").addEventListener("change", () => void loadGraphDrawing());
 $("folder").addEventListener("change", () => void loadGraphDrawing());
 $("cluster-mode").addEventListener("change", () => void loadGraphDrawing());
-$("graph").addEventListener("click", (e) => {
-  const node = e.target.closest?.(".node");
+const openSvgNode = (node) => {
   if (!node) return;
   if (node.dataset.session) openTarget({ type: "session", id: node.dataset.session, scope: "live" });
   else if (node.dataset.object) openTarget({ type: "object", id: node.dataset.object, scope: "live" });
+};
+$("graph").addEventListener("click", (e) => {
+  openSvgNode(e.target.closest?.(".node"));
+});
+$("graph").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const node = e.target.closest?.(".node");
+  if (!node) return;
+  e.preventDefault();
+  openSvgNode(node);
 });
 addEventListener("hashchange", () => {
   if (!location.hash.startsWith("#token=")) adoptLocationHash();
@@ -6868,6 +8155,7 @@ signInFromHash().then(async () => {
   });
   events.addEventListener("acp", (event) => {
     state.acp = JSON.parse(event.data);
+    state.acpLoaded = true;
     render();
   });
   events.addEventListener("partial", (event) => {
@@ -6875,7 +8163,7 @@ signInFromHash().then(async () => {
     if (p.text) state.partials.set(p.session, p.text);
     else state.partials.delete(p.session);
     const t = currentTarget();
-    if (t?.type === "session" && t.id === p.session) {
+    if (t?.type === "session" && t.id === p.session && state.slot.tab === "chat") {
       const body = $("slot-0")?.querySelector(":scope > .slot-body");
       const sess = scopeData(t.scope)?.sessions.find((s) => s.id === p.session);
       if (body && sess) drawPanePartial(body, sess);

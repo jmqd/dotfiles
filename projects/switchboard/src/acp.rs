@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,6 +62,10 @@ pub struct AcpSessionView {
     pub cwd: String,
     pub working: bool,
     pub supports_steering: bool,
+    /// Stable Unix-ms timestamp when this ACP session was registered, used as
+    /// the fallback `modified` time until its transcript flushes to disk.
+    #[serde(default)]
+    pub created_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -239,6 +243,7 @@ struct HostedSession {
     raw_id: String,
     harness: HarnessKind,
     cwd: String,
+    created_at: u64,
     /// A `session/prompt` is out, or about to be sent.
     working: bool,
     /// Messages sent during a turn to an agent that takes none there, in
@@ -350,7 +355,24 @@ impl RpcPeer {
 
     fn kill(&self) {
         let mut child = self._child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pid) = child.id() {
+            // Best-effort kill the entire process group so grandchildren holding stdout exit too.
+            drop(
+                std::process::Command::new("/bin/kill")
+                    .args(["-TERM", "--", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            );
+        }
         drop(child.start_kill());
+        drop(child.try_wait());
+    }
+}
+
+impl Drop for RpcPeer {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -390,10 +412,22 @@ impl AcpHub {
     pub async fn settle(&self, session_id: &str) {
         loop {
             let settled = self.resumed.notified();
+            tokio::pin!(settled);
+            // Register BEFORE checking `resuming` so a concurrent `notify_waiters()`
+            // cannot fire between unlock and `.await` and be lost.
+            settled.as_mut().enable();
             if !self.lock().resuming.contains(session_id) {
                 return;
             }
             settled.await;
+        }
+    }
+
+    /// Terminates all hosted ACP sessions cleanly on daemon shutdown.
+    pub async fn shutdown_all(&self) {
+        let sessions: Vec<String> = self.lock().sessions.keys().cloned().collect();
+        for sid in sessions {
+            drop(self.close_session(&sid).await);
         }
     }
 
@@ -457,6 +491,8 @@ impl AcpHub {
         // agent for a terminal's and refuse.
         let _resuming = loop {
             let settled = self.resumed.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             {
                 let mut state = self.lock();
                 if state.sessions.contains_key(&full_id) {
@@ -665,7 +701,7 @@ impl AcpHub {
                 {
                     eprintln!("ACP prompt on {sid} ended with error: {err}");
                 }
-                let next = {
+                let (next, stale_perms) = {
                     let mut state = hub.lock();
                     // Gone when the session was closed or its agent exited.
                     let next = state.sessions.get_mut(&sid).and_then(|hosted| {
@@ -674,9 +710,13 @@ impl AcpHub {
                         hosted.working = next.is_some();
                         next
                     });
+                    let stale_perms = take_permissions(&mut state, &sid);
                     hub.publish(&state);
-                    next
+                    (next, stale_perms)
                 };
+                if !stale_perms.is_empty() {
+                    withdraw(stale_perms).await;
+                }
                 drop(hub.partials.send(Partial {
                     session: sid.clone(),
                     text: String::new(),
@@ -798,6 +838,7 @@ impl AcpHub {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env("SWITCHBOARD_DISABLED", "1")
+            .process_group(0)
             .kill_on_drop(true);
         let mut child = cmd
             .spawn()
@@ -862,12 +903,16 @@ impl AcpHub {
             return false;
         }
         starting.registered = true;
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         state.sessions.insert(
             full_id,
             HostedSession {
                 raw_id,
                 harness,
                 cwd,
+                created_at,
                 working: false,
                 waiting: VecDeque::new(),
                 partial: String::new(),
@@ -949,9 +994,23 @@ impl AcpHub {
             // Agent request: `session/request_permission`.
             (Some("session/request_permission"), Some(rpc_id)) => {
                 let Some(params) = msg.get("params") else {
+                    let peer = Arc::clone(peer);
+                    tokio::spawn(async move {
+                        drop(
+                            peer.respond(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                                .await,
+                        );
+                    });
                     return;
                 };
                 let Some(raw_sid) = params.get("sessionId").and_then(Value::as_str) else {
+                    let peer = Arc::clone(peer);
+                    tokio::spawn(async move {
+                        drop(
+                            peer.respond(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                                .await,
+                        );
+                    });
                     return;
                 };
                 let full_id = harness.format_id(raw_sid);
@@ -988,6 +1047,16 @@ impl AcpHub {
                             .collect()
                     })
                     .unwrap_or_default();
+                if options.is_empty() {
+                    let peer = Arc::clone(peer);
+                    tokio::spawn(async move {
+                        drop(
+                            peer.respond(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                                .await,
+                        );
+                    });
+                    return;
+                }
                 let mut state = self.lock();
                 state.counter += 1;
                 let request_id = format!("perm-{}", state.counter);
@@ -1051,6 +1120,7 @@ impl AcpHub {
                 cwd: s.cwd.clone(),
                 working: s.working,
                 supports_steering: s.supports_steering,
+                created_at: s.created_at,
             })
             .collect();
         sessions.sort_by(|a, b| a.session.cmp(&b.session));

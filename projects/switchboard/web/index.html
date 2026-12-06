@@ -11,16 +11,13 @@
   <div class="brand-group">
     <h1>switchboard</h1>
     <span id="mode-pill" class="mode-pill mode-normal" title="Modal input state (Esc returns to NORMAL)">NORMAL</span>
-    <span id="keymap-pill" class="keymap-pill" title="Active directional keymap">hjkl</span>
     <span id="mark-pill" class="mark-pill" hidden></span>
   </div>
   <p id="status" role="status">Loading…</p>
   <div class="toolbar" role="toolbar" aria-label="Workspace controls">
     <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Main workspace (SPC v m)">Workspace</button>
-    <button type="button" id="btn-view-board" class="tool-btn" aria-pressed="false" title="Workstream summarization board (SPC v b)">Board</button>
-    <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Link topology SVG (SPC v g)">Topology</button>
+    <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Interactive object graph (SPC v g)">Graph</button>
     <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
-    <button type="button" id="btn-watch" class="tool-btn" title="Schedule free-flow watch (SPC t w)">+ Watch</button>
     <button type="button" id="btn-spawn" class="tool-btn" title="Start a session (SPC s n)">+ Session</button>
     <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
   </div>
@@ -39,27 +36,23 @@
         <kbd>s s</kbd>
         <span id="count-sessions" class="mode-count">0</span>
       </button>
-      <button type="button" class="rail-mode-btn" data-rail-mode="workstreams" role="tab" aria-selected="false" title="Workstreams (SPC w)">
-        <span>Streams</span>
-        <kbd>w</kbd>
-        <span id="count-workstreams" class="mode-count">0</span>
-      </button>
-      <button type="button" class="rail-mode-btn" data-rail-mode="overlaps" role="tab" aria-selected="false" title="Overlaps (SPC o)">
-        <span>Overlaps</span>
-        <kbd>o</kbd>
-        <span id="count-overlaps" class="mode-count">0</span>
-      </button>
-      <button type="button" class="rail-mode-btn" data-rail-mode="objects" role="tab" aria-selected="false" title="PRs, Worktrees &amp; Artifacts (SPC p)">
-        <span>Objects</span>
+      <button type="button" class="rail-mode-btn" data-rail-mode="prs" role="tab" aria-selected="false" title="Pull Requests (SPC p)">
+        <span>PRs</span>
         <kbd>p</kbd>
+        <span id="count-prs" class="mode-count">0</span>
+      </button>
+      <button type="button" class="rail-mode-btn" data-rail-mode="reviews" role="tab" aria-selected="false" title="PRs to Review (SPC r)">
+        <span>Reviews</span>
+        <kbd>r</kbd>
+        <span id="count-reviews" class="mode-count">0</span>
+      </button>
+      <button type="button" class="rail-mode-btn" data-rail-mode="objects" role="tab" aria-selected="false" title="Slack, Issues, Worktrees &amp; Artifacts (SPC o)">
+        <span>Objects</span>
+        <kbd>o</kbd>
         <span id="count-objects" class="mode-count">0</span>
       </button>
-      <button type="button" class="rail-mode-btn" data-rail-mode="watches" role="tab" aria-selected="false" title="Agent-Native Watches (SPC t)">
-        <span>Watches</span>
-        <kbd>t</kbd>
-        <span id="count-watches" class="mode-count">0</span>
-      </button>
     </div>
+    <div id="rail-subbar" hidden></div>
     <div id="rail-filter-bar"></div>
     <div id="rail-list" tabindex="0" role="listbox" aria-label="Sidebar items"></div>
   </nav>
@@ -67,41 +60,45 @@
     <div id="slots">
       <article id="slot-0" class="slot is-focused" data-slot="0"></article>
     </div>
-    <div id="board-view" hidden></div>
     <div id="topology-view" hidden>
       <div class="topology-bar">
-        <label>Cluster
-          <select id="cluster-mode">
-            <option value="workstream" selected>workstreams</option>
-            <option value="folder">repositories &amp; folders</option>
-          </select>
-        </label>
-        <label>Links shown
-          <select id="strength">
-            <option value="pinned">only pinned</option>
-            <option value="created">+ created</option>
-            <option value="branch">+ branch's PR</option>
-            <option value="acted">+ changed</option>
-            <option value="pasted">+ pasted</option>
-            <option value="viewed" selected>+ looked at</option>
-            <option value="mentioned">everything, even mentions</option>
-          </select>
-        </label>
-        <label>Folder
-          <select id="folder">
-            <option value="">all</option>
-          </select>
-        </label>
+        <div class="seg-group" role="group" aria-label="Graph mode">
+          <button type="button" id="btn-graph-focus" class="btn" aria-pressed="true">Focused</button>
+          <button type="button" id="btn-graph-global" class="btn" aria-pressed="false">Global Map</button>
+        </div>
+        <div id="global-graph-controls" class="topology-controls" hidden>
+          <label>Cluster
+            <select id="cluster-mode">
+              <option value="workstream" selected>workstreams</option>
+              <option value="folder">repositories &amp; folders</option>
+            </select>
+          </label>
+          <label>Links shown
+            <select id="strength">
+              <option value="pinned">only pinned</option>
+              <option value="created">+ created</option>
+              <option value="branch">+ branch's PR</option>
+              <option value="acted">+ changed</option>
+              <option value="pasted">+ pasted</option>
+              <option value="viewed" selected>+ looked at</option>
+              <option value="mentioned">everything, even mentions</option>
+            </select>
+          </label>
+          <label>Folder
+            <select id="folder">
+              <option value="">all</option>
+            </select>
+          </label>
+        </div>
         <ul id="legend" aria-label="Legend">
           <li><span class="dot is-working"></span>working</li>
           <li><span class="dot is-waitingOnUser"></span>waiting</li>
           <li><span class="dot is-idle"></span>idle</li>
-          <li class="gap"><span class="line created"></span>pinned / created</li>
-          <li><span class="line branch"></span>branch PR</li>
-          <li><span class="line acted"></span>changed</li>
-          <li><span class="line pasted"></span>pasted</li>
+          <li class="gap"><span class="line created"></span>linked / created</li>
+          <li><span class="line branch"></span>branch / stack</li>
+          <li><span class="line acted"></span>acted</li>
+          <li><span class="line pasted"></span>pasted / Slack</li>
           <li><span class="line viewed"></span>viewed</li>
-          <li><span class="swatch inferred"></span>inferred</li>
         </ul>
       </div>
       <div id="graph"></div>
@@ -125,6 +122,7 @@
 <script src="/markdown.js"></script>
 <script src="/review.js"></script>
 <script src="/entities.js"></script>
+<script src="/graph.js"></script>
 <script src="/textbox.js"></script>
 <script src="/keys.js"></script>
 <script src="/app.js"></script>

@@ -21,8 +21,8 @@ use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
 use crate::store::{
-    self, About, DurableWorkstream, PinnedEdge, ProjectRecord, Store, StoredResolution,
-    TriageDisposition, TriageRecord, Used, WorkstreamStatus,
+    self, About, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, Store,
+    StoredResolution, TriageDisposition, TriageRecord, Used, WorkstreamStatus,
 };
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
@@ -72,6 +72,8 @@ const RESOLVE_BACKOFF: Duration = Duration::from_secs(120);
 const RESOLVE_BATCHES: usize = 3;
 /// How long a branch's pull request lookup is trusted.
 const BRANCH_PR_TTL: Duration = Duration::from_secs(600);
+/// How often GitHub is polled for open PRs authored by or awaiting review from the user.
+const PR_DISCOVERY_TTL: Duration = Duration::from_secs(180);
 /// Seconds between two marks of one stored row as used. Cleaning counts in
 /// days, so a row is not written on every build.
 const MARK_EVERY: i64 = 24 * 60 * 60;
@@ -80,6 +82,7 @@ const MARK_EVERY: i64 = 24 * 60 * 60;
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const TITLE_CHARS: usize = 80;
+type NormalizedEndpoint = (String, Option<(ObjectKey, Option<KindHint>)>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,6 +291,52 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Typed relation connecting any two cataloged nodes in the Switchboard graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelationKind {
+    Pinned,
+    Created,
+    Branch,
+    Acted,
+    Pasted,
+    Viewed,
+    Mentioned,
+    StackedOn,
+    Closes,
+    CheckedOutIn,
+    DiscussedIn,
+    RunsIn,
+    Contains,
+    Produced,
+    BelongsTo,
+    Lineage,
+    Supersedes,
+    Overlap,
+    Linked,
+}
+
+/// A first-class bidirectional edge between two canonical node URIs
+/// (`session:<id>`, `object:<id>`, `worktree:<id>`, `artifact:<id>`, `workstream:<id>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: RelationKind,
+    #[serde(skip_serializing_if = "is_false")]
+    pub main: bool,
+    pub weight: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub manual: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectView {
@@ -297,6 +346,13 @@ pub struct ObjectView {
     pub label: String,
     /// Absent for an object known only from pasted text.
     pub url: Option<String>,
+    /// GitHub `owner/name` repository when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     pub state: StateView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ci_state: Option<CiState>,
@@ -312,6 +368,12 @@ pub struct ObjectView {
     pub base_branch: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<ObjectAnchor>,
+    /// True when discovered via GitHub `is:pr is:open author:@me`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub authored: bool,
+    /// True when discovered via GitHub `is:pr is:open review-requested:@me`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub review_requested: bool,
     /// A model produced the object's identity or title.
     pub inferred: bool,
 }
@@ -493,6 +555,9 @@ pub struct Graph {
     pub watch_events: Vec<WatchEvent>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
+    /// Unified bidirectional edges across all cataloged nodes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<GraphEdge>,
 }
 
 pub struct Snapshot {
@@ -583,6 +648,10 @@ pub struct Engine {
     branches: HashMap<String, String>,
     /// Pull request of each (repository, branch), and when it was looked up.
     branch_prs: HashMap<(String, String), (Instant, Option<ObjectKey>)>,
+    /// When GitHub open PR discovery (`author:@me` & `review-requested:@me`) last ran.
+    pr_discovery_at: Option<Instant>,
+    authored_prs: BTreeSet<ObjectKey>,
+    review_requested_prs: BTreeSet<ObjectKey>,
     resolve_after: Option<Instant>,
     /// Model replies by question digest.
     pub(crate) replies: HashMap<String, String>,
@@ -602,6 +671,7 @@ pub struct Engine {
     /// They stand while it is asked again.
     pub(crate) last_main: HashMap<String, Vec<ObjectKey>>,
     pinned: Vec<PinnedEdge>,
+    node_edges: Vec<NodeEdgeRecord>,
     muted_overlaps: BTreeSet<[String; 2]>,
     superseded: BTreeMap<String, String>,
     pub(crate) projects: BTreeMap<String, ProjectRecord>,
@@ -668,6 +738,9 @@ impl Engine {
             worktrees: worktree::Cache::default(),
             branches: HashMap::new(),
             branch_prs: HashMap::new(),
+            pr_discovery_at: None,
+            authored_prs: BTreeSet::new(),
+            review_requested_prs: BTreeSet::new(),
             resolve_after: None,
             replies: HashMap::new(),
             wanted: BTreeMap::new(),
@@ -678,6 +751,7 @@ impl Engine {
             last_initiatives: Vec::new(),
             last_main: HashMap::new(),
             pinned: Vec::new(),
+            node_edges: Vec::new(),
             muted_overlaps: BTreeSet::new(),
             superseded: BTreeMap::new(),
             projects: BTreeMap::new(),
@@ -723,6 +797,7 @@ impl Engine {
         self.branches = self.store.branches().await?.into_iter().collect();
         self.replies = self.store.replies().await?.into_iter().collect();
         self.pinned = self.store.pinned_edges().await?;
+        self.node_edges = self.store.node_edges().await?;
         self.muted_overlaps = self.store.muted_overlaps().await?.into_iter().collect();
         self.superseded = self
             .store
@@ -797,6 +872,143 @@ impl Engine {
             .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
         self.pinned.push(edge);
         Ok(id)
+    }
+
+    /// Creates a bidirectional manual link between any two graph nodes (or a
+    /// node URI and a GitHub/Slack/https URL target).
+    pub async fn link_nodes(
+        &mut self,
+        a: &str,
+        b: &str,
+        note: Option<String>,
+    ) -> Result<(String, String), String> {
+        let norm_note = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let (a_uri, a_pin) = self.normalize_link_endpoint(a)?;
+        let (b_uri, b_pin) = self.normalize_link_endpoint(b)?;
+        if a_uri == b_uri {
+            return Err("cannot link a node to itself".into());
+        }
+        // If linking a session to an object (by URL, owner/repo#N, or object:<id>),
+        // also record a `pinned_edges` row so it behaves as a first-class Pinned edge.
+        if let Some(sid) = a_uri.strip_prefix("session:") {
+            if let Some((key, hint)) = b_pin.clone() {
+                let edge = PinnedEdge {
+                    session_id: sid.to_owned(),
+                    key,
+                    hint,
+                    note: norm_note.clone(),
+                };
+                self.store
+                    .put_pinned_edge(&edge, unix_seconds())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.pinned
+                    .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
+                self.pinned.push(edge);
+            }
+        } else if let Some(sid) = b_uri.strip_prefix("session:")
+            && let Some((key, hint)) = a_pin.clone()
+        {
+            let edge = PinnedEdge {
+                session_id: sid.to_owned(),
+                key,
+                hint,
+                note: norm_note.clone(),
+            };
+            self.store
+                .put_pinned_edge(&edge, unix_seconds())
+                .await
+                .map_err(|e| e.to_string())?;
+            self.pinned
+                .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
+            self.pinned.push(edge);
+        }
+
+        let now = unix_seconds();
+        let (first, second) = if a_uri <= b_uri {
+            (a_uri.clone(), b_uri.clone())
+        } else {
+            (b_uri.clone(), a_uri.clone())
+        };
+        self.store
+            .put_node_edge(&first, &second, "linked", norm_note.as_deref(), now)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.node_edges
+            .retain(|e| !(e.a_uri == first && e.b_uri == second && e.kind == "linked"));
+        self.node_edges.push(NodeEdgeRecord {
+            a_uri: first,
+            b_uri: second,
+            kind: "linked".to_owned(),
+            note: norm_note,
+            created_at: now,
+        });
+        Ok((a_uri, b_uri))
+    }
+
+    pub async fn unlink_nodes(&mut self, a: &str, b: &str) -> Result<bool, String> {
+        let a_trimmed = a.trim();
+        let b_trimmed = b.trim();
+        let mut removed = self
+            .store
+            .delete_node_edge(a_trimmed, b_trimmed)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.node_edges.retain(|e| {
+            !((e.a_uri == a_trimmed && e.b_uri == b_trimmed)
+                || (e.a_uri == b_trimmed && e.b_uri == a_trimmed))
+        });
+        if let (Some(sid), Some(oid)) = (
+            a_trimmed.strip_prefix("session:"),
+            b_trimmed.strip_prefix("object:"),
+        ) {
+            removed |= self.unpin_object(sid, oid).await?;
+        } else if let (Some(sid), Some(oid)) = (
+            b_trimmed.strip_prefix("session:"),
+            a_trimmed.strip_prefix("object:"),
+        ) {
+            removed |= self.unpin_object(sid, oid).await?;
+        }
+        Ok(removed)
+    }
+
+    fn normalize_link_endpoint(&self, raw: &str) -> Result<NormalizedEndpoint, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 2_048 {
+            return Err("link endpoint cannot be empty or overly long".into());
+        }
+        if let Some(oid) = trimmed.strip_prefix("object:") {
+            let key = self
+                .resolutions
+                .keys()
+                .find(|k| k.id() == oid)
+                .cloned()
+                .or_else(|| self.pinned.iter().find(|p| p.key.id() == oid).map(|p| p.key.clone()))
+                .or_else(|| self.authored_prs.iter().find(|k| k.id() == oid).cloned())
+                .or_else(|| {
+                    self.review_requested_prs
+                        .iter()
+                        .find(|k| k.id() == oid)
+                        .cloned()
+                });
+            let hint = key
+                .as_ref()
+                .filter(|k| {
+                    self.authored_prs.contains(*k) || self.review_requested_prs.contains(*k)
+                })
+                .map(|_| KindHint::PullRequest);
+            return Ok((trimmed.to_owned(), key.map(|k| (k, hint))));
+        }
+        if trimmed.starts_with("session:")
+            || trimmed.starts_with("worktree:")
+            || trimmed.starts_with("artifact:")
+            || trimmed.starts_with("workstream:")
+        {
+            return Ok((trimmed.to_owned(), None));
+        }
+        let (key, hint) = actions::parse_pin_target(trimmed)?;
+        let uri = format!("object:{}", key.id());
+        Ok((uri, Some((key, hint))))
     }
 
     pub async fn unpin_object(&mut self, session_id: &str, object: &str) -> Result<bool, String> {
@@ -1225,18 +1437,25 @@ impl Engine {
     }
 
     fn invalidate_watched_object(&mut self, subject_uri: Option<&str>) {
+        // Age cached resolutions (`fetched_at = 0`) instead of deleting them,
+        // so existing titles/CI stay visible while the next GitHub fetch runs.
         if let Some(oid) = subject_uri.and_then(|u| u.strip_prefix("object:")) {
-            self.resolutions.retain(|k, _| k.id() != oid);
+            for (k, (fetched_at, _)) in &mut self.resolutions {
+                if k.id() == oid {
+                    *fetched_at = 0;
+                }
+            }
         } else {
-            // If watching PR state without a specific object id, refresh open PRs.
-            self.resolutions.retain(|_, (_, res)| {
-                !matches!(
+            for (fetched_at, res) in self.resolutions.values_mut() {
+                if matches!(
                     res,
                     Resolution::Resolved(s)
                         if s.kind == SourceKind::PullRequest
                             && matches!(s.state, Some(State::Open | State::Draft))
-                )
-            });
+                ) {
+                    *fetched_at = 0;
+                }
+            }
         }
     }
 
@@ -1273,15 +1492,21 @@ impl Engine {
         let Some(mut watch) = self.watches.get(&finished.watch_id).cloned() else {
             return Ok(false);
         };
+        // If the watch was paused while evaluation was in flight, discard the stale result.
+        if watch.status != WatchStatus::Active {
+            return Ok(false);
+        }
         let now = unix_seconds();
         watch.last_evaluated_fingerprint = Some(finished.fingerprint.clone());
         watch.last_reason = Some(finished.outcome.reason.clone());
         watch.updated_at = now;
 
         if finished.outcome.triggered {
+            let delivered_ok = !matches!(finished.delivery, Some(Err(_)));
             watch.fire_count += 1;
             watch.last_fired_fingerprint = Some(finished.fingerprint);
-            if watch.repeat == WatchRepeat::Once {
+            // Only disarm a one-shot watch when delivery succeeded (or was recorded without error).
+            if watch.repeat == WatchRepeat::Once && delivered_ok {
                 watch.status = WatchStatus::Triggered;
             }
             if let Some(Ok(ref delivered_sid)) = finished.delivery
@@ -1489,7 +1714,10 @@ impl Engine {
             .cloned()
             .collect();
         let mut wanted_branches: Vec<(String, String)> = Vec::new();
-        for parts in &assembled {
+        for (parts, is_shown) in assembled.iter().zip(shown) {
+            if !*is_shown {
+                continue;
+            }
             if let (Some(repo), Some(branch)) = (&parts.repository, &parts.branch)
                 && !relate::TRUNKS.contains(&branch.as_str())
             {
@@ -1503,7 +1731,8 @@ impl Engine {
                 }
             }
         }
-        self.resolve(wanted, wanted_branches).await?;
+        let discover_prs = thinking == Thinking::Ask;
+        self.resolve(wanted, wanted_branches, discover_prs).await?;
 
         for (session, parts) in participants.iter().zip(&mut assembled) {
             if let (Some(repo), Some(branch)) = (&parts.repository, &parts.branch)
@@ -1518,11 +1747,14 @@ impl Engine {
                     .edges
                     .entry(key)
                     .or_insert_with(|| MergedEdge::of(EdgeKind::Branch));
+                let was_pinned = edge.kind == EdgeKind::Pinned;
                 edge.kind = edge.kind.max(EdgeKind::Branch);
                 edge.hint = Some(KindHint::PullRequest);
-                edge.note = Some(format!(
-                    "The session works on branch {branch}, the head of this pull request."
-                ));
+                if !was_pinned || edge.note.is_none() {
+                    edge.note = Some(format!(
+                        "The session works on branch {branch}, the head of this pull request."
+                    ));
+                }
             }
         }
 
@@ -1738,6 +1970,33 @@ impl Engine {
             written.insert(view.id.clone(), parts.files);
             views.push(view);
         }
+        // Materialize open PRs discovered via GitHub (`author:@me` & `review-requested:@me`)
+        // plus objects referenced by manual `node_edges`, even if 0 live sessions touch them.
+        if thinking == Thinking::Ask {
+            for key in self
+                .authored_prs
+                .iter()
+                .chain(self.review_requested_prs.iter())
+            {
+                let id = key.id();
+                details.entry(id).or_insert_with(|| {
+                    self.object_detail(key, Some(KindHint::PullRequest), inferences.get(key))
+                });
+            }
+            for edge in &self.node_edges {
+                for uri in [&edge.a_uri, &edge.b_uri] {
+                    if let Some(oid) = uri.strip_prefix("object:")
+                        && !details.contains_key(oid)
+                        && let Some(key) = self.resolutions.keys().find(|k| k.id() == oid)
+                    {
+                        details.insert(
+                            oid.to_owned(),
+                            self.object_detail(key, hints.get(key).copied(), inferences.get(key)),
+                        );
+                    }
+                }
+            }
+        }
         let initiative_views: Vec<InitiativeView> = initiatives
             .iter()
             .map(|initiative| InitiativeView {
@@ -1754,23 +2013,29 @@ impl Engine {
             self.last_initiatives.clone_from(&initiative_views);
         }
 
-        let overlaps: Vec<OverlapView> = raw_overlaps
+        let all_shown_overlaps: Vec<OverlapView> = raw_overlaps
             .iter()
             .filter(|ov| shown[ov.a] && shown[ov.b])
-            .filter_map(|ov| {
-                let a = participants[ov.a].head.header.id.clone();
-                let b = participants[ov.b].head.header.id.clone();
-                let pair = if a <= b {
-                    [a.clone(), b.clone()]
-                } else {
-                    [b.clone(), a.clone()]
-                };
-                (!self.muted_overlaps.contains(&pair)).then_some(OverlapView {
-                    sessions: [a, b],
-                    severity: ov.severity,
-                    details: ov.details.clone(),
-                })
+            .map(|ov| OverlapView {
+                sessions: [
+                    participants[ov.a].head.header.id.clone(),
+                    participants[ov.b].head.header.id.clone(),
+                ],
+                severity: ov.severity,
+                details: ov.details.clone(),
             })
+            .collect();
+        let overlaps: Vec<OverlapView> = all_shown_overlaps
+            .iter()
+            .filter(|ov| {
+                let pair = if ov.sessions[0] <= ov.sessions[1] {
+                    [ov.sessions[0].clone(), ov.sessions[1].clone()]
+                } else {
+                    [ov.sessions[1].clone(), ov.sessions[0].clone()]
+                };
+                !self.muted_overlaps.contains(&pair)
+            })
+            .cloned()
             .collect();
         let shown_ids: HashSet<&str> = views.iter().map(|v| v.id.as_str()).collect();
         let muted_overlaps: Vec<[String; 2]> = self
@@ -1782,11 +2047,13 @@ impl Engine {
             .cloned()
             .collect();
 
+        // Keep muted overlaps when clustering deterministic workstreams so muting a
+        // noisy warning between intentionally paired sessions does not split them apart.
         let workstreams = build_workstreams(
             &views,
             &details,
             &initiative_views,
-            &overlaps,
+            &all_shown_overlaps,
             &self.durable_workstreams,
             &self.workstream_sessions,
         );
@@ -1891,7 +2158,34 @@ impl Engine {
 
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
-        let worktree_nodes = build_worktree_nodes(&views, &written);
+        // Also discover idle sibling worktrees of active repos so discovered PRs
+        // immediately link to their checked-out local worktrees via `CheckedOutIn`.
+        let mut extra_worktrees = Vec::new();
+        if thinking == Thinking::Ask {
+            let mut seen_roots: HashSet<String> = HashSet::new();
+            let mut probe_roots: Vec<String> = Vec::new();
+            for v in &views {
+                if let Some(ref wt) = v.worktree
+                    && seen_roots.insert(wt.path.clone())
+                {
+                    probe_roots.push(wt.path.clone());
+                }
+            }
+            let mut sibling_paths: BTreeSet<String> = BTreeSet::new();
+            for root in &probe_roots {
+                for sib in self.worktrees.list_siblings(&self.cfg.git, root).await {
+                    if !seen_roots.contains(&sib) {
+                        sibling_paths.insert(sib);
+                    }
+                }
+            }
+            for sib in sibling_paths {
+                if let Some(wt) = self.worktrees.probe(&self.cfg.git, &sib, true).await {
+                    extra_worktrees.push(wt);
+                }
+            }
+        }
+        let worktree_nodes = build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home);
         let mut worktree_list: Vec<WorktreeNodeView> = worktree_nodes.values().cloned().collect();
         worktree_list.sort_by(|a, b| {
             (std::cmp::Reverse(a.dirty_count), &a.folder, &a.id).cmp(&(
@@ -1910,7 +2204,11 @@ impl Engine {
                 &b.id,
             ))
         });
-        let pending_permissions = self.hosted.permissions.clone();
+        let pending_permissions = if thinking == Thinking::Ask {
+            self.hosted.permissions.clone()
+        } else {
+            Vec::new()
+        };
         let projects: Vec<ProjectRecord> = if thinking == Thinking::Ask {
             self.projects.values().cloned().collect()
         } else {
@@ -1938,6 +2236,15 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let edges = build_graph_edges(
+            &views,
+            &details,
+            &worktree_list,
+            &artifact_list,
+            &workstreams,
+            &overlaps,
+            &self.node_edges,
+        );
         Ok(Snapshot {
             graph: Graph {
                 version: 0,
@@ -1958,6 +2265,7 @@ impl Engine {
                 watch_events,
                 sessions: views,
                 objects,
+                edges,
             },
             details,
             sightings,
@@ -1994,7 +2302,15 @@ impl Engine {
         for file in files {
             let harness = self.cfg.roots[file.root].harness;
             let cached = self.heads.get(&file.path);
-            if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size) {
+            let missing_sidecar_cwd = matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
+                && cached.is_some_and(|c| {
+                    c.head
+                        .as_ref()
+                        .is_some_and(|h| h.header.cwd.trim().is_empty())
+                });
+            if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size)
+                || missing_sidecar_cwd
+            {
                 let head = match discover::read_head_for(harness, &file.path, &indices[file.root]) {
                     Ok(head) => head,
                     Err(err) => {
@@ -2146,6 +2462,11 @@ impl Engine {
             else {
                 continue;
             };
+            let modified = if hosted.created_at > 0 {
+                UNIX_EPOCH + Duration::from_millis(hosted.created_at)
+            } else {
+                UNIX_EPOCH
+            };
             sessions.push(Discovered {
                 file: SessionFile {
                     root: root_idx,
@@ -2153,7 +2474,7 @@ impl Engine {
                         .cfg
                         .state_dir
                         .join(format!("acp-{}.virtual", id.replace(':', "_"))),
-                    modified: SystemTime::now(),
+                    modified,
                     size: 0,
                 },
                 head: Head {
@@ -2395,10 +2716,13 @@ impl Engine {
         &mut self,
         wanted: Vec<ObjectKey>,
         wanted_branches: Vec<(String, String)>,
+        allow_pr_discovery: bool,
     ) -> Result<(), store::Error> {
         let now = unix_seconds();
         for key in &wanted {
-            if mark_due(self.marked.objects.get(key), now) {
+            if matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. })
+                && mark_due(self.marked.objects.get(key), now)
+            {
                 self.store.mark_used(Used::Object(key), now).await?;
                 self.marked.objects.insert(key.clone(), now);
             }
@@ -2406,8 +2730,10 @@ impl Engine {
         if !self.may_resolve() {
             return Ok(());
         }
-        let has_active_pr_watch = self.watches.values().any(|w| {
+        // Only accelerate polling globally when an active PR watch has NO specific subject_uri.
+        let has_untargeted_pr_watch = self.watches.values().any(|w| {
             w.status == WatchStatus::Active
+                && w.trigger.subject_uri.is_none()
                 && (w.trigger.on.contains(&WatchEventKind::PrStateChanged)
                     || w.trigger.on.contains(&WatchEventKind::AnyGraphChange))
         });
@@ -2430,8 +2756,12 @@ impl Engine {
             .filter(|key| match self.resolutions.get(key) {
                 None => true,
                 Some((fetched_at, resolution)) => {
-                    let is_watched =
-                        watched_object_ids.contains(&key.id()) || has_active_pr_watch;
+                    let is_watched = watched_object_ids.contains(&key.id())
+                        || (has_untargeted_pr_watch
+                            && matches!(
+                                resolution,
+                                Resolution::Resolved(s) if s.kind == SourceKind::PullRequest
+                            ));
                     let ttl = match resolution {
                         Resolution::Unresolved { .. } => UNRESOLVED_TTL,
                         Resolution::Resolved(source) => match source.state {
@@ -2458,10 +2788,15 @@ impl Engine {
         due_branches.sort();
         due_branches.dedup();
 
+        let mut discover_due = allow_pr_discovery
+            && self
+                .pr_discovery_at
+                .is_none_or(|at| at.elapsed() >= PR_DISCOVERY_TTL);
+
         let mut key_at = 0;
         let mut branch_at = 0;
         for _ in 0..RESOLVE_BATCHES {
-            if key_at >= due_keys.len() && branch_at >= due_branches.len() {
+            if key_at >= due_keys.len() && branch_at >= due_branches.len() && !discover_due {
                 break;
             }
             let take_keys = (due_keys.len() - key_at).min(github::BATCH);
@@ -2471,8 +2806,12 @@ impl Engine {
             let branches_slice = &due_branches[branch_at..branch_at + take_branches];
             key_at += take_keys;
             branch_at += take_branches;
+            let run_discovery = discover_due;
+            discover_due = false;
 
-            match github::resolve_batch(&self.cfg.gh, keys_slice, branches_slice).await {
+            match github::resolve_batch(&self.cfg.gh, keys_slice, branches_slice, run_discovery)
+                .await
+            {
                 Ok(batch) => {
                     for (key, resolution) in batch.objects {
                         let stored = StoredResolution {
@@ -2504,6 +2843,37 @@ impl Engine {
                             None => None,
                         };
                         self.branch_prs.insert(pair, (stamped, key));
+                    }
+                    if run_discovery {
+                        self.pr_discovery_at = Some(stamped);
+                        let mut authored = BTreeSet::new();
+                        for (key, source) in batch.authored_prs {
+                            authored.insert(key.clone());
+                            let stored = StoredResolution {
+                                key,
+                                fetched_at: now,
+                                resolution: Resolution::Resolved(Box::new(source)),
+                            };
+                            self.store.put_resolution(&stored).await?;
+                            self.marked.objects.insert(stored.key.clone(), now);
+                            self.resolutions
+                                .insert(stored.key, (stored.fetched_at, stored.resolution));
+                        }
+                        let mut review_req = BTreeSet::new();
+                        for (key, source) in batch.review_requested_prs {
+                            review_req.insert(key.clone());
+                            let stored = StoredResolution {
+                                key,
+                                fetched_at: now,
+                                resolution: Resolution::Resolved(Box::new(source)),
+                            };
+                            self.store.put_resolution(&stored).await?;
+                            self.marked.objects.insert(stored.key.clone(), now);
+                            self.resolutions
+                                .insert(stored.key, (stored.fetched_at, stored.resolution));
+                        }
+                        self.authored_prs = authored;
+                        self.review_requested_prs = review_req;
                     }
                 }
                 Err(err) => {
@@ -2599,17 +2969,13 @@ impl Engine {
                 ))
         });
         let root = &self.cfg.roots[session.file.root];
-        let harness = root.harness;
         let id = session.head.header.id.clone();
-        let acp_state = self
-            .hosted
-            .sessions
-            .iter()
-            .find(|hosted| hosted.session == id)
-            .map(|hosted| {
-                let waits = self.hosted.permissions.iter().any(|p| p.session == id);
-                (hosted.working, waits)
-            });
+        let hosted_entry = self.hosted.sessions.iter().find(|hosted| hosted.session == id);
+        let harness = hosted_entry.map_or(root.harness, |h| h.harness);
+        let acp_state = hosted_entry.map(|hosted| {
+            let waits = self.hosted.permissions.iter().any(|p| p.session == id);
+            (hosted.working, waits)
+        });
         let bridge_attached = self.links.as_ref().is_some_and(|l| l.is_connected(&id));
         let control_mode = ControlMode::classify(
             harness,
@@ -2718,6 +3084,10 @@ impl Engine {
                 channel: inference.channel.clone(),
                 model: self.cfg.model.clone().unwrap_or_default(),
             });
+        let repository = match key {
+            ObjectKey::GitHub { repo, .. } | ObjectKey::Commit { repo, .. } => Some(repo.clone()),
+            ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } | ObjectKey::Link { .. } => None,
+        };
         ObjectDetail {
             view: ObjectView {
                 id: key.id(),
@@ -2726,6 +3096,9 @@ impl Engine {
                 url: source
                     .map(|s| s.url.clone())
                     .or_else(|| key.url_with_hint(hint)),
+                repository,
+                author: source.and_then(|s| s.author.clone()),
+                updated_at: source.and_then(|s| s.updated_at.clone()),
                 state,
                 ci_state: source.and_then(|s| s.ci_state),
                 review_decision: source.and_then(|s| s.review_decision),
@@ -2734,6 +3107,8 @@ impl Engine {
                 head_branch: source.and_then(|s| s.head_branch.clone()),
                 base_branch: source.and_then(|s| s.base_branch.clone()),
                 anchors: source.map(|s| s.anchors.clone()).unwrap_or_default(),
+                authored: self.authored_prs.contains(key),
+                review_requested: self.review_requested_prs.contains(key),
                 inferred: inference.is_some(),
             },
             key: key.canonical(),
@@ -3072,7 +3447,12 @@ fn build_inbox(
         if ov.severity != OverlapSeverity::High {
             continue;
         }
-        let key = format!("overlap:{}:{}", ov.sessions[0], ov.sessions[1]);
+        let (sa, sb) = if ov.sessions[0] <= ov.sessions[1] {
+            (&ov.sessions[0], &ov.sessions[1])
+        } else {
+            (&ov.sessions[1], &ov.sessions[0])
+        };
+        let key = format!("overlap:{sa}:{sb}");
         let digest = serde_json::to_string(&ov.details).unwrap_or_default();
         if is_dismissed(&key, &digest) {
             continue;
@@ -3111,6 +3491,12 @@ fn build_inbox(
         {
             continue;
         }
+        // Only raise inbox attention for PRs authored by the user, awaiting review,
+        // or strongly linked (`>= Viewed`) by a live session — never incidental mentions.
+        let strongly_linked = detail.sessions.iter().any(|s| s.kind >= EdgeKind::Viewed);
+        if !obj.authored && !obj.review_requested && !strongly_linked {
+            continue;
+        }
         let mut reasons = Vec::new();
         if obj.ci_state == Some(CiState::Failure) {
             reasons.push("CI failing".to_owned());
@@ -3125,11 +3511,16 @@ fn build_inbox(
             continue;
         }
         let key = format!("pr:{}", obj.id);
-        let digest = reasons.join("|");
+        let anchor_sig: Vec<&str> = obj.anchors.iter().map(|a| a.url.as_str()).collect();
+        let digest = format!("{}#{}", reasons.join("|"), anchor_sig.join(","));
         if is_dismissed(&key, &digest) {
             continue;
         }
-        let owner_session = detail.sessions.first().map(|s| s.session.clone());
+        let owner_session = detail
+            .sessions
+            .iter()
+            .max_by_key(|s| s.kind)
+            .map(|s| s.session.clone());
         items.push(InboxItemView {
             key,
             kind: InboxKind::PrAttention,
@@ -3210,7 +3601,9 @@ fn build_inbox(
 
 fn build_worktree_nodes(
     views: &[SessionView],
+    extra_worktrees: &[Worktree],
     written: &BTreeMap<String, BTreeSet<String>>,
+    home: &Path,
 ) -> BTreeMap<String, WorktreeNodeView> {
     let mut nodes: BTreeMap<String, WorktreeNodeView> = BTreeMap::new();
     for v in views {
@@ -3241,24 +3634,49 @@ fn build_worktree_nodes(
             node.sessions.push(v.id.clone());
         }
     }
+    for wt in extra_worktrees {
+        let wv = wt.view(home);
+        nodes.entry(wv.id.clone()).or_insert_with(|| WorktreeNodeView {
+            id: wv.id,
+            path: wv.path,
+            folder: wv.folder,
+            repository: wt.repository.clone(),
+            branch: wt.sample.branch.clone(),
+            head_oid: wv.head_oid,
+            ahead: wv.ahead,
+            behind: wv.behind,
+            dirty_count: wv.dirty_count,
+            modified_files: wv.modified_files,
+            sessions: Vec::new(),
+            file_writers: BTreeMap::new(),
+        });
+    }
 
     for node in nodes.values_mut() {
         let root_path = Path::new(&node.path);
+        let canon_root = std::fs::canonicalize(root_path).ok();
         for v in views {
             let Some(files) = written.get(&v.id) else {
                 continue;
             };
             for abs in files {
-                let Ok(rel) = Path::new(abs).strip_prefix(root_path) else {
+                let p = Path::new(abs);
+                let owned_rel = p
+                    .strip_prefix(root_path)
+                    .ok()
+                    .and_then(|r| r.to_str().map(str::to_owned))
+                    .or_else(|| {
+                        let cr = canon_root.as_deref()?;
+                        let cp = std::fs::canonicalize(p).ok()?;
+                        cp.strip_prefix(cr).ok()?.to_str().map(str::to_owned)
+                    });
+                let Some(rel_str) = owned_rel.filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                let Some(rel_str) = rel.to_str().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if node.file_writers.len() >= 200 && !node.file_writers.contains_key(rel_str) {
+                if node.file_writers.len() >= 200 && !node.file_writers.contains_key(&rel_str) {
                     continue;
                 }
-                let entry = node.file_writers.entry(rel_str.to_owned()).or_default();
+                let entry = node.file_writers.entry(rel_str).or_default();
                 if !entry.contains(&v.id) {
                     entry.push(v.id.clone());
                 }
@@ -3266,4 +3684,326 @@ fn build_worktree_nodes(
         }
     }
     nodes
+}
+
+fn edge_relation_and_weight(kind: EdgeKind) -> (RelationKind, u8) {
+    match kind {
+        EdgeKind::Pinned => (RelationKind::Pinned, 7),
+        EdgeKind::Created => (RelationKind::Created, 6),
+        EdgeKind::Branch => (RelationKind::Branch, 6),
+        EdgeKind::Acted => (RelationKind::Acted, 5),
+        EdgeKind::Pasted => (RelationKind::Pasted, 4),
+        EdgeKind::Viewed => (RelationKind::Viewed, 3),
+        EdgeKind::Mentioned => (RelationKind::Mentioned, 1),
+    }
+}
+
+/// Builds the unified bidirectional edge list across every node type in `Graph`.
+fn build_graph_edges(
+    sessions: &[SessionView],
+    details: &BTreeMap<String, ObjectDetail>,
+    worktrees: &[WorktreeNodeView],
+    artifacts: &[ArtifactView],
+    workstreams: &[WorkstreamView],
+    overlaps: &[OverlapView],
+    manual_edges: &[NodeEdgeRecord],
+) -> Vec<GraphEdge> {
+    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut seen: HashSet<(String, String, RelationKind)> = HashSet::new();
+    let mut push = |edge: GraphEdge| {
+        if edge.from == edge.to {
+            return;
+        }
+        let key = (edge.from.clone(), edge.to.clone(), edge.kind);
+        if seen.insert(key) {
+            edges.push(edge);
+        }
+    };
+
+    // 1. Session -> Object, Worktree, Session (Lineage/Supersedes), Workstream
+    for s in sessions {
+        let s_uri = format!("session:{}", s.id);
+        for se in &s.objects {
+            let (kind, weight) = edge_relation_and_weight(se.kind);
+            push(GraphEdge {
+                from: s_uri.clone(),
+                to: format!("object:{}", se.object),
+                kind,
+                main: se.main,
+                weight,
+                label: None,
+                manual: se.kind == EdgeKind::Pinned,
+            });
+        }
+        if let Some(ref wt) = s.worktree {
+            push(GraphEdge {
+                from: s_uri.clone(),
+                to: format!("worktree:{}", wt.id),
+                kind: RelationKind::RunsIn,
+                main: true,
+                weight: 5,
+                label: s.branch.clone(),
+                manual: false,
+            });
+        }
+        if let Some(ref survivor) = s.superseded_by {
+            push(GraphEdge {
+                from: s_uri.clone(),
+                to: format!("session:{survivor}"),
+                kind: RelationKind::Supersedes,
+                main: false,
+                weight: 4,
+                label: Some("superseded by".into()),
+                manual: true,
+            });
+        }
+        for rel in &s.related {
+            for reason in &rel.reasons {
+                if let Reason::Lineage { relation } = reason {
+                    push(GraphEdge {
+                        from: s_uri.clone(),
+                        to: format!("session:{}", rel.session),
+                        kind: RelationKind::Lineage,
+                        main: true,
+                        weight: 5,
+                        label: Some(format!("{relation:?}").to_lowercase()),
+                        manual: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Session <-> Session Overlaps
+    for ov in overlaps {
+        push(GraphEdge {
+            from: format!("session:{}", ov.sessions[0]),
+            to: format!("session:{}", ov.sessions[1]),
+            kind: RelationKind::Overlap,
+            main: ov.severity == OverlapSeverity::High,
+            weight: if ov.severity == OverlapSeverity::High {
+                5
+            } else {
+                3
+            },
+            label: Some(format!("{:?} overlap", ov.severity).to_lowercase()),
+            manual: false,
+        });
+    }
+
+    // 3. PR <-> PR (StackedOn within the SAME repo), PR <-> Issue (Closes), PR <-> Worktree (CheckedOutIn)
+    let mut by_repo_branch: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    let mut by_canonical: HashMap<&str, &str> = HashMap::new();
+    for (oid, detail) in details {
+        by_canonical.insert(detail.key.as_str(), oid.as_str());
+        if detail.view.kind == ObjectKind::PullRequest
+            && let (Some(repo), Some(head)) = (
+                detail.view.repository.as_deref(),
+                detail.view.head_branch.as_deref(),
+            )
+        {
+            by_repo_branch
+                .entry((repo, head))
+                .or_default()
+                .push(oid.as_str());
+        }
+    }
+    for (oid, detail) in details {
+        let obj = &detail.view;
+        let obj_uri = format!("object:{oid}");
+        if obj.kind == ObjectKind::PullRequest {
+            if let (Some(repo), Some(base)) =
+                (obj.repository.as_deref(), obj.base_branch.as_deref())
+                && let Some(base_prs) = by_repo_branch.get(&(repo, base))
+            {
+                for base_oid in base_prs {
+                    if *base_oid != oid.as_str() {
+                        push(GraphEdge {
+                            from: obj_uri.clone(),
+                            to: format!("object:{base_oid}"),
+                            kind: RelationKind::StackedOn,
+                            main: true,
+                            weight: 6,
+                            label: Some(format!("base: {base}")),
+                            manual: false,
+                        });
+                    }
+                }
+            }
+            if let Some(Resolution::Resolved(source)) = &detail.resolution {
+                for (issue_repo, issue_num) in &source.closing_issues {
+                    let key = format!("{issue_repo}#{issue_num}");
+                    if let Some(issue_oid) = by_canonical.get(key.as_str()) {
+                        push(GraphEdge {
+                            from: obj_uri.clone(),
+                            to: format!("object:{issue_oid}"),
+                            kind: RelationKind::Closes,
+                            main: true,
+                            weight: 6,
+                            label: Some("closes".into()),
+                            manual: false,
+                        });
+                    }
+                }
+            }
+            if let (Some(repo), Some(head)) =
+                (obj.repository.as_deref(), obj.head_branch.as_deref())
+            {
+                for wt in worktrees {
+                    if wt.repository.as_deref() == Some(repo)
+                        && wt.branch.as_deref() == Some(head)
+                    {
+                        push(GraphEdge {
+                            from: obj_uri.clone(),
+                            to: format!("worktree:{}", wt.id),
+                            kind: RelationKind::CheckedOutIn,
+                            main: true,
+                            weight: 6,
+                            label: Some(head.to_owned()),
+                            manual: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Slack <-> GitHub PR/Issue (`DiscussedIn`): co-mentioned in the same transcript entry
+    let mut by_entry: HashMap<(&str, &str), Vec<(&str, ObjectKind)>> = HashMap::new();
+    for (oid, detail) in details {
+        for os in &detail.sessions {
+            for sighting in &os.sightings {
+                by_entry
+                    .entry((os.session.as_str(), sighting.entry_id.as_str()))
+                    .or_default()
+                    .push((oid.as_str(), detail.view.kind));
+            }
+        }
+    }
+    for group in by_entry.values() {
+        let slacks: Vec<&str> = group
+            .iter()
+            .filter(|(_, k)| *k == ObjectKind::SlackThread)
+            .map(|(id, _)| *id)
+            .collect();
+        if slacks.is_empty() {
+            continue;
+        }
+        for (gh_id, kind) in group {
+            if matches!(
+                kind,
+                ObjectKind::PullRequest | ObjectKind::Issue | ObjectKind::IssueOrPullRequest
+            ) {
+                for slack_id in &slacks {
+                    push(GraphEdge {
+                        from: format!("object:{slack_id}"),
+                        to: format!("object:{gh_id}"),
+                        kind: RelationKind::DiscussedIn,
+                        main: true,
+                        weight: 5,
+                        label: Some("discussed".into()),
+                        manual: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Worktree -> Artifact (`Contains`) and Session -> Artifact (`Produced`)
+    for art in artifacts {
+        let art_uri = format!("artifact:{}", art.id);
+        let art_path = Path::new(&art.path);
+        let canon_art = std::fs::canonicalize(art_path).ok();
+        for wt in worktrees {
+            let wt_path = Path::new(&wt.path);
+            let inside = art_path.starts_with(wt_path)
+                || canon_art.as_deref().is_some_and(|ca| {
+                    std::fs::canonicalize(wt_path)
+                        .ok()
+                        .is_some_and(|cw| ca.starts_with(cw))
+                });
+            if inside {
+                push(GraphEdge {
+                    from: format!("worktree:{}", wt.id),
+                    to: art_uri.clone(),
+                    kind: RelationKind::Contains,
+                    main: false,
+                    weight: 4,
+                    label: None,
+                    manual: false,
+                });
+            }
+        }
+        for sid in &art.sessions {
+            push(GraphEdge {
+                from: format!("session:{sid}"),
+                to: art_uri.clone(),
+                kind: RelationKind::Produced,
+                main: true,
+                weight: 5,
+                label: None,
+                manual: false,
+            });
+        }
+    }
+
+    // 6. Workstream -> Session & Main Objects (`BelongsTo`)
+    for ws in workstreams {
+        let ws_uri = format!("workstream:{}", ws.id);
+        for sid in &ws.sessions {
+            push(GraphEdge {
+                from: format!("session:{sid}"),
+                to: ws_uri.clone(),
+                kind: RelationKind::BelongsTo,
+                main: false,
+                weight: 3,
+                label: None,
+                manual: false,
+            });
+        }
+        for oid in &ws.objects {
+            push(GraphEdge {
+                from: format!("object:{oid}"),
+                to: ws_uri.clone(),
+                kind: RelationKind::BelongsTo,
+                main: false,
+                weight: 3,
+                label: None,
+                manual: false,
+            });
+        }
+    }
+
+    // 7. Persisted manual bidirectional links (`node_edges`)
+    let mut known_uris: HashSet<String> = HashSet::new();
+    for s in sessions {
+        known_uris.insert(format!("session:{}", s.id));
+    }
+    for oid in details.keys() {
+        known_uris.insert(format!("object:{oid}"));
+    }
+    for wt in worktrees {
+        known_uris.insert(format!("worktree:{}", wt.id));
+    }
+    for art in artifacts {
+        known_uris.insert(format!("artifact:{}", art.id));
+    }
+    for ws in workstreams {
+        known_uris.insert(format!("workstream:{}", ws.id));
+    }
+    for me in manual_edges {
+        if known_uris.contains(&me.a_uri) && known_uris.contains(&me.b_uri) {
+            push(GraphEdge {
+                from: me.a_uri.clone(),
+                to: me.b_uri.clone(),
+                kind: RelationKind::Linked,
+                main: true,
+                weight: 7,
+                label: me.note.clone(),
+                manual: true,
+            });
+        }
+    }
+
+    edges
 }

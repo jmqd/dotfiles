@@ -252,16 +252,21 @@ impl Links {
                 "action": "abort", "text": null, "promptId": null,
             }),
         };
-        if commands.send(frame.to_string()).await.is_err() {
-            self.lock().pending.remove(&request);
-            return Err(CommandError::NotConnected);
-        }
-        match tokio::time::timeout(ANSWER, answered).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(why))) => Err(CommandError::Refused(why)),
-            // The connection closed and took the waiting answer with it. The
-            // session may have acted first, so this is not "nothing sent".
-            Ok(Err(_)) => Err(CommandError::Unanswered),
+        let send_and_wait = async {
+            if commands.send(frame.to_string()).await.is_err() {
+                self.lock().pending.remove(&request);
+                return Err(CommandError::NotConnected);
+            }
+            match answered.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(why)) => Err(CommandError::Refused(why)),
+                // The connection closed and took the waiting answer with it. The
+                // session may have acted first, so this is not "nothing sent".
+                Err(_) => Err(CommandError::Unanswered),
+            }
+        };
+        match tokio::time::timeout(ANSWER, send_and_wait).await {
+            Ok(outcome) => outcome,
             Err(_) => {
                 self.lock().pending.remove(&request);
                 Err(CommandError::Unanswered)
@@ -328,9 +333,15 @@ impl Links {
                     r#"{"type":"ping"}"#.to_owned()
                 }
             };
-            if write.write_all(line.as_bytes()).await.is_err()
-                || write.write_all(b"\n").await.is_err()
-            {
+            let write_io = async {
+                write.write_all(line.as_bytes()).await?;
+                write.write_all(b"\n").await?;
+                write.flush().await
+            };
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), write_io).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -400,8 +411,15 @@ impl Links {
             }
             Frame::Partial { text } => {
                 if let Some(session) = bound.clone() {
-                    // Nobody may be watching; that is not a failure.
-                    drop(self.partials.send(Partial { session, text }));
+                    let owns = self
+                        .lock()
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|link| link.connection == connection);
+                    if owns {
+                        // Nobody may be watching; that is not a failure.
+                        drop(self.partials.send(Partial { session, text }));
+                    }
                 }
             }
             Frame::Changed => self.changed.notify_one(),
@@ -410,7 +428,14 @@ impl Links {
                     && !target.trim().is_empty()
                     && target.len() <= 4096
                 {
-                    drop(self.pins.send((session, target)));
+                    let owns = self
+                        .lock()
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|link| link.connection == connection);
+                    if owns {
+                        drop(self.pins.send((session, target)));
+                    }
                 }
             }
             Frame::Result {

@@ -103,6 +103,8 @@ pub fn find(text: &str) -> Vec<Found> {
                     kind,
                     url: whole.as_str().to_owned(),
                     label: (!id.is_empty()).then(|| format!("{word} #{id}")),
+                    path: None,
+                    line: None,
                 }
             });
             found.push((
@@ -158,6 +160,8 @@ pub fn find(text: &str) -> Vec<Found> {
                             Some(seconds) => format!("reply · {}", utc_day_minute(seconds)),
                             None => "reply".to_owned(),
                         }),
+                        path: None,
+                        line: None,
                     }),
                 },
             ));
@@ -536,6 +540,8 @@ mod tests {
                 kind: AnchorKind::ReviewComment,
                 url: "https://github.com/Acme/Widgets/pull/12#discussion_r99".into(),
                 label: Some("review comment #99".into()),
+                path: None,
+                line: None,
             })
         );
         assert_eq!(found[1].key, gh("acme/widgets", 7));

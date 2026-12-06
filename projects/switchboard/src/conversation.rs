@@ -90,13 +90,27 @@ pub struct Conversation {
 /// with id `before`.
 pub fn read(path: &Path, limit: usize, before: Option<&str>) -> io::Result<Conversation> {
     let file = File::open(path)?;
-    let len = file.metadata()?.len();
+    let mut len = file.metadata()?.len();
     let mut start = len.saturating_sub(CHUNK);
     loop {
-        let entries = load(&file, start, len)?;
-        match walk(&entries, limit, before) {
+        let entries = match load(&file, start, len) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                // File shrank between metadata() and read_exact_at(); re-measure once.
+                let fresh_len = file.metadata()?.len();
+                if fresh_len == len {
+                    return Err(err);
+                }
+                len = fresh_len;
+                start = start.min(len);
+                load(&file, start, len)?
+            }
+            Err(err) => return Err(err),
+        };
+        match walk(&entries, limit, before, start > 0) {
             Some(conversation) => return Ok(conversation),
-            // The path leaves what was read: read twice as far back.
+            // The path leaves what was read (or a single trailing line exceeded
+            // the chunk): read twice as far back.
             None if start > 0 => start = start.saturating_sub((len - start).max(CHUNK)),
             // The whole file is read and the path still breaks, so the file
             // lost entries. Nothing further back can be shown.
@@ -136,7 +150,11 @@ fn leaf(entries: &[RawEntry]) -> Option<&str> {
     let mut leaf: Option<&RawEntry> = None;
     for entry in entries {
         let extends = leaf.is_none_or(|leaf| entry.parent_id == leaf.id);
-        if extends || entry.kind != "model_usage" {
+        // Ignore detached side records (e.g. a trailing `custom` entry without
+        // `parentId`) once a conversation leaf is already known.
+        let detached_non_message =
+            leaf.is_some() && entry.parent_id.is_none() && entry.message.is_none();
+        if !detached_non_message && (extends || entry.kind != "model_usage") {
             leaf = Some(entry);
         }
     }
@@ -145,7 +163,15 @@ fn leaf(entries: &[RawEntry]) -> Option<&str> {
 
 /// Follows parents from the end of the conversation. `None` means the path
 /// leaves `entries` before `limit` turns are found.
-fn walk(entries: &[RawEntry], limit: usize, before: Option<&str>) -> Option<Conversation> {
+fn walk(
+    entries: &[RawEntry],
+    limit: usize,
+    before: Option<&str>,
+    partial_window: bool,
+) -> Option<Conversation> {
+    if entries.is_empty() && partial_window {
+        return None;
+    }
     let by_id: HashMap<&str, &RawEntry> = entries
         .iter()
         .filter_map(|entry| Some((entry.id.as_deref()?, entry)))
@@ -599,5 +625,19 @@ mod tests {
         assert!(
             matches!(&first.turns[0], Turn::User { truncated: true, text, .. } if text.chars().count() == TEXT_CHARS)
         );
+    }
+
+    #[test]
+    fn trailing_entry_larger_than_initial_window_still_parses() {
+        let huge = "a".repeat(CHUNK as usize + 64 * 1024);
+        let lines = vec![
+            user("u1", None, "hello"),
+            says("a1", Some("u1"), &huge),
+        ];
+        let (_dir, path) = write(&lines);
+        let page = read(&path, 10, None).unwrap();
+        assert_eq!(page.turns.len(), 2);
+        assert!(matches!(&page.turns[0], Turn::User { id, .. } if id == "u1"));
+        assert!(matches!(&page.turns[1], Turn::Assistant { id, .. } if id == "a1"));
     }
 }

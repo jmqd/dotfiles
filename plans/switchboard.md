@@ -898,6 +898,34 @@ offers three unforced choices:
    - **Before anything is said**: the daemon lists a session from the
      moment it starts one, and the agent writes nothing down until
      something is said. Until then its conversation reads as empty.
+8. **Phase 8 — Decluttered UX, Direct PR/Review Discovery & Re-Topological Focus Graph (2026-12-06)**:
+   - **Streamlined rail & topbar**: 5 single-row sidebar tabs — `Inbox (SPC n)`,
+     `Sessions (SPC s s)` with an inline `[Flat | By Stream]` toggle,
+     `PRs (SPC p)` (`Mine | All PRs`), `Reviews (SPC r)` (`review-requested:@me`),
+     and `Objects (SPC o)` (Slack threads, Issues, Worktrees, Artifacts, Commits).
+     Removed redundant `Board` view, folded overlaps into `Inbox` + inline
+     warnings, moved local trueflow session review to `SPC s r`, and added
+     bidirectional node linking on `SPC g l`.
+   - **Direct GitHub PR discovery**: `github::resolve_batch` batches
+     `is:pr is:open author:@me` and `is:pr is:open review-requested:@me` alongside
+     regular object lookups (every 3 minutes) so open authored PRs and review
+     requests surface immediately even before any local session mentions them,
+     with `+ Drive in Session` / `+ Review in Session` spawning a backlinked
+     local session on the PR's worktree/branch.
+   - **Unified bidirectional graph & re-topological focus view (`web/graph.js`)**:
+     `Graph.edges` exposes typed bidirectional relationships across every
+     cataloged node (`Session`, `Object`, `Worktree`, `Artifact`, `Workstream`),
+     including `StackedOn`, `Closes`, `CheckedOutIn`, `DiscussedIn`, `RunsIn`,
+     `Produced`, `Lineage`, `Overlap`, and manual `node_edges` (`LinkNodes` /
+     `UnlinkNodes`). Opening any object or session renders an interactive
+     focus-centered SVG graph partitioning upstream context (left) from active
+     execution (right) and 2-hop transitive links (outer); clicking any node
+     pivots the graph around it with breadcrumb back-navigation.
+   - **Simpler watches & prompt transforms**: multi-step prompt transforms run in
+     a single composed LLM call (preserving the user's draft intact), and watches
+     compile common triggers to deterministic zero-cost `WatchPredicate` checks
+     while retaining `watch-evaluate` LLM fallback for fuzzy natural-language
+     conditions.
 
 ## Completed follow-ups
 

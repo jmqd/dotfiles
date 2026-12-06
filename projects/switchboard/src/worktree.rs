@@ -177,9 +177,28 @@ pub struct Cache {
     repos: HashMap<String, Lookup>,
     /// Worktree root -> latest sampled status.
     samples: HashMap<String, (Instant, Sample)>,
+    /// Worktree root -> cached list of sibling worktree paths from `git worktree list`.
+    sibling_worktrees: HashMap<String, (Instant, Vec<String>)>,
 }
 
 impl Cache {
+    /// Lists all git worktrees belonging to the repository of `root`, cached
+    /// for `STATUS_TTL`. Returns canonical root paths of existing directories.
+    pub async fn list_siblings(&mut self, git: &Path, root: &str) -> Vec<String> {
+        if let Some((at, paths)) = self.sibling_worktrees.get(root)
+            && at.elapsed() < STATUS_TTL
+        {
+            return paths.clone();
+        }
+        let paths = git_out(git, root, &["worktree", "list", "--porcelain"])
+            .await
+            .map(|out| parse_worktree_list(&out))
+            .unwrap_or_default();
+        self.sibling_worktrees
+            .insert(root.to_owned(), (Instant::now(), paths.clone()));
+        paths
+    }
+
     /// Resolves the worktree root and `origin` repository of `cwd`. When
     /// `live` is true, also refreshes branch and uncommitted file status.
     pub async fn probe(&mut self, git: &Path, cwd: &str, live: bool) -> Option<Worktree> {
@@ -335,6 +354,26 @@ fn nth_field_rest(line: &str, skip: usize) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// Parses `git worktree list --porcelain` into existing worktree directory paths.
+fn parse_worktree_list(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                let canon = std::fs::canonicalize(trimmed)
+                    .ok()
+                    .and_then(|p| p.into_os_string().into_string().ok())
+                    .unwrap_or_else(|| trimmed.to_owned());
+                if !out.contains(&canon) {
+                    out.push(canon);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Reads uncommitted diff hunks of `node` without taking `index.lock`.
 pub async fn read_worktree_diff(
     git: &Path,
@@ -345,6 +384,8 @@ pub async fn read_worktree_diff(
         &[
             "-C",
             &node.path,
+            "-c",
+            "core.quotePath=false",
             "--no-optional-locks",
             "diff",
             "HEAD",
@@ -363,6 +404,8 @@ pub async fn read_worktree_diff(
             &[
                 "-C",
                 &node.path,
+                "-c",
+                "core.quotePath=false",
                 "--no-optional-locks",
                 "diff",
                 "--unified=3",
@@ -426,28 +469,32 @@ pub fn parse_unified_diff(
             });
             continue;
         }
-        if let Some(after) = line.strip_prefix("+++ b/")
-            && let Some(ref mut f) = current_file
-        {
-            let clean = after.trim();
-            if !clean.is_empty() {
-                f.path = clean.to_owned();
-                f.writers = writers.get(&f.path).cloned().unwrap_or_default();
-            }
-            continue;
-        }
-        if line.starts_with("--- ")
-            || line.starts_with("index ")
-            || line.starts_with("new file mode")
-            || line.starts_with("deleted file mode")
-        {
-            continue;
-        }
         if line.starts_with("@@ ") {
             flush_hunk(&mut current_file, &mut current_hunk);
             let start_line = parse_hunk_new_line(line).unwrap_or(1);
             current_hunk = Some((line.to_owned(), start_line, Vec::new()));
             continue;
+        }
+        // Only treat file headers as metadata BEFORE the first hunk of the file;
+        // inside a hunk, lines like `--- ` (deleted `-- ` comments/YAML) are real diff lines!
+        if current_hunk.is_none() {
+            if let Some(after) = line.strip_prefix("+++ b/")
+                && let Some(ref mut f) = current_file
+            {
+                let clean = after.trim();
+                if !clean.is_empty() {
+                    f.path = clean.to_owned();
+                    f.writers = writers.get(&f.path).cloned().unwrap_or_default();
+                }
+                continue;
+            }
+            if line.starts_with("--- ")
+                || line.starts_with("index ")
+                || line.starts_with("new file mode")
+                || line.starts_with("deleted file mode")
+            {
+                continue;
+            }
         }
         if let Some((_, _, ref mut hunk_lines)) = current_hunk {
             hunk_lines.push(line.to_owned());
@@ -551,10 +598,13 @@ pub async fn create_sibling_worktree(
         )
         .await?;
         if !existing.success {
-            return Err(format!(
-                "git worktree add failed: {}",
+            let reason = existing.stderr.trim();
+            let reason = if reason.is_empty() {
                 created.stderr.trim()
-            ));
+            } else {
+                reason
+            };
+            return Err(format!("git worktree add failed: {reason}"));
         }
     }
     Ok(std::fs::canonicalize(&dest)
@@ -698,5 +748,25 @@ index 1111111..2222222 100644
         assert!(is_valid_branch_name("feat/wal-handshake"));
         assert!(!is_valid_branch_name("--upload-pack=bad"));
         assert!(!is_valid_branch_name("bad..branch"));
+    }
+
+    #[test]
+    fn unified_diff_preserves_deleted_double_dash_lines_inside_hunks() {
+        let diff = "\
+diff --git a/schema.sql b/schema.sql
+index 1111111..2222222 100644
+--- a/schema.sql
++++ b/schema.sql
+@@ -1,3 +1,2 @@
+--- old sql comment
++-- new sql comment
+ SELECT 1;
+";
+        let parsed = parse_unified_diff(diff, &BTreeMap::new());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "schema.sql");
+        let text = &parsed[0].hunks[0].text;
+        assert!(text.contains("--- old sql comment"), "missing deleted line in {text:?}");
+        assert!(text.contains("+-- new sql comment"), "missing added line in {text:?}");
     }
 }

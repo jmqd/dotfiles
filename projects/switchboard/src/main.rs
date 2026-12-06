@@ -174,9 +174,9 @@ enum Command {
     },
     /// Print the address that signs a browser in to the page.
     LoginUrl {
-        /// Port the daemon serves on
-        #[arg(long, default_value_t = 8788)]
-        port: u16,
+        /// Port the daemon serves on [default: running daemon port or 8788]
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Open Switchboard, signed in, in a dedicated app window (or browser).
     Open {
@@ -323,6 +323,15 @@ enum ActCommand {
         #[arg(long)]
         pipeline: Option<String>,
     },
+    /// Create a bidirectional link between any two graph nodes (URIs or URLs).
+    Link {
+        a: String,
+        b: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove a manual link between two graph nodes.
+    Unlink { a: String, b: String },
 }
 
 fn config(common: Common) -> Result<Config, String> {
@@ -388,11 +397,18 @@ fn config(common: Common) -> Result<Config, String> {
     };
     let state_dir = match common.state_dir {
         Some(dir) => dir,
-        None => std::env::var_os("XDG_STATE_HOME")
+        None => std::env::var_os("SWITCHBOARD_STATE_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())
-            .unwrap_or_else(|| home.join(".local/state"))
-            .join("switchboard"),
+            .unwrap_or_else(|| {
+                std::env::var_os("XDG_STATE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|dir| dir.is_absolute())
+                    .unwrap_or_else(|| home.join(".local/state"))
+                    .join("switchboard")
+            }),
     };
     Ok(Config {
         roots,
@@ -725,8 +741,12 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
                 "claude" => HarnessKind::Claude,
                 other => return Err(format!("unsupported ACP harness {other:?}")),
             };
-            let resolved_cwd = if cwd.trim().is_empty() && workstream.is_some() {
-                String::new()
+            let resolved_cwd = if cwd.trim().is_empty() {
+                if workstream.is_some() {
+                    String::new()
+                } else {
+                    full_cwd(".")?
+                }
             } else {
                 full_cwd(&cwd)?
             };
@@ -803,6 +823,8 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             pipeline,
             steps: Vec::new(),
         },
+        ActCommand::Link { a, b, note } => DaemonAction::LinkNodes { a, b, note },
+        ActCommand::Unlink { a, b } => DaemonAction::UnlinkNodes { a, b },
     };
     run_action(cfg, action).await
 }
@@ -1043,6 +1065,24 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
             Ok(())
         }
+        DaemonAction::LinkNodes { a, b, note } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let (a_uri, b_uri) = engine.link_nodes(&a, &b, note).await?;
+            println!("{}", json!({ "ok": true, "a": a_uri, "b": b_uri }));
+            Ok(())
+        }
+        DaemonAction::UnlinkNodes { a, b } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let removed = engine.unlink_nodes(&a, &b).await?;
+            println!(
+                "{}",
+                actions::ok_response(
+                    None,
+                    Some(if removed { "unlinked" } else { "absent" }.into())
+                )
+            );
+            Ok(())
+        }
         DaemonAction::FocusTerminal { .. }
         | DaemonAction::SessionPrompt { .. }
         | DaemonAction::BatchPrompt { .. }
@@ -1152,7 +1192,10 @@ async fn run_watch(cfg: Config, cmd: WatchCommand) -> Result<(), String> {
 
 /// The token travels in the fragment, which browsers do not send to servers
 /// or keep in the address after the page has read it.
-fn login_url(cfg: &Config, port: u16) -> Result<(), String> {
+fn login_url(cfg: &Config, port: Option<u16>) -> Result<(), String> {
+    let port = port
+        .or_else(|| actions::daemon_port(&cfg.state_dir))
+        .unwrap_or(8788);
     let token = auth::Token::load_or_create(&cfg.state_dir)
         .map_err(|err| format!("cannot set up the sign-in token: {err}"))?;
     println!("http://{HOST_NAME}:{port}/#token={}", token.as_str());
@@ -1199,6 +1242,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     }
     let (version, _) = tokio_watch::channel(first.graph.version);
     let (jobs, mut pending_jobs) = mpsc::channel(8);
+    let (stop, stopped) = tokio_watch::channel(false);
     let shared = Arc::new(http::Shared {
         snapshot: RwLock::new(first),
         history: RwLock::new(None),
@@ -1222,10 +1266,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         transforms,
         suggested: http::Suggested::default(),
         state_dir: state_dir.clone(),
+        stopped: stopped.clone(),
     });
 
     let app = http::router(Arc::clone(&shared));
-    let (stop, stopped) = tokio_watch::channel(false);
     let mut servers = Vec::new();
     servers.push(tokio::spawn(serve_on(
         listener,
@@ -1323,6 +1367,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     }
     actions::remove_daemon_info(&state_dir);
     stop.send_replace(true);
+    acp.shutdown_all().await;
     for server in servers {
         if let Err(err) = server.await {
             eprintln!("server task failed: {err}");
@@ -1452,6 +1497,17 @@ async fn apply_mutation(
             let _ = engine.delete_watch(&id).await?;
             Ok(actions::ok_response(None, None))
         }
+        http::Mutation::LinkNodes { a, b, note } => {
+            let (a_uri, b_uri) = engine.link_nodes(&a, &b, note).await?;
+            Ok(json!({ "ok": true, "a": a_uri, "b": b_uri }))
+        }
+        http::Mutation::UnlinkNodes { a, b } => {
+            let removed = engine.unlink_nodes(&a, &b).await?;
+            Ok(actions::ok_response(
+                None,
+                Some(if removed { "unlinked" } else { "absent" }.into()),
+            ))
+        }
     }
 }
 
@@ -1497,14 +1553,22 @@ fn start_watch_evals(
     watch_tx: &mpsc::Sender<watch::WatchEvalFinished>,
 ) {
     let snap = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));
-    for due in engine.due_watch_evaluations(&snap) {
+    for due in engine.due_watch_evaluations(&snap).into_iter().take(4) {
         let runner = runner.cloned();
         let shared = Arc::clone(shared);
         let tx = watch_tx.clone();
         tokio::spawn(async move {
             let outcome =
                 watch::evaluate_watch(runner.as_deref(), &due.watch, &due.state_text).await;
-            let delivery = if outcome.triggered {
+            let still_active = shared
+                .snapshot
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .graph
+                .watches
+                .iter()
+                .any(|w| w.id == due.watch.id && w.status == watch::WatchStatus::Active);
+            let delivery = if outcome.triggered && still_active {
                 let prompt_id = format!("watch-{}-{}", due.watch.id, due.watch.fire_count + 1);
                 Some(
                     http::deliver_watch_prompt(

@@ -4526,9 +4526,12 @@ fn keymap_config_defaults_to_hjkl_and_supports_ijkl_and_overrides() {
     assert_eq!(cfg2["bindings"]["normal"]["h"], "mode.insert");
     assert_eq!(cfg2["bindings"]["leader"][" "], "picker.all");
     assert_eq!(cfg2["bindings"]["leader"]["s s"], "sidebar.sessions");
+    assert_eq!(cfg2["bindings"]["leader"]["s r"], "review.open");
     assert_eq!(cfg2["bindings"]["leader"]["w"], "sidebar.workstreams");
-    assert_eq!(cfg2["bindings"]["leader"]["o"], "sidebar.overlaps");
-    assert_eq!(cfg2["bindings"]["leader"]["p"], "sidebar.objects");
+    assert_eq!(cfg2["bindings"]["leader"]["p"], "sidebar.prs");
+    assert_eq!(cfg2["bindings"]["leader"]["r"], "sidebar.reviews");
+    assert_eq!(cfg2["bindings"]["leader"]["o"], "sidebar.objects");
+    assert_eq!(cfg2["bindings"]["leader"]["g l"], "entity.link");
 }
 
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -5990,7 +5993,7 @@ fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_
             .unwrap()
             .contains("Inspect PR #42")
     );
-    assert_eq!(world.asked("prompt-transform"), 2);
+    assert_eq!(world.asked("prompt-transform"), 1);
     let model_log = fs::read_to_string(world.path("model.log")).unwrap();
     assert!(model_log.contains("Fix WAL race"), "{model_log}");
 
@@ -6585,4 +6588,202 @@ fn a_note_on_what_may_not_be_the_session_s_own_work_waits_for_the_reviewer_to_pi
         (&json!("unsent"), &json!({"kind": "unknown"}))
     );
     assert_eq!(asked_of(&world, "trueflow", " mark ").len(), 1);
+}
+
+#[test]
+fn direct_pr_discovery_and_bidirectional_graph_edges_work_end_to_end() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Base WAL framing",
+        &[user(
+            "u1",
+            "Discussed https://acme.slack.com/archives/C01ENG/p1700000000000100 alongside https://github.com/acme/core/pull/100",
+        )],
+    );
+    world.hold(&["s1"]);
+    world.github(json!({
+        "data": {
+            "r0": {
+                "t100": {
+                    "__typename": "PullRequest",
+                    "number": 100,
+                    "title": "WAL base framing",
+                    "url": "https://github.com/acme/core/pull/100",
+                    "prState": "OPEN",
+                    "isDraft": false,
+                    "updatedAt": "2026-06-01T10:00:00Z",
+                    "author": { "login": "jmq" },
+                    "repository": { "nameWithOwner": "acme/core" },
+                    "headRefName": "feat/wal-base",
+                    "baseRefName": "main",
+                    "mergeStateStatus": "CLEAN",
+                    "reviewDecision": "APPROVED",
+                    "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS", "contexts": { "nodes": [] } } } }] },
+                    "reviewThreads": { "nodes": [] },
+                    "closingIssuesReferences": { "nodes": [] }
+                }
+            },
+            "authored": {
+                "nodes": [
+                    {
+                        "__typename": "PullRequest",
+                        "number": 101,
+                        "title": "WAL child handshake",
+                        "url": "https://github.com/acme/core/pull/101",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "updatedAt": "2026-06-02T12:00:00Z",
+                        "author": { "login": "jmq" },
+                        "repository": { "nameWithOwner": "acme/core" },
+                        "headRefName": "feat/wal-child",
+                        "baseRefName": "feat/wal-base",
+                        "mergeStateStatus": "BLOCKED",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE", "contexts": { "nodes": [] } } } }] },
+                        "reviewThreads": {
+                            "nodes": [
+                                {
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": { "nodes": [{ "url": "https://github.com/acme/core/pull/101#discussion_r1", "path": "src/wal.rs", "line": 42, "bodyText": "Guard EOF here", "author": { "login": "alice" } }] }
+                                },
+                                {
+                                    "isResolved": false,
+                                    "isOutdated": true,
+                                    "comments": { "nodes": [{ "url": "https://github.com/acme/core/pull/101#discussion_r2", "path": "src/old.rs", "line": 7, "bodyText": "Outdated nit", "author": { "login": "bob" } }] }
+                                }
+                            ]
+                        },
+                        "closingIssuesReferences": {
+                            "nodes": [
+                                { "number": 50, "repository": { "nameWithOwner": "acme/core" } }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "reviewRequested": {
+                "nodes": [
+                    {
+                        "__typename": "PullRequest",
+                        "number": 202,
+                        "title": "Fix connection leak",
+                        "url": "https://github.com/acme/core/pull/202",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "updatedAt": "2026-06-02T13:00:00Z",
+                        "author": { "login": "teammate" },
+                        "repository": { "nameWithOwner": "acme/core" },
+                        "headRefName": "fix/conn-leak",
+                        "baseRefName": "main",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": "REVIEW_REQUIRED",
+                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS", "contexts": { "nodes": [] } } } }] },
+                        "reviewThreads": { "nodes": [] },
+                        "closingIssuesReferences": { "nodes": [] }
+                    }
+                ]
+            }
+        }
+    }));
+
+    let server = world.serve();
+    let g = server.wait_for(|g| {
+        let objs = g["objects"].as_array().unwrap();
+        objs.iter().any(|o| o["url"] == "https://github.com/acme/core/pull/101")
+            && objs.iter().any(|o| o["url"] == "https://github.com/acme/core/pull/202")
+    });
+    let objs = g["objects"].as_array().unwrap();
+    let pr100 = objs.iter().find(|o| o["url"] == "https://github.com/acme/core/pull/100").unwrap();
+    let pr101 = objs.iter().find(|o| o["url"] == "https://github.com/acme/core/pull/101").unwrap();
+    let pr202 = objs.iter().find(|o| o["url"] == "https://github.com/acme/core/pull/202").unwrap();
+    let slack = objs.iter().find(|o| o["kind"] == "slackThread").unwrap();
+
+    // Authored vs review-requested discovery flags + outdated thread filtering + anchor path/line
+    assert_eq!(pr101["authored"], true);
+    assert!(!pr101["reviewRequested"].as_bool().unwrap_or(false));
+    assert_eq!(pr101["repository"], "acme/core");
+    assert_eq!(pr101["unresolvedThreads"], 1);
+    let anchors = pr101["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(anchors[0]["path"], "src/wal.rs");
+    assert_eq!(anchors[0]["line"], 42);
+
+    assert!(!pr202["authored"].as_bool().unwrap_or(false));
+    assert_eq!(pr202["reviewRequested"], true);
+    assert_eq!(pr202["author"], "teammate");
+
+    // Bidirectional automatic graph edges: stackedOn + discussedIn
+    let edges = g["edges"].as_array().unwrap();
+    let pr100_uri = format!("object:{}", pr100["id"].as_str().unwrap());
+    let pr101_uri = format!("object:{}", pr101["id"].as_str().unwrap());
+    let slack_uri = format!("object:{}", slack["id"].as_str().unwrap());
+    assert!(
+        edges.iter().any(|e| {
+            e["from"] == pr101_uri && e["to"] == pr100_uri && e["kind"] == "stackedOn"
+        }),
+        "expected stackedOn edge {pr101_uri} -> {pr100_uri} in {edges:?}"
+    );
+    assert!(
+        edges.iter().any(|e| {
+            ((e["from"] == slack_uri && e["to"] == pr100_uri)
+                || (e["from"] == pr100_uri && e["to"] == slack_uri))
+                && e["kind"] == "discussedIn"
+        }),
+        "expected discussedIn edge between {slack_uri} and {pr100_uri} in {edges:?}"
+    );
+
+    // Manual bidirectional LinkNodes from PR -> Session also pins on Session -> PR!
+    let (status, resp) = act(
+        &server,
+        json!({
+            "type": "linkNodes",
+            "a": pr101_uri,
+            "b": "session:s1",
+            "note": "drive child PR"
+        }),
+    );
+    assert_eq!(status, 200, "{resp}");
+    let g2 = server.wait_for(|g| {
+        g["edges"].as_array().unwrap().iter().any(|e| {
+            e["manual"] == true
+                && ((e["from"] == "session:s1" && e["to"] == pr101_uri)
+                    || (e["from"] == pr101_uri && e["to"] == "session:s1"))
+        })
+    });
+    assert!(
+        session(&g2, "s1")["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["object"] == pr101["id"] && o["kind"] == "pinned"),
+        "expected PR #101 to be pinned onto s1"
+    );
+
+    // Manual UnlinkNodes removes both the manual edge and the synced pin!
+    let (status, resp) = act(
+        &server,
+        json!({
+            "type": "unlinkNodes",
+            "a": pr101_uri,
+            "b": "session:s1"
+        }),
+    );
+    assert_eq!(status, 200, "{resp}");
+    let g3 = server.wait_for(|g| {
+        !g["edges"].as_array().unwrap().iter().any(|e| {
+            e["manual"] == true
+                && ((e["from"] == "session:s1" && e["to"] == pr101_uri)
+                    || (e["from"] == pr101_uri && e["to"] == "session:s1"))
+        })
+    });
+    assert!(
+        !session(&g3, "s1")["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["object"] == pr101["id"]),
+        "expected PR #101 pin to be removed from s1"
+    );
 }

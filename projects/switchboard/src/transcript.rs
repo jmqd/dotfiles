@@ -463,6 +463,7 @@ impl Facts {
                         parts
                             .iter()
                             .filter_map(|p| p.as_str())
+                            .map(shell_quote_arg)
                             .collect::<Vec<_>>()
                             .join(" ")
                     });
@@ -514,8 +515,9 @@ impl Facts {
                 }
                 self.take_text(path, EdgeKind::Viewed, at);
             }
-            "edit" | "write" | "Edit" | "MultiEdit" | "Write" | "edit_file" | "write_file"
-            | "replace" | "apply_patch" => {
+            "edit" | "write" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit_file"
+            | "write_file" | "write_to_file" | "replace_file_content"
+            | "multi_replace_file_content" | "replace" | "apply_patch" => {
                 for path in written_paths(arguments) {
                     self.record_written_path(path, ctx.cwd);
                 }
@@ -622,23 +624,42 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
+fn shell_quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_owned();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b'+')
+    }) {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\"'\"'"))
+}
+
 /// The file paths an `edit` or `write` call names. `edit` takes either a
-/// `path`/`Path` or an `input` patch whose sections start with `[PATH#TAG]`
-/// or Codex's `*** Update File: PATH` / `*** Add File: PATH`.
+/// `path`/`Path`/`TargetFile`/`notebook_path` or an `input`/`patch` whose
+/// sections start with `[PATH#TAG]` or Codex's `*** Update/Add/Delete/Move File: PATH`.
 fn written_paths(arguments: &serde_json::Value) -> Vec<&str> {
     let field = |name: &str| arguments.get(name).and_then(|v| v.as_str());
     let mut paths: Vec<&str> = field("path")
         .or(field("file_path"))
         .or(field("Path"))
         .or(field("target_file"))
+        .or(field("TargetFile"))
+        .or(field("notebook_path"))
         .into_iter()
         .collect();
-    if let Some(patch) = field("input").or_else(|| arguments.as_str()) {
+    if let Some(patch) = field("input")
+        .or(field("patch"))
+        .or_else(|| arguments.as_str())
+    {
         paths.extend(patch.lines().filter_map(|line| {
             let trimmed = line.trim_end();
             if let Some(rest) = trimmed
                 .strip_prefix("*** Update File: ")
                 .or_else(|| trimmed.strip_prefix("*** Add File: "))
+                .or_else(|| trimmed.strip_prefix("*** Delete File: "))
+                .or_else(|| trimmed.strip_prefix("*** Move to: "))
             {
                 return Some(rest.trim());
             }

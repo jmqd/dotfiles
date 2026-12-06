@@ -40,15 +40,35 @@ pub async fn run<S: AsRef<OsStr>>(
     let mut child = command
         .spawn()
         .map_err(|err| format!("cannot start {name}: {err}"))?;
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(input.as_bytes())
-            .await
-            .map_err(|err| format!("cannot write to {name}: {err}"))?;
-    }
-    let output = tokio::time::timeout(limit, child.wait_with_output())
+    let stdin_pipe = child.stdin.take();
+    let input_bytes = stdin.map(|s| s.as_bytes().to_vec());
+    let run_io = async {
+        let writer = async {
+            if let (Some(bytes), Some(mut pipe)) = (input_bytes, stdin_pipe) {
+                // Ignore BrokenPipe so an early-exiting child still returns its stderr.
+                if let Err(err) = pipe.write_all(&bytes).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(format!("cannot write to {name}: {err}"));
+                }
+                drop(pipe);
+            }
+            Ok(())
+        };
+        let reader = async {
+            child
+                .wait_with_output()
+                .await
+                .map_err(|err| format!("{name} failed: {err}"))
+        };
+        let (write_res, output) = tokio::join!(writer, reader);
+        let output = output?;
+        write_res?;
+        Ok::<_, String>(output)
+    };
+    let output = tokio::time::timeout(limit, run_io)
         .await
-        .map_err(|_| format!("{name} did not finish within {}s", limit.as_secs()))?
-        .map_err(|err| format!("{name} failed: {err}"))?;
+        .map_err(|_| format!("{name} did not finish within {}s", limit.as_secs()))??;
     Ok(Output {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

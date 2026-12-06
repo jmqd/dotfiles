@@ -59,13 +59,46 @@ static NSString *readToken(NSString *stateDir) {
 
 - (NSURL *)dashboardURL {
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
-  NSString *token = readToken(self.stateDir);
-  NSString *urlStr = token
-                         ? [NSString stringWithFormat:@"http://switchboard.localhost:%lu/#token=%@",
-                                                      (unsigned long)port, token]
-                         : [NSString stringWithFormat:@"http://switchboard.localhost:%lu/",
-                                                      (unsigned long)port];
+  NSString *urlStr =
+      [NSString stringWithFormat:@"http://switchboard.localhost:%lu/", (unsigned long)port];
   return [NSURL URLWithString:urlStr];
+}
+
+- (void)loadDashboardWithCookie {
+  NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
+  NSString *token = readToken(self.stateDir);
+  NSURL *url = [self dashboardURL];
+  if (!token) {
+    self.awaitingDaemon = YES;
+    [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    return;
+  }
+  self.awaitingDaemon = NO;
+  NSString *cookieName = [NSString stringWithFormat:@"switchboard-%lu", (unsigned long)port];
+  NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
+    NSHTTPCookieName : cookieName,
+    NSHTTPCookieValue : token,
+    NSHTTPCookieDomain : @"switchboard.localhost",
+    NSHTTPCookiePath : @"/",
+    NSHTTPCookieMaximumAge : @"31536000",
+  }];
+  WKHTTPCookieStore *store = self.webView.configuration.websiteDataStore.httpCookieStore;
+  if (cookie && store) {
+    [store setCookie:cookie
+        completionHandler:^{
+          dispatch_async(dispatch_get_main_queue(), ^{
+            NSURL *cur = self.webView.URL;
+            if (cur && [cur.host.lowercaseString isEqualToString:@"switchboard.localhost"] &&
+                cur.port.unsignedIntegerValue == port) {
+              [self.webView reload];
+            } else {
+              [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+            }
+          });
+        }];
+  } else {
+    [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+  }
 }
 
 - (void)buildMenu {
@@ -126,8 +159,7 @@ static NSString *readToken(NSString *stateDir) {
 
 - (void)reloadPage:(id)sender {
   (void)sender;
-  self.awaitingDaemon = readToken(self.stateDir) == nil;
-  [self.webView loadRequest:[NSURLRequest requestWithURL:[self dashboardURL]]];
+  [self loadDashboardWithCookie];
 }
 
 /// Says why the window is empty, where it used to stay white: the daemon is
@@ -152,9 +184,18 @@ static NSString *readToken(NSString *stateDir) {
   [webView loadHTMLString:page baseURL:nil];
 }
 
+- (void)webView:(WKWebView *)webView
+    didFailNavigation:(WKNavigation *)navigation
+            withError:(NSError *)error {
+  [self webView:webView didFailProvisionalNavigation:navigation withError:error];
+}
+
 - (void)pollWaitingCount {
   NSString *token = readToken(self.stateDir);
-  if (!token) return;
+  if (!token) {
+    self.awaitingDaemon = YES;
+    return;
+  }
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
   NSURL *url = [NSURL
       URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%lu/api/graph",
@@ -169,19 +210,24 @@ static NSString *readToken(NSString *stateDir) {
   NSURLSessionDataTask *task = [NSURLSession.sharedSession
       dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-          if (error || !data || ![response isKindOfClass:[NSHTTPURLResponse class]]) return;
-          if (((NSHTTPURLResponse *)response).statusCode != 200) return;
+          if (error || !data || ![response isKindOfClass:[NSHTTPURLResponse class]] ||
+              ((NSHTTPURLResponse *)response).statusCode != 200) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+              self.awaitingDaemon = YES;
+              self.statusItem.button.title = @"SB";
+            });
+            return;
+          }
           id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
           if (![json isKindOfClass:[NSDictionary class]]) return;
-          // Sessions that wait, each once. A hosted session that asks for a
-          // permission is waiting on the user and has a request listed; that
-          // is one thing to answer, and was counted as two.
+          // Sessions that wait, each once, excluding superseded copies.
           NSMutableSet<NSString *> *waitingSessions = [NSMutableSet set];
           NSArray *sessions = json[@"sessions"];
           if ([sessions isKindOfClass:[NSArray class]]) {
             for (id item in sessions) {
               if ([item isKindOfClass:[NSDictionary class]] &&
                   [item[@"activity"] isEqual:@"waitingOnUser"] &&
+                  (item[@"supersededBy"] == nil || item[@"supersededBy"] == [NSNull null]) &&
                   [item[@"id"] isKindOfClass:[NSString class]]) {
                 [waitingSessions addObject:item[@"id"]];
               }

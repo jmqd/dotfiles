@@ -604,13 +604,17 @@ impl GeminiSession {
         {
             for result in results {
                 if let Some(call_id) = result.get("id").and_then(Value::as_str)
-                    && let Some(output) = result.get("result")
                     && let Some(call) = calls
                         .iter_mut()
                         .find(|c| c.get("id").and_then(Value::as_str) == Some(call_id))
                         .and_then(Value::as_object_mut)
                 {
-                    call.insert("result".to_owned(), output.clone());
+                    if let Some(output) = result.get("result") {
+                        call.insert("result".to_owned(), output.clone());
+                    }
+                    if let Some(status) = result.get("status") {
+                        call.insert("status".to_owned(), status.clone());
+                    }
                 }
             }
         }
@@ -833,6 +837,7 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                 "tool_use" => "toolUse".to_owned(),
                 other => other.to_owned(),
             };
+            let mut saw_tool_use = false;
             if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                 for block in blocks {
                     match block.get("type").and_then(Value::as_str) {
@@ -842,12 +847,15 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                             }
                         }
                         Some("tool_use") => {
+                            saw_tool_use = true;
                             let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                             let name = block
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            if stop_reason == "toolUse" {
+                            // Claude Code streams intermediate `tool_use` entries with
+                            // `stop_reason: null`; register pending tools in both cases.
+                            if stop_reason == "toolUse" || stop_reason.is_empty() {
                                 let tracked = if name == "AskUserQuestion" {
                                     "ask"
                                 } else {
@@ -866,7 +874,14 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                     }
                 }
             }
-            facts.tail.last = Last::Assistant { stop_reason };
+            let effective_stop = if stop_reason.is_empty() && saw_tool_use {
+                "toolUse".to_owned()
+            } else {
+                stop_reason
+            };
+            facts.tail.last = Last::Assistant {
+                stop_reason: effective_stop,
+            };
             facts.tail.exit = None;
         }
         "custom-title" => {
@@ -940,7 +955,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
             facts.tail.last = Last::Assistant { stop_reason };
             facts.tail.exit = None;
         }
-        "TOOL_RESPONSE" | "GENERIC" => {
+        "TOOL_RESPONSE" => {
             let call_id = val
                 .get("id")
                 .or_else(|| val.get("tool_call_id"))
@@ -958,6 +973,32 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
             );
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             facts.ingest_tool_result(&call_id, &refs, is_error, &place);
+        }
+        "GENERIC" => {
+            // Only treat GENERIC entries as tool responses when they carry an explicit
+            // tool_call_id or output/result payload; lifecycle events must not pop pending tools.
+            let has_tool_payload = val.get("tool_call_id").is_some()
+                || val.get("output").is_some()
+                || val.get("result").is_some();
+            if has_tool_payload {
+                let call_id = val
+                    .get("tool_call_id")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| facts.tail.pending_tools.keys().next().cloned())
+                    .unwrap_or_default();
+                let is_error = val
+                    .get("error")
+                    .is_some_and(|e| !e.is_null() && e != &Value::Bool(false));
+                let texts = collect_value_texts(
+                    val.get("content")
+                        .or_else(|| val.get("output"))
+                        .or_else(|| val.get("result")),
+                );
+                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                facts.ingest_tool_result(&call_id, &refs, is_error, &place);
+            }
         }
         _ => {}
     }
@@ -1133,8 +1174,14 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let texts = collect_value_texts(payload.get("output"));
+                    let is_error = texts.iter().any(|t| {
+                        t.lines().any(|line| {
+                            line.trim().starts_with("Process exited with code ")
+                                && !line.trim().starts_with("Process exited with code 0")
+                        }) || t.contains("\"exit_code\":") && !t.contains("\"exit_code\":0")
+                    });
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                    facts.ingest_tool_result(call_id, &refs, false, &place);
+                    facts.ingest_tool_result(call_id, &refs, is_error, &place);
                 }
                 _ => {}
             }
@@ -1787,14 +1834,18 @@ fn read_gemini_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evid
     let found = messages
         .get(sighting.offset as usize)
         .filter(|m| {
+            let synth = format!("msg-{}", sighting.offset);
             m.get("id")
                 .and_then(Value::as_str)
-                .is_none_or(|id| id == sighting.entry_id)
+                .map_or(sighting.entry_id == synth, |id| id == sighting.entry_id)
         })
         .or_else(|| {
-            messages
-                .iter()
-                .find(|m| m.get("id").and_then(Value::as_str) == Some(sighting.entry_id.as_str()))
+            messages.iter().enumerate().find_map(|(idx, m)| {
+                let id_matches = m.get("id").and_then(Value::as_str)
+                    == Some(sighting.entry_id.as_str())
+                    || sighting.entry_id == format!("msg-{idx}");
+                id_matches.then_some(m)
+            })
         })
         .ok_or(EvidenceError::Unavailable)?;
     Ok(render_generic_value(HarnessKind::Gemini, found))

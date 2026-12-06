@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -256,6 +256,19 @@ pub enum DaemonAction {
     BatchCloseAcp {
         sessions: Vec<String>,
     },
+    /// Creates a manual bidirectional link between any two graph nodes (or a
+    /// node URI and a GitHub/Slack/https target that will be resolved into an object).
+    LinkNodes {
+        a: String,
+        b: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Removes a manual bidirectional link between two graph nodes.
+    UnlinkNodes {
+        a: String,
+        b: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -357,6 +370,10 @@ pub fn editor_path(path: &str) -> Result<&str, String> {
     let path = path.trim();
     let local = Path::new(path).is_absolute()
         && !path.chars().any(char::is_control)
+        // Emacs's `substitute-in-file-name` resets `//` to `/` and `/~` to `$HOME`,
+        // which would otherwise bypass the leading-TRAMP check (e.g. `//ssh:host:/etc/passwd`).
+        && !path.contains("//")
+        && !path.contains("/~")
         // Emacs reads a first part with a colon in it, as in
         // `/ssh:host:/etc/passwd`, as a file on another machine, and
         // connects to that machine.
@@ -459,13 +476,28 @@ pub fn file_url(path: &Path) -> String {
 #[derive(Serialize, Deserialize)]
 struct DaemonInfo {
     port: u16,
+    #[serde(default)]
+    pid: Option<u32>,
 }
 
 pub fn write_daemon_info(state_dir: &Path, port: u16) -> std::io::Result<()> {
     let path = state_dir.join(DAEMON_INFO);
-    let body = serde_json::to_string(&DaemonInfo { port }).unwrap_or_default();
-    fs::write(&path, body)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let pid = std::process::id();
+    let body = serde_json::to_string(&DaemonInfo {
+        port,
+        pid: Some(pid),
+    })
+    .unwrap_or_default();
+    let tmp = state_dir.join(format!("{DAEMON_INFO}.{pid}"));
+    drop(fs::remove_file(&tmp));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(body.as_bytes())?;
+    drop(file);
+    fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -473,11 +505,25 @@ pub fn remove_daemon_info(state_dir: &Path) {
     drop(fs::remove_file(state_dir.join(DAEMON_INFO)));
 }
 
+fn pid_is_alive(pid: u32) -> bool {
+    // Check via `/bin/kill -0 <pid>` without adding libc/unsafe dependencies.
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn daemon_port(state_dir: &Path) -> Option<u16> {
     let raw = fs::read_to_string(state_dir.join(DAEMON_INFO)).ok()?;
-    serde_json::from_str::<DaemonInfo>(&raw)
-        .ok()
-        .map(|info| info.port)
+    let info = serde_json::from_str::<DaemonInfo>(&raw).ok()?;
+    if let Some(pid) = info.pid
+        && !pid_is_alive(pid)
+    {
+        return None;
+    }
+    Some(info.port)
 }
 
 pub struct LoopbackReply {
@@ -704,6 +750,9 @@ mod tests {
             "/ssh:host.example:/etc/passwd",
             "/sudo::/etc/shadow",
             "/scp:me@host#2222:x",
+            "//ssh:host.example:/etc/passwd",
+            "/src//ssh:host.example:/etc/passwd",
+            "/src/~root/.ssh/id_rsa",
         ] {
             assert!(editor_path(refused).is_err(), "{refused:?}");
         }

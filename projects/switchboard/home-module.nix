@@ -67,8 +67,19 @@ let
     (toString cfg.port)
   ];
   environment = {
-    # omp, gh and lsof (/usr/sbin on Darwin) run helpers of their own.
-    PATH = "${profileBin}:/usr/bin:/bin:/usr/sbin";
+    # omp, gh, lsof (/usr/sbin on Darwin) and spawned ACP coding agents run user/system helpers.
+    PATH = lib.concatStringsSep ":" [
+      profileBin
+      "${config.home.homeDirectory}/.local/bin"
+      "${config.home.homeDirectory}/.cargo/bin"
+      "/run/current-system/sw/bin"
+      "/nix/var/nix/profiles/default/bin"
+      "/opt/homebrew/bin"
+      "/usr/local/bin"
+      "/usr/bin"
+      "/bin"
+      "/usr/sbin"
+    ];
   };
 in
 {
@@ -247,7 +258,8 @@ in
         RunAtLoad = true;
         KeepAlive = true;
         ThrottleInterval = 10;
-        ProcessType = "Background";
+        # Interactive QoS prevents macOS from throttling spawned ACP agents & builds onto E-cores.
+        ProcessType = "Interactive";
         Umask = 63; # 0077
         StandardOutPath = "${config.home.homeDirectory}/Library/Logs/switchboard.log";
         StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/switchboard.log";

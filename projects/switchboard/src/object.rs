@@ -135,6 +135,13 @@ pub struct ObjectAnchor {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// File path within the repository (for review comments), enabling direct
+    /// editor jumps from Switchboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 1-based line number within `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
 }
 
 /// How a session relates to an object. Ordered weakest first.

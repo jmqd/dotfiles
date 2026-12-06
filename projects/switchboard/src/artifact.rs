@@ -159,6 +159,15 @@ pub fn collect_artifacts(
 
         if view.harness == HarnessKind::Antigravity
             && let Some((_, transcript)) = transcripts.get(&view.id)
+            && !transcript
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".virtual"))
+            && transcript
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                == Some("logs")
             && let Some(brain_dir) = transcript
                 .parent()
                 .and_then(Path::parent)

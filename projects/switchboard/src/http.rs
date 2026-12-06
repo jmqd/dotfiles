@@ -121,6 +121,15 @@ pub enum Mutation {
     DeleteWatch {
         id: String,
     },
+    LinkNodes {
+        a: String,
+        b: String,
+        note: Option<String>,
+    },
+    UnlinkNodes {
+        a: String,
+        b: String,
+    },
 }
 
 /// Work only the engine's owner can do, asked for by a request handler.
@@ -168,6 +177,8 @@ pub struct Shared {
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
     pub state_dir: std::path::PathBuf,
+    /// Flips to `true` on daemon shutdown so open `/api/events` SSE streams end cleanly.
+    pub stopped: watch::Receiver<bool>,
 }
 
 /// Questions whose suggestions are kept; the oldest goes first.
@@ -261,6 +272,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
             }),
         )
         .route(
+            "/graph.js",
+            get(|| {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/graph.js"),
+                )
+            }),
+        )
+        .route(
             "/textbox.js",
             get(|| {
                 asset(
@@ -331,11 +351,12 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
 
 /// Paths served without signing in: the page itself, which explains how to
 /// sign in, and the request that does it.
-const PUBLIC: [&str; 9] = [
+const PUBLIC: [&str; 10] = [
     "/",
     "/markdown.js",
     "/review.js",
     "/entities.js",
+    "/graph.js",
     "/textbox.js",
     "/keys.js",
     "/app.js",
@@ -349,7 +370,7 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
     // Scoped so the borrow of the request ends before the handler runs.
     let refusal = {
         let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
-        let ours = |host: &str| shared.hosts.iter().any(|h| h == host);
+        let ours = |host: &str| shared.hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
         let reads = request.method() == Method::GET || request.method() == Method::HEAD;
         let host_ok = header(HOST.as_str()).is_some_and(ours);
         // A ticket arrives in a visit that began outside this origin: on the
@@ -372,17 +393,20 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
                 .is_none_or(|origin| origin.strip_prefix("http://").is_some_and(ours));
         let signed_in = || {
             let bearer = header(AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer "));
-            let cookie = header(COOKIE.as_str()).and_then(|cookies| {
-                cookies.split(';').find_map(|cookie| {
-                    cookie
-                        .trim()
-                        .strip_prefix(shared.cookie.as_str())?
-                        .strip_prefix('=')
+            if bearer.is_some_and(|shown| shared.token.matches(shown)) {
+                return true;
+            }
+            request.headers().get_all(COOKIE).iter().any(|val| {
+                val.to_str().ok().is_some_and(|cookies| {
+                    cookies.split(';').any(|cookie| {
+                        cookie
+                            .trim()
+                            .strip_prefix(shared.cookie.as_str())
+                            .and_then(|rest| rest.strip_prefix('='))
+                            .is_some_and(|shown| shared.token.matches(shown))
+                    })
                 })
-            });
-            bearer
-                .or(cookie)
-                .is_some_and(|shown| shared.token.matches(shown))
+            })
         };
         if !(host_ok && site_ok && origin_ok) {
             Some((StatusCode::FORBIDDEN, "forbidden"))
@@ -1270,8 +1294,9 @@ async fn dispatch_session_prompt(
     id: Option<String>,
     deliver_as: DeliveryMode,
 ) -> Response {
+    let target = standing_for(shared, session).await;
     let expanded = transform::expand_mentions(&text, &shared.live());
-    match deliver_prompt(shared, session, expanded.text, id, deliver_as).await {
+    match deliver_prompt(shared, target, expanded.text, id, deliver_as).await {
         Ok(delivered) => {
             auto_pin_mentions(shared, &delivered.session, &expanded.pin_targets).await;
             Json(delivered.body()).into_response()
@@ -2292,6 +2317,18 @@ async fn dispatch_action(
             }
             Json(json!({ "ok": true, "closed": closed })).into_response()
         }
+        DaemonAction::LinkNodes { a, b, note } => {
+            if a.trim().is_empty() || b.trim().is_empty() {
+                return failure(StatusCode::BAD_REQUEST, "both link endpoints are required");
+            }
+            run_mutation(&shared, Mutation::LinkNodes { a, b, note }).await
+        }
+        DaemonAction::UnlinkNodes { a, b } => {
+            if a.trim().is_empty() || b.trim().is_empty() {
+                return failure(StatusCode::BAD_REQUEST, "both link endpoints are required");
+            }
+            run_mutation(&shared, Mutation::UnlinkNodes { a, b }).await
+        }
     }
 }
 
@@ -2312,11 +2349,18 @@ async fn events(
     let partials = link_partials
         .merge(acp_partials)
         .filter_map(|partial| Event::default().event("partial").json_data(partial).ok());
+    // Terminate SSE stream cleanly when daemon shutdown fires so graceful shutdown never hangs.
+    let stop = WatchStream::new(shared.stopped.clone())
+        .filter(|stopped| *stopped)
+        .map(|_| None);
     Sse::new(
         versions
             .merge(links)
             .merge(acp_state)
             .merge(partials)
+            .map(Some)
+            .merge(stop)
+            .map_while(|item| item)
             .map(Ok),
     )
     .keep_alive(KeepAlive::default())

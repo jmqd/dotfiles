@@ -55,14 +55,14 @@ impl KeymapConfig {
             (" ".into(), "picker.all".into()),
             (".".into(), "entity.act".into()),
             ("n".into(), "sidebar.inbox".into()),
+            ("p".into(), "sidebar.prs".into()),
+            ("r".into(), "sidebar.reviews".into()),
+            ("o".into(), "sidebar.objects".into()),
             ("w".into(), "sidebar.workstreams".into()),
-            ("o".into(), "sidebar.overlaps".into()),
-            ("p".into(), "sidebar.objects".into()),
             ("t".into(), "sidebar.watches".into()),
-            ("r".into(), "review.open".into()),
             ("Tab".into(), "slot.alternate".into()),
             ("g c".into(), "group.consolidate".into()),
-            ("g l".into(), "group.pin".into()),
+            ("g l".into(), "entity.link".into()),
             ("g m".into(), "group.muteOverlap".into()),
             ("g w".into(), "workstream.new".into()),
             ("a n".into(), "acp.spawn".into()),
@@ -70,13 +70,13 @@ impl KeymapConfig {
             ("a f".into(), "acp.fork".into()),
             ("a x".into(), "acp.abort".into()),
             ("s n".into(), "acp.spawn".into()),
+            ("s r".into(), "review.open".into()),
             ("s s".into(), "sidebar.sessions".into()),
             ("t w".into(), "watch.add".into()),
             ("m p".into(), "batch.prompt".into()),
             ("m w".into(), "batch.moveWorkstream".into()),
             ("m x".into(), "batch.closeAcp".into()),
             ("v m".into(), "view.workspace".into()),
-            ("v b".into(), "view.board".into()),
             ("v g".into(), "view.topology".into()),
             ("?".into(), "help.toggle".into()),
         ]);
@@ -219,15 +219,23 @@ mod tests {
             Some("acp.spawn")
         );
         assert_eq!(
+            hjkl.leader.get("s r").map(String::as_str),
+            Some("review.open")
+        );
+        assert_eq!(
             hjkl.leader.get("w").map(String::as_str),
             Some("sidebar.workstreams")
         );
         assert_eq!(
-            hjkl.leader.get("o").map(String::as_str),
-            Some("sidebar.overlaps")
+            hjkl.leader.get("p").map(String::as_str),
+            Some("sidebar.prs")
         );
         assert_eq!(
-            hjkl.leader.get("p").map(String::as_str),
+            hjkl.leader.get("r").map(String::as_str),
+            Some("sidebar.reviews")
+        );
+        assert_eq!(
+            hjkl.leader.get("o").map(String::as_str),
             Some("sidebar.objects")
         );
 

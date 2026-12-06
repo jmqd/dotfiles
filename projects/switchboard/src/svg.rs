@@ -183,11 +183,11 @@ impl Group<'_> {
 
 /// The graph as one `<svg>` element.
 pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
-    let mut ws_name_of: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut ws_of: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     if filter.by_workstream {
         for ws in &graph.workstreams {
             for sid in &ws.sessions {
-                ws_name_of.insert(sid.as_str(), ws.name.as_str());
+                ws_of.insert(sid.as_str(), (ws.id.as_str(), ws.name.as_str()));
             }
         }
     }
@@ -199,18 +199,14 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
         if filter.group.is_some_and(|wanted| wanted != folder_key) {
             continue;
         }
-        let key = if filter.by_workstream {
-            ws_name_of
-                .get(session.id.as_str())
-                .copied()
-                .unwrap_or(folder_key)
+        let (key, label_override) = if filter.by_workstream {
+            match ws_of.get(session.id.as_str()).copied() {
+                Some((ws_id, ws_name)) => (ws_id, Some(ws_name)),
+                None => (folder_key, None),
+            }
         } else {
-            folder_key
+            (folder_key, None)
         };
-        let label_override = filter
-            .by_workstream
-            .then(|| ws_name_of.get(session.id.as_str()).copied())
-            .flatten();
         let index = *group_of.entry(key).or_insert_with(|| {
             groups.push(Group {
                 repository: label_override.or(session.repository.as_deref()),
@@ -302,8 +298,13 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
         ));
         return svg;
     }
+    let group_heading = if filter.by_workstream {
+        "Open sessions, by workstream"
+    } else {
+        "Open sessions, by folder"
+    };
     svg.push_str(&format!(
-        r#"<text class="heading" x="{GROUP_X}" y="{y}">Open sessions, by folder</text><text class="heading" x="{OBJECT_X}" y="{y}">Linked PRs, issues, commits, Slack threads</text>"#,
+        r#"<text class="heading" x="{GROUP_X}" y="{y}">{group_heading}</text><text class="heading" x="{OBJECT_X}" y="{y}">Linked PRs, issues, commits, Slack threads</text>"#,
         y = MARGIN + 12.0,
     ));
     if objects.is_empty() {
