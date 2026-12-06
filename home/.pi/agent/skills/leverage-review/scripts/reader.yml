@@ -1,0 +1,4 @@
+# Settings for one reader, on top of the user's own. A reader reads alone: an
+# advisor is a second model looking over its shoulder at every turn.
+advisor:
+  enabled: false

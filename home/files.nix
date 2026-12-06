@@ -38,6 +38,7 @@ in
     ".claude/skills/cleanup-review".source = ./.pi/agent/skills/cleanup-review;
     ".claude/skills/japan-property-brochure".source = ./.pi/agent/skills/japan-property-brochure;
     ".claude/skills/japan-property-search".source = ./.pi/agent/skills/japan-property-search;
+    ".claude/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".claude/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".claude/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
     ".codex/AGENTS.md".source = agentInstructions;
@@ -47,6 +48,7 @@ in
     ".codex/skills/cleanup-review".source = ./.pi/agent/skills/cleanup-review;
     ".codex/skills/japan-property-brochure".source = ./.pi/agent/skills/japan-property-brochure;
     ".codex/skills/japan-property-search".source = ./.pi/agent/skills/japan-property-search;
+    ".codex/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".codex/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".codex/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
     ".omp/agent/AGENTS.md".source = agentInstructions;
@@ -56,6 +58,7 @@ in
     ".omp/agent/skills/cleanup-review".source = ./.pi/agent/skills/cleanup-review;
     ".omp/agent/skills/japan-property-brochure".source = ./.pi/agent/skills/japan-property-brochure;
     ".omp/agent/skills/japan-property-search".source = ./.pi/agent/skills/japan-property-search;
+    ".omp/agent/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".omp/agent/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".omp/agent/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
     ".omp/agent/extensions".source = ./.pi/agent/extensions;
