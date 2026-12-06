@@ -61,6 +61,16 @@ let
         cfg.suggestModel
       ]
   )
+  ++ lib.concatMap (model: [
+    "--review-model"
+    model
+  ]) cfg.review.models
+  ++ lib.optional cfg.review.auto "--review-auto"
+  ++ lib.optionals (cfg.review.brief != null) [
+    "--review-brief"
+    cfg.review.brief
+  ]
+  ++ lib.optional (!cfg.review.queue) "--no-review-queue"
   ++ [
     "serve"
     "--port"
@@ -218,6 +228,51 @@ in
         answers sooner, and more often with a reply that cannot be read, so
         that nothing is suggested that time.
       '';
+    };
+    review = {
+      queue = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Look at open sessions' commits in the background and list the
+          sessions with work that waits to be read. This runs git and
+          trueflow in each session's working tree whenever its head moves.
+        '';
+      };
+      models = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [
+          "anthropic/claude-opus-5-5:medium"
+          "antigravity-cli/gemini-4-neon:medium"
+        ];
+        description = ''
+          Models that read a session's commits and pick the few decisions a
+          human should judge. Each reads alone, with tools that read and
+          none that write, and the first that answers merges what they
+          return. A reading is one model call for each of them and one more
+          to merge. An empty list turns readings off, as a null `model`
+          does.
+        '';
+      };
+      auto = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Have the models read a session's own branch once the session has
+          been quiet for three minutes, without being asked, and at most
+          once in half an hour for one branch. Without it a reading is made
+          when the page asks for one.
+        '';
+      };
+      brief = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          The brief every reader is given. Null takes the leverage-review
+          skill's, `~/.omp/agent/skills/leverage-review/brief.md`.
+        '';
+      };
     };
     ghBin = lib.mkOption {
       type = lib.types.str;
