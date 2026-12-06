@@ -772,8 +772,8 @@ offers three unforced choices:
 - **Keys first**: the page is driven from the keyboard. A new action is a
   command with a key before it is anything else; a button is optional and
   at most names that key, and nothing is reached only by pointing or
-  hovering. Not all of the page meets this yet: scrolling the main pane and
-  following the links in it still need the mouse.
+  hovering. Not all of the page meets this yet: following the links in the
+  main pane still needs the mouse.
 - **Layout**: persistent left **Triage & Workstream** rail (`Needs You`,
   `Overlaps`, `Workstreams`, `History`) beside a **1- or 2-slot main workspace**
   (wide conversation with a pinned 3-line summary/links/overlap header strip,
@@ -926,6 +926,50 @@ offers three unforced choices:
      compile common triggers to deterministic zero-cost `WatchPredicate` checks
      while retaining `watch-evaluate` LLM fallback for fuzzy natural-language
      conditions.
+9. **Phase 9 — A review queue, with the decisions that need a human picked out**:
+   - **Work to read (`src/review_queue.rs`)**: for every open session the
+     daemon works out, in the background, what its commits come to: how
+     many commits, files and lines git counts, and the blocks without an
+     approval with their reading time as trueflow lists them. A session
+     with something left is in `graph.reviewQueue`, shown in the Reviews
+     rail tab (`SPC r`) above the PRs that await a review. When trueflow
+     cannot say, the entry carries why and git's sizes alone. A scan is
+     made again when the session's head moves, when a verdict is recorded,
+     and every five minutes while blocks are left; `--no-review-queue`
+     turns scans off.
+   - **Whose work it is**: a session's work is the commits of its own
+     branch, or on a trunk the commits made since it started, which may be
+     any session's (`mixed`). Only work that is a session's own gets an
+     inbox item (`reviewDue`, named by the commit it stands at) and is
+     read without being asked.
+   - **Leverage reading (`src/leverage.rs`)**: each `--review-model`
+     reads the commits alone, in the session's working tree, with tools
+     that read and none that write, under the `leverage-review` skill's
+     `brief.md`, which the daemon reads from disk for every reading
+     (`--review-brief`). The first reader to answer then merges what they
+     returned, without tools, into a typed report: the story of the code
+     bottom first, the calls, the names and shapes with the readers'
+     doubts, and at most seven flags, each with where it is, what was
+     decided, what rests on it, what could be done instead and the one
+     question to answer. A reader that fails is named and the report rests
+     on the rest. A change over 600 KB is not read; narrowing the review
+     narrows what is read.
+   - **When a reading is made**: when asked for (`SPC s l`, again with
+     `SPC s L`), and with `--review-auto` also for a session's own branch
+     once the session has been quiet for three minutes, at most once in
+     half an hour for one branch. One reading runs at a time. Readings are
+     kept by the change they are of (`leverage_readings`), so two sessions
+     on one branch share one.
+   - **Answers**: a flag is answered with the review keys: it stands, it
+     is to change, or a comment. The answer is kept with the reading, and
+     the note of a rejection or a comment goes to the session that wrote
+     the flagged file, as a block's does. A later reading holds what was
+     answered before and its editor is told, so that a flag is not raised
+     twice. A reading that comes to no report does not take the place of
+     one that did.
+   - **Page (`web/leverage.js`)**: a session's Review tab shows the
+     reading above trueflow's blocks, and `n`/`p` move over flags and
+     blocks alike. `SPC s q` opens the next session in the queue.
 
 ## Completed follow-ups
 
