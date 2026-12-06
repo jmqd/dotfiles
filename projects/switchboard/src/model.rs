@@ -83,18 +83,44 @@ pub fn settle(dir: &Path) -> io::Result<()> {
     })
 }
 
-/// Sends `prompt` and returns the reply text. `Err` means no reply came.
-pub async fn ask(runner: &Runner, prompt: &str) -> Result<String, String> {
-    // Absolute, since the process runs in `cwd` and would look a relative
-    // state directory up from there a second time. omp refuses to start
-    // when the file is gone, with nothing a reader could act on.
+/// The settings file a model process of `runner` is run under, as an
+/// absolute path: the process may run in another directory, and would look
+/// a relative one up from there. omp refuses to start when the file is
+/// gone, with nothing a reader could act on.
+fn settings(runner: &Runner) -> Result<PathBuf, String> {
     let settings = runner.cwd.join(SETTINGS_FILE);
-    let settings = fs::canonicalize(&settings).map_err(|err| {
+    fs::canonicalize(&settings).map_err(|err| {
         format!(
             "cannot find the model's settings {}: {err}",
             settings.display()
         )
-    })?;
+    })
+}
+
+/// Runs omp in `cwd` with `prompt` on its input and returns what it prints.
+async fn answer(
+    runner: &Runner,
+    args: &[&OsStr],
+    prompt: &str,
+    cwd: &Path,
+    limit: Duration,
+) -> Result<String, String> {
+    let output = run(&runner.omp, args, Some(prompt), Some(cwd), limit).await?;
+    if !output.success {
+        let reason = output.stderr.trim().lines().last().unwrap_or_default();
+        return Err(format!("the model call failed: {}", clip(reason, 200)));
+    }
+    Ok(output.stdout)
+}
+
+/// Sends `prompt` and returns the reply text. `Err` means no reply came.
+pub async fn ask(runner: &Runner, prompt: &str) -> Result<String, String> {
+    ask_within(runner, prompt, Duration::from_secs(120)).await
+}
+
+/// As [`ask`], for a question the model may take up to `limit` to answer.
+pub async fn ask_within(runner: &Runner, prompt: &str, limit: Duration) -> Result<String, String> {
+    let settings = settings(runner)?;
     let args: [&OsStr; 12] = [
         "-p".as_ref(),
         "--no-session".as_ref(),
@@ -109,19 +135,44 @@ pub async fn ask(runner: &Runner, prompt: &str) -> Result<String, String> {
         "--model".as_ref(),
         runner.model.as_ref(),
     ];
-    let output = run(
-        &runner.omp,
-        &args,
-        Some(prompt),
-        Some(&runner.cwd),
-        Duration::from_secs(120),
-    )
-    .await?;
-    if !output.success {
-        let reason = output.stderr.trim().lines().last().unwrap_or_default();
-        return Err(format!("the model call failed: {}", clip(reason, 200)));
-    }
-    Ok(output.stdout)
+    answer(runner, &args, prompt, &runner.cwd, limit).await
+}
+
+/// How long omp is given to stop by itself once a reader's time is up,
+/// before its process is killed.
+const READ_GRACE: Duration = Duration::from_secs(30);
+
+/// Has the model read the repository in `repository` as `prompt` asks and
+/// returns what it says. It runs there with tools that read and search and
+/// none that write, under the project's own rules and context files, and
+/// is told to stop after `limit`. `Ok` is whatever omp printed: when its
+/// provider refuses or its time runs out, omp prints the reason where the
+/// answer would be and reports success, so the caller says what an answer
+/// is.
+pub async fn read(
+    runner: &Runner,
+    prompt: &str,
+    repository: &Path,
+    limit: Duration,
+) -> Result<String, String> {
+    let settings = settings(runner)?;
+    let seconds = limit.as_secs().to_string();
+    let args: [&OsStr; 13] = [
+        "-p".as_ref(),
+        "--no-session".as_ref(),
+        "--no-title".as_ref(),
+        "--no-extensions".as_ref(),
+        "--no-skills".as_ref(),
+        "--tools".as_ref(),
+        "read,grep,glob".as_ref(),
+        "--config".as_ref(),
+        settings.as_os_str(),
+        "--max-time".as_ref(),
+        seconds.as_ref(),
+        "--model".as_ref(),
+        runner.model.as_ref(),
+    ];
+    answer(runner, &args, prompt, repository, limit + READ_GRACE).await
 }
 
 /// Names a question: the model, the task, and the inputs that decide it.

@@ -30,7 +30,7 @@ use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -149,6 +149,14 @@ CREATE TABLE node_edges (
     PRIMARY KEY (a_uri, b_uri, kind)
 );
 CREATE INDEX IF NOT EXISTS idx_watch_events_fired ON watch_events (fired_at DESC, id);
+",
+    // One row for each change that was read, named by `leverage::Subject::id`.
+    "
+CREATE TABLE leverage_readings (
+    id         TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ",
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -351,6 +359,7 @@ pub struct Pruned {
     pub model_replies: u64,
     pub triage_states: u64,
     pub watch_events: u64,
+    pub readings: u64,
 }
 
 impl Pruned {
@@ -361,6 +370,7 @@ impl Pruned {
             + self.model_replies
             + self.triage_states
             + self.watch_events
+            + self.readings
     }
 }
 
@@ -1035,6 +1045,42 @@ impl Store {
         Ok(removed > 0)
     }
 
+    /// The leverage readings kept, as (id, record), the latest written
+    /// last.
+    pub async fn raw_readings(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, record FROM leverage_readings ORDER BY updated_at, id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    pub async fn put_raw_reading(
+        &self,
+        id: &str,
+        record_json: &str,
+        updated_at: i64,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO leverage_readings (id, record, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (id) DO UPDATE SET
+                     record = excluded.record,
+                     updated_at = excluded.updated_at",
+                (id, record_json, updated_at),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn put_reply(
         &self,
         digest: &str,
@@ -1174,6 +1220,13 @@ impl Store {
             .conn
             .execute("DELETE FROM watch_events WHERE fired_at < ?1", (cutoff,))
             .await?;
+        let readings = self
+            .conn
+            .execute(
+                "DELETE FROM leverage_readings WHERE updated_at < ?1",
+                (cutoff,),
+            )
+            .await?;
         Ok(Pruned {
             transcripts,
             objects: self
@@ -1197,6 +1250,7 @@ impl Store {
                 .await?,
             triage_states,
             watch_events,
+            readings,
         })
     }
 
@@ -1543,6 +1597,7 @@ mod tests {
                 model_replies: 2,
                 triage_states: 0,
                 watch_events: 0,
+                readings: 0,
             }
         );
         let keys = |rows: Vec<(String, Option<String>)>| -> Vec<String> {

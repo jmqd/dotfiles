@@ -13,12 +13,14 @@ mod harness;
 mod http;
 mod intent;
 mod keymap;
+mod leverage;
 mod links;
 mod model;
 mod object;
 mod refs;
 mod relate;
 mod review;
+mod review_queue;
 mod run;
 mod store;
 mod svg;
@@ -42,7 +44,7 @@ use tokio::sync::{mpsc, watch as tokio_watch};
 use crate::acp::{AcpBinaries, AcpHub, DeliveryMode};
 use crate::actions::DaemonAction;
 use crate::discover::Root;
-use crate::engine::{Config, Engine};
+use crate::engine::{Config, Engine, unix_seconds};
 use crate::harness::HarnessKind;
 use crate::keymap::{BindingOverride, KeymapConfig, KeymapPreset};
 use crate::transform::{PipelineOverride, TransformConfig, TransformOverride};
@@ -139,6 +141,21 @@ struct Common {
     /// Do not call the model
     #[arg(long, global = true)]
     no_llm: bool,
+    /// Model that reads a session's commits for the decisions a human should
+    /// judge; repeatable. Each reads alone, and the first that answers merges
+    /// what they return. Without one, nothing is read
+    #[arg(long = "review-model", global = true)]
+    review_models: Vec<String>,
+    /// The brief every reader is given
+    /// [default: ~/.omp/agent/skills/leverage-review/brief.md]
+    #[arg(long, global = true)]
+    review_brief: Option<PathBuf>,
+    /// Read a session's own branch once it has gone quiet, without being asked
+    #[arg(long, global = true)]
+    review_auto: bool,
+    /// Do not look at open sessions' commits for work that waits to be read
+    #[arg(long, global = true)]
+    no_review_queue: bool,
     /// Modal directional keymap preset (`hjkl` default; `ijkl` binds Shift-I to insert)
     #[arg(long, global = true, value_enum, default_value_t = KeymapPreset::Hjkl)]
     keymap: KeymapPreset,
@@ -410,6 +427,17 @@ fn config(common: Common) -> Result<Config, String> {
                     .join("switchboard")
             }),
     };
+    let readers = (!common.no_llm && !common.review_models.is_empty()).then(|| {
+        Arc::new(leverage::Readers {
+            git: common.git_bin.clone(),
+            omp: common.omp_bin.clone(),
+            state_dir: state_dir.clone(),
+            brief: common
+                .review_brief
+                .unwrap_or_else(|| home.join(".omp/agent/skills/leverage-review/brief.md")),
+            models: common.review_models,
+        })
+    });
     Ok(Config {
         roots,
         state_dir,
@@ -440,6 +468,11 @@ fn config(common: Common) -> Result<Config, String> {
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
         model: (!common.no_llm).then_some(common.model),
         suggest_model: common.suggest_model,
+        reviews: review_queue::Settings {
+            scan: !common.no_review_queue,
+            readers,
+            auto: common.review_auto,
+        },
         home,
     })
 }
@@ -1094,6 +1127,8 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
         | DaemonAction::AcpClose { .. }
         | DaemonAction::BatchCloseAcp { .. }
         | DaemonAction::ReviewMark { .. }
+        | DaemonAction::LeverageRead { .. }
+        | DaemonAction::LeverageAnswer { .. }
         | DaemonAction::ResolvePermission { .. } => {
             Err("switchboard serve is not running for this state directory".into())
         }
@@ -1283,9 +1318,11 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
 
     let (answers, mut answered) = mpsc::channel(MODEL_CALLS);
     let (watch_tx, mut watch_rx) = mpsc::channel(16);
+    let (review_tx, mut review_rx) = mpsc::channel(8);
     let mut calls = 0;
     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+    start_reviews(&mut engine, &shared, &review_tx);
 
     let mut pins = links.take_pins();
     let mut ticks = tokio::time::interval(poll);
@@ -1299,17 +1336,20 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                start_reviews(&mut engine, &shared, &review_tx);
             }
             // A session finished a message: show it now, not at the next look.
             () = links.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                start_reviews(&mut engine, &shared, &review_tx);
             }
             () = acp.changed() => {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                start_reviews(&mut engine, &shared, &review_tx);
             }
             Some((session, target)) = async {
                 match pins.as_mut() {
@@ -1322,6 +1362,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                        start_reviews(&mut engine, &shared, &review_tx);
                     }
                     Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
                 }
@@ -1334,6 +1375,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                start_reviews(&mut engine, &shared, &review_tx);
             }
             Some(done) = watch_rx.recv() => {
                 match engine.complete_watch_eval(done).await {
@@ -1341,10 +1383,37 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                        start_reviews(&mut engine, &shared, &review_tx);
                     }
                     Ok(false) => {}
                     Err(err) => eprintln!("cannot record watch evaluation: {err}"),
                 }
+            }
+            Some(done) = review_rx.recv() => {
+                let changed = match done {
+                    ReviewDone::Scanned { session, key, work } => {
+                        engine.reviews.scanned(session, key, work)
+                    }
+                    ReviewDone::Read { job, started_at, reading } => {
+                        let now = unix_seconds();
+                        let kept = engine
+                            .reviews
+                            .finished(&engine.store, job, started_at, reading, now)
+                            .await;
+                        if let Err(err) = kept {
+                            eprintln!("cannot store a leverage reading: {err}");
+                        }
+                        true
+                    }
+                };
+                if changed {
+                    publish(&mut engine, &shared).await;
+                    start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                    start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                }
+                // Also when nothing changed: a scan that ended makes room
+                // for the next.
+                start_reviews(&mut engine, &shared, &review_tx);
             }
             Some(job) = pending_jobs.recv() => match job {
                 http::Job::History { reply } => {
@@ -1358,6 +1427,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                        start_reviews(&mut engine, &shared, &review_tx);
                     }
                     drop(reply.send(outcome));
                 }
@@ -1508,6 +1578,30 @@ async fn apply_mutation(
                 Some(if removed { "unlinked" } else { "absent" }.into()),
             ))
         }
+        http::Mutation::AskReading {
+            subject,
+            session,
+            again,
+        } => {
+            let asked = engine.reviews.ask(subject, session, again);
+            Ok(json!({ "ok": true, "asked": asked }))
+        }
+        http::Mutation::AnswerFlag {
+            reading,
+            read_at,
+            flag,
+            answer,
+        } => {
+            engine
+                .reviews
+                .answer(&engine.store, &reading, read_at, flag, answer)
+                .await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::ReviewMarked { worktree } => {
+            engine.reviews.touch(&worktree);
+            Ok(actions::ok_response(None, None))
+        }
     }
 }
 
@@ -1541,6 +1635,56 @@ fn start_asks(
             let reply = model::ask(&runner, &prompt).await;
             // The daemon may be shutting down; the reply is then not needed.
             drop(answers.send((digest, reply)).await);
+        });
+    }
+}
+
+/// What a task of the review queue came to.
+enum ReviewDone {
+    Scanned {
+        session: String,
+        key: review_queue::ScanKey,
+        work: Option<review_queue::Work>,
+    },
+    Read {
+        job: review_queue::Job,
+        started_at: i64,
+        reading: leverage::Reading,
+    },
+}
+
+/// Starts the scans the review queue is due, and the next reading when
+/// none is under way, on background tasks.
+fn start_reviews(engine: &mut Engine, shared: &Arc<http::Shared>, done: &mpsc::Sender<ReviewDone>) {
+    let snapshot = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));
+    for (session, key) in engine.reviews.due_scans(&snapshot.graph.sessions) {
+        let (shared, snapshot, done) = (Arc::clone(shared), Arc::clone(&snapshot), done.clone());
+        tokio::spawn(async move {
+            let tools = review::Tools {
+                git: &shared.git_bin,
+                trueflow: &shared.trueflow_bin,
+            };
+            let work = review_queue::scan(&tools, &snapshot, &session).await;
+            // The daemon may be shutting down; the scan is then not needed.
+            drop(done.send(ReviewDone::Scanned { session, key, work }).await);
+        });
+    }
+    let now = u64::try_from(unix_seconds())
+        .unwrap_or(0)
+        .saturating_mul(1000);
+    if let Some(started) = engine.reviews.next_reading(&snapshot.graph.sessions, now) {
+        let done = done.clone();
+        tokio::spawn(async move {
+            let reading = started
+                .readers
+                .read(&started.job.subject, &started.earlier)
+                .await;
+            let read = ReviewDone::Read {
+                job: started.job,
+                started_at: started.at,
+                reading,
+            };
+            drop(done.send(read).await);
         });
     }
 }

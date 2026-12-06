@@ -22,10 +22,13 @@ struct World {
     dir: TempDir,
     /// Whether commands may call the model stand-in.
     llm: std::cell::Cell<bool>,
+    /// Whether a daemon looks at open sessions' commits in the background,
+    /// which asks git and trueflow more than a test's own requests do.
+    queue: std::cell::Cell<bool>,
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 10] = [
+const MODEL_TASKS: [&str; 12] = [
     "session-summary",
     "session-objects",
     "initiatives",
@@ -36,6 +39,8 @@ const MODEL_TASKS: [&str; 10] = [
     "prompt-transform",
     "review-plan",
     "review-suggestions",
+    "leverage-read",
+    "leverage-merge",
 ];
 
 impl World {
@@ -43,6 +48,7 @@ impl World {
         let world = World {
             dir: TempDir::new().unwrap(),
             llm: std::cell::Cell::new(false),
+            queue: std::cell::Cell::new(false),
         };
         fs::create_dir_all(world.path("agent/sessions/-proj")).unwrap();
         fs::create_dir_all(world.path("archive/sessions/--proj--")).unwrap();
@@ -66,20 +72,30 @@ impl World {
         }
         // omp answers the lease query from a file. Asked as a model, it logs
         // the prompt and what it was run with, and prints the reply file of
-        // the task the prompt names.
+        // the task the prompt names: the one kept for the model it was run
+        // as, when there is one.
         let mut omp = format!(
             "#!/bin/sh\ncase \"$*\" in\n*lease*) exec cat '{}' ;;\nesac\nprompt=$(cat)\n\
              printf '%s\\n=====\\n' \"$prompt\" >>'{}'\n\
              printf '%s\\t%s\\n' \"$(printf '%s\\n' \"$prompt\" | head -n 1)\" \"$*\" >>'{}'\n\
+             model=\nprevious=\nfor argument in \"$@\"; do\n\
+             [ \"$previous\" = --model ] && model=$argument\nprevious=$argument\ndone\n\
+             model=$(printf '%s' \"$model\" | tr '/:' '__')\n\
              case \"$prompt\" in\n",
             world.path("lease.json").display(),
             world.path("model.log").display(),
             world.path("model-runs.log").display()
         );
         for task in MODEL_TASKS {
+            let reply = world.path(&format!("model-{task}")).display().to_string();
+            let asked = world.path(&format!("asked-{task}")).display().to_string();
+            // The log is written by several processes at once, which can
+            // break a long prompt in two: the last prompt of each task is
+            // also kept whole, by the model it was put to.
             omp.push_str(&format!(
-                "*'Task: {task}'*) exec cat '{}' ;;\n",
-                world.path(&format!("model-{task}")).display()
+                "*'Task: {task}'*) printf '%s\\n' \"$prompt\" >'{asked}'@\"$model\"\n\
+                 [ ! -e '{reply}'@\"$model\" ] || exec cat '{reply}'@\"$model\"\n\
+                 exec cat '{reply}' ;;\n"
             ));
         }
         omp.push_str("esac\nexit 3\n");
@@ -95,6 +111,8 @@ impl World {
         world.model("prompt-transform", r#"{"transformed": "unchanged"}"#);
         world.model("review-plan", r#"{"unclear": "no reply was set"}"#);
         world.model("review-suggestions", r#"{"suggestions": []}"#);
+        world.model("leverage-read", "Queue: none.");
+        world.model("leverage-merge", r#"{"flags": []}"#);
         world.llm.set(false);
         world
     }
@@ -110,6 +128,18 @@ impl World {
         assert!(MODEL_TASKS.contains(&task));
         fs::write(self.path(&format!("model-{task}")), reply).unwrap();
         self.llm.set(true);
+    }
+
+    /// Sets the reply for one task that the model named `model` gives.
+    fn model_as(&self, task: &str, model: &str, reply: &str) {
+        assert!(MODEL_TASKS.contains(&task));
+        fs::write(self.path(&format!("model-{task}@{model}")), reply).unwrap();
+        self.llm.set(true);
+    }
+
+    /// The last prompt that asked the model named `model` to do `task`.
+    fn prompt(&self, task: &str, model: &str) -> String {
+        fs::read_to_string(self.path(&format!("asked-{task}@{model}"))).unwrap()
     }
 
     /// How many times the model was asked to do `task`.
@@ -210,6 +240,9 @@ impl World {
             .arg(self.path("bin/trueflow"));
         if !self.llm.get() {
             command.arg("--no-llm");
+        }
+        if !self.queue.get() {
+            command.arg("--no-review-queue");
         }
         command
     }
@@ -4559,8 +4592,11 @@ fn review_tools(world: &World) {
              *symbolic-ref*) exec cat '{dir}/branch' ;;\n\
              *for-each-ref*) exec cat '{dir}/trunks' ;;\n\
              *merge-base*) exec cat '{dir}/merge-base' ;;\n\
+             *'rev-list --count'*) exec cat '{dir}/count' ;;\n\
              *rev-list*) exec cat '{dir}/before' ;;\n\
              *'diff --numstat'*) exec cat '{dir}/numstat' ;;\n\
+             *'diff --no-ext-diff'*) exec cat '{dir}/diff' ;;\n\
+             *' log --no-color'*) exec cat '{dir}/log' ;;\n\
              *ls-files*) exec cat '{dir}/files' ;;\n\
              *cat-file*) exec cat '{dir}/in-base' ;;\n\
              *rev-parse*) exec cat '{branch}' ;;\n\
@@ -6786,4 +6822,763 @@ fn direct_pr_discovery_and_bidirectional_graph_edges_work_end_to_end() {
             .any(|o| o["object"] == pr101["id"]),
         "expected PR #101 pin to be removed from s1"
     );
+}
+
+/// A session `s1` that has stopped, on the branch `feature`, which left
+/// `main` at `FORK`: its three commits are its own work. The daemon looks
+/// at them in the background.
+fn stopped_on_a_branch(world: &World) {
+    review_tools(world);
+    world.queue.set(true);
+    let lib = world.path("proj/src/lib.rs");
+    world.session(
+        "s1",
+        "Add the parser",
+        &[
+            user("u1", "add a parser"),
+            writes("a1", "c1", lib.to_str().unwrap()),
+            result("r1", "c1", "write", "ok"),
+            says("a2", "Done."),
+        ],
+    );
+    world.hold(&["s1"]);
+    git_says(world, "head", Some(HEAD));
+    git_says(world, "branch", Some("feature"));
+    git_says(world, "trunks", Some("refs/heads/main"));
+    git_says(world, "merge-base", Some(FORK));
+    git_says(world, "count", Some("3"));
+    git_counts(world, &[(40, 2, "src/lib.rs"), (12, 0, "src/parse.rs")]);
+    git_says(
+        world,
+        "log",
+        Some("abc1234 Add the parser\ndef5678 Name the tokens"),
+    );
+    git_says(
+        world,
+        "diff",
+        Some("diff --git a/src/lib.rs b/src/lib.rs\n+pub fn parse() {}"),
+    );
+}
+
+/// The two blocks of `src/lib.rs` that the stand-in trueflow lists as
+/// having no approval.
+fn two_blocks(world: &World) {
+    trueflow_prints(
+        world,
+        &json!([{"path": "src/lib.rs", "language": "Rust", "blocks": [
+            block(BLOCK_A, "function", (10, 14), "fn a() {}"),
+            block(BLOCK_B, "function", (4, 7), "fn b() {}"),
+        ]}]),
+        &json!([]),
+    );
+}
+
+/// The sessions with work that waits to be read, as the graph lists them.
+fn queue(graph: &Value) -> Vec<Value> {
+    graph["reviewQueue"].as_array().cloned().unwrap_or_default()
+}
+
+/// The reading of the first session in the queue, at a glance; null when
+/// the queue is empty.
+fn glance(graph: &Value) -> Value {
+    queue(graph)
+        .first()
+        .map_or(Value::Null, |entry| entry["reading"].clone())
+}
+
+/// The inbox items that say a session has work to read.
+fn work_to_read(graph: &Value) -> Vec<Value> {
+    let inbox = graph["inbox"].as_array().cloned().unwrap_or_default();
+    inbox
+        .into_iter()
+        .filter(|item| item["kind"] == "reviewDue")
+        .collect()
+}
+
+/// What `GET` of `path` answers once `ready` holds of it. Scans and
+/// readings are made in the background.
+fn answer_when(server: &Server, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let answer = server.get(path);
+        if ready(&answer) {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{path} never came to it: {answer}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The leverage reading of the review of `s1` once models have read it.
+fn read_reading(server: &Server) -> Value {
+    answer_when(server, "/api/sessions/s1/leverage", |reading| {
+        reading["state"] == "read"
+    })
+}
+
+/// Starts the daemon with the models `first` and `second` as readers of
+/// the brief `brief.md`.
+fn serve_with_readers(world: &World, more: &[&str]) -> Server {
+    fs::write(
+        world.path("brief.md"),
+        "THE BRIEF: flag what things rest on.\n",
+    )
+    .unwrap();
+    let brief = world.path("brief.md");
+    let mut flags = vec![
+        "--review-model",
+        "first",
+        "--review-model",
+        "second",
+        "--review-brief",
+        brief.to_str().unwrap(),
+    ];
+    flags.extend_from_slice(more);
+    // Readers are models, whatever replies a test sets.
+    world.llm.set(true);
+    world.serve_with(&flags)
+}
+
+/// What a reader returns: a map and a queue, in its own words.
+const READER_SAYS: &str = "## Story\n1. Tokens are plain data.\n\n## Queue\n1. Token ids\n";
+
+/// What the editor returns: two flags that stand, and parts that do not.
+fn merged() -> Value {
+    json!({
+        "story": ["Tokens are plain data.", "The parser builds on tokens.", "  "],
+        "calls": [{"from": "parse", "to": "next_token"}, {"from": "parse", "to": "next_token"},
+                  {"from": "", "to": "lost"}],
+        "names": [
+            {"name": "Token", "shape": "kind, span", "path": "src/lib.rs", "line": 3, "doubt": null},
+            {"name": "parse", "shape": "(text, strict, legacy, depth)", "path": "src/parse.rs:12",
+             "line": null, "doubt": "Four parameters, two of them flags."},
+        ],
+        "flags": [
+            {"title": "Token ids are array positions", "path": "src/lib.rs", "line": "41",
+             "symbol": "Token", "kind": "One-way doors",
+             "decided": "A token is named by its position.",
+             "restsOn": "The stored cache and two callers.", "instead": "A stable id.",
+             "ask": "Will tokens be stored across versions?", "readers": [1, 2, 7]},
+            // Names no alternative, so it fails the brief's test.
+            {"title": "Loop is long", "path": "src/lib.rs", "line": 1, "kind": "Doubt",
+             "decided": "One loop.", "restsOn": "Nothing much.", "instead": "", "ask": "Split it?",
+             "readers": [1]},
+            // The path leaves the working tree, so the flag has no place.
+            {"title": "The parser owns the cache", "path": "../outside.rs", "line": 9,
+             "symbol": null, "kind": "Structure", "decided": "The parser writes the cache.",
+             "restsOn": "Every reader of the cache.", "instead": "A cache module.",
+             "ask": "Who should own it?", "readers": ["2"]},
+        ],
+        "leftClosed": "The tokenizer's inner loop.",
+    })
+}
+
+/// The report that `merged` comes to.
+fn report() -> Value {
+    json!({
+        "story": ["Tokens are plain data.", "The parser builds on tokens."],
+        "calls": [{"from": "parse", "to": "next_token"}],
+        "names": [
+            {"name": "Token", "shape": "kind, span",
+             "place": {"path": "src/lib.rs", "line": 3}, "doubt": null},
+            {"name": "parse", "shape": "(text, strict, legacy, depth)",
+             "place": {"path": "src/parse.rs", "line": 12},
+             "doubt": "Four parameters, two of them flags."},
+        ],
+        "flags": [
+            {"title": "Token ids are array positions",
+             "place": {"path": "src/lib.rs", "line": 41}, "symbol": "Token",
+             "kind": "One-way doors", "decided": "A token is named by its position.",
+             "restsOn": "The stored cache and two callers.", "instead": "A stable id.",
+             "ask": "Will tokens be stored across versions?", "raisedBy": [0, 1]},
+            {"title": "The parser owns the cache", "place": null, "symbol": null,
+             "kind": "Structure", "decided": "The parser writes the cache.",
+             "restsOn": "Every reader of the cache.", "instead": "A cache module.",
+             "ask": "Who should own it?", "raisedBy": [1]},
+        ],
+        "leftClosed": "The tokenizer's inner loop.",
+    })
+}
+
+#[test]
+fn a_stopped_session_s_unread_work_is_queued_and_named_in_the_inbox() {
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    let server = world.serve();
+
+    // What waits is sized by git and by trueflow: two blocks of four and
+    // three lines, at ten seconds a block and two a line.
+    let graph = server.wait_for(|graph| !queue(graph).is_empty());
+    assert_eq!(
+        queue(&graph),
+        [json!({
+            "session": "s1",
+            "subject": {"worktree": world.path("proj"), "base": FORK, "head": HEAD, "paths": []},
+            "branch": "feature",
+            "mixed": false,
+            "commits": 3,
+            "changed": {"files": 2, "added": 52, "removed": 2},
+            "blocks": {"state": "counted", "pending": 2, "seconds": 34},
+            // The daemon was started without models that read.
+            "reading": {"state": "off"},
+        })]
+    );
+    // The session has stopped and the work is its own, so the inbox says
+    // that there is something to read, as of the commit it stands at.
+    let due = work_to_read(&graph);
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(
+        (
+            &due[0]["key"],
+            &due[0]["stateDigest"],
+            &due[0]["title"],
+            &due[0]["detail"],
+            &due[0]["targetUri"]
+        ),
+        (
+            &json!("review:s1"),
+            &json!(HEAD),
+            &json!("Add the parser"),
+            &json!("2 blocks, about 34 s"),
+            &json!("session:s1")
+        )
+    );
+
+    // Once its last block is approved nothing waits, and the session
+    // leaves the queue and the inbox.
+    trueflow_prints(&world, &json!([]), &json!([]));
+    let (status, _) = act(&server, verdict("s1", "approved", None));
+    assert_eq!(status, 200);
+    let graph = server.wait_for(|graph| queue(graph).is_empty());
+    assert_eq!(work_to_read(&graph), [] as [Value; 0]);
+}
+
+#[test]
+fn work_on_a_shared_branch_is_queued_without_an_inbox_item_and_sized_by_git_alone() {
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi"), says("a1", "Done.")]);
+    world.queue.set(true);
+    git_says(&world, "count", Some("1"));
+    git_counts(&world, &[(7, 1, "src/lib.rs")]);
+    // trueflow fails: the stand-in has no review to print.
+    let server = world.serve();
+
+    let graph = server.wait_for(|graph| !queue(graph).is_empty());
+    let entries = queue(&graph);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (
+            &entries[0]["mixed"],
+            &entries[0]["commits"],
+            &entries[0]["changed"],
+            &entries[0]["blocks"]
+        ),
+        (
+            // Commits made on `master` since the session started may be
+            // any session's.
+            &json!(true),
+            &json!(1),
+            &json!({"files": 1, "added": 7, "removed": 1}),
+            &json!({"state": "unknown", "why": "Error: the revision could not be resolved"})
+        )
+    );
+    // Nothing says the work is this session's, so the inbox stays quiet.
+    assert_eq!(work_to_read(&graph), [] as [Value; 0]);
+}
+
+#[test]
+fn a_reading_is_made_by_every_model_alone_and_merged_by_the_first() {
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    world.model("leverage-read", READER_SAYS);
+    world.model("leverage-merge", &merged().to_string());
+    let server = serve_with_readers(&world, &[]);
+
+    // Nothing is read until it is asked for.
+    let unread = answer_when(&server, "/api/sessions/s1/leverage", |_| true);
+    let subject = json!({"worktree": world.path("proj"), "base": FORK, "head": HEAD, "paths": []});
+    assert_eq!(
+        (&unread["state"], &unread["subject"], &unread["models"]),
+        (&json!("unread"), &subject, &json!(["first", "second"]))
+    );
+    let graph = server.wait_for(|graph| !queue(graph).is_empty());
+    assert_eq!(queue(&graph)[0]["reading"], json!({"state": "unread"}));
+    assert_eq!(world.asked("leverage-read"), 0);
+
+    let (status, asked) = act(&server, json!({"type": "leverageRead", "session": "s1"}));
+    assert_eq!((status, &asked["asked"]), (200, &json!("waiting")));
+    let reading = read_reading(&server);
+    let record = &reading["record"];
+    assert_eq!(reading["id"], unread["id"]);
+    assert_eq!(record["subject"], subject);
+    assert_eq!(record["session"], "s1");
+    assert_eq!(
+        record["outcome"],
+        json!({"state": "ready", "report": report()})
+    );
+    let said: Vec<(&Value, &Value, &Value)> = record["readers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reader| (&reader["model"], &reader["state"], &reader["reply"]))
+        .collect();
+    let reply = json!(READER_SAYS.trim());
+    assert_eq!(
+        said,
+        [
+            (&json!("first"), &json!("answered"), &reply),
+            (&json!("second"), &json!("answered"), &reply)
+        ]
+    );
+
+    // Each reader ran alone in the working tree, with tools that read and
+    // none that write. The first to answer merged, with no tools at all.
+    let mut readers = world.asked_with("leverage-read");
+    readers.sort();
+    assert_eq!(readers.len(), 2);
+    for (run, model) in readers.iter().zip(["first", "second"]) {
+        assert_eq!(flag(run, "--model"), model);
+        assert_eq!(flag(run, "--tools"), "read,grep,glob");
+        assert_eq!(flag(run, "--max-time"), "600");
+        assert!(!run.contains(&"--no-tools".to_owned()), "{run:?}");
+    }
+    let editors = world.asked_with("leverage-merge");
+    assert_eq!(editors.len(), 1);
+    assert_eq!(flag(&editors[0], "--model"), "first");
+    assert!(editors[0].contains(&"--no-tools".to_owned()));
+    // A reader is given the brief, then the change: what it is, its
+    // commits and its diff.
+    let asked_to_read = world.prompt("leverage-read", "second");
+    for part in [
+        "THE BRIEF: flag what things rest on.",
+        &format!(
+            "The change: the commits after {} up to {}.",
+            &FORK[..12],
+            &HEAD[..12]
+        ),
+        "abc1234 Add the parser\ndef5678 Name the tokens",
+        "+pub fn parse() {}",
+    ] {
+        assert!(asked_to_read.contains(part), "{part:?} in {asked_to_read}");
+    }
+    // The editor is given the brief and what each reader returned.
+    let asked_to_merge = world.prompt("leverage-merge", "first");
+    for part in [
+        "THE BRIEF: flag what things rest on.",
+        "# Reader 1 (first)\n\n## Story",
+        "# Reader 2 (second)\n\n## Story",
+    ] {
+        assert!(
+            asked_to_merge.contains(part),
+            "{part:?} in {asked_to_merge}"
+        );
+    }
+
+    // The queue says how many flags wait on an answer.
+    let graph = server.wait_for(|graph| glance(graph)["state"] == "ready");
+    assert_eq!(
+        queue(&graph)[0]["reading"],
+        json!({"state": "ready", "flags": 2, "open": 2})
+    );
+    assert_eq!(
+        work_to_read(&graph)[0]["detail"],
+        "2 decisions to answer · 2 blocks, about 34 s"
+    );
+
+    // A change that was read is not read twice, unless asked to be.
+    let (_, kept) = act(&server, json!({"type": "leverageRead", "session": "s1"}));
+    assert_eq!(kept["asked"], "kept");
+    assert_eq!(world.asked("leverage-read"), 2);
+    drop(server);
+
+    // The reading outlives the daemon.
+    let server = serve_with_readers(&world, &[]);
+    let reread = read_reading(&server);
+    assert_eq!(reread["record"], reading["record"]);
+    assert_eq!(world.asked("leverage-read"), 2);
+    let again = json!({"type": "leverageRead", "session": "s1", "again": true});
+    assert_eq!(act(&server, again).1["asked"], "waiting");
+    // From the moment it is asked for until it ends, the change is being
+    // read, not read.
+    read_reading(&server);
+    assert_eq!(world.asked("leverage-read"), 4);
+}
+
+#[test]
+fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    world.model("leverage-read", READER_SAYS);
+    world.model("leverage-merge", &merged().to_string());
+    // omp prints why its provider refused where the answer would be.
+    world.model_as(
+        "leverage-read",
+        "first",
+        "\nRESOURCE_EXHAUSTED (code 429): no capacity\nmore\n",
+    );
+    let server = serve_with_readers(&world, &[]);
+    let read = |again: bool| {
+        let before = world.asked("leverage-read");
+        let ask = json!({"type": "leverageRead", "session": "s1", "again": again});
+        assert_eq!(act(&server, ask).0, 200);
+        answer_when(&server, "/api/sessions/s1/leverage", |reading| {
+            reading["state"] == "read" && world.asked("leverage-read") > before
+        })
+    };
+    let states = |reading: &Value| -> Vec<Value> {
+        let readers = reading["record"]["readers"].as_array().unwrap();
+        readers
+            .iter()
+            .map(|reader| json!([reader["state"], reader["why"]]))
+            .collect()
+    };
+
+    // One reader failed: the report rests on the other, which also edits,
+    // and a flag is raised by no reader that did not answer.
+    let reading = read(false);
+    assert_eq!(
+        states(&reading),
+        [
+            json!(["failed", "RESOURCE_EXHAUSTED (code 429): no capacity"]),
+            json!(["answered", null])
+        ]
+    );
+    let flags = &reading["record"]["outcome"]["report"]["flags"];
+    assert_eq!(
+        (&flags[0]["raisedBy"], &flags[1]["raisedBy"]),
+        (&json!([1]), &json!([1]))
+    );
+    assert_eq!(
+        models_asked(&world, "leverage-merge"),
+        ["second".to_owned()]
+    );
+    let prompt = world.prompt("leverage-merge", "second");
+    assert!(!prompt.contains("# Reader 1 (first)"), "{prompt}");
+    assert!(prompt.contains("# Reader 2 (second)"), "{prompt}");
+
+    // An editor's reply that is not a report is no report.
+    world.model("leverage-merge", "I could not decide.");
+    let reading = read(true);
+    assert_eq!(
+        reading["record"]["outcome"],
+        json!({"state": "failed", "why": "the editor's reply was not a report"})
+    );
+
+    // No reader answered: nothing is merged.
+    world.model_as("leverage-read", "second", "");
+    let merges = world.asked("leverage-merge");
+    let reading = read(true);
+    assert_eq!(
+        reading["record"]["outcome"],
+        json!({"state": "failed", "why": "no reader answered"})
+    );
+    assert_eq!(states(&reading)[1], json!(["failed", "it gave no answer"]));
+    assert_eq!(world.asked("leverage-merge"), merges);
+    // The queue shows that it failed, and the inbox item says only what
+    // trueflow counts.
+    let graph = server.wait_for(|graph| glance(graph)["state"] == "failed");
+    assert_eq!(work_to_read(&graph)[0]["detail"], "2 blocks, about 34 s");
+}
+
+#[test]
+fn a_change_too_large_or_empty_is_not_given_to_a_reader() {
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    let server = serve_with_readers(&world, &[]);
+    let outcome = |again: bool| {
+        let before = asked_of(&world, "git", "diff --no-ext-diff").len();
+        let ask = json!({"type": "leverageRead", "session": "s1", "again": again});
+        assert_eq!(act(&server, ask).0, 200);
+        let reading = answer_when(&server, "/api/sessions/s1/leverage", |reading| {
+            reading["state"] == "read"
+                && asked_of(&world, "git", "diff --no-ext-diff").len() > before
+        });
+        reading["record"]["outcome"].clone()
+    };
+
+    let large = "+a line of a very large change\n".repeat(20_000);
+    git_says(&world, "diff", Some(&large));
+    assert_eq!(
+        outcome(false),
+        json!({"state": "tooLarge", "bytes": large.len() + 1, "limit": 600_000})
+    );
+    git_says(&world, "diff", Some(""));
+    assert_eq!(outcome(true), json!({"state": "empty"}));
+    assert_eq!(world.asked("leverage-read"), 0);
+    // What was asked of git: the commits after the fork, up to the head.
+    let diffs = asked_of(&world, "git", "diff --no-ext-diff");
+    assert!(
+        diffs[0].ends_with(&format!("diff --no-ext-diff --no-color {FORK} {HEAD} --")),
+        "{diffs:?}"
+    );
+}
+
+#[test]
+fn an_answer_to_a_flag_is_kept_and_a_rejection_is_sent_to_the_session() {
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    // trueflow fails, so the flags are all there is to say what waits.
+    world.model("leverage-read", READER_SAYS);
+    world.model("leverage-merge", &merged().to_string());
+    let server = serve_with_readers(&world, &[]);
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s1", "working": false}])
+    });
+    assert_eq!(
+        act(&server, json!({"type": "leverageRead", "session": "s1"})).0,
+        200
+    );
+    let reading = read_reading(&server);
+    let answer = |flag: usize, verdict: &str, note: Option<&str>| {
+        json!({"type": "leverageAnswer", "session": "s1", "reading": reading["id"],
+               "readAt": reading["record"]["finishedAt"], "flag": flag,
+               "verdict": verdict, "note": note})
+    };
+
+    // A flag that stands is answered and no one is told.
+    assert_eq!(
+        act(&server, answer(1, "approved", None)),
+        (200, json!({"ok": true, "feedback": {"state": "none"}}))
+    );
+    let graph = server.wait_for(|graph| glance(graph)["open"] == 1);
+    assert_eq!(
+        work_to_read(&graph)[0]["detail"],
+        "1 decision to answer · 3 commits, 2 files"
+    );
+
+    // What does not say why is refused, as is an answer to a flag the
+    // reading does not have, or to a reading that has been made again.
+    let (status, refused) = act(&server, answer(0, "rejected", Some("  ")));
+    assert_eq!(
+        (status, &refused["error"]),
+        (400, &json!("a rejection or a comment says why in a note"))
+    );
+    assert_eq!(act(&server, answer(2, "approved", None)).0, 400);
+    let mut stale = answer(0, "approved", None);
+    stale["readAt"] = json!(1);
+    assert_eq!(act(&server, stale).0, 409);
+
+    std::thread::scope(|scope| {
+        // A rejection is kept, then the session is told which decision it
+        // is about, where it is, and what was said.
+        let mut rejected = answer(0, "rejected", Some("Use a stable id."));
+        rejected["id"] = json!("note-1");
+        let sent = scope.spawn(|| act(&server, rejected));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            (&command["action"], &command["promptId"], &command["text"]),
+            (
+                &json!("prompt"),
+                &json!("note-1"),
+                &json!(format!(
+                    "Review feedback on a design decision, by way of Switchboard.\n\n\
+                     Token ids are array positions\n\
+                     `src/lib.rs`, line 41 (Token), as of commit {}\n\
+                     Decided: A token is named by its position.\n\
+                     Instead: A stable id.\n\
+                     Verdict: change it\n\nUse a stable id.",
+                    &HEAD[..12]
+                ))
+            )
+        );
+        assert_eq!(
+            sent.join().unwrap(),
+            (
+                200,
+                json!({"ok": true, "feedback": {"state": "delivered", "sessionId": "s1"}})
+            )
+        );
+    });
+
+    // Both answers are kept with the reading. With every flag answered
+    // and no count from trueflow, nothing waits.
+    let answered = read_reading(&server);
+    let answers = &answered["record"]["answers"];
+    assert_eq!(
+        (
+            &answers["0"]["verdict"],
+            &answers["0"]["note"],
+            &answers["1"]["verdict"],
+            &answers["1"]["note"]
+        ),
+        (
+            &json!("rejected"),
+            &json!("Use a stable id."),
+            &json!("approved"),
+            &json!(null)
+        )
+    );
+    server.wait_for(|graph| queue(graph).is_empty());
+
+    // The session commits again. The editor of the next reading is told
+    // what was answered, so that the same flag is not raised twice.
+    let next = "4444444444444444444444444444444444444444";
+    git_says(&world, "head", Some(next));
+    assert_eq!(
+        act(&server, json!({"type": "leverageRead", "session": "s1"})).1["asked"],
+        "waiting"
+    );
+    answer_when(&server, "/api/sessions/s1/leverage", |reading| {
+        reading["state"] == "read" && reading["subject"]["head"] == next
+    });
+    let merge = world.prompt("leverage-merge", "first");
+    for part in [
+        "# Flags the human has answered",
+        "- Token ids are array positions: A token is named by its position. \
+         The human said: change it: Use a stable id.",
+        "- The parser owns the cache: The parser writes the cache. The human said: it stands",
+    ] {
+        assert!(merge.contains(part), "{part:?} in {merge}");
+    }
+}
+
+/// Sets the last write of the session `s1` to `minutes` ago.
+fn written_ago(world: &World, minutes: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+    let file = fs::File::options()
+        .append(true)
+        .open(world.session_path("s1"))
+        .unwrap();
+    file.set_modified(at).unwrap();
+}
+
+/// Has the daemon apply a change that does not bear on reviews, and
+/// returns the graph after it. By then it has looked once more for
+/// readings to start.
+fn after_another_look(server: &Server) -> Value {
+    let (status, _) = act(
+        server,
+        json!({"type": "upsertProject", "name": "Elsewhere"}),
+    );
+    assert_eq!(status, 200);
+    server.get("/api/graph")
+}
+
+#[test]
+fn a_quiet_session_s_own_work_is_read_without_being_asked() {
+    // A session that stopped ten minutes ago, on a branch of its own.
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    world.model("leverage-read", READER_SAYS);
+    world.model("leverage-merge", &merged().to_string());
+    written_ago(&world, 10);
+    let server = serve_with_readers(&world, &["--review-auto"]);
+    let graph = server.wait_for(|graph| glance(graph)["state"] == "ready");
+    assert_eq!(
+        queue(&graph)[0]["reading"],
+        json!({"state": "ready", "flags": 2, "open": 2})
+    );
+    assert_eq!(world.asked("leverage-read"), 2);
+    // It is read once.
+    assert_eq!(
+        queue(&after_another_look(&server))[0]["reading"]["state"],
+        "ready"
+    );
+    assert_eq!(world.asked("leverage-read"), 2);
+    drop(server);
+
+    // One that stopped a moment ago may be answered at once: its work is
+    // left unread for now.
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    let server = serve_with_readers(&world, &["--review-auto"]);
+    server.wait_for(|graph| !queue(graph).is_empty());
+    assert_eq!(
+        queue(&after_another_look(&server))[0]["reading"],
+        json!({"state": "unread"})
+    );
+    drop(server);
+
+    // Work on a shared branch may be anyone's: it is read when asked.
+    let world = World::new();
+    reviewed_on_master(&world, &[user("u1", "hi"), says("a1", "Done.")]);
+    world.queue.set(true);
+    two_blocks(&world);
+    written_ago(&world, 10);
+    let server = serve_with_readers(&world, &["--review-auto"]);
+    server.wait_for(|graph| !queue(graph).is_empty());
+    assert_eq!(
+        queue(&after_another_look(&server))[0]["reading"],
+        json!({"state": "unread"})
+    );
+    assert_eq!(world.asked("leverage-read"), 0);
+
+    // Without the flag nothing is read by itself.
+    let world = World::new();
+    stopped_on_a_branch(&world);
+    two_blocks(&world);
+    written_ago(&world, 10);
+    let server = serve_with_readers(&world, &[]);
+    server.wait_for(|graph| !queue(graph).is_empty());
+    assert_eq!(
+        queue(&after_another_look(&server))[0]["reading"],
+        json!({"state": "unread"})
+    );
+}
+
+#[test]
+fn a_narrowed_review_is_read_as_it_is_narrowed() {
+    let world = World::new();
+    fs::create_dir_all(world.path("proj/src")).unwrap();
+    stopped_on_a_branch(&world);
+    git_says(&world, "revision", Some(BASE));
+    let server = serve_with_readers(&world, &[]);
+    let narrowed = json!({"range": {"kind": "since", "commit": "HEAD~2"}, "dirs": ["src"]});
+    let of = |plan: &Value| {
+        let plan = in_query(&plan.to_string());
+        server.get(&format!("/api/sessions/s1/leverage?plan={plan}"))
+    };
+
+    // The commits after the one the plan names, under the folder it names.
+    let unread = of(&narrowed);
+    assert_eq!(
+        (&unread["state"], &unread["subject"]),
+        (
+            &json!("unread"),
+            &json!({"worktree": world.path("proj"), "base": BASE, "head": HEAD, "paths": ["src"]})
+        )
+    );
+    // It is another change than all of the session's commits.
+    assert_ne!(unread["id"], of(&json!({}))["id"]);
+    let ask = json!({"type": "leverageRead", "session": "s1", "plan": narrowed});
+    assert_eq!(act(&server, ask).1["asked"], "waiting");
+    let plan = in_query(&narrowed.to_string());
+    answer_when(
+        &server,
+        &format!("/api/sessions/s1/leverage?plan={plan}"),
+        |reading| reading["state"] == "read",
+    );
+    let diffs = asked_of(&world, "git", "diff --no-ext-diff");
+    assert!(
+        diffs[0].ends_with(&format!(
+            "diff --no-ext-diff --no-color {BASE} {HEAD} -- src"
+        )),
+        "{diffs:?}"
+    );
+    // The whole of the session's commits is still unread.
+    assert_eq!(of(&json!({}))["state"], "unread");
+
+    // A review of what is not committed has no commits to read, and one
+    // of a session that has made none has nothing to read.
+    assert_eq!(
+        of(&json!({"range": {"kind": "uncommitted"}})),
+        json!({"state": "notCommits", "range": "uncommitted"})
+    );
+    let ask = json!({"type": "leverageRead", "session": "s1",
+                     "plan": {"range": {"kind": "uncommitted"}}});
+    assert_eq!(act(&server, ask).0, 409);
+    git_says(&world, "merge-base", Some(HEAD));
+    git_says(&world, "before", Some(HEAD));
+    assert_eq!(of(&json!({})), json!({"state": "noChanges"}));
 }

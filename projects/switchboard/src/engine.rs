@@ -20,6 +20,8 @@ use crate::keymap::KeymapConfig;
 use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
+use crate::review::Writer;
+use crate::review_queue::{self, ReviewQueue};
 use crate::store::{
     self, About, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, Store,
     StoredResolution, TriageDisposition, TriageRecord, Used, WorkstreamStatus,
@@ -58,6 +60,8 @@ pub struct Config {
     /// Model asked what might be typed into a box, where someone waits on
     /// the answer; none asks `model`. Not asked when `model` is none.
     pub suggest_model: Option<String>,
+    /// How leverage readings of a session's work are made.
+    pub reviews: review_queue::Settings,
     /// The user's home directory, shown as `~` in folder names.
     pub home: PathBuf,
 }
@@ -489,6 +493,8 @@ pub enum InboxKind {
     PrAttention,
     WatchFired,
     TurnUnread,
+    /// A session stopped with work of its own that waits to be read.
+    ReviewDue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -553,6 +559,12 @@ pub struct Graph {
     /// Recent fired watch reactions, newest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watch_events: Vec<WatchEvent>,
+    /// Sessions with work that waits to be read, in reading order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_queue: Vec<review_queue::Entry>,
+    /// Grows whenever a leverage reading is asked for, starts, ends or is
+    /// answered: the page asks for the reading it shows again.
+    pub review_seq: u64,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
     /// Unified bidirectional edges across all cataloged nodes.
@@ -571,6 +583,8 @@ pub struct Snapshot {
     /// The files each session's edit tools wrote, by session id, as
     /// absolute paths.
     pub written: BTreeMap<String, BTreeSet<String>>,
+    /// The leverage readings kept and under way.
+    pub reviews: Arc<review_queue::Published>,
 }
 
 struct CachedHead {
@@ -696,6 +710,7 @@ pub struct Engine {
     marked: Marked,
     /// Replies the build under way needed and has yet to mark as used.
     replies_used: Vec<String>,
+    pub(crate) reviews: ReviewQueue,
     pruned: Option<Instant>,
 }
 
@@ -726,9 +741,11 @@ fn unix_millis(time: SystemTime) -> u64 {
 impl Engine {
     pub async fn open(cfg: Config) -> Result<Engine, store::Error> {
         let store = Store::open(&cfg.state_dir.join("switchboard.db"), unix_seconds()).await?;
-        if cfg.model.is_some() {
+        // Every model process runs under the settings kept there.
+        if cfg.model.is_some() || cfg.reviews.readers.is_some() {
             crate::model::settle(&cfg.state_dir)?;
         }
+        let reviews = ReviewQueue::new(cfg.reviews.clone());
         let mut engine = Engine {
             cfg,
             store,
@@ -770,6 +787,7 @@ impl Engine {
             fingerprint: String::new(),
             marked: Marked::default(),
             replies_used: Vec::new(),
+            reviews,
             pruned: None,
         };
         engine.load().await?;
@@ -847,6 +865,7 @@ impl Engine {
             .into_iter()
             .filter_map(|(_, raw)| serde_json::from_str::<WatchEvent>(&raw).ok())
             .collect();
+        self.reviews.load(&self.store).await?;
         Ok(())
     }
 
@@ -2224,6 +2243,12 @@ impl Engine {
         } else {
             (Vec::new(), Vec::new())
         };
+        let reviews = self.reviews.published();
+        let review_queue = if thinking == Thinking::Ask {
+            self.reviews.entries(&views)
+        } else {
+            Vec::new()
+        };
         let inbox = if thinking == Thinking::Ask {
             build_inbox(
                 &views,
@@ -2231,6 +2256,7 @@ impl Engine {
                 &overlaps,
                 &pending_permissions,
                 &watch_events,
+                &review_queue,
                 &self.triage_states,
             )
         } else {
@@ -2263,6 +2289,8 @@ impl Engine {
                 artifacts: artifact_list,
                 watches,
                 watch_events,
+                review_queue,
+                review_seq: reviews.seq,
                 sessions: views,
                 objects,
                 edges,
@@ -2273,6 +2301,7 @@ impl Engine {
             artifacts: artifact_nodes,
             transcripts,
             written,
+            reviews,
         })
     }
 
@@ -3123,6 +3152,25 @@ impl Engine {
 }
 
 impl Snapshot {
+    /// The sessions whose edit tools wrote files, as the review of a
+    /// session that runs in `worktree` takes them.
+    pub fn writers(&self, worktree: &str) -> Vec<Writer<'_>> {
+        self.graph
+            .sessions
+            .iter()
+            .filter_map(|view| {
+                Some(Writer {
+                    session: &view.id,
+                    here: view
+                        .worktree
+                        .as_ref()
+                        .is_some_and(|theirs| theirs.path == worktree),
+                    files: self.written.get(&view.id)?,
+                })
+            })
+            .collect()
+    }
+
     /// Builds an inherited context prefix and default working directory when
     /// spawning a new ACP session inside an existing workstream.
     pub fn workstream_spawn_context(&self, ws_id: &str) -> Option<(String, Option<String>)> {
@@ -3378,6 +3426,7 @@ fn build_inbox(
     overlaps: &[OverlapView],
     permissions: &[acp::PermissionView],
     watch_events: &[WatchEvent],
+    review_queue: &[review_queue::Entry],
     triage_states: &BTreeMap<String, TriageRecord>,
 ) -> Vec<InboxItemView> {
     let by_id: HashMap<&str, &SessionView> = views.iter().map(|v| (v.id.as_str(), v)).collect();
@@ -3593,6 +3642,35 @@ fn build_inbox(
                 at: v.modified,
             });
         }
+    }
+
+    // 6. Work a session stopped with that waits to be read
+    for entry in review_queue {
+        let Some(v) = by_id.get(entry.session.as_str()) else {
+            continue;
+        };
+        if !entry.due(v) {
+            continue;
+        }
+        let key = format!("review:{}", v.id);
+        // The commit the work stood at: new commits bring the item back.
+        let digest = entry.work.subject.head.as_str().to_owned();
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+        items.push(InboxItemView {
+            key,
+            kind: InboxKind::ReviewDue,
+            state_digest: digest,
+            title: v.title.clone(),
+            detail: Some(entry.summary()),
+            target_uri: format!("session:{}", v.id),
+            session_id: Some(v.id.clone()),
+            object_id: None,
+            request_id: None,
+            options: Vec::new(),
+            at: v.modified,
+        });
     }
 
     items.sort_by(|a, b| (a.kind, std::cmp::Reverse(a.at), &a.key).cmp(&(b.kind, std::cmp::Reverse(b.at), &b.key)));

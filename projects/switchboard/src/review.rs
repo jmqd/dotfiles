@@ -71,6 +71,14 @@ impl Oid {
     }
 }
 
+/// A stored commit id is read back as strictly as one git prints.
+impl<'de> Deserialize<'de> for Oid {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Oid, D::Error> {
+        let text = String::deserialize(from)?;
+        Oid::parse(&text).ok_or_else(|| serde::de::Error::custom("not a full commit id"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
@@ -124,6 +132,15 @@ impl TreePath {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// A stored path is read back as strictly as one a model or the page names.
+impl<'de> Deserialize<'de> for TreePath {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<TreePath, D::Error> {
+        let text = String::deserialize(from)?;
+        TreePath::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom("not a path inside the working tree"))
     }
 }
 
@@ -278,6 +295,23 @@ pub struct Scope {
     pub head: Oid,
     #[serde(flatten)]
     pub basis: Basis,
+}
+
+impl Scope {
+    /// The commit the session's work comes after; none when no commit is
+    /// older than the session.
+    pub fn base(&self) -> Option<&Oid> {
+        match &self.basis {
+            Basis::Branch { base, .. } | Basis::SessionStart { base } => Some(base),
+            Basis::NewRepository => None,
+        }
+    }
+
+    /// Whether the session's commits may hold other sessions' work as well
+    /// as its own.
+    pub fn mixed(&self) -> bool {
+        mixed(&self.basis, true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1311,16 +1345,26 @@ pub async fn review(
     }
 }
 
+/// Which commits of the working tree `reviewed` runs in are its work.
+pub async fn scope_of(git: &Path, reviewed: &Reviewed<'_>) -> Result<Scope, Unavailable> {
+    let git = Git {
+        bin: git,
+        root: reviewed.worktree,
+    };
+    scope(&git, reviewed.started).await
+}
+
 /// Who wrote the file `path` of the working tree `reviewed` runs in, as a
-/// review of it would say now. `own` is whether that review reads the
-/// session's own work, as [`StatedPlan::own`] says of its plan. When the
-/// commits that are its work cannot be told, neither can the owner.
+/// review of it would say now; without a `path`, who wrote what no file
+/// names. `own` is whether that review reads the session's own work, as
+/// [`StatedPlan::own`] says of its plan. When the commits that are its
+/// work cannot be told, neither can the owner.
 pub async fn owner(
     git: &Path,
     reviewed: &Reviewed<'_>,
     writers: &[Writer<'_>],
     own: bool,
-    path: &str,
+    path: Option<&str>,
 ) -> Owner {
     let git = Git {
         bin: git,
@@ -1329,8 +1373,19 @@ pub async fn owner(
     let Ok(scope) = scope(&git, reviewed.started).await else {
         return Owner::Unknown;
     };
-    let wrote = written_here(Path::new(reviewed.worktree), writers);
-    owner_of(mixed(&scope.basis, own), reviewed.session, &wrote, path)
+    let mixed = mixed(&scope.basis, own);
+    match path {
+        Some(path) => {
+            let wrote = written_here(Path::new(reviewed.worktree), writers);
+            owner_of(mixed, reviewed.session, &wrote, path)
+        }
+        // No tool call names what has no file, so only work that is the
+        // session's own has an owner.
+        None if mixed => Owner::Unknown,
+        None => Owner::Session {
+            session: reviewed.session.to_owned(),
+        },
+    }
 }
 
 /// A file the session's commits change.
@@ -1454,6 +1509,25 @@ pub struct MarkRequest {
     pub note: Option<String>,
 }
 
+/// The note of a verdict as it is kept: trimmed, and absent when it says
+/// nothing. A rejection or a comment needs one, since it is what the
+/// session is told.
+pub fn stated_note(verdict: Verdict, note: Option<String>) -> Result<Option<String>, &'static str> {
+    let note = note
+        .map(|note| note.trim().to_owned())
+        .filter(|note| !note.is_empty());
+    if note
+        .as_ref()
+        .is_some_and(|note| note.chars().count() > NOTE_CHARS)
+    {
+        return Err("a note holds at most 8000 characters");
+    }
+    if verdict != Verdict::Approved && note.is_none() {
+        return Err("a rejection or a comment says why in a note");
+    }
+    Ok(note)
+}
+
 /// A [`MarkRequest`] whose parts are each what `trueflow mark` and a
 /// message to the session can be given.
 #[derive(Debug, PartialEq, Eq)]
@@ -1481,19 +1555,7 @@ impl Mark {
         }
         let kind = Kind::parse(&request.kind).ok_or("a block's kind is one word")?;
         let head = Oid::parse(&request.head).ok_or("the reviewed commit is a full commit id")?;
-        let note = request
-            .note
-            .map(|note| note.trim().to_owned())
-            .filter(|note| !note.is_empty());
-        if note
-            .as_ref()
-            .is_some_and(|note| note.chars().count() > NOTE_CHARS)
-        {
-            return Err("a note holds at most 8000 characters");
-        }
-        if request.verdict != Verdict::Approved && note.is_none() {
-            return Err("a rejection or a comment says why in a note");
-        }
+        let note = stated_note(request.verdict, request.note)?;
         Ok(Mark {
             fingerprint: request.fingerprint,
             path: path.0,

@@ -34,11 +34,12 @@ use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, Reading};
 use crate::keymap::KeymapConfig;
+use crate::leverage;
 use crate::links::{self, Action, CommandError, Links};
 use crate::model;
 use crate::object::EdgeKind;
 use crate::review::{
-    self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable, Writer,
+    self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
 };
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
@@ -129,6 +130,25 @@ pub enum Mutation {
     UnlinkNodes {
         a: String,
         b: String,
+    },
+    /// Have models read `subject` for the review of `session`.
+    AskReading {
+        subject: leverage::Subject,
+        session: String,
+        again: bool,
+    },
+    /// Keep what the reviewer said of a flag of the reading `reading`, as
+    /// it stood when it ended at `read_at`.
+    AnswerFlag {
+        reading: String,
+        read_at: i64,
+        flag: usize,
+        answer: leverage::Answer,
+    },
+    /// A verdict was recorded in `worktree`: what is left to read there
+    /// has changed.
+    ReviewMarked {
+        worktree: String,
     },
 }
 
@@ -323,6 +343,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/sessions/{id}/entries/{entry_id}", get(session_entry))
         .route("/api/sessions/{id}/review", get(session_review))
         .route("/api/sessions/{id}/review/plan", post(review_plan))
+        .route("/api/sessions/{id}/leverage", get(session_leverage))
         .route(
             "/api/sessions/{id}/review/suggestions",
             get(review_suggestions),
@@ -1369,12 +1390,88 @@ async fn session_review(
                 worktree: &worktree.path,
                 started: view.created.as_deref(),
             };
-            let writers = writers(&snapshot, &worktree.path);
+            let writers = snapshot.writers(&worktree.path);
             review::review(&tools, &reviewed, &writers, stated).await
         }
         None => Review::Unavailable(Unavailable::NoRepository),
     };
     Json(review).into_response()
+}
+
+/// Why the commits a review reads cannot be read by models.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum Unreadable {
+    /// Which commits they are cannot be told.
+    Unavailable(Unavailable),
+    /// The review reads something other than commits.
+    NotCommits { range: leverage::NotCommits },
+    /// The session has made no commit.
+    NoChanges,
+}
+
+/// The change a leverage reading of the review of `view`, narrowed as
+/// `stated` asks, is of.
+async fn reading_subject(
+    shared: &Shared,
+    view: &SessionView,
+    stated: StatedPlan,
+) -> Result<leverage::Subject, Unreadable> {
+    let Some(worktree) = &view.worktree else {
+        return Err(Unreadable::Unavailable(Unavailable::NoRepository));
+    };
+    let reviewed = Reviewed {
+        session: &view.id,
+        worktree: &worktree.path,
+        started: view.created.as_deref(),
+    };
+    let scope = review::scope_of(&shared.git_bin, &reviewed)
+        .await
+        .map_err(Unreadable::Unavailable)?;
+    let plan = review::plan(&shared.git_bin, &scope, stated)
+        .await
+        .map_err(Unreadable::Unavailable)?;
+    let subject =
+        leverage::Subject::of(&scope, &plan).map_err(|range| Unreadable::NotCommits { range })?;
+    if subject.empty() {
+        return Err(Unreadable::NoChanges);
+    }
+    Ok(subject)
+}
+
+/// The leverage reading of the commits a session's review reads: what the
+/// models returned, that they are at it, or that nothing has read them.
+async fn session_leverage(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(query): Query<ReviewQuery>,
+) -> Response {
+    let stated = match query.plan.as_deref() {
+        None => StatedPlan::default(),
+        Some(plan) => match serde_json::from_str(plan) {
+            Ok(stated) => stated,
+            Err(_) => return failure(StatusCode::BAD_REQUEST, "malformed plan"),
+        },
+    };
+    let Some(snapshot) = shared.scoped(query.scope) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let Some(view) = snapshot.graph.sessions.iter().find(|s| s.id == id) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let subject = match reading_subject(&shared, view, stated).await {
+        Ok(subject) => subject,
+        Err(why) => return Json(why).into_response(),
+    };
+    // The readings are the daemon's, not a list's: the open sessions'
+    // snapshot is the one that is replaced whenever they change.
+    let reviews = Arc::clone(&shared.live().reviews);
+    // A struct of strings, numbers and enums cannot fail to encode.
+    let mut body = serde_json::to_value(reviews.state(&subject)).unwrap_or_default();
+    body["id"] = json!(subject.id());
+    body["subject"] = json!(subject);
+    body["models"] = json!(reviews.models);
+    Json(body).into_response()
 }
 
 /// How long a reviewer waits on the model before being told that it gave
@@ -1408,7 +1505,7 @@ async fn review_brief(
         worktree: &worktree.path,
         started: view.created.as_deref(),
     };
-    let writers = writers(&snapshot, &worktree.path);
+    let writers = snapshot.writers(&worktree.path);
     let brief = review::brief(&shared.git_bin, &reviewed, &writers, worktree.dirty_count).await;
     Some(brief.map(|brief| (view.title.clone(), brief)))
 }
@@ -1560,26 +1657,6 @@ async fn review_suggestions(
     Json(Suggestions::Ready { suggestions }).into_response()
 }
 
-/// The sessions of `snapshot` whose edit tools wrote files, as the review
-/// of a session that runs in `worktree` takes them.
-fn writers<'a>(snapshot: &'a Snapshot, worktree: &str) -> Vec<Writer<'a>> {
-    snapshot
-        .graph
-        .sessions
-        .iter()
-        .filter_map(|view| {
-            Some(Writer {
-                session: &view.id,
-                here: view
-                    .worktree
-                    .as_ref()
-                    .is_some_and(|theirs| theirs.path == worktree),
-                files: snapshot.written.get(&view.id)?,
-            })
-        })
-        .collect()
-}
-
 /// The list that names the session `id`: the open sessions, else the
 /// history.
 async fn snapshot_of(shared: &Shared, id: &str) -> Option<Arc<Snapshot>> {
@@ -1666,19 +1743,59 @@ async fn review_mark(
     if let Err(why) = review::mark(&shared.trueflow_bin, worktree, &mark).await {
         return failure(StatusCode::BAD_GATEWAY, &why);
     }
+    // What is left to read there has changed. Nothing waits on the count.
+    drop(
+        mutate(
+            shared,
+            Mutation::ReviewMarked {
+                worktree: worktree.to_owned(),
+            },
+        )
+        .await,
+    );
     let Some(text) = mark.feedback() else {
         return Json(json!({ "ok": true, "feedback": Feedback::None })).into_response();
     };
-    let reviewed = Reviewed {
-        session: &view.id,
+    let about = Told {
+        view,
         worktree,
-        started: view.created.as_deref(),
+        own,
+        path: Some(mark.path()),
     };
-    // The review may hold another session's work, so the note goes to
-    // whoever wrote the file, which need not be `session`.
-    let writers = writers(&snapshot, worktree);
-    let owner = review::owner(&shared.git_bin, &reviewed, &writers, own, mark.path()).await;
-    let feedback = match owner {
+    let feedback = tell_owner(shared, &snapshot, &about, text, id, deliver_as).await;
+    Json(json!({ "ok": true, "feedback": feedback })).into_response()
+}
+
+/// What a note is about, which decides who is told: a file of the review
+/// of the session `view`, which runs in `worktree`, or no file at all.
+/// `own` is whether that review reads the session's own work.
+struct Told<'a> {
+    view: &'a SessionView,
+    worktree: &'a str,
+    own: bool,
+    path: Option<&'a str>,
+}
+
+/// Sends `text`, named `id`, to the session that wrote what it is `about`,
+/// and says what became of it. The review may hold another session's
+/// work, so the note goes to whoever wrote the file, which need not be
+/// the session under review, and to no one when that is not known.
+async fn tell_owner(
+    shared: &Shared,
+    snapshot: &Snapshot,
+    about: &Told<'_>,
+    text: String,
+    id: Option<String>,
+    deliver_as: DeliveryMode,
+) -> Feedback {
+    let reviewed = Reviewed {
+        session: &about.view.id,
+        worktree: about.worktree,
+        started: about.view.created.as_deref(),
+    };
+    let writers = snapshot.writers(about.worktree);
+    let owner = review::owner(&shared.git_bin, &reviewed, &writers, about.own, about.path).await;
+    match owner {
         Owner::Session { session: owner } => {
             let recipient = standing_for(shared, owner).await;
             let sent = deliver_prompt(
@@ -1708,7 +1825,104 @@ async fn review_mark(
             }
         }
         owner @ (Owner::Shared { .. } | Owner::Unknown) => Feedback::Unsent { owner, text, id },
+    }
+}
+
+/// Asks for a leverage reading of the commits the review of `session`
+/// reads, narrowed as `stated` asks.
+async fn leverage_read(
+    shared: &Shared,
+    session: String,
+    stated: StatedPlan,
+    again: bool,
+) -> Response {
+    let Some(snapshot) = snapshot_of(shared, &session).await else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
     };
+    let Some(view) = snapshot.graph.sessions.iter().find(|s| s.id == session) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    match reading_subject(shared, view, stated).await {
+        Ok(subject) => {
+            let ask = Mutation::AskReading {
+                subject,
+                session,
+                again,
+            };
+            run_mutation(shared, ask).await
+        }
+        Err(_) => failure(
+            StatusCode::CONFLICT,
+            "this review has no commits for models to read",
+        ),
+    }
+}
+
+/// What the page says of a flag: which one, of which reading, and the
+/// reviewer's words.
+struct FlagAnswer {
+    reading: String,
+    read_at: i64,
+    flag: usize,
+    answer: leverage::Answer,
+}
+
+/// Keeps what the reviewer said of a flag of a leverage reading of
+/// `session`'s review, then tells the session that wrote the flagged file
+/// of a rejection or a comment. The answer stands whether or not anyone
+/// hears of it, and the reply says which happened.
+async fn leverage_answer(
+    shared: &Shared,
+    session: String,
+    own: bool,
+    said: FlagAnswer,
+    id: Option<String>,
+    deliver_as: DeliveryMode,
+) -> Response {
+    let Some(snapshot) = snapshot_of(shared, &session).await else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let Some(view) = snapshot.graph.sessions.iter().find(|s| s.id == session) else {
+        return failure(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let record = shared.live().reviews.record(&said.reading).cloned();
+    let Some(record) = record.filter(|record| record.finished_at == said.read_at) else {
+        return failure(
+            StatusCode::CONFLICT,
+            "the change was read again: answer the flags it has now",
+        );
+    };
+    let Some(flag) = record.flags().get(said.flag) else {
+        return failure(StatusCode::BAD_REQUEST, "the reading has no such flag");
+    };
+    let worktree = record.subject.worktree.as_str();
+    let theirs = view.worktree.as_ref().map(|theirs| theirs.path.as_str());
+    if theirs != Some(worktree) {
+        return failure(
+            StatusCode::CONFLICT,
+            "the reading is of another working tree than the session's",
+        );
+    }
+    let text = flag.feedback(&said.answer, &record.subject.head);
+    let kept = Mutation::AnswerFlag {
+        reading: said.reading,
+        read_at: said.read_at,
+        flag: said.flag,
+        answer: said.answer,
+    };
+    if let Err(refused) = mutate(shared, kept).await {
+        return refused;
+    }
+    let Some(text) = text else {
+        return Json(json!({ "ok": true, "feedback": Feedback::None })).into_response();
+    };
+    let about = Told {
+        view,
+        worktree,
+        own,
+        path: flag.place.as_ref().map(|place| place.path.as_str()),
+    };
+    let feedback = tell_owner(shared, &snapshot, &about, text, id, deliver_as).await;
     Json(json!({ "ok": true, "feedback": feedback })).into_response()
 }
 
@@ -1791,7 +2005,9 @@ async fn run_transform_action(
     }
 }
 
-async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
+/// Has the engine's owner apply `mutation`. `Err` is the answer to send
+/// when it was refused or the daemon is stopping.
+async fn mutate(shared: &Shared, mutation: Mutation) -> Result<serde_json::Value, Response> {
     let (reply, answer) = oneshot::channel();
     if shared
         .jobs
@@ -1802,12 +2018,19 @@ async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
         .await
         .is_err()
     {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+        return Err(failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down"));
     }
     match answer.await {
-        Ok(Ok(payload)) => Json(payload).into_response(),
-        Ok(Err(reason)) => failure(StatusCode::BAD_REQUEST, &reason),
-        Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
+        Ok(Ok(payload)) => Ok(payload),
+        Ok(Err(reason)) => Err(failure(StatusCode::BAD_REQUEST, &reason)),
+        Err(_) => Err(failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down")),
+    }
+}
+
+async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
+    match mutate(shared, mutation).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(refused) => refused,
     }
 }
 
@@ -2128,6 +2351,54 @@ async fn dispatch_action(
                 Ok(mark) => {
                     let deliver_as = deliver_as.unwrap_or_default();
                     review_mark(&shared, session, mark, own, id, deliver_as).await
+                }
+                Err(why) => failure(StatusCode::BAD_REQUEST, why),
+            }
+        }
+        DaemonAction::LeverageRead {
+            session,
+            plan,
+            again,
+        } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            let stated = plan.map(|plan| *plan).unwrap_or_default();
+            leverage_read(&shared, session, stated, again).await
+        }
+        DaemonAction::LeverageAnswer {
+            session,
+            plan,
+            reading,
+            read_at,
+            flag,
+            verdict,
+            note,
+            id,
+            deliver_as,
+        } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+            if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+                return failure(StatusCode::BAD_REQUEST, "malformed message id");
+            }
+            // Without a plan the review is of the session's own commits.
+            let own = plan.as_deref().is_none_or(StatedPlan::own);
+            match review::stated_note(verdict, note) {
+                Ok(note) => {
+                    let said = FlagAnswer {
+                        reading,
+                        read_at,
+                        flag,
+                        answer: leverage::Answer {
+                            verdict,
+                            note,
+                            at: crate::engine::unix_seconds(),
+                        },
+                    };
+                    let deliver_as = deliver_as.unwrap_or_default();
+                    leverage_answer(&shared, session, own, said, id, deliver_as).await
                 }
                 Err(why) => failure(StatusCode::BAD_REQUEST, why),
             }

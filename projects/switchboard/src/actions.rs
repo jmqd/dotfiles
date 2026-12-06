@@ -17,7 +17,7 @@ use crate::auth::{Ticket, Token};
 use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
-use crate::review::{MarkRequest, StatedPlan};
+use crate::review::{MarkRequest, StatedPlan, Verdict};
 use crate::run::run;
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::watch::{WatchRepeat, WatchStatus};
@@ -160,6 +160,38 @@ pub enum DaemonAction {
         /// was the session's own commits, all of them.
         #[serde(default)]
         plan: Option<Box<StatedPlan>>,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, rename = "deliverAs", alias = "deliver_as")]
+        deliver_as: Option<DeliveryMode>,
+    },
+    /// Asks models to read the commits the review of `session` reads and
+    /// pick the decisions in them that a human should judge. A change that
+    /// was read is read `again` only when asked to.
+    LeverageRead {
+        session: String,
+        /// The plan of the review; absent when it is the session's own
+        /// commits, all of them.
+        #[serde(default)]
+        plan: Option<Box<StatedPlan>>,
+        #[serde(default)]
+        again: bool,
+    },
+    /// Keeps what the reviewer says of the flag at `flag` of the reading
+    /// `reading`, which ended at `readAt`. A rejection or a comment is
+    /// also sent on, as a message named `id`, to the one session that
+    /// wrote the flagged file, and to no one when that is not known.
+    LeverageAnswer {
+        session: String,
+        #[serde(default)]
+        plan: Option<Box<StatedPlan>>,
+        reading: String,
+        #[serde(rename = "readAt")]
+        read_at: i64,
+        flag: usize,
+        verdict: Verdict,
+        #[serde(default)]
+        note: Option<String>,
         #[serde(default)]
         id: Option<String>,
         #[serde(default, rename = "deliverAs", alias = "deliver_as")]
