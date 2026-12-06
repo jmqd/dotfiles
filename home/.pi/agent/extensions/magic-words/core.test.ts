@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+	CUSTOM_MAGIC_WORDS,
+	containsStandaloneWord,
+	mergeMagicKeywords,
+	registerMagicWords,
+	type BeforeAgentStartEvent,
+	type BeforeAgentStartResult,
+	type MagicWordDefinition,
+	type MagicWordHighlightSpec,
+	type MagicWordsExtensionHost,
+} from "./core.ts";
+
+function createFakeHost() {
+	const sessionStartHandlers: Array<() => void | Promise<void>> = [];
+	const beforeAgentStartHandlers: Array<
+		(event: BeforeAgentStartEvent) => BeforeAgentStartResult | undefined
+	> = [];
+
+	const host: MagicWordsExtensionHost = {
+		on(event: string, handler: never) {
+			if (event === "session_start") {
+				sessionStartHandlers.push(handler);
+				return;
+			}
+			if (event === "before_agent_start") {
+				beforeAgentStartHandlers.push(handler);
+				return;
+			}
+			throw new Error(`Unexpected event: ${event}`);
+		},
+	};
+
+	return {
+		host,
+		async emitSessionStart() {
+			for (const handler of sessionStartHandlers) {
+				await handler();
+			}
+		},
+		emitBeforeAgentStart(event: BeforeAgentStartEvent): BeforeAgentStartResult[] {
+			const results: BeforeAgentStartResult[] = [];
+			for (const handler of beforeAgentStartHandlers) {
+				const result = handler(event);
+				if (result) {
+					results.push(result);
+				}
+			}
+			return results;
+		},
+	};
+}
+
+test("matches standalone prose magic words and ignores code, paths, URLs, and identifiers", () => {
+	assert.equal(
+		containsStandaloneWord(
+			"flakenosis https://github.com/org/repo/actions/runs/1/job/2?pr=3",
+			"flakenosis",
+		),
+		true,
+	);
+	assert.equal(containsStandaloneWord("please run flakenosis, thanks", "flakenosis"), true);
+	assert.equal(containsStandaloneWord("flakenosis?", "flakenosis"), true);
+	assert.equal(containsStandaloneWord("flakenosis workflowz", "flakenosis"), true);
+
+	assert.equal(containsStandaloneWord("run `flakenosis` in inline code", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("run ``flakenosis`` in double backticks", "flakenosis"), false);
+	assert.equal(
+		containsStandaloneWord("```txt\nflakenosis https://example.com\n```", "flakenosis"),
+		false,
+	);
+	assert.equal(
+		containsStandaloneWord("~~~\nflakenosis https://example.com\n~~~", "flakenosis"),
+		false,
+	);
+	assert.equal(containsStandaloneWord("https://example.com/flakenosis", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("./flakenosis", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("my_flakenosis", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("flakenosis-run", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("mod::flakenosis", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("flakenosis.ts", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("flakenosis()", "flakenosis"), false);
+	assert.equal(containsStandaloneWord("FLAKENOSIS", "flakenosis"), false);
+});
+
+test("matches prose outside fenced code blocks even when the same message also has code", () => {
+	const prompt = [
+		"```sh",
+		"echo flakenosis",
+		"```",
+		"",
+		"flakenosis https://github.com/org/repo/actions/runs/42/job/99",
+	].join("\n");
+	assert.equal(containsStandaloneWord(prompt, "flakenosis"), true);
+});
+
+test("merges built-in and custom magic keywords without duplicates", () => {
+	const builtins: MagicWordHighlightSpec[] = [
+		{ word: "ultrathink", hue: [0, 330] },
+		{ word: "workflowz", hue: [30, 150] },
+	];
+	const custom: MagicWordHighlightSpec[] = [
+		{ word: "workflowz", hue: [10, 20] },
+		{ word: "flakenosis", hue: [335, 405], lightness: [58, 46] },
+		{ word: "flakenosis", hue: [1, 2] },
+	];
+
+	const merged = mergeMagicKeywords(builtins, custom);
+	assert.deepEqual(
+		merged.map((entry) => entry.word),
+		["ultrathink", "workflowz", "flakenosis"],
+	);
+	// Built-in definition wins on collision.
+	assert.deepEqual(merged[1]?.hue, [30, 150]);
+	assert.deepEqual(merged[2]?.hue, [335, 405]);
+});
+
+test("registers highlighter on load and again on session_start so InteractiveMode does not clobber it", async () => {
+	const fake = createFakeHost();
+	const registeredBatches: Array<readonly MagicWordHighlightSpec[]> = [];
+	const builtins: MagicWordHighlightSpec[] = [{ word: "workflowz", hue: [30, 150] }];
+
+	registerMagicWords(fake.host, CUSTOM_MAGIC_WORDS, {
+		builtins,
+		setMagicKeywords(keywords) {
+			registeredBatches.push(keywords);
+		},
+	});
+
+	assert.equal(registeredBatches.length, 1);
+	assert.deepEqual(
+		registeredBatches[0]?.map((entry) => entry.word),
+		["workflowz", "flakenosis"],
+	);
+
+	await fake.emitSessionStart();
+	assert.equal(registeredBatches.length, 2);
+	assert.deepEqual(
+		registeredBatches[1]?.map((entry) => entry.word),
+		["workflowz", "flakenosis"],
+	);
+});
+
+test("injects hidden user-attributed notice on before_agent_start when flakenosis matches", () => {
+	const fake = createFakeHost();
+	registerMagicWords(fake.host, CUSTOM_MAGIC_WORDS);
+
+	const matched = fake.emitBeforeAgentStart({
+		prompt: "flakenosis https://github.com/org/repo/actions/runs/1/job/2?pr=3",
+	});
+	assert.equal(matched.length, 1);
+	assert.equal(matched[0]?.message.customType, "flakenosis-notice");
+	assert.equal(matched[0]?.message.display, false);
+	assert.equal(matched[0]?.message.attribution, "user");
+	assert.match(matched[0]?.message.content ?? "", /flake/i);
+	assert.match(matched[0]?.message.content ?? "", /fix the flakiness/i);
+	assert.match(matched[0]?.message.content ?? "", /suggest a fix/i);
+
+	assert.deepEqual(
+		fake.emitBeforeAgentStart({ prompt: "normal prompt without the trigger" }),
+		[],
+	);
+	assert.deepEqual(
+		fake.emitBeforeAgentStart({ prompt: "mentioning `flakenosis` in code" }),
+		[],
+	);
+	assert.deepEqual(
+		fake.emitBeforeAgentStart({
+			prompt: "flakenosis https://example.com",
+			reason: "revive",
+		}),
+		[],
+	);
+});
+
+test("supports multiple custom magic words in one prompt and prefers omp runtime matcher when provided", () => {
+	const fake = createFakeHost();
+	const definitions: MagicWordDefinition[] = [
+		{ id: "first", word: "firstword", hue: [10, 40], notice: "First notice" },
+		{ id: "second", word: "secondword", hue: [60, 90], notice: "Second notice" },
+	];
+	const matcherCalls: Array<{ text: string; word: string }> = [];
+
+	registerMagicWords(fake.host, definitions, {
+		builtins: [],
+		setMagicKeywords() {},
+		containsMagicKeyword(text, word) {
+			matcherCalls.push({ text, word });
+			return text.includes(word);
+		},
+	});
+
+	const results = fake.emitBeforeAgentStart({ prompt: "firstword and secondword" });
+	assert.equal(matcherCalls.length, 2);
+	assert.deepEqual(
+		results.map((r) => r.message.customType),
+		["first-notice", "second-notice"],
+	);
+});
+
+test("flakenosis uses a hue range distinct from all built-in omp magic words", () => {
+	const builtinRanges: Array<readonly [number, number]> = [
+		[0, 330],
+		[30, 150],
+		[150, 280],
+		[180, 235],
+		[300, 420],
+	];
+	const flakenosis = CUSTOM_MAGIC_WORDS.find((entry) => entry.id === "flakenosis");
+	assert.ok(flakenosis, "flakenosis definition should exist");
+	for (const range of builtinRanges) {
+		assert.notDeepEqual(flakenosis.hue, range);
+	}
+});

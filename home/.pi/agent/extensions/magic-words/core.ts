@@ -1,0 +1,235 @@
+export type MagicWordHighlightSpec = {
+	word: string;
+	hue: readonly [number, number];
+	lightness?: readonly [number, number];
+};
+
+export type MagicWordDefinition = MagicWordHighlightSpec & {
+	id: string;
+	notice: string;
+};
+
+export type MagicWordNoticeMessage = {
+	customType: string;
+	content: string;
+	display: false;
+	attribution: "user";
+};
+
+export type BeforeAgentStartEvent = {
+	prompt: string;
+	reason?: string;
+};
+
+export type BeforeAgentStartResult = {
+	message: MagicWordNoticeMessage;
+};
+
+export type MagicWordsExtensionHost = {
+	on(event: "session_start", handler: () => void | Promise<void>): void;
+	on(
+		event: "before_agent_start",
+		handler: (event: BeforeAgentStartEvent) => BeforeAgentStartResult | undefined,
+	): void;
+};
+
+export type MagicKeywordRuntime = {
+	builtins: readonly MagicWordHighlightSpec[];
+	setMagicKeywords: (keywords: readonly MagicWordHighlightSpec[]) => void;
+	containsMagicKeyword?: (text: string, word: string) => boolean;
+};
+
+const FLAKENOSIS_NOTICE = [
+	"The user invoked the `flakenosis` keyword to triage a failing CI job (from any link or context in their message or conversation).",
+	"",
+	"Investigate the CI job failure and determine whether it is a flake or a real issue caused by this PR:",
+	"- If it is a flake: diagnose the issue, identify the root cause, and fix the flakiness.",
+	"- If it is a real issue caused by this PR: diagnose the issue, identify the root cause, and suggest a fix to address it.",
+].join("\n");
+
+// Table of custom magic words. Each entry gets animated gradient highlighting
+// in omp's TUI and injects a hidden notice before the agent turn starts.
+// Built-in omp hue ranges for reference:
+//   ultrathink [0, 330], workflowz [30, 150], orchestrate [150, 280],
+//   chillax [180, 235] (lightness [62, 45]), jevify [300, 420].
+export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
+	{
+		id: "flakenosis",
+		word: "flakenosis",
+		// Ruby-crimson -> fiery coral -> warm amber.
+		hue: [335, 405],
+		lightness: [58, 46],
+		notice: FLAKENOSIS_NOTICE,
+	},
+];
+
+// Mirrors omp's standalone prose boundary rules so the fallback matcher stays
+// consistent when omp's internal magic-keywords module is unavailable.
+const PREFIX_BOUNDARY = String.raw`(?<![\p{L}\p{N}_./\\-])(?<!::)`;
+const SUFFIX_BOUNDARY = String.raw`(?![\p{L}\p{N}_/\\-])(?!\.[\p{L}\p{N}_-])(?!\()`;
+
+const patternCache = new Map<string, RegExp>();
+
+function wordPattern(word: string): RegExp {
+	let pattern = patternCache.get(word);
+	if (!pattern) {
+		const escaped = word.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+		pattern = new RegExp(`${PREFIX_BOUNDARY}${escaped}${SUFFIX_BOUNDARY}`, "u");
+		patternCache.set(word, pattern);
+	}
+	return pattern;
+}
+
+/** Replaces fenced code blocks and inline code spans with spaces while preserving line structure. */
+export function maskCodeSpans(text: string): string {
+	const lines = text.split("\n");
+	const maskedLines: string[] = [];
+	let activeFence: { char: "`" | "~"; length: number } | undefined;
+
+	for (const line of lines) {
+		if (activeFence) {
+			const closeMatch = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+			if (closeMatch) {
+				const fence = closeMatch[1] ?? "";
+				if (fence[0] === activeFence.char && fence.length >= activeFence.length) {
+					activeFence = undefined;
+				}
+			}
+			maskedLines.push(" ".repeat(line.length));
+			continue;
+		}
+
+		const openMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+		if (openMatch) {
+			const fence = openMatch[1] ?? "";
+			const char = fence[0] === "~" ? "~" : "`";
+			const rest = line.slice(openMatch[0].length);
+			// Backtick info strings may not contain backticks (CommonMark).
+			if (char === "~" || !rest.includes("`")) {
+				activeFence = { char, length: fence.length };
+				maskedLines.push(" ".repeat(line.length));
+				continue;
+			}
+		}
+
+		maskedLines.push(maskInlineCode(line));
+	}
+
+	return maskedLines.join("\n");
+}
+
+function maskInlineCode(line: string): string {
+	if (!line.includes("`")) {
+		return line;
+	}
+	let out = "";
+	let index = 0;
+	while (index < line.length) {
+		if (line[index] !== "`") {
+			out += line[index];
+			index++;
+			continue;
+		}
+		let runEnd = index;
+		while (runEnd < line.length && line[runEnd] === "`") {
+			runEnd++;
+		}
+		const tickCount = runEnd - index;
+		const closeIndex = findClosingBackticks(line, runEnd, tickCount);
+		if (closeIndex === -1) {
+			out += line.slice(index, runEnd);
+			index = runEnd;
+			continue;
+		}
+		const spanEnd = closeIndex + tickCount;
+		out += " ".repeat(spanEnd - index);
+		index = spanEnd;
+	}
+	return out;
+}
+
+function findClosingBackticks(line: string, start: number, tickCount: number): number {
+	let index = start;
+	while (index < line.length) {
+		if (line[index] !== "`") {
+			index++;
+			continue;
+		}
+		let runEnd = index;
+		while (runEnd < line.length && line[runEnd] === "`") {
+			runEnd++;
+		}
+		if (runEnd - index === tickCount) {
+			return index;
+		}
+		index = runEnd;
+	}
+	return -1;
+}
+
+export function containsStandaloneWord(text: string, word: string): boolean {
+	if (!text.includes(word)) {
+		return false;
+	}
+	return wordPattern(word).test(maskCodeSpans(text));
+}
+
+export function mergeMagicKeywords(
+	builtins: readonly MagicWordHighlightSpec[],
+	custom: readonly MagicWordHighlightSpec[],
+): MagicWordHighlightSpec[] {
+	const merged: MagicWordHighlightSpec[] = [];
+	const seen = new Set<string>();
+	for (const entry of [...builtins, ...custom]) {
+		if (seen.has(entry.word)) {
+			continue;
+		}
+		seen.add(entry.word);
+		merged.push(entry);
+	}
+	return merged;
+}
+
+export function buildNoticeForWord(definition: MagicWordDefinition): BeforeAgentStartResult {
+	return {
+		message: {
+			customType: `${definition.id}-notice`,
+			content: definition.notice,
+			display: false,
+			attribution: "user",
+		},
+	};
+}
+
+export function registerMagicWords(
+	pi: MagicWordsExtensionHost,
+	definitions: readonly MagicWordDefinition[] = CUSTOM_MAGIC_WORDS,
+	runtime?: MagicKeywordRuntime,
+): void {
+	const applyHighlights = () => {
+		if (!runtime) {
+			return;
+		}
+		const merged = mergeMagicKeywords(runtime.builtins, definitions);
+		runtime.setMagicKeywords(merged);
+	};
+
+	const matchesWord = runtime?.containsMagicKeyword ?? containsStandaloneWord;
+
+	applyHighlights();
+	pi.on("session_start", () => {
+		applyHighlights();
+	});
+
+	for (const definition of definitions) {
+		pi.on("before_agent_start", (event) => {
+			if (event.reason === "revive" || typeof event.prompt !== "string") {
+				return undefined;
+			}
+			if (!matchesWord(event.prompt, definition.word)) {
+				return undefined;
+			}
+			return buildNoticeForWord(definition);
+		});
+	}
+}

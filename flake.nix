@@ -395,6 +395,7 @@
             "tests/flow-search-smoke.sh"
             "tests/git-clean-stale.sh"
             "tests/hm-switch-failure.sh"
+            "tests/omp-magic-words.sh"
             "tests/pre-push-secrets.sh"
             "tests/run.sh"
           ];
@@ -488,6 +489,22 @@
               ''
                 cd ${shellCheckSource}
                 shfmt -d ${pkgs.lib.escapeShellArgs shellScriptFiles}
+                touch $out
+              '';
+
+          magicWordsTests =
+            pkgs.runCommand "magic-words-tests"
+              {
+                nativeBuildInputs = [ pkgs.nodejs_26 ];
+              }
+              ''
+                cd ${
+                  checkSource [
+                    "home/.pi/agent/extensions/magic-words/core.ts"
+                    "home/.pi/agent/extensions/magic-words/core.test.ts"
+                  ]
+                }
+                node --test home/.pi/agent/extensions/magic-words/core.test.ts
                 touch $out
               '';
 
@@ -805,6 +822,7 @@
             googleworkspace-cli = pkgs.gws;
             git-clean-stale-tests = gitCleanStaleTests;
             hm-switch-tests = hmSwitchTests;
+            magic-words-tests = magicWordsTests;
             nixfmt = nixfmtCheck;
             notion-cli = notionCliPkg;
             omp = piPkg;

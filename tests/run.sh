@@ -87,6 +87,7 @@ for script in tests/*.sh; do
 done
 
 node_tests=(
+	"home/.pi/agent/extensions/magic-words/core.test.ts"
 	"home/.pi/agent/extensions/review-orchestrator/core.test.ts"
 	"projects/omp-phone/extension/index.test.ts"
 	"projects/switchboard/extension/index.test.ts"
