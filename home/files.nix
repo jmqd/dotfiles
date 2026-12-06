@@ -51,6 +51,7 @@ in
     ".codex/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".codex/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".codex/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
+    ".gemini/GEMINI.md".source = agentInstructions;
     ".omp/agent/AGENTS.md".source = agentInstructions;
     ".omp/agent/commands/suggest.md".source = "${agentPrompts}/suggest.md";
     ".omp/agent/PERSONALITY.md".text = "${writingStyle}\n";
