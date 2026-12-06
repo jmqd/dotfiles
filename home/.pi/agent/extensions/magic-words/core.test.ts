@@ -205,6 +205,7 @@ test("every custom magic word triggers cleanly in prose, skips inline code, and 
 		"perfhunt",
 		"netneg",
 		"prvet",
+		"retroaudit",
 	];
 	assert.deepEqual(
 		CUSTOM_MAGIC_WORDS.map((entry) => entry.word),

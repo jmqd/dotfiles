@@ -75,6 +75,14 @@ const PRVET_NOTICE = [
 	"- Report high-signal findings ordered by severity with concrete `file:line` references and fixes, plus a clear ship/hold verdict.",
 ].join("\n");
 
+const RETROAUDIT_NOTICE = [
+	"The user invoked the `retroaudit` keyword to audit recent commits (using any time window or rev range in their message, defaulting to the past 24 hours).",
+	"",
+	"- Inspect the commits in scope for correctness bugs, logic regressions, bad design choices, and high-confidence issues worth fixing.",
+	"- Confirm each finding is still present in current `HEAD` before acting (skip issues already resolved by later commits).",
+	"- Focus on high-confidence, material issues rather than nits. Verify and commit each high-confidence fix cleanly as you go (unless the user asked for a report only).",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -112,6 +120,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [214, 258],
 		lightness: [56, 44],
 		notice: PRVET_NOTICE,
+	},
+	{
+		id: "retroaudit",
+		word: "retroaudit",
+		// Indigo -> amethyst violet.
+		hue: [262, 304],
+		lightness: [58, 46],
+		notice: RETROAUDIT_NOTICE,
 	},
 ];
 
