@@ -98,6 +98,14 @@ const GRUGSHIP_NOTICE = [
 	"- Push the feature branch and open a draft PR with a short, plain-English, technical, empirical title and description (concrete facts or tables when measured, no fluff or hype). Follow any repo PR template and any extra branch or label instructions the user gave.",
 ].join("\n");
 
+const TESTRIGOR_NOTICE = [
+	"The user invoked the `testrigor` keyword to raise test rigor and signal (scoped to any path, diff, or subsystem the user named, otherwise the changes in progress).",
+	"",
+	"Cover whichever angle fits the user's prompt (or both if unspecified):",
+	"- Strengthening coverage: identify high-value behavioral tests, edge-case/gap tests, property tests, or fuzz/invariant tests driven through the outermost fast deterministic interface.",
+	"- Culling low-value tests: flag or remove tautological, redundant, or implementation-coupled tests that pin internal helpers, mock call order, or incidental formatting, aiming for the smallest suite that thoroughly proves behavior.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -159,6 +167,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [14, 46],
 		lightness: [56, 44],
 		notice: GRUGSHIP_NOTICE,
+	},
+	{
+		id: "testrigor",
+		word: "testrigor",
+		// Orchid magenta -> berry rose.
+		hue: [306, 344],
+		lightness: [56, 44],
+		notice: TESTRIGOR_NOTICE,
 	},
 ];
 
