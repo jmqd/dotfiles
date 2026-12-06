@@ -203,6 +203,7 @@ test("every custom magic word triggers cleanly in prose, skips inline code, and 
 	const expectedWords = [
 		"flakenosis",
 		"perfhunt",
+		"netneg",
 	];
 	assert.deepEqual(
 		CUSTOM_MAGIC_WORDS.map((entry) => entry.word),
@@ -247,4 +248,10 @@ test("every custom magic word triggers cleanly in prose, skips inline code, and 
 			[],
 		);
 	}
+
+	const combined = fake.emitBeforeAgentStart({ prompt: "perfhunt and netneg src/solver" });
+	assert.deepEqual(
+		combined.map((r) => r.message.customType),
+		["perfhunt-notice", "netneg-notice"],
+	);
 });

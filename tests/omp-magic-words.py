@@ -32,6 +32,7 @@ from typing import Any
 CUSTOM_WORDS = [
     "flakenosis",
     "perfhunt",
+    "netneg",
 ]
 
 

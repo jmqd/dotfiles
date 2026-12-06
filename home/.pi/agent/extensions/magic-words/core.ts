@@ -55,6 +55,18 @@ const PERFHUNT_NOTICE = [
 	"- Compare each change against an unchanged baseline and verify behavior stays intact. Rank findings clearly; if implementing fixes, commit each verified improvement cleanly on its own.",
 ].join("\n");
 
+const NETNEG_NOTICE = [
+	"The user invoked the `netneg` keyword for a strict net-negative cleanup pass (scoped to any path, branch, or commit range they named, otherwise the current changes or repository).",
+	"",
+	"Focus on behavior-preserving changes that reduce lines of code and cognitive load:",
+	"1. Duplication, dead code, and single-use or needless abstractions.",
+	"2. Inefficient or convoluted logic where a simpler direct form exists.",
+	"3. Non-essential comments (keep doc comments and comments that explain why, invariants, or failure contracts; remove narration, restatements, and commented-out code).",
+	"4. Sprawling code, leaky abstractions, and layering violations that can be replaced with simpler abstractions that map to reality.",
+	"",
+	"Keep checks and tests green. Aim for a net reduction in LOC and commit each clean simplification as you go (or report findings first if the user only asked for a review).",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -76,6 +88,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [52, 112],
 		lightness: [50, 42],
 		notice: PERFHUNT_NOTICE,
+	},
+	{
+		id: "netneg",
+		word: "netneg",
+		// Surgical teal -> deep cyan.
+		hue: [168, 208],
+		lightness: [50, 38],
+		notice: NETNEG_NOTICE,
 	},
 ];
 
