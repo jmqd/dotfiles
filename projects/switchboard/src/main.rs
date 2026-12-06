@@ -1667,11 +1667,21 @@ fn start_reviews(
     for (session, key) in engine.reviews.due_scans(&snapshot.graph.sessions) {
         let (shared, snapshot, done) = (Arc::clone(shared), Arc::clone(&snapshot), done.clone());
         tokio::spawn(async move {
-            let tools = review::Tools {
-                git: &shared.git_bin,
-                trueflow: &shared.trueflow_bin,
-            };
-            let work = review_queue::scan(&tools, &snapshot, &session).await;
+            let scanned = session.clone();
+            // The scan runs in a task of its own, so that one that panics
+            // still ends: its session would otherwise count as being
+            // scanned until the daemon stops.
+            let scan = tokio::spawn(async move {
+                let tools = review::Tools {
+                    git: &shared.git_bin,
+                    trueflow: &shared.trueflow_bin,
+                };
+                review_queue::scan(&tools, &snapshot, &scanned).await
+            });
+            let work = scan.await.unwrap_or_else(|err| {
+                eprintln!("the scan of the commits of {session} stopped: {err}");
+                None
+            });
             // The daemon may be shutting down; the scan is then not needed.
             drop(done.send(ReviewDone::Scanned { session, key, work }).await);
         });
@@ -1684,13 +1694,28 @@ fn start_reviews(
     };
     let done = done.clone();
     tokio::spawn(async move {
-        let reading = started
-            .readers
-            .read(&started.job.subject, &started.earlier)
-            .await;
+        let review_queue::Started {
+            job,
+            readers,
+            earlier,
+            at,
+        } = started;
+        let subject = job.subject.clone();
+        // In a task of its own, as a scan is: while a reading counts as
+        // under way no other starts.
+        let read = tokio::spawn(async move { readers.read(&subject, &earlier).await });
+        let reading = read.await.unwrap_or_else(|err| {
+            eprintln!("the reading for {} stopped: {err}", job.session);
+            leverage::Reading {
+                readers: Vec::new(),
+                outcome: leverage::Outcome::Failed {
+                    why: "the reading stopped before it ended".to_owned(),
+                },
+            }
+        });
         let read = ReviewDone::Read {
-            job: started.job,
-            started_at: started.at,
+            job,
+            started_at: at,
             reading,
         };
         drop(done.send(read).await);
