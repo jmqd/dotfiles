@@ -500,6 +500,7 @@
               ''
                 cd ${
                   checkSource [
+                    "home/.omp/MAGIC_WORDS.md"
                     "home/.pi/agent/extensions/magic-words/core.ts"
                     "home/.pi/agent/extensions/magic-words/core.test.ts"
                   ]

@@ -6,6 +6,8 @@ export type MagicWordHighlightSpec = {
 
 export type MagicWordDefinition = MagicWordHighlightSpec & {
 	id: string;
+	summary: string;
+	example: string;
 	notice: string;
 };
 
@@ -14,6 +16,13 @@ export type MagicWordNoticeMessage = {
 	content: string;
 	display: false;
 	attribution: "user";
+};
+
+export type MagicWordsTableMessage = {
+	customType: "magic-words";
+	content: string;
+	display: true;
+	excludeFromContext: true;
 };
 
 export type BeforeAgentStartEvent = {
@@ -30,6 +39,17 @@ export type MagicWordsExtensionHost = {
 	on(
 		event: "before_agent_start",
 		handler: (event: BeforeAgentStartEvent) => BeforeAgentStartResult | undefined,
+	): void;
+	registerCommand(
+		name: string,
+		options: {
+			description?: string;
+			handler: (args: string) => void | Promise<void>;
+		},
+	): void;
+	sendMessage(
+		message: MagicWordsTableMessage,
+		options?: { triggerTurn?: boolean },
 	): void;
 };
 
@@ -126,6 +146,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Ruby-crimson -> fiery coral -> warm amber.
 		hue: [335, 405],
 		lightness: [58, 46],
+		summary: "Triage failing CI job: fix if flake, suggest fix if PR bug",
+		example: "flakenosis <ci-job-url>",
 		notice: FLAKENOSIS_NOTICE,
 	},
 	{
@@ -134,6 +156,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Gold -> chartreuse -> electric lime.
 		hue: [52, 112],
 		lightness: [50, 42],
+		summary: "Deep perf pass via dotfiles rules; measure first, big wins",
+		example: "perfhunt src/solver",
 		notice: PERFHUNT_NOTICE,
 	},
 	{
@@ -142,6 +166,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Surgical teal -> deep cyan.
 		hue: [168, 208],
 		lightness: [50, 38],
+		summary: "Net-negative LOC pass: cut dupes, fluff comments, bloat",
+		example: "netneg src/engine",
 		notice: NETNEG_NOTICE,
 	},
 	{
@@ -150,6 +176,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Cobalt -> royal blue.
 		hue: [214, 258],
 		lightness: [56, 44],
+		summary: "Local-only PR review and ship verdict (never posts)",
+		example: "prvet <pr-url>",
 		notice: PRVET_NOTICE,
 	},
 	{
@@ -158,6 +186,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Indigo -> amethyst violet.
 		hue: [262, 304],
 		lightness: [58, 46],
+		summary: "Audit recent commits (24h), verify in `HEAD`, commit fixes",
+		example: "retroaudit 3d",
 		notice: RETROAUDIT_NOTICE,
 	},
 	{
@@ -166,6 +196,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Fresh emerald -> jade.
 		hue: [122, 166],
 		lightness: [48, 38],
+		summary: "Repo hygiene: security, deps, stale overrides, lint 1-by-1",
+		example: "repomaid workflowz",
 		notice: REPOMAID_NOTICE,
 	},
 	{
@@ -174,6 +206,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Vermilion -> tangerine -> warm gold.
 		hue: [14, 46],
 		lightness: [56, 44],
+		summary: "Final sweep, logical commits, push branch, open draft PR",
+		example: "grugship",
 		notice: GRUGSHIP_NOTICE,
 	},
 	{
@@ -182,6 +216,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Orchid magenta -> berry rose.
 		hue: [306, 344],
 		lightness: [56, 44],
+		summary: "Add behavioral/fuzz/gap tests or cut low-value tests",
+		example: "testrigor src/parser",
 		notice: TESTRIGOR_NOTICE,
 	},
 	{
@@ -190,6 +226,8 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Electric cyan -> violet -> hot magenta.
 		hue: [195, 325],
 		lightness: [56, 46],
+		summary: "Autonomous sweep for high-confidence bugs, perf, cleanups",
+		example: "tokenburn workflowz",
 		notice: TOKENBURN_NOTICE,
 	},
 ];
@@ -332,6 +370,21 @@ export function buildNoticeForWord(definition: MagicWordDefinition): BeforeAgent
 	};
 }
 
+function escapeTableCell(value: string): string {
+	return value.replaceAll("|", "\\|");
+}
+
+export function formatMagicWordsTable(
+	definitions: readonly MagicWordDefinition[] = CUSTOM_MAGIC_WORDS,
+): string {
+	const header = ["| Word | What it does | Example |", "| :--- | :--- | :--- |"];
+	const rows = definitions.map(
+		(def) =>
+			`| \`${escapeTableCell(def.word)}\` | ${escapeTableCell(def.summary)} | \`${escapeTableCell(def.example)}\` |`,
+	);
+	return [...header, ...rows].join("\n");
+}
+
 export function registerMagicWords(
 	pi: MagicWordsExtensionHost,
 	definitions: readonly MagicWordDefinition[] = CUSTOM_MAGIC_WORDS,
@@ -350,6 +403,21 @@ export function registerMagicWords(
 	applyHighlights();
 	pi.on("session_start", () => {
 		applyHighlights();
+	});
+
+	pi.registerCommand("magicwords", {
+		description: "Print a table of all custom magic words",
+		handler: () => {
+			pi.sendMessage(
+				{
+					customType: "magic-words",
+					content: formatMagicWordsTable(definitions),
+					display: true,
+					excludeFromContext: true,
+				},
+				{ triggerTurn: false },
+			);
+		},
 	});
 
 	for (const definition of definitions) {

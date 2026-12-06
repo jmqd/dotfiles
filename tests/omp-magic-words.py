@@ -186,6 +186,25 @@ def test_interactive_tui_rainbow_shimmer(extension_src: Path) -> None:
                 raise AssertionError(
                     f"Expected no rainbow shimmer inside inline code, got {len(code_rgb)} matches"
                 )
+
+            # Clear the line and run /magicwords; verify it prints the table
+            # locally without calling a model.
+            os.write(master_fd, b"\x15")
+            drain_pty(master_fd, 0.25)
+            os.write(master_fd, b"/magicwords\r")
+            ansi_strip = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            table_ok, table_out = wait_for_pty_pattern(
+                master_fd,
+                lambda text: all(w in ansi_strip.sub("", text) for w in CUSTOM_WORDS)
+                and "What it does" in ansi_strip.sub("", text),
+                timeout_sec=5.0,
+            )
+            if not table_ok:
+                plain = ansi_strip.sub("", table_out)
+                missing = [w for w in CUSTOM_WORDS if w not in plain]
+                raise AssertionError(
+                    f"/magicwords table did not render all custom words (missing={missing})"
+                )
         finally:
             try:
                 os.write(master_fd, b"\x03")

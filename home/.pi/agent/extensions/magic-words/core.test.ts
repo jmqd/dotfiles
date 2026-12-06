@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import {
 	CUSTOM_MAGIC_WORDS,
 	containsStandaloneWord,
+	formatMagicWordsTable,
 	mergeMagicKeywords,
 	registerMagicWords,
 	type BeforeAgentStartEvent,
@@ -10,6 +13,7 @@ import {
 	type MagicWordDefinition,
 	type MagicWordHighlightSpec,
 	type MagicWordsExtensionHost,
+	type MagicWordsTableMessage,
 } from "./core.ts";
 
 function createFakeHost() {
@@ -17,6 +21,14 @@ function createFakeHost() {
 	const beforeAgentStartHandlers: Array<
 		(event: BeforeAgentStartEvent) => BeforeAgentStartResult | undefined
 	> = [];
+	const commands = new Map<
+		string,
+		{ description?: string; handler: (args: string) => void | Promise<void> }
+	>();
+	const sentMessages: Array<{
+		message: MagicWordsTableMessage;
+		options?: { triggerTurn?: boolean };
+	}> = [];
 
 	const host: MagicWordsExtensionHost = {
 		on(event: string, handler: never) {
@@ -30,10 +42,18 @@ function createFakeHost() {
 			}
 			throw new Error(`Unexpected event: ${event}`);
 		},
+		registerCommand(name, options) {
+			commands.set(name, options);
+		},
+		sendMessage(message, options) {
+			sentMessages.push({ message, options });
+		},
 	};
 
 	return {
 		host,
+		commands,
+		sentMessages,
 		async emitSessionStart() {
 			for (const handler of sessionStartHandlers) {
 				await handler();
@@ -177,8 +197,22 @@ test("injects hidden user-attributed notice on before_agent_start when flakenosi
 test("supports multiple custom magic words in one prompt and prefers omp runtime matcher when provided", () => {
 	const fake = createFakeHost();
 	const definitions: MagicWordDefinition[] = [
-		{ id: "first", word: "firstword", hue: [10, 40], notice: "First notice" },
-		{ id: "second", word: "secondword", hue: [60, 90], notice: "Second notice" },
+		{
+			id: "first",
+			word: "firstword",
+			hue: [10, 40],
+			summary: "First summary",
+			example: "firstword foo",
+			notice: "First notice",
+		},
+		{
+			id: "second",
+			word: "secondword",
+			hue: [60, 90],
+			summary: "Second summary",
+			example: "secondword bar",
+			notice: "Second notice",
+		},
 	];
 	const matcherCalls: Array<{ text: string; word: string }> = [];
 
@@ -259,5 +293,34 @@ test("every custom magic word triggers cleanly in prose, skips inline code, and 
 	assert.deepEqual(
 		combined.map((r) => r.message.customType),
 		["perfhunt-notice", "netneg-notice"],
+	);
+});
+
+test("/magicwords command prints a context-excluded Markdown table matching home/.omp/MAGIC_WORDS.md", async () => {
+	const fake = createFakeHost();
+	registerMagicWords(fake.host, CUSTOM_MAGIC_WORDS);
+
+	const command = fake.commands.get("magicwords");
+	assert.ok(command, "/magicwords command should be registered");
+	await command.handler("");
+
+	assert.equal(fake.sentMessages.length, 1);
+	const sent = fake.sentMessages[0];
+	assert.equal(sent?.message.customType, "magic-words");
+	assert.equal(sent?.message.display, true);
+	assert.equal(sent?.message.excludeFromContext, true);
+	assert.deepEqual(sent?.options, { triggerTurn: false });
+
+	const table = formatMagicWordsTable(CUSTOM_MAGIC_WORDS);
+	assert.equal(sent?.message.content, table);
+	for (const entry of CUSTOM_MAGIC_WORDS) {
+		assert.ok(table.includes(`| \`${entry.word}\` |`), `Missing ${entry.word} from table`);
+	}
+
+	const docPath = path.resolve(import.meta.dirname, "../../../../.omp/MAGIC_WORDS.md");
+	const doc = await readFile(docPath, "utf8");
+	assert.ok(
+		doc.includes(table),
+		"home/.omp/MAGIC_WORDS.md table should match formatMagicWordsTable(CUSTOM_MAGIC_WORDS)",
 	);
 });
