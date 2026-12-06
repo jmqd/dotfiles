@@ -67,6 +67,14 @@ const NETNEG_NOTICE = [
 	"Keep checks and tests green. Aim for a net reduction in LOC and commit each clean simplification as you go (or report findings first if the user only asked for a review).",
 ].join("\n");
 
+const PRVET_NOTICE = [
+	"The user invoked the `prvet` keyword for a local-only PR code review and ship-readiness check (for the linked or numbered PR, or the current branch if none is named).",
+	"",
+	"- Inspect the real diff and surrounding code locally. Do not post, reply to, approve, or comment on GitHub.",
+	"- Check: (a) correctness, edge cases, and regressions (verify claims in the PR description); (b) clean, misuse-resistant abstractions and readability; (c) backwards compatibility or migration impact; (d) whether any failing CI jobs relate to this PR; and (e) whether it is ready to solicit for review or merge.",
+	"- Report high-signal findings ordered by severity with concrete `file:line` references and fixes, plus a clear ship/hold verdict.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -96,6 +104,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [168, 208],
 		lightness: [50, 38],
 		notice: NETNEG_NOTICE,
+	},
+	{
+		id: "prvet",
+		word: "prvet",
+		// Cobalt -> royal blue.
+		hue: [214, 258],
+		lightness: [56, 44],
+		notice: PRVET_NOTICE,
 	},
 ];
 

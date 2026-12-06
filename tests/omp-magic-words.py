@@ -33,6 +33,7 @@ CUSTOM_WORDS = [
     "flakenosis",
     "perfhunt",
     "netneg",
+    "prvet",
 ]
 
 
@@ -48,6 +49,7 @@ WORD_RGB_RES = {w: rgb_word_re(w) for w in [*CUSTOM_WORDS, "workflowz"]}
 FLAKE_RGB_RE = WORD_RGB_RES["flakenosis"]
 SPELLCHECK_UNDERLINE = "4:3;58:2::255:95:95mflakenosis"
 NOTICE_SENTINEL = "The user invoked the `flakenosis` keyword"
+PRVET_SENTINEL = "The user invoked the `prvet` keyword"
 
 
 def make_isolated_env(home_dir: Path, agent_dir: Path) -> dict[str, str]:
@@ -460,13 +462,16 @@ def test_acp_new_and_resumed_sessions(extension_src: Path) -> None:
                 "session/prompt",
                 {
                     "sessionId": session_id,
-                    "prompt": [{"type": "text", "text": f"flakenosis {url2}"}],
+                    "prompt": [{"type": "text", "text": f"flakenosis prvet {url2}"}],
                 },
             )
             req3 = next((r for r in server.requests if request_contains(r, url2)), None)
             assert req3 is not None, "Expected LLM request on resumed ACP session"
             assert count_notice_messages(req3) == 2, (
                 f"Expected resumed ACP prompt to append a 2nd flakenosis notice, got {count_notice_messages(req3)}"
+            )
+            assert request_contains(req3, PRVET_SENTINEL), (
+                "Expected resumed ACP prompt with `prvet` to also inject prvet-notice"
             )
         finally:
             client2.close()
