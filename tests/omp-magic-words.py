@@ -35,6 +35,7 @@ CUSTOM_WORDS = [
     "netneg",
     "prvet",
     "retroaudit",
+    "repomaid",
 ]
 
 

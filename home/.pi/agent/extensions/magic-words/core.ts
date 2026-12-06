@@ -83,6 +83,13 @@ const RETROAUDIT_NOTICE = [
 	"- Focus on high-confidence, material issues rather than nits. Verify and commit each high-confidence fix cleanly as you go (unless the user asked for a report only).",
 ].join("\n");
 
+const REPOMAID_NOTICE = [
+	"The user invoked the `repomaid` keyword for a repository maintenance and hygiene sweep.",
+	"",
+	"- Audit for security issues and vulnerabilities, outdated dependencies/packages/lockfiles/toolchains, stale overrides or obsolete workarounds that can be removed, and build/dev-tool/lint improvements.",
+	"- Verify each high-confidence update or fix works (builds and tests pass) and commit changes one by one as you go. Report risky or breaking upgrades as recommendations instead of forcing them.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -128,6 +135,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [262, 304],
 		lightness: [58, 46],
 		notice: RETROAUDIT_NOTICE,
+	},
+	{
+		id: "repomaid",
+		word: "repomaid",
+		// Fresh emerald -> jade.
+		hue: [122, 166],
+		lightness: [48, 38],
+		notice: REPOMAID_NOTICE,
 	},
 ];
 
