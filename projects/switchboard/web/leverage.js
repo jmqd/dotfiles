@@ -14,10 +14,13 @@
 // A reading is what `GET /api/sessions/{id}/leverage` sends. Its `state` is
 // `off`, `unavailable`, `notCommits`, `noChanges`, `unread`, `waiting`,
 // `reading` (with `since`, in seconds) or `read` (with `record`). A record
-// is `{subject, session, startedAt, finishedAt, readers, outcome,
-// answers}`: each reader `{model, seconds, state, reply | why}`, the
-// outcome `ready` (with `report`), `empty`, `tooLarge` or `failed`, and
-// `answers` what was said of each flag, by its place in the report.
+// is `{subject, session, startedAt, finishedAt, readers, outcome, answers,
+// settled, again}`: each reader `{model, seconds, state, reply | why}`, the
+// outcome `ready` (with `report`), `empty`, `tooLarge` or `failed`,
+// `answers` what was said of each flag, by its place in the report,
+// `settled` what was said of the flags of earlier readings of the same
+// work, each `{title, decided, verdict, note}`, and `again` null or, when
+// reading the change again came to no report, `{at, why}`.
 
 /** A model as it is said aloud: without who serves it and how hard it thinks. */
 function leverageModelName(model) {
@@ -146,13 +149,19 @@ function leverageStatus(reading, now) {
     case "read": {
       const { outcome } = reading.record;
       const { read, failed } = leverageReaders(reading.record);
+      // A reader's own words may end in a full stop; the sentences here do.
+      const sentences = (parts) => parts.map((part) => `${part.replace(/[.\s]+$/, "")}.`).join(" ");
       const lost = failed.map((reader) => `${reader.name} failed: ${reader.why}`);
       switch (outcome.state) {
-        case "ready":
+        case "ready": {
+          // The report stands when reading the change again came to nothing.
+          const again = reading.record.again;
+          const fruitless = again ? [`Reading them again came to nothing: ${again.why}`] : [];
           return {
-            text: [`Read by ${leverageList(read)}`, ...lost].join(". ").concat("."),
+            text: sentences([`Read by ${leverageList(read)}`, ...lost, ...fruitless]),
             ask: "again",
           };
+        }
         case "empty":
           return { text: "These commits change nothing a model could read.", ask: "again" };
         case "tooLarge":
@@ -161,7 +170,7 @@ function leverageStatus(reading, now) {
             ask: "again",
           };
         case "failed":
-          return { text: [`The reading failed: ${outcome.why}`, ...lost].join(". ").concat("."), ask: "again" };
+          return { text: sentences([`The reading failed: ${outcome.why}`, ...lost]), ask: "again" };
         default:
           throw new Error(`unknown reading outcome ${outcome.state}`);
       }

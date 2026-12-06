@@ -191,8 +191,9 @@ test("a reading says in one line where it stands and what can be asked", () => {
     ask: "again",
   });
   // A reader that failed is named, with why: the report rests on the other.
+  // Its reason ends the sentence once, whether or not it brings a full stop.
   const one = read();
-  one.record.readers[1] = { model: NEON, seconds: 1, state: "failed", why: "RESOURCE_EXHAUSTED (code 429)" };
+  one.record.readers[1] = { model: NEON, seconds: 1, state: "failed", why: "RESOURCE_EXHAUSTED (code 429)." };
   assert.equal(
     leverageStatus(one, 0).text,
     "Read by claude-opus-5-5. gemini-4-neon failed: RESOURCE_EXHAUSTED (code 429).",
@@ -205,6 +206,13 @@ test("a reading says in one line where it stands and what can be asked", () => {
     text: "The reading failed: no reader answered.",
     ask: "again",
   });
+  // A report stands when reading the change again comes to nothing, and says so.
+  const stood = read();
+  stood.record.again = { at: 400, why: "no reader answered (gemini-4-neon: quota.)" };
+  assert.equal(
+    leverageStatus(stood, 0).text,
+    "Read by claude-opus-5-5 and gemini-4-neon. Reading them again came to nothing: no reader answered (gemini-4-neon: quota.).",
+  );
   assert.equal(leverageStatus(read({}, { state: "empty" }), 0).ask, "again");
   assert.throws(() => leverageStatus({ state: "novel" }, 0));
 });

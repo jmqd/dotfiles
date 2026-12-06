@@ -3301,12 +3301,31 @@ function reviewNodes(current, session, scope) {
   const cards = flags.length > 0 || blocks.length > 0;
   const next = queueNext(state.graph?.reviewQueue ?? [], session.id);
   const onward = next && leaderKeyCaps("review.queue");
+  // What was said of the flags of earlier readings of this work: a
+  // reading takes the place of the one before it, and these stand.
+  const settled = current.reading?.state === "read" ? (current.reading.record.settled ?? []) : [];
   return [
     reviewHeadNode(current, session, scope),
     leverageNodes(current, session, scope),
     cards && reviewKeysNode(),
     flags.length > 0 && el("h3", { class: "review-group" }, "Decisions for you"),
     flags,
+    settled.length > 0 && [
+      el("h3", { class: "review-group" }, "Answered on earlier readings"),
+      el(
+        "ul",
+        { class: "leverage-settled" },
+        settled.map((said) =>
+          el(
+            "li",
+            {},
+            el("strong", {}, said.title),
+            ` · ${leverageAnswerText(said)}`,
+            said.note && `: ${said.note}`,
+          ),
+        ),
+      ),
+    ],
     flags.length > 0 && blocks.length > 0 && el("h3", { class: "review-group" }, "Blocks"),
     blocks,
     onward &&

@@ -1006,7 +1006,8 @@ button.grey-pill:hover {
 .leverage-story, .leverage-names, .leverage-calls { margin: 0; padding-left: 22px; font-size: 12.5px; line-height: 1.5; }
 .leverage-names, .leverage-calls { list-style: none; padding-left: 0; }
 .leverage-calls { font-size: 12px; overflow-wrap: anywhere; }
-.leverage-names li.is-doubted { border-left: 3px solid var(--warn); padding-left: 7px; }
+.leverage-names li { border-left: 3px solid transparent; padding-left: 7px; }
+.leverage-names li.is-doubted { border-left-color: var(--warn); }
 .leverage-doubt { font-size: 12px; color: var(--warn); }
 .leverage-closed { margin: 8px 0 0; font-size: 12px; }
 .leverage-flag { border-left-color: var(--bad); }
@@ -1016,6 +1017,7 @@ button.grey-pill:hover {
 .leverage-line { margin: 0 0 3px; font-size: 12.5px; line-height: 1.45; }
 .leverage-label { display: inline-block; min-width: 82px; font-weight: 650; color: var(--muted); }
 .leverage-ask { margin: 6px 0 0; font-size: 13px; font-weight: 650; line-height: 1.45; }
+.leverage-settled { margin: 0 0 10px; padding-left: 18px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
 
 /* Workstream Summarization Board */
 #board-view {
