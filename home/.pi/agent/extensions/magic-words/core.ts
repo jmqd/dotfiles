@@ -47,6 +47,14 @@ const FLAKENOSIS_NOTICE = [
 	"- If it is a real issue caused by this PR: diagnose the issue, identify the root cause, and suggest a fix to address it.",
 ].join("\n");
 
+const PERFHUNT_NOTICE = [
+	"The user invoked the `perfhunt` keyword for a deep performance engineering pass (scoped to any path, subsystem, or workload they named, otherwise the hot paths of this repository).",
+	"",
+	"- Consult `~/src/dotfiles/skills/performance-rules.md` and (for Rust code) `~/src/dotfiles/skills/rust-performance-rules.md` when present, and cite rule IDs where they apply.",
+	"- Ground findings in profiling, benchmarks, or concrete hot-path analysis before optimizing. Prioritize structural, measurable wins (20%+ or order-of-magnitude): eliminating work, allocations/copies, data layout/cache misses, hot-path I/O, algorithms, and SIMD/parallelism where warranted.",
+	"- Compare each change against an unchanged baseline and verify behavior stays intact. Rank findings clearly; if implementing fixes, commit each verified improvement cleanly on its own.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -60,6 +68,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [335, 405],
 		lightness: [58, 46],
 		notice: FLAKENOSIS_NOTICE,
+	},
+	{
+		id: "perfhunt",
+		word: "perfhunt",
+		// Gold -> chartreuse -> electric lime.
+		hue: [52, 112],
+		lightness: [50, 42],
+		notice: PERFHUNT_NOTICE,
 	},
 ];
 

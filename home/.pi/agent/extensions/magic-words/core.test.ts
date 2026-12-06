@@ -131,14 +131,14 @@ test("registers highlighter on load and again on session_start so InteractiveMod
 	assert.equal(registeredBatches.length, 1);
 	assert.deepEqual(
 		registeredBatches[0]?.map((entry) => entry.word),
-		["workflowz", "flakenosis"],
+		["workflowz", ...CUSTOM_MAGIC_WORDS.map((entry) => entry.word)],
 	);
 
 	await fake.emitSessionStart();
 	assert.equal(registeredBatches.length, 2);
 	assert.deepEqual(
 		registeredBatches[1]?.map((entry) => entry.word),
-		["workflowz", "flakenosis"],
+		["workflowz", ...CUSTOM_MAGIC_WORDS.map((entry) => entry.word)],
 	);
 });
 
@@ -199,7 +199,16 @@ test("supports multiple custom magic words in one prompt and prefers omp runtime
 	);
 });
 
-test("flakenosis uses a hue range distinct from all built-in omp magic words", () => {
+test("every custom magic word triggers cleanly in prose, skips inline code, and has a unique hue range", () => {
+	const expectedWords = [
+		"flakenosis",
+		"perfhunt",
+	];
+	assert.deepEqual(
+		CUSTOM_MAGIC_WORDS.map((entry) => entry.word),
+		expectedWords,
+	);
+
 	const builtinRanges: Array<readonly [number, number]> = [
 		[0, 330],
 		[30, 150],
@@ -207,9 +216,35 @@ test("flakenosis uses a hue range distinct from all built-in omp magic words", (
 		[180, 235],
 		[300, 420],
 	];
-	const flakenosis = CUSTOM_MAGIC_WORDS.find((entry) => entry.id === "flakenosis");
-	assert.ok(flakenosis, "flakenosis definition should exist");
-	for (const range of builtinRanges) {
-		assert.notDeepEqual(flakenosis.hue, range);
+	const seenIds = new Set<string>();
+	const seenWords = new Set<string>();
+	const seenRanges = new Set<string>(builtinRanges.map(([a, b]) => `${a}:${b}`));
+
+	const fake = createFakeHost();
+	registerMagicWords(fake.host, CUSTOM_MAGIC_WORDS);
+
+	for (const entry of CUSTOM_MAGIC_WORDS) {
+		assert.equal(seenIds.has(entry.id), false, `Duplicate id: ${entry.id}`);
+		assert.equal(seenWords.has(entry.word), false, `Duplicate word: ${entry.word}`);
+		seenIds.add(entry.id);
+		seenWords.add(entry.word);
+
+		const rangeKey = `${entry.hue[0]}:${entry.hue[1]}`;
+		assert.equal(seenRanges.has(rangeKey), false, `Duplicate hue range ${rangeKey} on ${entry.word}`);
+		seenRanges.add(rangeKey);
+		assert.ok(entry.notice.trim().length > 0, `Empty notice for ${entry.word}`);
+
+		const matched = fake.emitBeforeAgentStart({ prompt: `${entry.word} src/engine` });
+		assert.deepEqual(
+			matched.map((r) => r.message.customType),
+			[`${entry.id}-notice`],
+		);
+		assert.equal(matched[0]?.message.display, false);
+		assert.equal(matched[0]?.message.attribution, "user");
+
+		assert.deepEqual(
+			fake.emitBeforeAgentStart({ prompt: `\`${entry.word}\` in code` }),
+			[],
+		);
 	}
 });

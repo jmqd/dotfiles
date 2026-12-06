@@ -29,8 +29,22 @@ import time
 from pathlib import Path
 from typing import Any
 
-FLAKE_RGB_RE = re.compile(r"(?:\x1b\[[0-9;]*38;2;[0-9;]+m[flakenosis]){6,}")
-WORKFLOWZ_RGB_RE = re.compile(r"(?:\x1b\[[0-9;]*38;2;[0-9;]+m[workflowz]){6,}")
+CUSTOM_WORDS = [
+    "flakenosis",
+    "perfhunt",
+]
+
+
+def rgb_word_re(word: str) -> re.Pattern[str]:
+    # Matches at least 4 characters of `word` colored with 24-bit RGB escapes
+    # (exact consecutive letter sequence so words cannot false-match each other).
+    sample = word[: min(len(word), 6)]
+    parts = [rf"(?:\x1b\[[0-9;]*38;2;[0-9;]+m){re.escape(ch)}" for ch in sample]
+    return re.compile("".join(parts))
+
+
+WORD_RGB_RES = {w: rgb_word_re(w) for w in [*CUSTOM_WORDS, "workflowz"]}
+FLAKE_RGB_RE = WORD_RGB_RES["flakenosis"]
 SPELLCHECK_UNDERLINE = "4:3;58:2::255:95:95mflakenosis"
 NOTICE_SENTINEL = "The user invoked the `flakenosis` keyword"
 
@@ -137,21 +151,19 @@ def test_interactive_tui_rainbow_shimmer(extension_src: Path) -> None:
             # Allow deferred session_start extension initialization to finish.
             drain_pty(master_fd, 0.5)
 
-            os.write(master_fd, b"flakenosis workflowz ")
+            all_words = [*CUSTOM_WORDS, "workflowz"]
+            os.write(master_fd, (" ".join(all_words) + " ").encode("utf-8"))
             shimmer_ok, prose_out = wait_for_pty_pattern(
                 master_fd,
-                lambda text: (
-                    len(set(FLAKE_RGB_RE.findall(text))) >= 3
-                    and len(set(WORKFLOWZ_RGB_RE.findall(text))) >= 3
+                lambda text: all(
+                    len(set(WORD_RGB_RES[w].findall(text))) >= 3 for w in all_words
                 ),
-                timeout_sec=5.0,
+                timeout_sec=6.0,
             )
             if not shimmer_ok:
-                flake_frames = len(set(FLAKE_RGB_RE.findall(prose_out)))
-                wf_frames = len(set(WORKFLOWZ_RGB_RE.findall(prose_out)))
+                counts = {w: len(set(WORD_RGB_RES[w].findall(prose_out))) for w in all_words}
                 raise AssertionError(
-                    f"Expected >=3 animated RGB shimmer frames for both flakenosis and workflowz "
-                    f"(got flakenosis={flake_frames}, workflowz={wf_frames})"
+                    f"Expected >=3 animated RGB shimmer frames for every magic word (got {counts})"
                 )
             if SPELLCHECK_UNDERLINE in prose_out:
                 raise AssertionError("flakenosis received a spellcheck error underline")
