@@ -38,6 +38,7 @@ CUSTOM_WORDS = [
     "repomaid",
     "grugship",
     "testrigor",
+    "tokenburn",
 ]
 
 

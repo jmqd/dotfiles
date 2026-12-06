@@ -106,6 +106,14 @@ const TESTRIGOR_NOTICE = [
 	"- Culling low-value tests: flag or remove tautological, redundant, or implementation-coupled tests that pin internal helpers, mock call order, or incidental formatting, aiming for the smallest suite that thoroughly proves behavior.",
 ].join("\n");
 
+const TOKENBURN_NOTICE = [
+	"The user invoked the `tokenburn` keyword for a thorough autonomous sweep aimed at high-confidence, high-value improvements across this repository (or any focus area or budget the user gave).",
+	"",
+	"- Systematically inspect the codebase for concrete, high-confidence wins: correctness bugs, measurable performance improvements, structural simplifications, and missing high-value regression tests.",
+	"- Prioritize strictly by impact and confidence; skip speculative refactors, churn, or low-signal nits.",
+	"- Verify every fix with the relevant tests and checks, and make one clean, focused commit per verified improvement as you go.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -175,6 +183,14 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		hue: [306, 344],
 		lightness: [56, 44],
 		notice: TESTRIGOR_NOTICE,
+	},
+	{
+		id: "tokenburn",
+		word: "tokenburn",
+		// Electric cyan -> violet -> hot magenta.
+		hue: [195, 325],
+		lightness: [56, 46],
+		notice: TOKENBURN_NOTICE,
 	},
 ];
 
