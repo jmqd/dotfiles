@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -209,6 +209,15 @@ impl std::fmt::Display for ResumeError {
     }
 }
 
+/// Outcome of a serialized auto-fork for an externally held donor session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoFork {
+    /// This caller spawned the new fork and should record `MarkSuperseded`.
+    Created(String),
+    /// Another concurrent caller already forked this donor into the hosted survivor.
+    Reused(String),
+}
+
 pub struct AcpHub {
     bins: AcpBinaries,
     state: Mutex<HubState>,
@@ -217,6 +226,8 @@ pub struct AcpHub {
     changed: Notify,
     /// Told each time a resume ends, whichever way.
     resumed: Notify,
+    /// Told each time an auto-fork ends, whichever way.
+    forked: Notify,
 }
 
 /// A resume under way. Dropping it lets the next one for the session start.
@@ -232,12 +243,35 @@ impl Drop for Resuming<'_> {
     }
 }
 
+/// An auto-fork under way for `donor`. Dropping without completion clears the
+/// in-flight marker so subsequent callers may retry.
+struct Forking<'a> {
+    hub: &'a AcpHub,
+    donor: String,
+    completed: bool,
+}
+
+impl Drop for Forking<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self.hub.lock();
+            if matches!(state.auto_forks.get(&self.donor), Some(None)) {
+                state.auto_forks.remove(&self.donor);
+            }
+        }
+        self.hub.forked.notify_waiters();
+    }
+}
+
 #[derive(Default)]
 struct HubState {
     counter: u64,
     sessions: HashMap<String, HostedSession>,
     /// Sessions a resume is under way for.
     resuming: HashSet<String>,
+    /// Donor sessions currently auto-forking (`None`) or already forked to a
+    /// hosted survivor (`Some(survivor)`).
+    auto_forks: HashMap<String, Option<String>>,
     permissions: HashMap<String, PendingPermission>,
 }
 
@@ -263,11 +297,51 @@ struct PendingPermission {
     peer: Arc<RpcPeer>,
 }
 
+#[derive(Debug)]
+struct RpcError {
+    /// JSON-RPC error code when the agent returned a structured error response;
+    /// `None` for transport failures (closed stdin, exited process, timeout).
+    code: Option<i64>,
+    message: String,
+}
+
+impl RpcError {
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    fn is_method_unsupported(&self) -> bool {
+        if self.code == Some(-32601) {
+            return true;
+        }
+        if self.code.is_some() {
+            let lower = self.message.to_ascii_lowercase();
+            return lower.contains("method not found")
+                || lower.contains("not supported")
+                || lower.contains("unsupported method")
+                || lower.contains("unknown method");
+        }
+        false
+    }
+}
+
+struct ManagedChild {
+    child: Child,
+    /// Process group id captured at spawn time (the child's own PID, since
+    /// `process_group(0)` made it the leader). Retained even after the leader
+    /// is reaped so surviving grandchildren can still be terminated.
+    pgid: Option<Pid>,
+    terminated: bool,
+}
+
 struct RpcPeer {
     tx: mpsc::Sender<String>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>,
     next_id: Mutex<u64>,
-    _child: Mutex<Child>,
+    child: Mutex<ManagedChild>,
 }
 
 /// An agent process that no session is registered for yet. Dropping it ends
@@ -282,18 +356,75 @@ struct Starting {
 impl Drop for Starting {
     fn drop(&mut self) {
         if !self.registered {
-            self.peer.kill();
+            self.peer.kill_now();
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalState {
+    /// Signal delivered; processes in the group may still be shutting down.
+    Signaled,
+    /// No processes remain in the group.
+    Gone,
+    /// On macOS/XNU, `killpg` returns `EPERM` while the group leader is mid-exit
+    /// (`P_WEXIT`) before `waitpid(WNOHANG)` observes it as a zombie.
+    Exiting,
+}
+
+/// Signals `pgid` with `sig`. Reaps a zombie leader on macOS `EPERM` so clean
+/// exits do not log spurious permission errors.
+fn signal_pgrp(child: &mut Child, pgid: Pid, sig: Signal, leader_gone: &mut bool) -> SignalState {
+    match kill_process_group(pgid, sig) {
+        Ok(()) => SignalState::Signaled,
+        Err(Errno::SRCH) => SignalState::Gone,
+        Err(Errno::PERM) => {
+            if !*leader_gone && matches!(child.try_wait(), Ok(Some(_))) {
+                *leader_gone = true;
+                return match kill_process_group(pgid, sig) {
+                    Ok(()) => SignalState::Signaled,
+                    Err(Errno::SRCH) | Err(Errno::PERM) => SignalState::Gone,
+                    Err(err) => {
+                        eprintln!("cannot stop ACP process group {}: {err}", pgid.as_raw_pid());
+                        SignalState::Gone
+                    }
+                };
+            }
+            if *leader_gone {
+                SignalState::Gone
+            } else {
+                SignalState::Exiting
+            }
+        }
+        Err(err) => {
+            eprintln!("cannot stop ACP process group {}: {err}", pgid.as_raw_pid());
+            SignalState::Gone
+        }
+    }
+}
+
+fn pgrp_alive(child: &mut Child, pgid: Pid, leader_gone: &mut bool) -> bool {
+    match test_kill_process_group(pgid) {
+        Ok(()) => true,
+        Err(Errno::SRCH) => false,
+        Err(Errno::PERM) => {
+            if !*leader_gone && matches!(child.try_wait(), Ok(Some(_))) {
+                *leader_gone = true;
+                return test_kill_process_group(pgid).is_ok();
+            }
+            !*leader_gone
+        }
+        Err(_) => false,
+    }
+}
+
 impl RpcPeer {
-    async fn request(
+    async fn request_rpc(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RpcError> {
         let (id, rx) = {
             let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
             *next += 1;
@@ -316,19 +447,30 @@ impl RpcPeer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
-            return Err("ACP process closed its input".into());
+            return Err(RpcError::transport("ACP process closed its input"));
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("ACP process exited before answering".into()),
+            Ok(Err(_)) => Err(RpcError::transport("ACP process exited before answering")),
             Err(_) => {
                 self.pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
-                Err(format!("ACP {method} timed out"))
+                Err(RpcError::transport(format!("ACP {method} timed out")))
             }
         }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.request_rpc(method, params, timeout)
+            .await
+            .map_err(|err| err.message)
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -355,30 +497,89 @@ impl RpcPeer {
             .map_err(|_| "ACP process closed its input".to_owned())
     }
 
-    fn kill(&self) {
-        let mut child = self._child.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pid) = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw)
-        {
-            // Kill the entire process group so grandchildren holding stdout exit too.
-            // The agent runs in its own group (`process_group(0)`), so its pid is the group id.
-            // ESRCH means the group already exited.
-            if let Err(err) = kill_process_group(pid, Signal::TERM)
-                && err != Errno::SRCH
-            {
-                eprintln!("cannot stop ACP process group {}: {err}", pid.as_raw_pid());
+    /// Gracefully stops the agent process group (`SIGTERM`), waits briefly for
+    /// clean exit, and escalates to `SIGKILL` on the entire process group if
+    /// the leader or any grandchild survives.
+    async fn terminate(&self) {
+        let (pgid, mut leader_gone) = {
+            let mut mc = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if mc.terminated {
+                return;
+            }
+            let mut leader_gone = matches!(mc.child.try_wait(), Ok(Some(_)));
+            let state = match mc.pgid {
+                Some(pgid) => signal_pgrp(&mut mc.child, pgid, Signal::TERM, &mut leader_gone),
+                None => SignalState::Gone,
+            };
+            if leader_gone && state == SignalState::Gone {
+                mc.terminated = true;
+                return;
+            }
+            (mc.pgid, leader_gone)
+        };
+
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let mut mc = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if mc.terminated {
+                return;
+            }
+            if !leader_gone {
+                leader_gone = matches!(mc.child.try_wait(), Ok(Some(_)));
+            }
+            let group_alive = match pgid {
+                Some(pgid) => pgrp_alive(&mut mc.child, pgid, &mut leader_gone),
+                None => false,
+            };
+            if leader_gone && !group_alive {
+                mc.terminated = true;
+                return;
             }
         }
-        drop(child.start_kill());
-        drop(child.try_wait());
+
+        let mut mc = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if mc.terminated {
+            return;
+        }
+        if !leader_gone {
+            leader_gone = matches!(mc.child.try_wait(), Ok(Some(_)));
+        }
+        if let Some(pgid) = pgid {
+            signal_pgrp(&mut mc.child, pgid, Signal::KILL, &mut leader_gone);
+        }
+        if !leader_gone {
+            drop(mc.child.start_kill());
+            drop(mc.child.try_wait());
+        }
+        mc.terminated = true;
+    }
+
+    /// Synchronous teardown used from `Drop`: reaps an already-exited leader
+    /// first to avoid macOS zombie `EPERM`, then sends `SIGTERM` followed by
+    /// `SIGKILL` to the process group if anything remains alive.
+    fn kill_now(&self) {
+        let mut mc = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if mc.terminated {
+            return;
+        }
+        let mut leader_gone = matches!(mc.child.try_wait(), Ok(Some(_)));
+        if let Some(pgid) = mc.pgid
+            && signal_pgrp(&mut mc.child, pgid, Signal::TERM, &mut leader_gone)
+                == SignalState::Signaled
+        {
+            signal_pgrp(&mut mc.child, pgid, Signal::KILL, &mut leader_gone);
+        }
+        if !leader_gone {
+            drop(mc.child.start_kill());
+            drop(mc.child.try_wait());
+        }
+        mc.terminated = true;
     }
 }
 
 impl Drop for RpcPeer {
     fn drop(&mut self) {
-        self.kill();
+        self.kill_now();
     }
 }
 
@@ -391,7 +592,24 @@ impl AcpHub {
             partials: broadcast::Sender::new(64),
             changed: Notify::new(),
             resumed: Notify::new(),
+            forked: Notify::new(),
         })
+    }
+
+    /// Validates that `harness` exposes an ACP server and its binary is
+    /// executable before performing side effects such as creating a worktree.
+    pub fn check_startable(&self, harness: HarnessKind) -> Result<(), String> {
+        let (program, _) = self.bins.command_for(harness)?;
+        if let Some(why) = absent(program) {
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    /// Clears any remembered auto-fork mapping for `donor` (e.g. after
+    /// `UnmarkSuperseded`).
+    pub fn clear_auto_fork(&self, donor: &str) {
+        self.lock().auto_forks.remove(donor);
     }
 
     pub fn views(&self) -> watch::Receiver<Arc<AcpStateView>> {
@@ -532,12 +750,14 @@ impl AcpHub {
             "cwd": cwd.as_str(),
             "mcpServers": [],
         });
-        if starting
+        if let Err(err) = starting
             .peer
-            .request("session/resume", params.clone(), SESSION_RPC_TIMEOUT)
+            .request_rpc("session/resume", params.clone(), SESSION_RPC_TIMEOUT)
             .await
-            .is_err()
         {
+            if !err.is_method_unsupported() {
+                return Err(ResumeError::Failed(err.message));
+            }
             starting
                 .peer
                 .request("session/load", params, SESSION_RPC_TIMEOUT)
@@ -603,6 +823,50 @@ impl AcpHub {
                 .await?;
         }
         Ok(full_id)
+    }
+
+    /// Serializes automatic forking of an externally held donor session so
+    /// concurrent prompts spawn at most one fork and reuse the hosted survivor.
+    pub async fn fork_or_reuse(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        donor_session_id: &str,
+        cwd: &WorkDir,
+    ) -> Result<AutoFork, String> {
+        let mut forking = loop {
+            let settled = self.forked.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            {
+                let mut state = self.lock();
+                match state.auto_forks.get(donor_session_id) {
+                    Some(Some(survivor)) if state.sessions.contains_key(survivor) => {
+                        return Ok(AutoFork::Reused(survivor.clone()));
+                    }
+                    Some(None) => {}
+                    Some(Some(_)) | None => {
+                        state.auto_forks.insert(donor_session_id.to_owned(), None);
+                        break Forking {
+                            hub: self,
+                            donor: donor_session_id.to_owned(),
+                            completed: false,
+                        };
+                    }
+                }
+            }
+            settled.await;
+        };
+        let survivor = self
+            .fork_session(harness, donor_session_id, cwd, None)
+            .await?;
+        {
+            let mut state = self.lock();
+            state
+                .auto_forks
+                .insert(donor_session_id.to_owned(), Some(survivor.clone()));
+            forking.completed = true;
+        }
+        Ok(AutoFork::Created(survivor))
     }
 
     /// Sends a message to an ACP-hosted session. A session takes one prompt
@@ -771,6 +1035,9 @@ impl AcpHub {
                 .sessions
                 .remove(session_id)
                 .ok_or("session is not hosted over ACP")?;
+            state
+                .auto_forks
+                .retain(|_, survivor| survivor.as_deref() != Some(session_id));
             let withdrawn = take_permissions(&mut state, session_id);
             self.publish(&state);
             (hosted, withdrawn)
@@ -786,7 +1053,7 @@ impl AcpHub {
                 )
                 .await,
         );
-        hosted.peer.kill();
+        hosted.peer.terminate().await;
         self.changed.notify_one();
         Ok(())
     }
@@ -854,12 +1121,20 @@ impl AcpHub {
         let (tx, rx) = mpsc::channel::<String>(32);
         tokio::spawn(write_lines(stdin, rx));
 
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw);
         let starting = Starting {
             peer: Arc::new(RpcPeer {
                 tx,
                 pending: Mutex::default(),
                 next_id: Mutex::new(0),
-                _child: Mutex::new(child),
+                child: Mutex::new(ManagedChild {
+                    child,
+                    pgid,
+                    terminated: false,
+                }),
             }),
             registered: false,
         };
@@ -946,12 +1221,16 @@ impl AcpHub {
                     .remove(&num);
                 if let Some(waiter) = waiter {
                     let outcome = if let Some(err) = msg.get("error") {
+                        let code = err.get("code").and_then(Value::as_i64);
                         let reason = err
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("ACP error")
                             .to_owned();
-                        Err(reason)
+                        Err(RpcError {
+                            code,
+                            message: reason,
+                        })
                     } else {
                         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                     };
@@ -1104,7 +1383,20 @@ impl AcpHub {
         let mut state = self.lock();
         let before_sessions = state.sessions.len();
         let before_perms = state.permissions.len();
+        let gone_ids: HashSet<String> = state
+            .sessions
+            .iter()
+            .filter(|(_, s)| Arc::ptr_eq(&s.peer, peer))
+            .map(|(id, _)| id.clone())
+            .collect();
         state.sessions.retain(|_, s| !Arc::ptr_eq(&s.peer, peer));
+        if !gone_ids.is_empty() {
+            state.auto_forks.retain(|_, survivor| {
+                survivor
+                    .as_deref()
+                    .is_none_or(|sid| !gone_ids.contains(sid))
+            });
+        }
         state.permissions.retain(|_, p| !Arc::ptr_eq(&p.peer, peer));
         if state.sessions.len() != before_sessions || state.permissions.len() != before_perms {
             self.publish(&state);
@@ -1257,6 +1549,8 @@ async fn read_lines(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -1264,5 +1558,200 @@ mod tests {
         let mut s = format!("prefix{}", "漢".repeat(10));
         trim_tail_chars(&mut s, 5);
         assert_eq!(s, "漢".repeat(5));
+    }
+
+    #[test]
+    fn rpc_error_method_unsupported_distinguishes_method_not_found_from_domain_and_transport() {
+        assert!(
+            RpcError {
+                code: Some(-32601),
+                message: "anything".into(),
+            }
+            .is_method_unsupported()
+        );
+        assert!(
+            RpcError {
+                code: Some(-32000),
+                message: "Method not supported by agent".into(),
+            }
+            .is_method_unsupported()
+        );
+        assert!(!RpcError::transport("ACP session/resume timed out").is_method_unsupported());
+        assert!(
+            !RpcError {
+                code: Some(-32000),
+                message: "session transcript corrupted".into(),
+            }
+            .is_method_unsupported()
+        );
+        assert!(
+            !RpcError {
+                code: Some(-32602),
+                message: "invalid params".into(),
+            }
+            .is_method_unsupported()
+        );
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn hub_with_omp(omp: PathBuf) -> Arc<AcpHub> {
+        AcpHub::new(AcpBinaries {
+            omp,
+            agy: PathBuf::from("/nonexistent/agy"),
+            gemini: PathBuf::from("/nonexistent/gemini"),
+            claude_acp: PathBuf::from("/nonexistent/claude-agent-acp"),
+        })
+    }
+
+    #[tokio::test]
+    async fn resume_session_preserves_domain_error_and_falls_back_only_on_method_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let log = dir.path().join("rpc.log");
+
+        // 1. Agent returns a domain error (-32000) from session/resume: must NOT call session/load.
+        let domain_err_omp = write_script(
+            dir.path(),
+            "omp-domain-err",
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+*lease*) printf '{{"held":[],"unknown":[]}}\n'; exit 0 ;;
+esac
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+  *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  *'"method":"session/resume"'*) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"corrupt transcript"}}}}\n' "$id" ;;
+  *'"method":"session/load"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                log.display()
+            ),
+        );
+        let hub = hub_with_omp(domain_err_omp);
+        let err = hub
+            .resume_session(HarnessKind::Omp, "s1", &cwd)
+            .await
+            .unwrap_err();
+        match err {
+            ResumeError::Failed(msg) => assert_eq!(msg, "corrupt transcript"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !logged.contains("session/load"),
+            "domain error must not trigger session/load fallback: {logged}"
+        );
+
+        // 2. Agent returns -32601 Method not found from session/resume: DOES fall back to session/load.
+        let log2 = dir.path().join("rpc2.log");
+        let unsupported_omp = write_script(
+            dir.path(),
+            "omp-method-not-found",
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+*lease*) printf '{{"held":[],"unknown":[]}}\n'; exit 0 ;;
+esac
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+  *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  *'"method":"session/resume"'*) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"Method not found"}}}}\n' "$id" ;;
+  *'"method":"session/load"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  *'"method":"session/close"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"; exit 0 ;;
+  esac
+done
+"#,
+                log2.display()
+            ),
+        );
+        let hub2 = hub_with_omp(unsupported_omp);
+        let sid = hub2
+            .resume_session(HarnessKind::Omp, "s2", &cwd)
+            .await
+            .unwrap();
+        assert_eq!(sid, "s2");
+        let logged2 = std::fs::read_to_string(&log2).unwrap();
+        assert!(logged2.contains("session/load"), "{logged2}");
+        hub2.close_session("s2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_session_kills_grandchild_ignoring_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+
+        let omp = write_script(
+            dir.path(),
+            "omp-grandchild",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+  *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  *'"method":"session/new"'*)
+    /bin/sh -c 'trap "" TERM; echo $$ > "{}"; sleep 30' </dev/null >/dev/null 2>&1 &
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"gc-1"}}}}\n' "$id"
+    ;;
+  *'"method":"session/close"'*)
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+    exit 0
+    ;;
+  esac
+done
+"#,
+                grandchild_pid_file.display()
+            ),
+        );
+        let hub = hub_with_omp(omp);
+        let sid = hub
+            .create_session(HarnessKind::Omp, &cwd, None)
+            .await
+            .unwrap();
+        // Wait until the grandchild writes its pid.
+        let mut gc_pid = None;
+        for _ in 0..50 {
+            if let Ok(raw) = std::fs::read_to_string(&grandchild_pid_file)
+                && let Ok(n) = raw.trim().parse::<i32>()
+            {
+                gc_pid = Pid::from_raw(n);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let gc_pid = gc_pid.expect("grandchild should have recorded its pid");
+        assert!(
+            rustix::process::test_kill_process(gc_pid).is_ok(),
+            "grandchild should be alive before close_session"
+        );
+
+        hub.close_session(&sid).await.unwrap();
+        // Give the kernel a brief moment to reap the SIGKILLed grandchild.
+        let mut dead = false;
+        for _ in 0..40 {
+            if rustix::process::test_kill_process(gc_pid) == Err(Errno::SRCH) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            dead,
+            "grandchild {} survived close_session SIGKILL escalation",
+            gc_pid.as_raw_pid()
+        );
     }
 }

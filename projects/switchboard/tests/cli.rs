@@ -7974,3 +7974,174 @@ fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
         "pin missing from immediate graph read: {g2}"
     );
 }
+
+#[test]
+fn concurrent_prompts_to_external_live_tui_spawn_only_one_fork() {
+    let world = World::new();
+    world.session("s-ext", "External terminal", &[user("u1", "start")]);
+    world.hold(&["s-ext"]);
+    // `slow_start` delays `initialize` so two concurrent prompts overlap while
+    // the first auto-fork is still in flight.
+    let agent = world.acp_agent(AcpAgent {
+        slow_start: true,
+        ..AcpAgent::default()
+    });
+    let server = world.serve();
+    let _ = server.wait_for(|g| session(g, "s-ext")["controlMode"] == "externalLiveTui");
+
+    let bearer = format!("Bearer {}", server.token);
+    let (r1, r2) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            server.send(
+                "POST",
+                "/api/actions",
+                &[("Authorization", bearer.as_str())],
+                &json!({"type": "sessionPrompt", "session": "s-ext", "text": "first prompt"})
+                    .to_string(),
+            )
+        });
+        let b = scope.spawn(|| {
+            server.send(
+                "POST",
+                "/api/actions",
+                &[("Authorization", bearer.as_str())],
+                &json!({"type": "sessionPrompt", "session": "s-ext", "text": "second prompt"})
+                    .to_string(),
+            )
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(r1.status, 200, "{}", r1.body);
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    let b2: Value = serde_json::from_str(&r2.body).unwrap();
+    assert_eq!(b1["sessionId"], "acp-fork-1");
+    assert_eq!(b2["sessionId"], "acp-fork-1");
+
+    // Both prompts must have reached the single spawned fork agent.
+    let log = logged(&agent.log, "second prompt");
+    assert!(log.contains("first prompt"), "{log}");
+    assert_eq!(
+        log.matches(r#""method":"session/fork""#).count(),
+        1,
+        "expected a single session/fork call: {log}"
+    );
+    let pids = fs::read_to_string(&agent.pids).unwrap();
+    assert_eq!(
+        pids.lines().count(),
+        1,
+        "expected only one ACP agent process, got: {pids}"
+    );
+}
+
+#[test]
+fn spawn_worktree_session_validates_harness_and_rolls_back_on_acp_failure() {
+    let world = World::new();
+    let repo = world.path("real-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let real_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    real_git(&["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    real_git(&["add", "README.md"]);
+    real_git(&["commit", "-m", "initial"]);
+    // Create a pre-existing branch to verify rollback preserves existing branches.
+    real_git(&["branch", "feat/preexisting"]);
+
+    let _agent = world.acp_agent(AcpAgent {
+        refuses_sessions: true,
+        ..AcpAgent::default()
+    });
+    let git_path = Command::new("which")
+        .arg("git")
+        .output()
+        .expect("which git");
+    let git_bin = String::from_utf8(git_path.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let server = world.serve_with(&["--git-bin", &git_bin]);
+
+    // 1. Unsupported ACP harness (`codex`) fails before creating any worktree or branch.
+    let bad_wt = world.path("wt-codex");
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({
+            "type": "spawnWorktreeSession",
+            "sourceCwd": repo.to_str().unwrap(),
+            "branch": "feat/no-acp",
+            "worktreePath": bad_wt.to_str().unwrap(),
+            "harness": "codex"
+        }),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(!bad_wt.exists(), "worktree must not be created for codex");
+    let branches = real_git(&["branch", "--list", "feat/no-acp"]);
+    assert!(
+        branches.trim().is_empty(),
+        "branch must not exist: {branches}"
+    );
+
+    // 2. Failing ACP `session/new` rolls back the created worktree AND newly-created branch.
+    let rollback_wt = world.path("wt-rollback");
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({
+            "type": "spawnWorktreeSession",
+            "sourceCwd": repo.to_str().unwrap(),
+            "branch": "feat/rollback",
+            "worktreePath": rollback_wt.to_str().unwrap(),
+            "harness": "omp"
+        }),
+    );
+    assert_eq!(status, 502, "{body}");
+    assert!(
+        !rollback_wt.exists(),
+        "worktree should be removed after ACP failure"
+    );
+    let branches = real_git(&["branch", "--list", "feat/rollback"]);
+    assert!(
+        branches.trim().is_empty(),
+        "newly created branch should be deleted on rollback: {branches}"
+    );
+
+    // 3. Failing ACP `session/new` on a pre-existing branch removes the worktree
+    // but preserves the pre-existing branch.
+    let preexisting_wt = world.path("wt-preexisting");
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({
+            "type": "spawnWorktreeSession",
+            "sourceCwd": repo.to_str().unwrap(),
+            "branch": "feat/preexisting",
+            "worktreePath": preexisting_wt.to_str().unwrap(),
+            "harness": "omp"
+        }),
+    );
+    assert_eq!(status, 502, "{body}");
+    assert!(
+        !preexisting_wt.exists(),
+        "worktree should be removed after ACP failure"
+    );
+    let branches = real_git(&["branch", "--list", "feat/preexisting"]);
+    assert!(
+        branches.contains("feat/preexisting"),
+        "pre-existing branch must be preserved on rollback: {branches}"
+    );
+}

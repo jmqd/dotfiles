@@ -555,14 +555,24 @@ fn is_valid_branch_name(branch: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'/' | b'.'))
 }
 
+/// A sibling worktree created by [`create_sibling_worktree`], carrying enough
+/// provenance to roll it back cleanly if downstream session setup fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedWorktree {
+    pub repo_root: String,
+    pub path: String,
+    pub branch: String,
+    pub created_branch: bool,
+}
+
 /// Creates a sibling git worktree on `branch` from `source_cwd` and returns
-/// the canonical path of the new worktree.
+/// the canonical path of the new worktree plus rollback metadata.
 pub async fn create_sibling_worktree(
     git: &Path,
     source_cwd: &str,
     branch: &str,
     target_path: Option<&str>,
-) -> Result<String, String> {
+) -> Result<CreatedWorktree, String> {
     let branch = branch.trim();
     if !is_valid_branch_name(branch) {
         return Err(format!("invalid branch name {branch:?}"));
@@ -616,7 +626,9 @@ pub async fn create_sibling_worktree(
         Duration::from_secs(20),
     )
     .await?;
-    if !created.success {
+    let created_branch = if created.success {
+        true
+    } else {
         let existing = run(
             git,
             &["-C", &root, "worktree", "add", &dest_str, branch],
@@ -634,11 +646,52 @@ pub async fn create_sibling_worktree(
             };
             return Err(format!("git worktree add failed: {reason}"));
         }
-    }
-    Ok(std::fs::canonicalize(&dest)
+        false
+    };
+    let path = std::fs::canonicalize(&dest)
         .ok()
         .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or(dest_str))
+        .unwrap_or(dest_str);
+    Ok(CreatedWorktree {
+        repo_root: root,
+        path,
+        branch: branch.to_owned(),
+        created_branch,
+    })
+}
+
+/// Rolls back a worktree created by [`create_sibling_worktree`], deleting the
+/// branch only if [`create_sibling_worktree`] created it.
+pub async fn remove_sibling_worktree(git: &Path, created: &CreatedWorktree) {
+    drop(
+        run(
+            git,
+            &[
+                "-C",
+                &created.repo_root,
+                "worktree",
+                "remove",
+                "--force",
+                &created.path,
+            ],
+            None,
+            None,
+            Duration::from_secs(20),
+        )
+        .await,
+    );
+    if created.created_branch {
+        drop(
+            run(
+                git,
+                &["-C", &created.repo_root, "branch", "-D", &created.branch],
+                None,
+                None,
+                Duration::from_secs(10),
+            )
+            .await,
+        );
+    }
 }
 
 #[cfg(test)]

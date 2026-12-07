@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
-use crate::acp::{AcpHub, DeliveryMode, ResumeError, WorkDir};
+use crate::acp::{AcpHub, AutoFork, DeliveryMode, ResumeError, WorkDir};
 use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
@@ -1331,30 +1331,36 @@ async fn deliver_prompt(
             resumed: true,
         });
     }
-    let forked = shared
+    let auto_fork = shared
         .acp
-        .fork_session(harness, &session, &cwd, None)
+        .fork_or_reuse(harness, &session, &cwd)
         .await
         .map_err(gateway)?;
+    let (forked, created_fork) = match auto_fork {
+        AutoFork::Created(sid) => (sid, true),
+        AutoFork::Reused(sid) => (sid, false),
+    };
     shared
         .acp
         .prompt(&forked, text, id, deliver_as)
         .await
         .map_err(gateway)?;
-    let (reply, answer) = oneshot::channel();
-    if shared
-        .jobs
-        .send(Job::Mutate {
-            mutation: Box::new(Mutation::MarkSuperseded {
-                donor: session.clone(),
-                survivor: forked.clone(),
-            }),
-            reply,
-        })
-        .await
-        .is_ok()
-    {
-        drop(answer.await);
+    if created_fork {
+        let (reply, answer) = oneshot::channel();
+        if shared
+            .jobs
+            .send(Job::Mutate {
+                mutation: Box::new(Mutation::MarkSuperseded {
+                    donor: session.clone(),
+                    survivor: forked.clone(),
+                }),
+                reply,
+            })
+            .await
+            .is_ok()
+        {
+            drop(answer.await);
+        }
     }
     Ok(Delivered {
         session: forked,
@@ -2166,6 +2172,7 @@ async fn dispatch_action(
             if !links::valid_id(&donor) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
+            shared.acp.clear_auto_fork(&donor);
             run_mutation(&shared, Mutation::UnmarkSuperseded { donor }).await
         }
         DaemonAction::OpenUrl { url } => {
@@ -2299,7 +2306,10 @@ async fn dispatch_action(
             } else {
                 source_cwd
             };
-            let wt_path = match worktree::create_sibling_worktree(
+            if let Err(why) = shared.acp.check_startable(harness) {
+                return failure(StatusCode::BAD_REQUEST, &why);
+            }
+            let created = match worktree::create_sibling_worktree(
                 &shared.git_bin,
                 &chosen_source,
                 &branch,
@@ -2307,12 +2317,15 @@ async fn dispatch_action(
             )
             .await
             {
-                Ok(p) => p,
+                Ok(created) => created,
                 Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
             };
-            let cwd = match WorkDir::parse(&wt_path) {
+            let cwd = match WorkDir::parse(&created.path) {
                 Ok(cwd) => cwd,
-                Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+                Err(why) => {
+                    worktree::remove_sibling_worktree(&shared.git_bin, &created).await;
+                    return failure(StatusCode::BAD_REQUEST, &why);
+                }
             };
             let init = prompt
                 .filter(|p| !p.trim().is_empty())
@@ -2332,9 +2345,12 @@ async fn dispatch_action(
                         )
                         .await;
                     }
-                    Json(actions::ok_session_response(sid, Some(wt_path))).into_response()
+                    Json(actions::ok_session_response(sid, Some(created.path))).into_response()
                 }
-                Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+                Err(why) => {
+                    worktree::remove_sibling_worktree(&shared.git_bin, &created).await;
+                    failure(StatusCode::BAD_GATEWAY, &why)
+                }
             }
         }
         DaemonAction::AcpResume { session, cwd } => {
