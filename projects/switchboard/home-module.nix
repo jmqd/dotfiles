@@ -324,7 +324,7 @@ in
     systemd.user.services.switchboard = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       Unit.Description = "switchboard session page";
       Service = {
-        ExecStart = lib.escapeShellArgs command;
+        ExecStart = "${pkgs.writeShellScript "switchboard-serve" "exec ${lib.escapeShellArgs command}"}";
         Environment = lib.mapAttrsToList (name: value: "${name}=${value}") environment;
         Restart = "on-failure";
         RestartSec = 5;

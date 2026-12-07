@@ -379,8 +379,13 @@ impl ReviewQueue {
 
     /// The sessions among `sessions` whose commits are to be looked at:
     /// never yet, or since their head moved, or long enough ago that
-    /// blocks may have been approved since. Each is taken as started.
+    /// blocks may have been approved since or a transient failure cleared.
+    /// Each is taken as started.
     pub fn due_scans(&mut self, sessions: &[SessionView]) -> Vec<(String, ScanKey)> {
+        self.due_scans_at(sessions, Instant::now())
+    }
+
+    fn due_scans_at(&mut self, sessions: &[SessionView], now: Instant) -> Vec<(String, ScanKey)> {
         if !self.settings.scan {
             return Vec::new();
         }
@@ -408,10 +413,14 @@ impl ReviewQueue {
                 started: session.created.clone(),
             };
             let fresh = self.scans.get(&session.id).is_some_and(|scanned| {
-                let counted = scanned.work.as_ref().is_some_and(
-                    |work| matches!(work.blocks, Blocks::Counted { pending, .. } if pending > 0),
-                );
-                let old = counted && scanned.at.elapsed() > SCAN_TTL;
+                let can_change = match &scanned.work {
+                    None => true,
+                    Some(work) => match work.blocks {
+                        Blocks::Counted { pending, .. } => pending > 0,
+                        Blocks::Unknown { .. } => true,
+                    },
+                };
+                let old = can_change && now.saturating_duration_since(scanned.at) > SCAN_TTL;
                 scanned.key == key && !scanned.stale && !old
             });
             if !fresh {
@@ -473,16 +482,14 @@ impl ReviewQueue {
                 })
             })
             .collect();
-        entries.sort_by(|a, b| {
-            let key = |entry: &Entry| {
-                (
-                    entry.work.subject.worktree.clone(),
-                    entry.work.commits.unwrap_or(u64::MAX),
-                    entry.session.clone(),
-                )
-            };
-            key(a).cmp(&key(b))
-        });
+        fn entry_key(entry: &Entry) -> (&str, u64, &str) {
+            (
+                entry.work.subject.worktree.as_str(),
+                entry.work.commits.unwrap_or(u64::MAX),
+                entry.session.as_str(),
+            )
+        }
+        entries.sort_by(|a, b| entry_key(a).cmp(&entry_key(b)));
         entries
     }
 
@@ -813,4 +820,188 @@ pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Opti
         changed,
         blocks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::TitleOrigin;
+    use crate::harness::{ControlMode, HarnessKind};
+    use crate::review::Oid;
+    use crate::worktree::WorktreeView;
+
+    fn live_session(id: &str, worktree: &str, head: &str) -> SessionView {
+        SessionView {
+            id: id.to_owned(),
+            harness: HarnessKind::Omp,
+            root: "/tmp/sessions".into(),
+            control_mode: ControlMode::BridgeAttached,
+            resume_command: None,
+            cwd: worktree.to_owned(),
+            folder: worktree.to_owned(),
+            repository: Some("acme/widgets".into()),
+            branch: Some("feat/test".into()),
+            worktree: Some(WorktreeView {
+                id: format!("wt-{worktree}"),
+                path: worktree.to_owned(),
+                folder: worktree.to_owned(),
+                head_oid: Some(head.to_owned()),
+                ahead: 1,
+                behind: 0,
+                dirty_count: 0,
+                modified_files: Vec::new(),
+            }),
+            title: id.to_owned(),
+            title_origin: TitleOrigin::Prompt,
+            topic: None,
+            short_summary: None,
+            summary: None,
+            initiative: None,
+            workstream_id: None,
+            unread: false,
+            liveness: Liveness::Live,
+            activity: Activity::Idle,
+            tty: None,
+            subagents: 0,
+            created: Some("2026-12-05T00:00:00Z".into()),
+            modified: 1_700_000_000_000,
+            unsupported: false,
+            superseded_by: None,
+            objects: Vec::new(),
+            related: Vec::new(),
+        }
+    }
+
+    fn sample_work(worktree: &str, head_hex: &str, commits: Option<u64>, blocks: Blocks) -> Work {
+        Work {
+            subject: Subject {
+                worktree: worktree.to_owned(),
+                base: None,
+                head: Oid::parse(head_hex).unwrap(),
+                paths: Vec::new(),
+            },
+            branch: Some("feat/test".into()),
+            mixed: false,
+            commits,
+            changed: None,
+            blocks,
+        }
+    }
+
+    #[test]
+    fn due_scans_retries_unknown_blocks_and_empty_scans_after_ttl() {
+        let head = "a".repeat(40);
+        let sessions = vec![
+            live_session("s-unknown", "/wt/a", &head),
+            live_session("s-none", "/wt/b", &head),
+            live_session("s-pending", "/wt/c", &head),
+            live_session("s-done", "/wt/d", &head),
+        ];
+        let mut queue = ReviewQueue::new(Settings {
+            scan: true,
+            readers: None,
+            auto: false,
+        });
+
+        // Initial pass picks up all 4 sessions (capped by SCANS_AT_ONCE = 3 at a time).
+        let first_batch = queue.due_scans(&sessions);
+        assert_eq!(first_batch.len(), 3);
+        for (sid, key) in first_batch {
+            let work = match sid.as_str() {
+                "s-unknown" => Some(sample_work(
+                    "/wt/a",
+                    &head,
+                    Some(1),
+                    Blocks::Unknown {
+                        why: "trueflow crashed".into(),
+                    },
+                )),
+                "s-none" => None,
+                "s-pending" => Some(sample_work(
+                    "/wt/c",
+                    &head,
+                    Some(2),
+                    Blocks::Counted {
+                        pending: 2,
+                        seconds: 40,
+                    },
+                )),
+                other => panic!("unexpected session {other}"),
+            };
+            queue.scanned(sid, key, work);
+        }
+        let second_batch = queue.due_scans(&sessions);
+        assert_eq!(second_batch.len(), 1);
+        let (sid, key) = second_batch.into_iter().next().unwrap();
+        assert_eq!(sid, "s-done");
+        queue.scanned(
+            sid,
+            key,
+            Some(sample_work(
+                "/wt/d",
+                &head,
+                Some(1),
+                Blocks::Counted {
+                    pending: 0,
+                    seconds: 0,
+                },
+            )),
+        );
+
+        // Immediately after scanning, nothing is due.
+        assert!(queue.due_scans_at(&sessions, Instant::now()).is_empty());
+
+        // Past SCAN_TTL, Unknown, None, and pending>0 retry, while pending==0 stays fresh.
+        let expired_now = Instant::now() + SCAN_TTL + Duration::from_secs(1);
+        let due_ids: Vec<String> = queue
+            .due_scans_at(&sessions, expired_now)
+            .into_iter()
+            .map(|(sid, _)| sid)
+            .collect();
+        assert_eq!(due_ids, ["s-unknown", "s-none", "s-pending"]);
+    }
+
+    #[test]
+    fn entries_sort_by_worktree_commits_then_session() {
+        let head = "b".repeat(40);
+        let sessions = vec![
+            live_session("s-z", "/wt/b", &head),
+            live_session("s-none", "/wt/a", &head),
+            live_session("s-b", "/wt/a", &head),
+            live_session("s-a", "/wt/a", &head),
+        ];
+        let mut queue = ReviewQueue::new(Settings {
+            scan: true,
+            readers: None,
+            auto: false,
+        });
+        let blocks = || Blocks::Counted {
+            pending: 1,
+            seconds: 20,
+        };
+        for (sid, wt, commits) in [
+            ("s-z", "/wt/b", Some(1)),
+            ("s-none", "/wt/a", None),
+            ("s-b", "/wt/a", Some(2)),
+            ("s-a", "/wt/a", Some(2)),
+        ] {
+            let key = ScanKey {
+                worktree: wt.to_owned(),
+                head: Some(head.clone()),
+                started: Some("2026-12-05T00:00:00Z".into()),
+            };
+            queue.scanned(
+                sid.to_owned(),
+                key,
+                Some(sample_work(wt, &head, commits, blocks())),
+            );
+        }
+
+        let ordered: Vec<String> = queue
+            .entries(&sessions)
+            .into_iter()
+            .map(|e| e.session)
+            .collect();
+        assert_eq!(ordered, ["s-a", "s-b", "s-none", "s-z"]);
+    }
 }

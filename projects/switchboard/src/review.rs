@@ -370,7 +370,7 @@ impl Unavailable {
 }
 
 /// What was last said of a block, when it was not an approval.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Said {
     pub verdict: Verdict,
@@ -1158,7 +1158,7 @@ fn queue_of(
     if mixed {
         listed.sort_by_key(|(owner, _)| !owner.is(reviewed));
     }
-    let mut heard = last_said(printed.log).map_err(unread)?;
+    let heard = last_said(printed.log).map_err(unread)?;
     let pending: usize = listed.iter().map(|(_, file)| file.blocks.len()).sum();
     let mut room = BLOCKS_MAX;
     let mut files = Vec::new();
@@ -1180,12 +1180,11 @@ fn queue_of(
             // What the reviewer is waiting on is a rejection or a comment;
             // an approval of a block that is still listed is not shown.
             let said = heard
-                .get_mut(&block.hash)
+                .get(&block.hash)
                 .and_then(|held| {
-                    let at = held
-                        .iter()
-                        .position(|h| h.path == file.path && h.change == block.change)?;
-                    Some(held.swap_remove(at).said)
+                    held.iter()
+                        .find(|h| h.path == file.path && h.change == block.change)
+                        .map(|h| h.said.clone())
                 })
                 .filter(|said| said.verdict != Verdict::Approved);
             blocks.push(BlockView {
@@ -1635,4 +1634,103 @@ pub async fn mark(trueflow: &Path, worktree: &str, mark: &Mark) -> Result<(), St
         .await
         .map(drop)
         .map_err(|why| format!("trueflow did not record it: {why}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn queue_of_preserves_prior_verdict_across_duplicate_identical_blocks() {
+        let head = Oid::parse(&"c".repeat(40)).unwrap();
+        let dup_hash = "1".repeat(64);
+        let ok_hash = "2".repeat(64);
+        let full = json!([{
+            "path": "src/lib.rs",
+            "language": "rust",
+            "blocks": [
+                {
+                    "hash": dup_hash,
+                    "content": "fn guard() { return; }",
+                    "kind": "function",
+                    "start_line": 10,
+                    "end_line": 11,
+                    "change": "content"
+                },
+                {
+                    "hash": dup_hash,
+                    "content": "fn guard() { return; }",
+                    "kind": "function",
+                    "start_line": 40,
+                    "end_line": 41,
+                    "change": "content"
+                },
+                {
+                    "hash": ok_hash,
+                    "content": "fn helper() {}",
+                    "kind": "function",
+                    "start_line": 50,
+                    "end_line": 51,
+                    "change": "content"
+                }
+            ]
+        }])
+        .to_string();
+        let log = json!([
+            {
+                "target": { "kind": "block", "hash": dup_hash },
+                "check": "review",
+                "verdict": "rejected",
+                "timestamp": 1_700_000_000,
+                "path_hint": "src/lib.rs",
+                "note": "fix duplicated guard"
+            },
+            {
+                "target": { "kind": "block", "hash": ok_hash },
+                "check": "review",
+                "verdict": "approved",
+                "timestamp": 1_700_000_001,
+                "path_hint": "src/lib.rs",
+                "note": null
+            }
+        ])
+        .to_string();
+        let scope = Scope {
+            worktree: "/wt/repo".into(),
+            branch: Some("feat/dup".into()),
+            head: head.clone(),
+            basis: Basis::Branch {
+                trunk: "main".into(),
+                base: head,
+            },
+        };
+        let plan = Plan {
+            range: Range::Session,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            only: Vec::new(),
+            exclude: Vec::new(),
+            pass: Pass::Full,
+        };
+        let printed = Printed {
+            full: &full,
+            focused: None,
+            log: &log,
+        };
+
+        let queue = queue_of(scope, plan, Vec::new(), "s1", &printed, &[]).unwrap();
+        assert_eq!(queue.files.len(), 1);
+        let blocks = &queue.files[0].blocks;
+        assert_eq!(blocks.len(), 3);
+        let expected = Some(Said {
+            verdict: Verdict::Rejected,
+            note: Some("fix duplicated guard".into()),
+            at: 1_700_000_000,
+        });
+        assert_eq!(blocks[0].said, expected);
+        assert_eq!(blocks[1].said, expected);
+        assert_eq!(blocks[2].said, None);
+    }
 }
