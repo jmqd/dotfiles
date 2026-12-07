@@ -196,15 +196,16 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   padding: 5px 6px;
   background: var(--surface-alt);
   border-bottom: 1px solid var(--border);
-  overflow-x: auto;
 }
 
+/* Five tabs share the rail's width. Room to spare pads each of them; a row
+   that cannot fit shortens its labels, so no tab paints over the next. */
 .rail-mode-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  padding: 5px 5px;
+  gap: 4px;
+  padding: 5px 2px;
   flex: 1 1 auto;
   border-radius: 6px;
   border: 1px solid transparent;
@@ -216,6 +217,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   cursor: pointer;
   white-space: nowrap;
   min-width: 0;
+  overflow: hidden;
 }
 .rail-mode-btn:hover {
   color: var(--fg);
@@ -227,19 +229,13 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   border-color: var(--border);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
-.rail-mode-btn kbd {
-  min-width: 14px;
-  padding: 0 3px;
-  font-size: 9.5px;
-  line-height: 13px;
-  border-bottom-width: 1px;
-  color: var(--muted);
-}
-.rail-mode-btn.is-active kbd {
-  color: var(--accent);
-  border-color: var(--accent);
+.mode-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mode-count {
+  flex: none;
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   color: var(--muted);
