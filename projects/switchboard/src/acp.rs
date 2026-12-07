@@ -357,15 +357,19 @@ impl RpcPeer {
 
     fn kill(&self) {
         let mut child = self._child.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pid) = child.id() {
-            // Best-effort kill the entire process group so grandchildren holding stdout exit too.
-            drop(
-                std::process::Command::new("/bin/kill")
-                    .args(["-TERM", "--", &format!("-{pid}")])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status(),
-            );
+        if let Some(pid) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+        {
+            // Kill the entire process group so grandchildren holding stdout exit too.
+            // The agent runs in its own group (`process_group(0)`), so its pid is the group id.
+            // ESRCH means the group already exited.
+            if let Err(err) = kill_process_group(pid, Signal::TERM)
+                && err != Errno::SRCH
+            {
+                eprintln!("cannot stop ACP process group {}: {err}", pid.as_raw_pid());
+            }
         }
         drop(child.start_kill());
         drop(child.try_wait());
