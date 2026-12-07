@@ -41,6 +41,17 @@ const CONTROL_LABELS = {
   readOnly: "read-only",
 };
 
+const REVIEW_DECISION_LABELS = {
+  approved: { text: "approved", tone: "ok" },
+  changesRequested: { text: "changes requested", tone: "bad" },
+  reviewRequired: { text: "review required", tone: "warn" },
+};
+
+function formatReviewDecision(decision) {
+  if (!decision) return null;
+  return REVIEW_DECISION_LABELS[decision] ?? { text: decision, tone: "" };
+}
+
 const ACP_HARNESSES = new Set(["omp", "agy", "gemini", "claude"]);
 
 const COMMAND_TITLES = {
@@ -65,6 +76,7 @@ const COMMAND_TITLES = {
   "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
   "mode.steer": "Steer active turn",
+  "mode.leader": "Open leader key menu",
   "hover.toggle": "Detail card at point",
   "mark.toggle": "Mark / unmark session",
   "mark.clear": "Clear marks",
@@ -215,6 +227,7 @@ const state = {
   acpLoaded: false,
   partials: new Map(), // sessionId -> string
   entities: new Map(), // uri -> Entity record
+  refObjects: new Map(), // "owner/repo#num" (lowercase) -> objectId
   hoverPinned: false,
   hoverUri: null,
   pickerAll: [],
@@ -264,18 +277,24 @@ const transformHistory = new Map(); // sessionId -> { original, transformed, ste
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
 const warmingSessions = new Map(); // sessionId -> Promise
+const composerSendBusy = new Set(); // sessionId
+const composerTransformBusy = new Set(); // sessionId
 
 /** The text box of each reply form on the page. */
 const composerBoxes = new WeakMap();
 
 /** Puts `text` in a session's reply box, whether the box is shown or not,
  * after anything already typed there. */
-function draftInto(sessionId, text) {
+function draftInto(sessionId, text, sep = "\n\n") {
   const box = [...document.querySelectorAll(".composer")]
     .map((form) => composerBoxes.get(form))
     .find((shown) => shown?.input.dataset.sessionId === sessionId);
   const held = (box ? box.value() : drafts.get(sessionId)) ?? "";
-  const next = held.includes(text) ? held : held.trim() ? `${held}\n\n${text}` : text;
+  const next = held.includes(text)
+    ? held
+    : held.trim()
+      ? `${held}${held.endsWith(" ") || held.endsWith("\n") ? "" : sep}${text}`
+      : text;
   drafts.set(sessionId, next);
   if (box) box.set(next);
 }
@@ -537,12 +556,6 @@ function linkifyText(text) {
 /** A button for owner/repo#N: the object when the graph has it, else GitHub. */
 function refLink(ref) {
   const lower = ref.toLowerCase();
-  const known = state.graph?.objects.find(
-    (o) =>
-      o.url?.toLowerCase().endsWith(lower.replace("#", "/pull/")) ||
-      o.url?.toLowerCase().endsWith(lower.replace("#", "/issues/")) ||
-      o.label.toLowerCase().startsWith(lower),
-  );
   const ghUrl = `https://github.com/${ref.replace("#", "/issues/")}`;
   return el(
     "button",
@@ -551,7 +564,8 @@ function refLink(ref) {
       class: "inline-link",
       onclick: (e) => {
         e.stopPropagation();
-        if (known) openTarget({ type: "object", id: known.id, scope: "live" });
+        const knownId = state.refObjects.get(lower);
+        if (knownId) openTarget({ type: "object", id: knownId, scope: "live" });
         else openExternalUrl(ghUrl);
       },
     },
@@ -685,22 +699,23 @@ function mdDiffLines(code) {
   });
 }
 
-/** DOM for inline content, flat; plain text is linkified and its newlines become line breaks. */
-function mdInlineNodes(content) {
+/** DOM for inline content, flat; plain text is linkified unless inside a link, and newlines become line breaks. */
+function mdInlineNodes(content, inLink = false) {
   return content.flatMap((node) => {
     switch (node.type) {
       case "text":
-        return node.text
-          .split("\n")
-          .flatMap((line, index) => (index > 0 ? [el("br", {}), ...linkifyText(line)] : linkifyText(line)));
+        return node.text.split("\n").flatMap((line, index) => {
+          const bits = inLink ? [line] : linkifyText(line);
+          return index > 0 ? [el("br", {}), ...bits] : bits;
+        });
       case "code":
-        return el("code", {}, linkifyText(node.text));
+        return el("code", {}, inLink ? node.text : linkifyText(node.text));
       case "em":
       case "strong":
       case "del":
-        return el(node.type, {}, mdInlineNodes(node.children));
+        return el(node.type, {}, mdInlineNodes(node.children, inLink));
       case "link":
-        return mdLink(node.url, mdInlineNodes(node.children));
+        return mdLink(node.url, mdInlineNodes(node.children, true));
       default:
         throw new Error(`unknown Markdown inline ${node.type}`);
     }
@@ -731,10 +746,27 @@ function overlapId(ov) {
 
 function rebuildEntityIndex() {
   state.entities.clear();
+  state.refObjects.clear();
   const graph = state.graph;
   if (!graph) return;
   for (const obj of graph.objects) {
     state.entities.set(`object:${obj.id}`, { kind: "object", scope: "live", data: obj });
+    if (obj.url) {
+      const m = /\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\/(\d+)(?:$|[/?#])/.exec(obj.url);
+      if (m) state.refObjects.set(`${m[1].toLowerCase()}#${m[2]}`, obj.id);
+    }
+    if (obj.repository) {
+      const lm = /^#(\d+)(?:\D|$)/.exec(obj.label ?? "");
+      if (lm) {
+        const key = `${obj.repository.toLowerCase()}#${lm[1]}`;
+        if (!state.refObjects.has(key)) state.refObjects.set(key, obj.id);
+      }
+    }
+    const direct = /^([^/\s#]+\/[^/\s#]+)#(\d+)(?:\D|$)/.exec(obj.label ?? "");
+    if (direct) {
+      const key = `${direct[1].toLowerCase()}#${direct[2]}`;
+      if (!state.refObjects.has(key)) state.refObjects.set(key, obj.id);
+    }
   }
   for (const s of graph.sessions) {
     state.entities.set(`session:${s.id}`, { kind: "session", scope: "live", data: s });
@@ -924,6 +956,48 @@ function setMode(next, chord = "", ran = false) {
   updateModeBar();
 }
 
+function liveObjectSessionCounts(graph) {
+  const counts = new Map();
+  for (const s of graph.sessions ?? []) {
+    if (s.supersededBy) continue;
+    for (const e of s.objects) {
+      if (ORDER.indexOf(e.kind) >= ORDER.indexOf("viewed")) {
+        counts.set(e.object, (counts.get(e.object) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+
+function filterMyPrs(graph, sessionCounts = liveObjectSessionCounts(graph)) {
+  const anyAuthored = (graph.objects ?? []).some((x) => x.authored);
+  return (graph.objects ?? []).filter((o) => {
+    if (o.kind !== "pullRequest" && o.kind !== "issueOrPullRequest") return false;
+    return (
+      o.authored ||
+      (!o.reviewRequested && (sessionCounts.get(o.id) ?? 0) > 0) ||
+      (!o.reviewRequested && !anyAuthored)
+    );
+  });
+}
+
+function filterReviewPrs(graph) {
+  return (graph.objects ?? []).filter(
+    (o) =>
+      o.kind === "pullRequest" &&
+      o.reviewRequested &&
+      (o.state === "open" || o.state === "draft"),
+  );
+}
+
+function countOtherObjects(graph) {
+  return (
+    (graph.objects ?? []).filter((o) => o.kind !== "pullRequest").length +
+    (graph.worktrees?.length ?? 0) +
+    (graph.artifacts?.length ?? 0)
+  );
+}
+
 function updateModeBar() {
   const pill = $("mode-pill");
   const labels = {
@@ -957,23 +1031,14 @@ function updateModeBar() {
       activeSessions.filter((s) => s.activity === "waitingOnUser").length +
       currentPermissions().length;
     const inboxCount = (graph.inbox ?? []).length;
-    const myPrs = graph.objects.filter(
-      (o) =>
-        (o.kind === "pullRequest" || o.kind === "issueOrPullRequest") &&
-        (o.authored || !o.reviewRequested),
-    );
+    const myPrs = filterMyPrs(graph);
     const prWarn = myPrs.some(
       (o) =>
         (o.state === "open" || o.state === "draft") &&
         (o.ciState === "failure" || o.reviewDecision === "changesRequested" || o.unresolvedThreads > 0),
     );
-    const reviewPrs = graph.objects.filter(
-      (o) => o.kind === "pullRequest" && o.reviewRequested && (o.state === "open" || o.state === "draft"),
-    );
-    const otherObjectsCount =
-      graph.objects.filter((o) => o.kind !== "pullRequest").length +
-      (graph.worktrees?.length ?? 0) +
-      (graph.artifacts?.length ?? 0);
+    const reviewPrs = filterReviewPrs(graph);
+    const otherObjectsCount = countOtherObjects(graph);
 
     const ci = $("count-inbox");
     if (ci) {
@@ -1072,8 +1137,7 @@ function renderRailSubbar() {
           "button",
           {
             type: "button",
-            class: "sub-pill",
-            style: "margin-left:auto",
+            class: "sub-pill rail-subbar-end",
             onclick: () => openWorkstreamSheet(null),
           },
           "+ Stream",
@@ -1152,15 +1216,7 @@ function buildRailModel() {
   const items = [];
 
   // Precompute live session counts & matching local worktrees per object.
-  const sessionCounts = new Map();
-  for (const s of graph.sessions) {
-    if (s.supersededBy) continue;
-    for (const e of s.objects) {
-      if (ORDER.indexOf(e.kind) >= ORDER.indexOf("viewed")) {
-        sessionCounts.set(e.object, (sessionCounts.get(e.object) ?? 0) + 1);
-      }
-    }
-  }
+  const sessionCounts = liveObjectSessionCounts(graph);
   const prWorktree = new Map();
   for (const edge of graph.edges ?? []) {
     if (edge.kind === "checkedOutIn" && edge.from.startsWith("object:") && edge.to.startsWith("worktree:")) {
@@ -1223,18 +1279,12 @@ function buildRailModel() {
 
   if (state.railMode === "prs" || state.railMode === "reviews") {
     const isReviews = state.railMode === "reviews";
-    const anyAuthored = graph.objects.some((x) => x.authored);
-    const prs = graph.objects
-      .filter((o) => {
-        if (isReviews) {
-          return o.kind === "pullRequest" && o.reviewRequested;
-        }
-        if (o.kind !== "pullRequest" && o.kind !== "issueOrPullRequest") return false;
-        if (state.prsFilter === "mine") {
-          return o.authored || (!o.reviewRequested && (sessionCounts.get(o.id) ?? 0) > 0) || (!o.reviewRequested && !anyAuthored);
-        }
-        return true;
-      })
+    const basePrs = isReviews
+      ? filterReviewPrs(graph)
+      : state.prsFilter === "mine"
+        ? filterMyPrs(graph, sessionCounts)
+        : graph.objects.filter((o) => o.kind === "pullRequest" || o.kind === "issueOrPullRequest");
+    const prs = basePrs
       .filter((o) =>
         matchesTokens(
           `${o.label} ${o.repository ?? ""} ${o.headBranch ?? ""} ${o.baseBranch ?? ""} ${o.author ?? ""} ${o.state} ${o.ciState ?? ""} ${o.reviewDecision ?? ""}`,
@@ -1536,13 +1586,12 @@ function renderRail() {
         (it) =>
           (active.type === "session" && it.kind === "session" && it.session.id === active.id) ||
           (active.type === "workstream" && it.kind === "workstream" && it.ws.id === active.id) ||
-          (active.type === "overlap" && it.kind === "overlap" && it.overlapId === active.id) ||
           (active.type === "object" && it.kind === "object" && it.object.id === active.id) ||
           (active.type === "worktree" && it.kind === "worktree" && it.worktree.id === active.id) ||
           (active.type === "artifact" && it.kind === "artifact" && it.artifact.id === active.id) ||
           (active.type === "watch" && it.kind === "watch" && it.watch.id === active.id),
       );
-    state.pointKey = match ? match.key : (items.find((it) => it.kind !== "bar")?.key ?? items[0].key);
+    state.pointKey = match ? match.key : items[0].key;
   }
 
   if (items.length === 0) {
@@ -1550,10 +1599,9 @@ function renderRail() {
     const emptyMsg = {
       inbox: state.filterText ? "No matching inbox items." : "Inbox zero — nothing awaiting disposition.",
       sessions: state.filterText ? "No matching sessions." : "No open sessions.",
+      prs: state.filterText ? "No matching pull requests." : "No pull requests indexed yet.",
       reviews: state.filterText ? "Nothing matches." : "Nothing waits to be read, and no PR awaits your review.",
-      workstreams: state.filterText ? "No matching workstreams." : "No workstreams yet.",
-      overlaps: state.filterText ? "No matching overlaps." : "No session overlaps detected.",
-      objects: state.filterText ? "No matching objects." : "No PRs, worktrees, or artifacts indexed yet.",
+      objects: state.filterText ? "No matching objects." : "No Slack threads, issues, worktrees, or artifacts indexed yet.",
       watches: state.filterText ? "No matching watches." : "No scheduled watches yet.",
     };
     fill(container, el("p", { class: "rail-empty" }, emptyMsg[state.railMode] ?? "Nothing here."));
@@ -1599,40 +1647,10 @@ function patchRailNode(node, item, active) {
     node.setAttribute("role", "button");
     node.setAttribute("aria-expanded", String(!item.folded));
     node.removeAttribute("aria-selected");
-  } else if (item.kind !== "bar") {
+  } else {
     node.setAttribute("role", "option");
     node.setAttribute("aria-selected", String(isPoint));
     node.removeAttribute("aria-expanded");
-  } else {
-    node.removeAttribute("role");
-    node.removeAttribute("aria-selected");
-    node.removeAttribute("aria-expanded");
-  }
-
-  if (item.kind === "bar") {
-    node.className = "rail-actions-bar";
-    const sig = item.buttons.map((b) => b.label).join("|");
-    if (node.dataset.sig !== sig) {
-      node.dataset.sig = sig;
-      fill(
-        node,
-        item.buttons.map((b) =>
-          el(
-            "button",
-            {
-              type: "button",
-              class: `btn${b.primary ? " primary" : ""}`,
-              onclick: (e) => {
-                e.stopPropagation();
-                b.run();
-              },
-            },
-            b.label,
-          ),
-        ),
-      );
-    }
-    return;
   }
 
   if (item.kind === "inbox") {
@@ -1864,53 +1882,6 @@ function patchRailNode(node, item, active) {
     return;
   }
 
-  if (item.kind === "perm") {
-    node.className = `rail-item${isPoint ? " is-point" : ""}`;
-    const perm = item.perm;
-    const sig = `${perm.requestId}:${perm.title}`;
-    if (node.dataset.sig !== sig) {
-      node.dataset.sig = sig;
-      fill(
-        node,
-        el(
-          "div",
-          { class: "rail-row" },
-          el("span", { class: "dot is-waitingOnUser" }),
-          el("span", { class: "rail-title" }, perm.title),
-        ),
-        el("div", { class: "rail-headline" }, item.session ? item.session.title : perm.session),
-        el(
-          "div",
-          { class: "rail-foot" },
-          perm.options.map((opt) =>
-            el(
-              "button",
-              {
-                type: "button",
-                class: `btn ${opt.kind.startsWith("allow") ? "ok" : "bad"}`,
-                onclick: (e) => {
-                  e.stopPropagation();
-                  void daemonAction({
-                    type: "resolvePermission",
-                    session: perm.session,
-                    requestId: perm.requestId,
-                    optionId: opt.optionId,
-                  });
-                },
-              },
-              opt.name,
-            ),
-          ),
-        ),
-      );
-      node.onclick = () => {
-        state.pointKey = item.key;
-        openTarget({ type: "session", id: perm.session, scope: "live" });
-      };
-    }
-    return;
-  }
-
   if (item.kind === "workstream") {
     const ws = item.ws;
     const isActive = active?.type === "workstream" && active.id === ws.id;
@@ -1936,7 +1907,7 @@ function patchRailNode(node, item, active) {
           el("span", { class: "rail-title" }, ws.name),
           item.project && el("span", { class: "grey-pill" }, item.project.name),
           ws.status && ws.status !== "active" && el("span", { class: "badge" }, ws.status),
-          ws.overlaps > 0 && el("span", { class: "badge warn" }, `${ws.overlaps} overlap`),
+          ws.overlaps > 0 && el("span", { class: "badge warn" }, plural(ws.overlaps, "overlap")),
           el("span", { class: "grey-pill" }, plural(ws.sessions.length, "session")),
         ),
         ws.summary && el("div", { class: "rail-summary" }, ws.summary),
@@ -1944,40 +1915,6 @@ function patchRailNode(node, item, active) {
       node.onclick = () => {
         state.pointKey = item.key;
         openTarget({ type: "workstream", id: ws.id, scope: "live" });
-      };
-    }
-    return;
-  }
-
-  if (item.kind === "overlap") {
-    const ov = item.overlap;
-    const isActive = active?.type === "overlap" && active.id === item.overlapId;
-    node.className = ["rail-item", isActive && "is-active", isPoint && "is-point"]
-      .filter(Boolean)
-      .join(" ");
-    const sA = item.sessionsById.get(ov.sessions[0]);
-    const sB = item.sessionsById.get(ov.sessions[1]);
-    const why = ov.details.map(overlapLabel).join(" · ");
-    const sig = `${item.overlapId}:${ov.severity}:${why}:${sA?.title}:${sB?.title}`;
-    if (node.dataset.sig !== sig) {
-      node.dataset.sig = sig;
-      fill(
-        node,
-        el(
-          "div",
-          { class: "rail-row" },
-          el("span", { class: `badge ${ov.severity === "high" ? "bad" : "warn"}` }, ov.severity),
-          el(
-            "span",
-            { class: "rail-title" },
-            `${sA?.title ?? ov.sessions[0]} ↔ ${sB?.title ?? ov.sessions[1]}`,
-          ),
-        ),
-        el("div", { class: "rail-summary" }, why),
-      );
-      node.onclick = () => {
-        state.pointKey = item.key;
-        openTarget({ type: "overlap", id: item.overlapId, scope: "live" });
       };
     }
     return;
@@ -2229,9 +2166,20 @@ function emptyWorkspaceExplanation() {
   return "No open sessions.";
 }
 
+function blurFocusedIn(container) {
+  const active = document.activeElement;
+  if (active && container?.contains(active) && active !== document.body) {
+    active.blur();
+    if (state.mode === "insert" || state.mode === "steer") {
+      setMode("normal");
+    }
+  }
+}
+
 function renderMainPane(container) {
   const target = currentTarget();
   if (!target) {
+    blurFocusedIn(container);
     container.dataset.kind = "";
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, emptyWorkspaceExplanation())));
     return;
@@ -2240,11 +2188,15 @@ function renderMainPane(container) {
   const data = scopeData(target.scope);
   if (!data) {
     if (target.scope === "history" && !state.historyLoading) void loadHistory();
+    blurFocusedIn(container);
     container.dataset.kind = "";
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading…")));
     return;
   }
 
+  if (target.type !== "session" && container.dataset.kind === "session") {
+    blurFocusedIn(container);
+  }
   if (target.type === "object") {
     void renderObjectInPane(container, target);
     return;
@@ -2272,6 +2224,7 @@ function renderMainPane(container) {
 
   const session = data.sessions.find((s) => s.id === target.id);
   if (!session) {
+    blurFocusedIn(container);
     container.dataset.kind = "";
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "This session is no longer listed.")));
     return;
@@ -2865,8 +2818,8 @@ function buildComposerNode() {
   const runTransform = async () => {
     const sid = textarea.dataset.sessionId;
     const draft = textarea.value.trim();
-    if (!sid || !draft || form.dataset.transformBusy === "1" || transformBtn.disabled) return;
-    form.dataset.transformBusy = "1";
+    if (!sid || !draft || composerTransformBusy.has(sid) || transformBtn.disabled) return;
+    composerTransformBusy.add(sid);
     transformBtn.disabled = true;
     statusEl.textContent = "Transforming draft with graph context…";
     try {
@@ -2884,17 +2837,22 @@ function buildComposerNode() {
       if (!resp.ok) {
         if (stillShown) statusEl.textContent = data.error ?? `Transform failed (${resp.status})`;
       } else {
-        const prevOriginal = transformHistory.get(sid)?.original ?? draft;
-        transformHistory.set(sid, {
-          original: prevOriginal,
-          transformed: data.transformed,
-          steps: data.steps ?? [],
-        });
-        drafts.set(sid, data.transformed);
-        if (stillShown) {
-          box.set(data.transformed);
-          statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
-          renderTransformPreview(transformBox, revertBtn, sid);
+        const currentDraft = stillShown ? textarea.value : (drafts.get(sid) ?? "");
+        if (currentDraft.trim() !== draft) {
+          if (stillShown) statusEl.textContent = "Transform skipped — draft changed while transforming.";
+        } else {
+          const prevOriginal = transformHistory.get(sid)?.original ?? draft;
+          transformHistory.set(sid, {
+            original: prevOriginal,
+            transformed: data.transformed,
+            steps: data.steps ?? [],
+          });
+          drafts.set(sid, data.transformed);
+          if (stillShown) {
+            box.set(data.transformed);
+            statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
+            renderTransformPreview(transformBox, revertBtn, sid);
+          }
         }
       }
     } catch {
@@ -2902,8 +2860,9 @@ function buildComposerNode() {
         statusEl.textContent = "Transform failed: daemon unreachable.";
       }
     } finally {
-      form.dataset.transformBusy = "";
-      transformBtn.disabled = textarea.disabled;
+      composerTransformBusy.delete(sid);
+      const activeSid = textarea.dataset.sessionId;
+      transformBtn.disabled = textarea.disabled || (Boolean(activeSid) && composerTransformBusy.has(activeSid));
     }
   };
 
@@ -2923,16 +2882,16 @@ function buildComposerNode() {
     complete: mentionsAt,
     // The reply box stands at the foot of the page.
     over: true,
-    mode: () => (modeSelect.value === "steer" ? "steer" : "insert"),
+    mode: () => (!modeSelect.hidden && modeSelect.value === "steer" ? "steer" : "insert"),
     onSubmit: () => form.requestSubmit(),
     onInput: keepDraft,
     onBlur: keepDraft,
     onFocus: () => {
       const sess = activeSession();
       if (sess && sess.controlMode === "resumableViaAcp") {
-        statusEl.textContent = "Connecting ACP…";
         const warm = warmSessionAcp(sess);
         if (warm) {
+          statusEl.textContent = "Connecting ACP…";
           void warm.then((res) => {
             if (textarea.dataset.sessionId === sess.id) {
               statusEl.textContent = res.ok ? "ACP connected." : "";
@@ -2958,8 +2917,15 @@ function buildComposerNode() {
   modeSelect.addEventListener("change", () => {
     const sid = textarea.dataset.sessionId;
     if (sid) deliveryModes.set(sid, modeSelect.value);
+    const sess = activeSession();
+    const forks = Boolean(sess && canDriveSession(sess) && sess.controlMode === "externalLiveTui");
+    sendBtn.textContent = forks
+      ? "Fork & send"
+      : !modeSelect.hidden && modeSelect.value === "steer"
+        ? "Steer"
+        : "Send";
     if (document.activeElement === textarea) {
-      setMode(modeSelect.value === "steer" ? "steer" : "insert");
+      setMode(!modeSelect.hidden && modeSelect.value === "steer" ? "steer" : "insert");
     }
   });
   stopBtn.addEventListener("click", async () => {
@@ -2976,8 +2942,8 @@ function buildComposerNode() {
         e.preventDefault();
         const sid = textarea.dataset.sessionId;
         const text = textarea.value;
-        if (!sid || !text.trim() || form.dataset.sendBusy === "1" || sendBtn.disabled) return;
-        form.dataset.sendBusy = "1";
+        if (!sid || !text.trim() || composerSendBusy.has(sid) || sendBtn.disabled) return;
+        composerSendBusy.add(sid);
         sendBtn.disabled = true;
         statusEl.textContent = "Sending…";
 
@@ -3010,14 +2976,18 @@ function buildComposerNode() {
             }
             if (res.data?.sessionId && res.data.sessionId !== sid) {
               await untilListed(res.data.sessionId);
-              openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+              const cur = currentTarget();
+              if (cur?.type === "session" && cur.id === sid && cur.scope === "live") {
+                openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+              }
             }
           } else if (shown) {
             statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
           }
         } finally {
-          form.dataset.sendBusy = "";
-          sendBtn.disabled = textarea.disabled;
+          composerSendBusy.delete(sid);
+          const activeSid = textarea.dataset.sessionId;
+          sendBtn.disabled = textarea.disabled || (Boolean(activeSid) && composerSendBusy.has(activeSid));
         }
       },
     },
@@ -3066,6 +3036,7 @@ function renderTransformPreview(transformBox, revertBtn, sid) {
 
 function patchComposerNode(form, session, scope) {
   const show = state.slot.tab === "chat" && Boolean(session);
+  if (!show) blurFocusedIn(form);
   form.hidden = !show;
   if (!show) return;
 
@@ -3097,7 +3068,11 @@ function patchComposerNode(form, session, scope) {
     }
     textarea.dataset.sessionId = session.id;
     box.set(drafts.get(session.id) ?? "");
-    statusEl.textContent = "";
+    statusEl.textContent = composerSendBusy.has(session.id)
+      ? "Sending…"
+      : composerTransformBusy.has(session.id)
+        ? "Transforming draft with graph context…"
+        : "";
     renderTransformPreview(transformBox, revertBtn, session.id);
   }
   const desiredMode = deliveryModes.get(session.id) ?? "followUp";
@@ -3105,9 +3080,9 @@ function patchComposerNode(form, session, scope) {
 
   const replyable = canDriveSession(session);
   textarea.disabled = !replyable;
-  sendBtn.disabled = !replyable || form.dataset.sendBusy === "1";
+  sendBtn.disabled = !replyable || composerSendBusy.has(session.id);
   if (transformBtn) {
-    transformBtn.disabled = !replyable || form.dataset.transformBusy === "1";
+    transformBtn.disabled = !replyable || composerTransformBusy.has(session.id);
   }
   if (pipeSelect) pipeSelect.disabled = !replyable;
   const working =
@@ -3407,14 +3382,45 @@ function drawPaneReview(body, session, scope) {
   ]);
   if (current.drawn === drawn) return;
   current.drawn = drawn;
-  const typing =
-    body.contains(document.activeElement) &&
-    document.activeElement.classList.contains("review-note-text");
+  const prevNote = body.querySelector(".review-note");
+  const prevInput = prevNote?.querySelector(".review-note-text") ?? null;
+  const typing = Boolean(prevInput && document.activeElement === prevInput);
+  const savedSel = typing
+    ? { start: prevInput.selectionStart, end: prevInput.selectionEnd, scrollTop: prevInput.scrollTop }
+    : null;
+  const noteBusy = Boolean(current.note && current.busy.has(current.note.key));
+  const keepNote =
+    prevNote &&
+    current.note &&
+    prevNote.dataset.noteKey === current.note.key &&
+    prevNote.dataset.noteVerdict === current.note.verdict &&
+    prevNote.dataset.noteBusy === (noteBusy ? "1" : "0")
+      ? prevNote
+      : null;
+  if (typing && (!current.note || noteBusy)) {
+    blurFocusedIn(body);
+  }
   const top = body.scrollTop;
   fill(body, reviewNodes(current, session, scope));
+  if (keepNote) {
+    const freshNote = body.querySelector(".review-note");
+    if (freshNote?.parentNode) {
+      freshNote.parentNode.insertBefore(keepNote, freshNote);
+      freshNote.remove();
+    }
+  }
   body.scrollTop = top;
   markReviewCurrent(body, current, false);
-  if (typing) body.querySelector(".review-note-text")?.focus();
+  if (typing && current.note && !noteBusy) {
+    const nextInput = body.querySelector(".review-note-text");
+    if (nextInput && !nextInput.disabled) {
+      nextInput.focus();
+      if (savedSel && typeof nextInput.setSelectionRange === "function") {
+        nextInput.setSelectionRange(savedSel.start, savedSel.end);
+      }
+      if (savedSel) nextInput.scrollTop = savedSel.scrollTop;
+    }
+  }
 }
 
 /** A line that names the review keys beside what each does. */
@@ -4014,6 +4020,7 @@ function reviewCardNode(current, session, card, file) {
 function reviewNoteForm(current, session, card) {
   const { verdict } = current.note;
   const rejecting = verdict === "rejected";
+  const busy = current.busy.has(card.key);
   const box = textBox({
     lines: "many",
     rows: 3,
@@ -4024,12 +4031,14 @@ function reviewNoteForm(current, session, card) {
     submit: rejecting ? "reject" : "comment",
     cancel: "cancel",
     onSubmit: (text) => {
+      if (current.busy.has(card.key)) return;
       const note = text.trim();
       if (!note) return;
       if (card.flag) void sendFlagAnswer(current, session, card, verdict, note);
       else void sendReviewVerdict(current, session, card, verdict, note);
     },
     onCancel: () => {
+      if (current.busy.has(card.key)) return;
       current.note = null;
       current.version += 1;
       renderWorkspace();
@@ -4037,12 +4046,27 @@ function reviewNoteForm(current, session, card) {
     onInput: (text) => current.drafts.set(card.key, text),
   });
   box.input.classList.add("review-note-text");
+  box.input.disabled = busy;
   box.status(
-    card.flag
-      ? "The answer is kept, and its note is sent to the session that wrote the flagged file."
-      : reviewNoteHint(card.owner, session),
+    busy
+      ? card.flag
+        ? "Keeping…"
+        : "Recording…"
+      : card.flag
+        ? "The answer is kept, and its note is sent to the session that wrote the flagged file."
+        : reviewNoteHint(card.owner, session),
   );
-  return el("div", { class: "review-note", onclick: (e) => e.stopPropagation() }, box.node);
+  return el(
+    "div",
+    {
+      class: "review-note",
+      "data-note-key": card.key,
+      "data-note-verdict": verdict,
+      "data-note-busy": busy ? "1" : "0",
+      onclick: (e) => e.stopPropagation(),
+    },
+    box.node,
+  );
 }
 
 /** Shows which card the review keys act on, scrolling to it when `reveal` is set and it is not all in view. */
@@ -4297,6 +4321,7 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
         {
           type: "button",
           class: `sub-pill${state.graphDepth === 1 ? " is-active" : ""}`,
+          "aria-pressed": String(state.graphDepth === 1),
           onclick: () => {
             state.graphDepth = 1;
             render();
@@ -4309,6 +4334,7 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
         {
           type: "button",
           class: `sub-pill${state.graphDepth === 2 ? " is-active" : ""}`,
+          "aria-pressed": String(state.graphDepth === 2),
           onclick: () => {
             state.graphDepth = 2;
             render();
@@ -4322,6 +4348,7 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
       {
         type: "button",
         class: `sub-pill${state.graphIncludeMentioned ? " is-active" : ""}`,
+        "aria-pressed": String(state.graphIncludeMentioned),
         title: "Include low-signal text mentions",
         onclick: () => {
           state.graphIncludeMentioned = !state.graphIncludeMentioned;
@@ -4503,6 +4530,14 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
   );
 }
 
+function isExternalLinkInput(raw) {
+  return (
+    /^https?:\/\//i.test(raw) ||
+    /^slack:\/\//i.test(raw) ||
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+$/.test(raw)
+  );
+}
+
 function openLinkNodesSheet(sourceUri) {
   const resolvedSource = sourceUri || nodeUriOf(currentTarget()) || resolveUriAtPoint();
   if (!resolvedSource || !parseNodeUri(resolvedSource)) {
@@ -4523,27 +4558,46 @@ function openLinkNodesSheet(sourceUri) {
     }));
 
   let selectedUri = "";
+  let busy = false;
+  const status = createSheetStatus();
   const listNode = el("ul", { class: "plain" });
+  const linkBtn = el("button", { type: "button", class: "btn primary", onclick: () => void link() }, "Link");
   const link = async (explicitTarget = null) => {
-    const target = (explicitTarget || selectedUri || targetBox.value()).trim();
+    if (busy) return;
+    const raw = targetBox.value().trim();
+    const target = (explicitTarget || (isExternalLinkInput(raw) ? raw : selectedUri || raw)).trim();
     if (!target) {
-      targetBox.status("Pick a cataloged node below or enter a URL / owner/repo#N.", "bad");
+      status.set("Pick a cataloged node below or enter a URL / owner/repo#N.", true);
+      targetBox.focus();
       return;
     }
-    const res = await daemonAction({
-      type: "linkNodes",
-      a: resolvedSource,
-      b: target,
-      note: noteBox.value().trim() || null,
-    });
-    if (res.ok) closeSheet();
+    busy = true;
+    linkBtn.disabled = true;
+    status.set("Linking…");
+    const res = await daemonAction(
+      {
+        type: "linkNodes",
+        a: resolvedSource,
+        b: target,
+        note: noteBox.value().trim() || null,
+      },
+      { quiet: true },
+    );
+    if (res.ok) {
+      closeSheet();
+    } else {
+      busy = false;
+      linkBtn.disabled = false;
+      status.set(res.error ?? "Could not link nodes.", true);
+    }
   };
 
   const renderCandidates = () => {
-    const q = targetBox.value().trim().toLowerCase();
+    const raw = targetBox.value().trim();
+    const q = raw.toLowerCase();
     const tokens = q ? q.split(/\s+/) : [];
     const hits = candidates.filter((c) => tokens.every((t) => c.hay.includes(t))).slice(0, 12);
-    selectedUri = hits.length === 1 ? hits[0].uri : "";
+    selectedUri = hits.length === 1 && !isExternalLinkInput(raw) ? hits[0].uri : "";
     fill(
       listNode,
       hits.length === 0
@@ -4581,6 +4635,7 @@ function openLinkNodesSheet(sourceUri) {
     cancel: "close",
     onInput: () => {
       selectedUri = "";
+      status.set("");
       renderCandidates();
     },
     onSubmit: () => void link(),
@@ -4600,10 +4655,11 @@ function openLinkNodesSheet(sourceUri) {
     el("label", { class: "field-group" }, "Target node, URL, or owner/repo#N", targetBox.node),
     el("label", { class: "field-group" }, "Note", noteBox.node),
     listNode,
+    status.node,
     el(
       "div",
       { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: () => void link() }, "Link"),
+      linkBtn,
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
@@ -5736,7 +5792,11 @@ async function renderObjectInPane(container, target) {
             { class: `badge ${detail.ciState === "failure" ? "bad" : detail.ciState === "success" ? "ok" : "warn"}` },
             `CI: ${detail.ciState}`,
           ),
-        detail.reviewDecision && el("span", { class: "badge" }, detail.reviewDecision),
+        detail.reviewDecision &&
+          (() => {
+            const rd = formatReviewDecision(detail.reviewDecision);
+            return el("span", { class: `badge${rd.tone ? ` ${rd.tone}` : ""}` }, rd.text);
+          })(),
         isPr
           ? el(
               "button",
@@ -6006,6 +6066,7 @@ async function renderObjectInPane(container, target) {
             { class: "entity-grid" },
             (layout?.neighbors.worktrees ?? []).map((entry) => {
               const wt = entry.node.data;
+              const edgeLabel = entry.edge.label || RELATION_LABEL[entry.edge.kind] || "worktree";
               return el(
                 "div",
                 {
@@ -6019,7 +6080,7 @@ async function renderObjectInPane(container, target) {
                   el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
                   el("strong", { class: "rail-title mono" }, wt.folder),
                   wt.branch && el("span", { class: "grey-pill" }, wt.branch),
-                  el("span", { class: "grey-pill" }, entry.edge.label || RELATION_LABEL[entry.edge.kind] || "worktree"),
+                  edgeLabel !== wt.branch && el("span", { class: "grey-pill" }, edgeLabel),
                 ),
                 el("div", { class: "slot-meta mono" }, wt.path),
               );
@@ -6063,7 +6124,7 @@ async function renderObjectInPane(container, target) {
             [
               detail.state,
               detail.ciState && `CI ${detail.ciState}`,
-              detail.reviewDecision,
+              formatReviewDecision(detail.reviewDecision)?.text,
               detail.mergeState && `merge: ${detail.mergeState}`,
             ]
               .filter(Boolean)
@@ -6426,7 +6487,7 @@ function showHoverCard(uri, pinned) {
           o.repository,
           o.state,
           o.ciState && `CI: ${o.ciState}`,
-          o.reviewDecision,
+          formatReviewDecision(o.reviewDecision)?.text,
           o.headBranch && `${o.headBranch} → ${o.baseBranch ?? "main"}`,
           o.unresolvedThreads > 0 && `${o.unresolvedThreads} unresolved threads`,
         ]
@@ -6752,11 +6813,23 @@ const PICKER_VISIBLE_CAP = 32;
 function filterPicker() {
   const q = pickerBox.value().trim().toLowerCase();
   const tokens = q ? q.split(/\s+/) : [];
-  state.pickerItems = (state.pickerAll ?? []).filter((it) =>
+  const filtered = (state.pickerAll ?? []).filter((it) =>
     tokens.every((t) => it.hay.includes(t)),
   );
-  const maxIdx = Math.max(0, Math.min(state.pickerItems.length, PICKER_VISIBLE_CAP) - 1);
-  state.pickerIndex = Math.min(state.pickerIndex, maxIdx);
+  if (state.pickerBadge === "ACT" && q) {
+    const exact = [];
+    const rest = [];
+    for (const it of filtered) {
+      if (it.key && it.key.toLowerCase() === q) exact.push(it);
+      else rest.push(it);
+    }
+    state.pickerItems = [...exact, ...rest];
+    state.pickerIndex = 0;
+  } else {
+    state.pickerItems = filtered;
+    const maxIdx = Math.max(0, Math.min(state.pickerItems.length, PICKER_VISIBLE_CAP) - 1);
+    state.pickerIndex = Math.min(state.pickerIndex, maxIdx);
+  }
   renderPickerResults();
 }
 
@@ -6864,15 +6937,13 @@ function insertMentionIntoActiveComposer(token) {
     notifyError("Open a session first to insert an @-mention.");
     return;
   }
-  const existing = drafts.get(s.id) ?? "";
-  const sep = existing && !existing.endsWith(" ") && !existing.endsWith("\n") ? " " : "";
-  drafts.set(s.id, `${existing}${sep}${token} `);
   state.slot.tab = "chat";
   openTarget({ type: "session", id: s.id, scope: "live" });
-  const ta = $("slot-0")?.querySelector(".composer textarea");
-  if (ta && !ta.disabled) {
-    ta.value = drafts.get(s.id) ?? "";
-    ta.focus();
+  draftInto(s.id, `${token} `, " ");
+  const form = $("slot-0")?.querySelector(".composer");
+  const box = form ? composerBoxes.get(form) : null;
+  if (box && !box.input.disabled && box.input.dataset.sessionId === s.id) {
+    box.focus();
   }
 }
 
@@ -7134,6 +7205,18 @@ function openActOnUri(uri) {
 /** Told when the sheet on show closes, however it does. */
 let sheetClosed = null;
 
+function createSheetStatus() {
+  const node = el("p", { class: "sheet-status", role: "status", hidden: true });
+  return {
+    node,
+    set(text, isError = false) {
+      node.hidden = !text;
+      node.textContent = text ?? "";
+      node.className = isError ? "sheet-status is-error" : "sheet-status";
+    },
+  };
+}
+
 function openSheet(nodes, closed = null, tag = null) {
   cancelHoverCard();
   if ($("sheet-backdrop").hidden) {
@@ -7283,165 +7366,183 @@ function openConsolidateSheet(seedSessionIds) {
     members.map((m) => el("option", { value: m.id }, `${m.title} (${m.harness})`)),
   );
   const closeDonorsCheck = el("input", { type: "checkbox", checked: true });
-
-  openSheet([
-    el("h3", { class: "m0" }, "Consolidate Overlapping Sessions"),
-    el(
-      "p",
-      { class: "muted m0" },
-      "Overlaps are never merged automatically. Choose how you want to handle these sessions:",
-    ),
-    el(
-      "ul",
-      { class: "plain" },
-      members.map((m) =>
-        el(
-          "li",
-          {},
-          el(
-            "div",
-            { class: "rail-row" },
-            el("strong", {}, m.title),
-            ...sessionGreyPills(m, null, false),
-          ),
-          sessionHeadline(m) && el("div", { class: "muted mt6" }, sessionHeadline(m)),
-        ),
-      ),
-    ),
-    el("label", { class: "field-group" }, "Survivor session (for handoff)", survivorSelect),
-    el(
-      "label",
-      { class: "check-row" },
-      closeDonorsCheck,
-      "Close ACP-hosted donor sessions after marking superseded",
-    ),
-    el(
-      "div",
-      { class: "chips mt6" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            const survivorId = survivorSelect.value;
-            const survivor = sessionsById.get(survivorId);
-            const donors = members.filter((m) => m.id !== survivorId);
-            const brief = buildHandoffBrief(survivor, donors);
-            draftInto(survivorId, brief);
-            for (const d of donors) {
-              const marked = await daemonAction({
-                type: "markSuperseded",
-                donor: d.id,
-                survivor: survivorId,
-              });
-              if (!marked.ok) return;
-              if (closeDonorsCheck.checked && d.controlMode === "acpHosted") {
-                const closed = await daemonAction({ type: "acpClose", session: d.id });
-                if (!closed.ok) return;
-              }
+  const status = createSheetStatus();
+  const sheetTag = `consolidate:${crypto.randomUUID()}`;
+  let busy = false;
+  const actionButtons = [];
+  const setBusy = (next) => {
+    busy = next;
+    for (const btn of actionButtons) btn.disabled = next;
+  };
+  const handoffBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn primary",
+      onclick: async () => {
+        if (busy) return;
+        setBusy(true);
+        status.set("Consolidating sessions…");
+        const survivorId = survivorSelect.value;
+        const survivor = sessionsById.get(survivorId);
+        const donors = members.filter((m) => m.id !== survivorId);
+        const brief = buildHandoffBrief(survivor, donors);
+        draftInto(survivorId, brief);
+        for (const d of donors) {
+          const marked = await daemonAction(
+            {
+              type: "markSuperseded",
+              donor: d.id,
+              survivor: survivorId,
+            },
+            { quiet: true },
+          );
+          if (!marked.ok) {
+            setBusy(false);
+            status.set(marked.error ?? "Could not mark donor session superseded.", true);
+            return;
+          }
+          if (closeDonorsCheck.checked && d.controlMode === "acpHosted") {
+            const closed = await daemonAction({ type: "acpClose", session: d.id }, { quiet: true });
+            if (!closed.ok) {
+              setBusy(false);
+              status.set(closed.error ?? "Could not close ACP donor session.", true);
+              return;
             }
-            state.marked.clear();
-            closeSheet();
-            openTarget({ type: "session", id: survivorId, scope: "live" });
+          }
+        }
+        state.marked.clear();
+        if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+        openTarget({ type: "session", id: survivorId, scope: "live" });
+      },
+    },
+    "1. Draft Handoff into Survivor",
+  );
+  const distillBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn",
+      onclick: async () => {
+        if (busy) return;
+        setBusy(true);
+        status.set("Starting fresh ACP session…");
+        const primary = members[0];
+        const brief = buildHandoffBrief(primary, members);
+        const res = await daemonAction(
+          {
+            type: "acpSpawn",
+            harness: ACP_HARNESSES.has(primary.harness) ? primary.harness : "omp",
+            cwd: primary.cwd,
+            prompt: brief,
           },
-        },
-        "1. Draft Handoff into Survivor",
-      ),
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn",
-          onclick: async () => {
-            const primary = members[0];
-            const brief = buildHandoffBrief(primary, members);
-            const res = await daemonAction({
-              type: "acpSpawn",
-              harness: ACP_HARNESSES.has(primary.harness) ? primary.harness : "omp",
-              cwd: primary.cwd,
-              prompt: brief,
-            });
-            if (res.ok && res.data?.sessionId) {
-              let recorded = true;
-              for (const m of members) {
-                const marked = await daemonAction({
-                  type: "markSuperseded",
-                  donor: m.id,
-                  survivor: res.data.sessionId,
-                });
-                if (!marked.ok) {
-                  recorded = false;
-                  break;
-                }
-              }
-              if (recorded) state.marked.clear();
-              closeSheet();
-              openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
-            }
-          },
-        },
-        "2. Distill into Fresh ACP Session",
-      ),
-      members.length === 2 &&
-        el(
+          { quiet: true },
+        );
+        if (!res.ok || !res.data?.sessionId) {
+          setBusy(false);
+          status.set(res.error ?? "Could not start fresh ACP session.", true);
+          return;
+        }
+        let recorded = true;
+        for (const m of members) {
+          const marked = await daemonAction(
+            {
+              type: "markSuperseded",
+              donor: m.id,
+              survivor: res.data.sessionId,
+            },
+            { quiet: true },
+          );
+          if (!marked.ok) {
+            recorded = false;
+            break;
+          }
+        }
+        if (recorded) state.marked.clear();
+        await untilListed(res.data.sessionId);
+        if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+        openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+      },
+    },
+    "2. Distill into Fresh ACP Session",
+  );
+  const muteBtn =
+    members.length === 2
+      ? el(
           "button",
           {
             type: "button",
             class: "btn warn",
             onclick: async () => {
-              const muted = await daemonAction({
-                type: "muteOverlap",
-                sessions: [members[0].id, members[1].id],
-              });
-              if (muted.ok) closeSheet();
+              if (busy) return;
+              setBusy(true);
+              status.set("Muting overlap…");
+              const muted = await daemonAction(
+                {
+                  type: "muteOverlap",
+                  sessions: [members[0].id, members[1].id],
+                },
+                { quiet: true },
+              );
+              if (muted.ok) {
+                if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+              } else {
+                setBusy(false);
+                status.set(muted.error ?? "Could not mute overlap.", true);
+              }
             },
           },
           "3. Mute Intentional Overlap",
-        ),
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
-}
+        )
+      : null;
+  actionButtons.push(handoffBtn, distillBtn);
+  if (muteBtn) actionButtons.push(muteBtn);
 
-function openPinSheet(sessionId) {
-  const pin = async () => {
-    const target = targetBox.value().trim();
-    if (!target) return;
-    const res = await daemonAction({
-      type: "pinObject",
-      session: sessionId,
-      target,
-      note: noteBox.value().trim() || null,
-    });
-    if (res.ok) closeSheet();
-  };
-  const targetBox = textBox({
-    label: "Target URL or GitHub reference",
-    placeholder: "https://github.com/owner/repo/pull/42, owner/repo#42, or https://…",
-    submit: "pin",
-    cancel: "close",
-    onSubmit: pin,
-  });
-  const noteBox = textBox({
-    label: "Note",
-    placeholder: "Optional note",
-    submit: "pin",
-    cancel: "close",
-    onSubmit: pin,
-  });
-  openSheet([
-    el("h3", { class: "m0" }, "Pin Object or Link to Session"),
-    el("label", { class: "field-group" }, "Target URL or GitHub reference", targetBox.node),
-    el("label", { class: "field-group" }, "Note", noteBox.node),
-    el(
-      "div",
-      { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: pin }, "Pin"),
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
-  targetBox.focus();
+  openSheet(
+    [
+      el("h3", { class: "m0" }, "Consolidate Overlapping Sessions"),
+      el(
+        "p",
+        { class: "muted m0" },
+        "Overlaps are never merged automatically. Choose how you want to handle these sessions:",
+      ),
+      el(
+        "ul",
+        { class: "plain" },
+        members.map((m) =>
+          el(
+            "li",
+            {},
+            el(
+              "div",
+              { class: "rail-row" },
+              el("strong", {}, m.title),
+              ...sessionGreyPills(m, null, false),
+            ),
+            sessionHeadline(m) && el("div", { class: "muted mt6" }, sessionHeadline(m)),
+          ),
+        ),
+      ),
+      el("label", { class: "field-group" }, "Survivor session (for handoff)", survivorSelect),
+      el(
+        "label",
+        { class: "check-row" },
+        closeDonorsCheck,
+        "Close ACP-hosted donor sessions after marking superseded",
+      ),
+      status.node,
+      el(
+        "div",
+        { class: "chips mt6" },
+        handoffBtn,
+        distillBtn,
+        muteBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    null,
+    sheetTag,
+  );
 }
 
 /** Other words a harness is known by, for whoever types one to choose it. */
@@ -7513,9 +7614,11 @@ async function untilListed(id) {
  * graph lists it: until then it has no reply box. One that was told nothing
  * waits to be told, so its reply box takes the keys.
  */
-async function showStarted(sessionId, prompt) {
+async function showStarted(sessionId, prompt, expectedSheetTag = null) {
   await untilListed(sessionId);
-  closeSheet();
+  if (expectedSheetTag && state.mode === "sheet" && state.sheetTag === expectedSheetTag) {
+    closeSheet();
+  }
   state.slot.tab = "chat";
   openTarget({ type: "session", id: sessionId, scope: "live" });
   if (prompt) return;
@@ -7539,18 +7642,22 @@ function openSpawnSheet(seed) {
     workstreams.map((w) => el("option", { value: w.id }, w.name)),
   );
   if (seed.workstream) wsSelect.value = seed.workstream;
+  const sheetTag = `spawn:${crypto.randomUUID()}`;
+  const status = createSheetStatus();
   let starting = false;
+  const startBtn = el("button", { type: "button", class: "btn primary", onclick: () => void spawn() }, "Start session");
   const spawn = async () => {
     if (starting) return;
     const cwd = cwdBox.value().trim();
     if (!cwd && !wsSelect.value) {
-      cwdBox.status("Say where it works: the full path of a directory.", "bad");
+      status.set("Say where it works: the full path of a directory.", true);
       cwdBox.focus();
       return;
     }
     const prompt = promptBox.value().trim();
     starting = true;
-    cwdBox.status(`Starting ${seed.harness}…`);
+    startBtn.disabled = true;
+    status.set(`Starting ${seed.harness}…`);
     // What went wrong is said in the dialog, which covers the page's notice.
     const res = await daemonAction(
       {
@@ -7569,11 +7676,12 @@ function openSpawnSheet(seed) {
           { quiet: true },
         );
       }
-      await showStarted(res.data.sessionId, prompt);
+      await showStarted(res.data.sessionId, prompt, sheetTag);
       return;
     }
     starting = false;
-    cwdBox.status(res.error ?? "The daemon did not start it.", "bad");
+    startBtn.disabled = false;
+    status.set(res.error ?? "The daemon did not start it.", true);
   };
   const field = { submit: "start", cancel: "close", onSubmit: spawn };
   const cwdBox = textBox({
@@ -7590,20 +7698,25 @@ function openSpawnSheet(seed) {
     value: seed.prompt ?? "",
     placeholder: "What it should do first. Leave empty to say it in the session.",
   });
-  openSheet([
-    el("h3", { class: "m0" }, `New ${seed.harness} session`),
-    seed.autoLinkUri &&
-      el("p", { class: "muted m0" }, `Will be bidirectionally linked to ${seed.autoLinkUri}.`),
-    el("label", { class: "field-group" }, "Working directory", cwdBox.node),
-    el("label", { class: "field-group" }, "First prompt", promptBox.node),
-    el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
-    el(
-      "div",
-      { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: spawn }, "Start session"),
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `New ${seed.harness} session`),
+      seed.autoLinkUri &&
+        el("p", { class: "muted m0" }, `Will be bidirectionally linked to ${seed.autoLinkUri}.`),
+      el("label", { class: "field-group" }, "Working directory", cwdBox.node),
+      el("label", { class: "field-group" }, "First prompt", promptBox.node),
+      el("label", { class: "field-group" }, "Workstream (optional — seeds decisions & objects)", wsSelect),
+      status.node,
+      el(
+        "div",
+        { class: "chips" },
+        startBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    null,
+    sheetTag,
+  );
   // The directory is most often the one already there, so the caret starts
   // where the typing is.
   (cwdBox.value() ? promptBox : cwdBox).focus();
@@ -7611,19 +7724,32 @@ function openSpawnSheet(seed) {
 
 function openSpawnWorktreeSheet({ harness, sourceCwd, branch: seedBranch = "", prompt: seedPrompt = "", autoLinkUri = null }) {
   const current = activeSession();
+  const sheetTag = `spawn-wt:${crypto.randomUUID()}`;
+  const status = createSheetStatus();
   let starting = false;
+  const spawnBtn = el("button", { type: "button", class: "btn primary", onclick: () => void spawn() }, "Create Worktree & Spawn");
   const spawn = async () => {
+    if (starting) return;
     const branch = branchBox.value().trim();
-    if (!branch || starting) return;
+    if (!branch) {
+      status.set("Enter a branch name for the new worktree.", true);
+      branchBox.focus();
+      return;
+    }
     const prompt = promptBox.value().trim();
     starting = true;
-    const res = await daemonAction({
-      type: "spawnWorktreeSession",
-      sourceCwd: srcBox.value().trim(),
-      branch,
-      harness,
-      prompt: prompt || null,
-    });
+    spawnBtn.disabled = true;
+    status.set(`Creating worktree and starting ${harness}…`);
+    const res = await daemonAction(
+      {
+        type: "spawnWorktreeSession",
+        sourceCwd: srcBox.value().trim(),
+        branch,
+        harness,
+        prompt: prompt || null,
+      },
+      { quiet: true },
+    );
     if (res.ok && res.data?.sessionId) {
       if (autoLinkUri) {
         await daemonAction(
@@ -7631,8 +7757,12 @@ function openSpawnWorktreeSheet({ harness, sourceCwd, branch: seedBranch = "", p
           { quiet: true },
         );
       }
-      await showStarted(res.data.sessionId, prompt);
-    } else starting = false;
+      await showStarted(res.data.sessionId, prompt, sheetTag);
+    } else {
+      starting = false;
+      spawnBtn.disabled = false;
+      status.set(res.error ?? "Could not create worktree session.", true);
+    }
   };
   const field = { submit: "spawn", cancel: "close", onSubmit: spawn };
   const srcBox = textBox({
@@ -7654,21 +7784,26 @@ function openSpawnWorktreeSheet({ harness, sourceCwd, branch: seedBranch = "", p
     value: seedPrompt,
     placeholder: "Optional initial task prompt…",
   });
-  openSheet([
-    el("h3", { class: "m0" }, `New ${harness} session in a sibling worktree`),
-    el("p", { class: "muted m0" }, "Creates a sibling git worktree on a new or existing branch so concurrent agents never collide on index.lock or uncommitted files."),
-    autoLinkUri &&
-      el("p", { class: "muted m0" }, `Will be bidirectionally linked to ${autoLinkUri}.`),
-    el("label", { class: "field-group" }, "Source repository path", srcBox.node),
-    el("label", { class: "field-group" }, "Branch name", branchBox.node),
-    el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
-    el(
-      "div",
-      { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: spawn }, "Create Worktree & Spawn"),
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `New ${harness} session in a sibling worktree`),
+      el("p", { class: "muted m0" }, "Creates a sibling git worktree on a new or existing branch so concurrent agents never collide on index.lock or uncommitted files."),
+      autoLinkUri &&
+        el("p", { class: "muted m0" }, `Will be bidirectionally linked to ${autoLinkUri}.`),
+      el("label", { class: "field-group" }, "Source repository path", srcBox.node),
+      el("label", { class: "field-group" }, "Branch name", branchBox.node),
+      el("label", { class: "field-group" }, "Initial prompt", promptBox.node),
+      status.node,
+      el(
+        "div",
+        { class: "chips" },
+        spawnBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    null,
+    sheetTag,
+  );
   (branchBox.value() ? promptBox : branchBox).focus();
 }
 
@@ -7686,20 +7821,38 @@ function openWatchSheet(seed = {}) {
   );
   if (sessions.some((s) => s.id === preferredSession)) sessSelect.value = preferredSession;
 
+  let busy = false;
+  const status = createSheetStatus();
+  const submitBtn = el("button", { type: "button", class: "btn primary", onclick: () => void schedule() }, "Compile & Schedule Watch");
   const schedule = async () => {
+    if (busy) return;
     const text = conditionBox.value().trim();
-    if (!text) return;
-    const res = await daemonAction({
-      type: "createWatch",
-      session: sessSelect.value,
-      text,
-      repeat: standingCheck.checked ? "standing" : "once",
-    });
+    if (!text) {
+      status.set("Describe the watch condition and follow-up action.", true);
+      conditionBox.focus();
+      return;
+    }
+    busy = true;
+    submitBtn.disabled = true;
+    status.set("Compiling and scheduling watch…");
+    const res = await daemonAction(
+      {
+        type: "createWatch",
+        session: sessSelect.value,
+        text,
+        repeat: standingCheck.checked ? "standing" : "once",
+      },
+      { quiet: true },
+    );
     if (res.ok) {
       closeSheet();
       if (res.data?.watch?.id) {
         openTarget({ type: "watch", id: res.data.watch.id, scope: "live" });
       }
+    } else {
+      busy = false;
+      submitBtn.disabled = false;
+      status.set(res.error ?? "Could not schedule watch.", true);
     }
   };
   const conditionBox = textBox({
@@ -7730,10 +7883,11 @@ function openWatchSheet(seed = {}) {
       standingCheck,
       "Standing watch (keep watching across subsequent state transitions)",
     ),
+    status.node,
     el(
       "div",
       { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: schedule }, "Compile & Schedule Watch"),
+      submitBtn,
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
@@ -7756,23 +7910,65 @@ function openWorkstreamSheet(ws = null) {
   );
   statusSelect.value = ws?.status ?? "active";
 
+  let busy = false;
+  const status = createSheetStatus();
+  const saveBtn = el("button", { type: "button", class: "btn primary", onclick: () => void save() }, "Save Durable Stream");
+  const deleteBtn = ws?.durable
+    ? el(
+        "button",
+        {
+          type: "button",
+          class: "btn bad",
+          onclick: async () => {
+            if (busy) return;
+            setBusy(true);
+            status.set("Deleting workstream…");
+            const res = await daemonAction({ type: "deleteWorkstream", id: ws.id }, { quiet: true });
+            if (res.ok) closeSheet();
+            else {
+              setBusy(false);
+              status.set(res.error ?? "Could not delete workstream.", true);
+            }
+          },
+        },
+        "Delete",
+      )
+    : null;
+  const setBusy = (next) => {
+    busy = next;
+    saveBtn.disabled = next;
+    if (deleteBtn) deleteBtn.disabled = next;
+  };
   const save = async () => {
+    if (busy) return;
     const name = nameBox.value().trim();
-    if (!name) return;
-    const res = await daemonAction({
-      type: "upsertWorkstream",
-      id: ws?.id ?? null,
-      name,
-      projectId: projSelect.value,
-      status: statusSelect.value,
-      summary: summaryBox.value(),
-      decisions: decisionsBox.value(),
-    });
+    if (!name) {
+      status.set("Enter a workstream name.", true);
+      nameBox.focus();
+      return;
+    }
+    setBusy(true);
+    status.set("Saving workstream…");
+    const res = await daemonAction(
+      {
+        type: "upsertWorkstream",
+        id: ws?.id ?? null,
+        name,
+        projectId: projSelect.value,
+        status: statusSelect.value,
+        summary: summaryBox.value(),
+        decisions: decisionsBox.value(),
+      },
+      { quiet: true },
+    );
     if (res.ok) {
       closeSheet();
       if (res.data?.objectId) {
         openTarget({ type: "workstream", id: res.data.objectId, scope: "live" });
       }
+    } else {
+      setBusy(false);
+      status.set(res.error ?? "Could not save workstream.", true);
     }
   };
   const field = { submit: "save", cancel: "close", onSubmit: save };
@@ -7801,52 +7997,12 @@ function openWorkstreamSheet(ws = null) {
     el("label", { class: "field-group" }, "Lifecycle status", statusSelect),
     el("label", { class: "field-group" }, "Summary", summaryBox.node),
     el("label", { class: "field-group" }, "Pinned decisions & invariants (Markdown)", decisionsBox.node),
+    status.node,
     el(
       "div",
       { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: save }, "Save Durable Stream"),
-      ws?.durable &&
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn bad",
-            onclick: async () => {
-              const res = await daemonAction({ type: "deleteWorkstream", id: ws.id });
-              if (res.ok) closeSheet();
-            },
-          },
-          "Delete",
-        ),
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
-  nameBox.focus();
-}
-
-function openProjectSheet(proj = null) {
-  const save = async () => {
-    const name = nameBox.value().trim();
-    if (!name) return;
-    const res = await daemonAction({
-      type: "upsertProject",
-      id: proj?.id ?? null,
-      name,
-      hue: hueBox.value().trim() || null,
-    });
-    if (res.ok) closeSheet();
-  };
-  const field = { submit: "save", cancel: "close", onSubmit: save };
-  const nameBox = textBox({ ...field, label: "Project name", value: proj?.name ?? "", placeholder: "Turso Core" });
-  const hueBox = textBox({ ...field, label: "Accent color", value: proj?.hue ?? "#17a673", placeholder: "#17a673" });
-  openSheet([
-    el("h3", { class: "m0" }, proj ? "Edit Project" : "Create Durable Project"),
-    el("label", { class: "field-group" }, "Project name", nameBox.node),
-    el("label", { class: "field-group" }, "Accent color", hueBox.node),
-    el(
-      "div",
-      { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: save }, "Save Project"),
+      saveBtn,
+      deleteBtn,
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
@@ -7859,11 +8015,43 @@ function openBatchPromptSheet() {
     notifyError("Mark one or more sessions with `m` first.");
     return;
   }
+  let busy = false;
+  const status = createSheetStatus();
+  const sendBtn = el("button", { type: "button", class: "btn primary", onclick: () => void send() }, "Send to All Marked");
   const send = async () => {
+    if (busy) return;
     const text = messageBox.value().trim();
-    if (!text) return;
-    const res = await daemonAction({ type: "batchPrompt", sessions: ids, text });
-    if (res.ok) closeSheet();
+    if (!text) {
+      status.set("Enter a message to send.", true);
+      messageBox.focus();
+      return;
+    }
+    busy = true;
+    sendBtn.disabled = true;
+    status.set(`Sending to ${plural(ids.length, "session")}…`);
+    const res = await daemonAction({ type: "batchPrompt", sessions: ids, text }, { quiet: true });
+    if (!res.ok) {
+      busy = false;
+      sendBtn.disabled = false;
+      status.set(res.error ?? "Batch prompt failed.", true);
+      return;
+    }
+    const results = Array.isArray(res.data?.results) ? res.data.results : [];
+    const failed = results.filter((r) => !r.ok);
+    if (failed.length > 0) {
+      busy = false;
+      sendBtn.disabled = false;
+      const detail = failed
+        .slice(0, 3)
+        .map((r) => `${r.session}: ${r.error ?? "failed"}`)
+        .join("; ");
+      status.set(
+        `${plural(failed.length, "session")} failed (${results.length - failed.length}/${results.length} delivered): ${detail}`,
+        true,
+      );
+      return;
+    }
+    closeSheet();
   };
   // The daemon expands mentions in a batch prompt as it does in a reply.
   const messageBox = textBox({
@@ -7880,10 +8068,11 @@ function openBatchPromptSheet() {
   openSheet([
     el("h3", { class: "m0" }, `Batch Prompt (${plural(ids.length, "marked session")})`),
     el("label", { class: "field-group" }, "Message", messageBox.node),
+    status.node,
     el(
       "div",
       { class: "chips" },
-      el("button", { type: "button", class: "btn primary", onclick: send }, "Send to All Marked"),
+      sendBtn,
       el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
     ),
   ]);
@@ -7903,28 +8092,45 @@ function openMoveWorkstreamSheet(sessionIds) {
     el("option", { value: "" }, "(remove from workstream)"),
     workstreams.map((w) => el("option", { value: w.id }, w.name)),
   );
+  let busy = false;
+  const status = createSheetStatus();
+  const moveBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn primary",
+      onclick: async () => {
+        if (busy) return;
+        busy = true;
+        moveBtn.disabled = true;
+        status.set("Moving sessions…");
+        const res = await daemonAction(
+          {
+            type: "moveSession",
+            sessions: ids,
+            workstreamId: wsSelect.value || null,
+          },
+          { quiet: true },
+        );
+        if (res.ok) {
+          closeSheet();
+        } else {
+          busy = false;
+          moveBtn.disabled = false;
+          status.set(res.error ?? "Could not move sessions.", true);
+        }
+      },
+    },
+    "Move",
+  );
   openSheet([
     el("h3", { class: "m0" }, `Move ${plural(ids.length, "session")} to Workstream`),
     el("label", { class: "field-group" }, "Destination workstream", wsSelect),
+    status.node,
     el(
       "div",
       { class: "chips" },
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn primary",
-          onclick: async () => {
-            const res = await daemonAction({
-              type: "moveSession",
-              sessions: ids,
-              workstreamId: wsSelect.value || null,
-            });
-            if (res.ok) closeSheet();
-          },
-        },
-        "Move",
-      ),
+      moveBtn,
       el(
         "button",
         { type: "button", class: "btn", onclick: () => openWorkstreamSheet(null) },
@@ -7987,25 +8193,12 @@ function wkCommandBadge(cmd) {
   if (!g) return null;
   if (cmd === "sidebar.inbox") return String((g.inbox ?? []).length);
   if (cmd === "sidebar.sessions") return String(g.sessions.filter((s) => !s.supersededBy).length);
-  if (cmd === "sidebar.prs") {
-    return String(
-      g.objects.filter(
-        (o) => o.kind === "pullRequest" && (o.authored || o.state === "open" || o.state === "draft"),
-      ).length,
-    );
-  }
+  if (cmd === "sidebar.prs") return String(filterMyPrs(g).length);
   if (cmd === "sidebar.reviews") {
-    const prs = g.objects.filter((o) => o.kind === "pullRequest" && o.reviewRequested).length;
-    return String((g.reviewQueue?.length ?? 0) + prs);
+    return String((g.reviewQueue?.length ?? 0) + filterReviewPrs(g).length);
   }
   if (cmd === "sidebar.workstreams") return String((g.workstreams ?? []).length);
-  if (cmd === "sidebar.objects") {
-    return String(
-      g.objects.filter((o) => o.kind !== "pullRequest").length +
-        (g.worktrees?.length ?? 0) +
-        (g.artifacts?.length ?? 0),
-    );
-  }
+  if (cmd === "sidebar.objects") return String(countOtherObjects(g));
   if (cmd === "sidebar.watches") return String((g.watches ?? []).length);
   return null;
 }
@@ -8156,16 +8349,12 @@ function movePoint(delta) {
 
 function activateRailItem(item) {
   if (!item) return;
-  if (item.kind === "bar") {
-    item.buttons[0]?.run();
-  } else if (item.kind === "section") {
+  if (item.kind === "section") {
     toggleSectionFold(item.key);
   } else if (item.kind === "session") {
     openSessionItem(item);
   } else if (item.kind === "workstream") {
     openTarget({ type: "workstream", id: item.ws.id, scope: "live" });
-  } else if (item.kind === "overlap") {
-    openTarget({ type: "overlap", id: item.overlapId, scope: "live" });
   } else if (item.kind === "object") {
     openTarget({ type: "object", id: item.object.id, scope: "live" });
   } else if (item.kind === "worktree") {
@@ -8182,8 +8371,6 @@ function activateRailItem(item) {
     });
   } else if (item.kind === "inbox") {
     openInboxEntry(item.entry);
-  } else if (item.kind === "perm") {
-    openTarget({ type: "session", id: item.perm.session, scope: "live" });
   }
 }
 
@@ -8311,10 +8498,18 @@ function executeCommand(cmd) {
       const slotEl = $("slot-0");
       const ta = slotEl?.querySelector(".composer textarea");
       const sel = slotEl?.querySelector(".composer .composer-mode");
+      const sendBtn = slotEl?.querySelector(".composer .btn.primary");
       if (ta && !ta.disabled) {
-        if (sel) {
-          sel.value = cmd === "mode.steer" ? "steer" : "followUp";
-          if (ta.dataset.sessionId) deliveryModes.set(ta.dataset.sessionId, sel.value);
+        const canSteerNow = Boolean(sel && !sel.hidden);
+        const nextDelivery = cmd === "mode.steer" && canSteerNow ? "steer" : "followUp";
+        if (sel && canSteerNow) {
+          sel.value = nextDelivery;
+          if (ta.dataset.sessionId) deliveryModes.set(ta.dataset.sessionId, nextDelivery);
+        }
+        if (sendBtn && canSteerNow) {
+          const sess = activeSession();
+          const forks = Boolean(sess && sess.controlMode === "externalLiveTui");
+          sendBtn.textContent = forks ? "Fork & send" : nextDelivery === "steer" ? "Steer" : "Send";
         }
         setFocusPane("stage");
         ta.focus();
@@ -8435,15 +8630,12 @@ function executeCommand(cmd) {
       render();
       break;
     case "group.consolidate": {
-      if (item?.kind === "overlap") openConsolidateSheet(item.overlap.sessions);
-      else {
-        const cur = currentTarget();
-        if (cur?.type === "overlap") {
-          const ov = (state.graph?.overlaps ?? []).find((o) => overlapId(o) === cur.id);
-          openConsolidateSheet(ov?.sessions ?? null);
-        } else {
-          openConsolidateSheet(null);
-        }
+      const cur = currentTarget();
+      if (cur?.type === "overlap") {
+        const ov = (state.graph?.overlaps ?? []).find((o) => overlapId(o) === cur.id);
+        openConsolidateSheet(ov?.sessions ?? null);
+      } else {
+        openConsolidateSheet(null);
       }
       break;
     }
@@ -8454,9 +8646,7 @@ function executeCommand(cmd) {
       break;
     }
     case "group.muteOverlap": {
-      if (item?.kind === "overlap") {
-        void daemonAction({ type: "muteOverlap", sessions: item.overlap.sessions });
-      } else if (currentTarget()?.type === "overlap") {
+      if (currentTarget()?.type === "overlap") {
         const ov = (state.graph?.overlaps ?? []).find((o) => overlapId(o) === currentTarget().id);
         if (ov) void daemonAction({ type: "muteOverlap", sessions: ov.sessions });
       }
@@ -8486,11 +8676,20 @@ function executeCommand(cmd) {
         notifyError("Mark ACP sessions with `m` first.");
       } else {
         void daemonAction({ type: "batchCloseAcp", sessions: ids }).then((res) => {
-          if (res.ok) {
-            state.marked.clear();
-            updateModeBar();
-            renderRail();
+          if (!res.ok) return;
+          const closed = Array.isArray(res.data?.closed) ? res.data.closed : ids;
+          if (closed.length === 0) {
+            notifyError("No marked sessions were ACP-hosted and closed.");
+            return;
           }
+          for (const id of closed) state.marked.delete(id);
+          if (closed.length < ids.length) {
+            notifyError(
+              `Closed ${plural(closed.length, "ACP session")}; ${plural(ids.length - closed.length, "session")} could not be closed via ACP.`,
+            );
+          }
+          updateModeBar();
+          renderRail();
         });
       }
       break;

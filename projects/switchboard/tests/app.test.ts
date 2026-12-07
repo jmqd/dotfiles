@@ -1529,3 +1529,416 @@ test("entity panes avoid refetches on unrelated graph ticks, preserve mid-fetch 
   assert.ok(watchText.includes("standing"));
   assert.ok(watchText.includes("Renamed target"));
 });
+
+test("markdown avoids nested buttons in links and refLink enforces path and non-digit boundaries", async () => {
+  const actions: Array<Record<string, unknown>> = [];
+  const g = sampleGraph({
+    objects: [
+      ...sampleGraph().objects,
+      {
+        id: "pr-myfoo",
+        kind: "pullRequest",
+        label: "myfoo/bar#1 other org",
+        url: "https://github.com/myfoo/bar/pull/1",
+        repository: "myfoo/bar",
+        state: "open",
+        authored: false,
+        reviewRequested: false,
+      },
+      {
+        id: "pr-ten",
+        kind: "pullRequest",
+        label: "foo/bar#10 ten",
+        url: "https://github.com/foo/bar/pull/10",
+        repository: "foo/bar",
+        state: "open",
+        authored: false,
+        reviewRequested: false,
+      },
+    ],
+  });
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/actions") {
+        actions.push(JSON.parse(String(init?.body ?? "{}")));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ...g.objects[0], key: "acme/turso#42", title: "#42", sessions: [] }) };
+    },
+  });
+
+  const md = vm.runInContext(
+    'renderMarkdown("<https://example.com> and [open /abs/file.rs](https://example.com) and [`acme/turso#42`](https://example.com)")',
+    app.page,
+  );
+  assert.equal(md.querySelector("button button"), null, "links must not contain nested <button>");
+  assert.equal(md.querySelectorAll("button").length, 3);
+
+  // foo/bar#1 must NOT falsely match myfoo/bar/pull/1 or foo/bar#10; falls back to GitHub URL.
+  const missBtn = vm.runInContext('refLink("foo/bar#1")', app.page);
+  missBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, "openUrl");
+  assert.equal(actions[0].url, "https://github.com/foo/bar/issues/1");
+
+  // acme/turso#42 matches pr-1 internally via refObjects index.
+  const hitBtn = vm.runInContext('refLink("acme/turso#42")', app.page);
+  hitBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().slot.target.type, "object");
+  assert.equal(app.getState().slot.target.id, "pr-1");
+});
+
+test("shared composer isolates busy state, gates fork navigation, protects in-flight edits from transform, guards steer and ACP warm", async () => {
+  let releaseSend!: () => void;
+  let releaseTransform!: () => void;
+  const g = sampleGraph();
+  g.sessions[0].controlMode = "externalLiveTui";
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/transform") {
+        await new Promise<void>((r) => {
+          releaseTransform = r;
+        });
+        return { ok: true, status: 200, json: async () => ({ transformed: "REWRITTEN", steps: [{ name: "tighten" }] }) };
+      }
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.type === "sessionPrompt" && body.session === "s1") {
+          await new Promise<void>((r) => {
+            releaseSend = r;
+          });
+          g.sessions.push({ ...g.sessions[0], id: "s1-fork", title: "Forked" });
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: "s1-fork" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  const form = app.doc.querySelector("#slot-0 > .composer")!;
+  const ta = form.querySelector("textarea")!;
+  const sendBtn = form.querySelector(".btn.primary")!;
+  const transformBtn = form.querySelector(".transform-run")!;
+  const statusEl = form.querySelector(".composer-status")!;
+
+  // 1. Send on s1 while switching to s2: s2 Send stays enabled, and s1's fork does NOT hijack s2!
+  ta.value = "hello fork";
+  form.requestSubmit();
+  assert.equal(sendBtn.disabled, true);
+  vm.runInContext('openTarget({ type: "session", id: "s2", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  assert.equal(sendBtn.disabled, false, "switching to idle s2 must not stay locked by s1 send");
+
+  // Focusing s2 when s2 is already connected in state.acp.sessions must NOT stick "Connecting ACP…".
+  app.getState().acp = { sessions: [{ session: "s2", working: false, supportsSteering: true }], permissions: [] };
+  ta.focus();
+  assert.equal(statusEl.textContent, "", "already-connected ACP session must not show stuck Connecting ACP…");
+
+  // Resolve s1's fork-on-send while viewing s2 -> must stay on s2.
+  releaseSend();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().slot.target.id, "s2", "fork response for s1 must not hijack navigation away from s2");
+
+  // 2. Transform in flight must NOT clobber edits typed by user before response arrives.
+  ta.value = "initial draft";
+  transformBtn.click();
+  ta.value = "user typed newer text";
+  releaseTransform();
+  await app.flushMicrotasks();
+  assert.equal(ta.value, "user typed newer text");
+  assert.match(statusEl.textContent, /Transform skipped/);
+
+  // 3. mode.steer on idle s2 (modeSelect hidden) must NOT enter steer mode or flip button to Steer.
+  ta.blur();
+  vm.runInContext('executeCommand("mode.steer")', app.page);
+  assert.equal(app.getState().mode, "insert");
+  assert.equal(sendBtn.textContent, "Send");
+
+  // When s2 becomes working + steerable, mode.steer enters STEER mode and syncs button to "Steer".
+  app.getState().acp = { sessions: [{ session: "s2", working: true, supportsSteering: true }], permissions: [] };
+  vm.runInContext("render()", app.page);
+  ta.blur();
+  vm.runInContext('executeCommand("mode.steer")', app.page);
+  assert.equal(app.getState().mode, "steer");
+  assert.equal(sendBtn.textContent, "Steer");
+
+  // 4. insertMentionIntoActiveComposer uses draftInto and focuses composer.
+  ta.blur();
+  vm.runInContext('insertMentionIntoActiveComposer("@pr#42")', app.page);
+  assert.ok(ta.value.includes("@pr#42"));
+  assert.ok(app.doc.activeElement === ta);
+});
+
+test("review note preserves element and caret across updates, disables while recording, and resets mode on detach", async () => {
+  let releaseVerdict!: () => void;
+  let verdictCalls = 0;
+  const g = sampleGraph();
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url.includes("/leverage")) return { ok: false, status: 404, json: async () => ({}) };
+      if (url.includes("/review")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            scope: { basis: "sessionStart", branch: "feat/wal", head: "abcdef1", worktree: "/u/src/turso" },
+            plan: { range: { kind: "session" }, pass: { kind: "full" }, files: [], dirs: [], only: [], exclude: [] },
+            files: [
+              {
+                path: "src/lib.rs",
+                owner: { kind: "session", session: "s1" },
+                blocks: [{ hash: "h1", kind: "function", change: "modified", startLine: 0, endLine: 4, text: "fn f() {}", said: null }],
+              },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.type === "reviewMark") {
+          verdictCalls += 1;
+          await new Promise<void>((r) => {
+            releaseVerdict = r;
+          });
+          return { ok: true, status: 200, json: async () => ({ ok: true, feedback: { state: "none" } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  vm.runInContext('showSlotTab("review")', app.page);
+  await app.flushMicrotasks();
+  vm.runInContext('giveReviewVerdict("comment")', app.page);
+  const noteInput = app.doc.querySelector(".review-note-text")!;
+  assert.ok(noteInput, "expected review note textarea");
+  noteInput.value = "check error path";
+  noteInput.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  noteInput.setSelectionRange(6, 11);
+  noteInput.scrollTop = 28;
+  assert.equal(app.getState().mode, "insert");
+
+  // Unrelated dirtyCount update must preserve exact textarea node, caret selection, and scrollTop.
+  g.sessions[0].worktree!.dirtyCount = 5;
+  vm.runInContext("render()", app.page);
+  const afterUpdate = app.doc.querySelector(".review-note-text")!;
+  assert.ok(afterUpdate === noteInput, "review note textarea should stay mounted across unrelated updates");
+  assert.equal(afterUpdate.selectionStart, 6);
+  assert.equal(afterUpdate.selectionEnd, 11);
+  assert.equal(afterUpdate.scrollTop, 28);
+
+  // Submit note with Enter: textarea disables, shows "Recording…", and blocks duplicate submission.
+  app.fireKey(afterUpdate, "Enter");
+  assert.equal(verdictCalls, 1);
+  const busyInput = app.doc.querySelector(".review-note-text")!;
+  assert.equal(busyInput.disabled, true);
+  assert.ok(app.doc.querySelector(".review-note")!.textContent.includes("Recording…"));
+  app.fireKey(busyInput, "Enter");
+  assert.equal(verdictCalls, 1, "busy review note must reject duplicate submit");
+
+  // Completing verdict removes note form and resets mode to normal (not stranded in insert).
+  releaseVerdict();
+  await app.flushMicrotasks();
+  assert.equal(app.doc.querySelector(".review-note-text"), null);
+  assert.equal(app.getState().mode, "normal");
+
+  // Also test composer removal resets insert mode cleanly when active session disappears.
+  vm.runInContext('showSlotTab("chat")', app.page);
+  await app.flushMicrotasks();
+  const compTa = app.doc.querySelector("#slot-0 > .composer textarea")!;
+  compTa.focus();
+  assert.equal(app.getState().mode, "insert");
+  g.sessions = [];
+  vm.runInContext("render()", app.page);
+  assert.equal(app.getState().mode, "normal", "detaching focused composer must reset mode to normal");
+});
+
+test("sheets report inline errors, inspect batch results/closed, protect external URLs in link sheet, rank ACT keys, and tag spawn closes", async () => {
+  const actions: Array<Record<string, unknown>> = [];
+  let releaseWatch!: () => void;
+  const g = sampleGraph();
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        actions.push(body);
+        if (body.type === "batchPrompt") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, results: [{ session: "s1", ok: false, error: "read-only" }] }),
+          };
+        }
+        if (body.type === "batchCloseAcp") {
+          return { ok: true, status: 200, json: async () => ({ ok: true, closed: [] }) };
+        }
+        if (body.type === "createWatch") {
+          await new Promise<void>((r) => {
+            releaseWatch = r;
+          });
+          return { ok: false, status: 500, json: async () => ({ error: "compiler offline" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // 1. Batch prompt reports per-session failures inline in .sheet-status.is-error instead of closing.
+  app.getState().marked.add("s1");
+  vm.runInContext("openBatchPromptSheet()", app.page);
+  const batchTa = app.doc.querySelector("#sheet-modal textarea")!;
+  batchTa.value = "check status";
+  app.doc.querySelector("#sheet-modal .btn.primary")!.click();
+  await app.flushMicrotasks();
+  assert.equal(app.doc.getElementById("sheet-backdrop")!.hidden, false, "sheet must stay open on partial/full failure");
+  const batchErr = app.doc.querySelector("#sheet-modal .sheet-status.is-error")!;
+  assert.ok(batchErr && !batchErr.hidden && batchErr.textContent.includes("read-only"));
+  vm.runInContext("closeSheet()", app.page);
+
+  // 2. batch.closeAcp does not silently clear marks when closed is empty.
+  vm.runInContext('executeCommand("batch.closeAcp")', app.page);
+  await app.flushMicrotasks();
+  assert.equal(app.getState().marked.has("s1"), true);
+  assert.match(app.doc.getElementById("notice")!.textContent, /No marked sessions/);
+
+  // 3. Watch sheet guards against double submit and renders error inline.
+  vm.runInContext("openWatchSheet()", app.page);
+  const watchTa = app.doc.querySelector("#sheet-modal textarea")!;
+  watchTa.value = "when ci passes";
+  const watchBtn = app.doc.querySelector("#sheet-modal .btn.primary")!;
+  watchBtn.click();
+  watchBtn.click();
+  assert.equal(actions.filter((a) => a.type === "createWatch").length, 1, "busy guard must prevent duplicate createWatch");
+  releaseWatch();
+  await app.flushMicrotasks();
+  assert.ok(app.doc.querySelector("#sheet-modal .sheet-status.is-error")!.textContent.includes("compiler offline"));
+  vm.runInContext("closeSheet()", app.page);
+
+  // 4. Link sheet never lets single candidate override a typed URL or owner/repo#N.
+  vm.runInContext('openLinkNodesSheet("session:s1")', app.page);
+  const linkInput = app.doc.querySelector("#sheet-modal textarea")!;
+  linkInput.value = "acme/turso#99";
+  linkInput.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  app.doc.querySelector("#sheet-modal .btn.primary")!.click();
+  await app.flushMicrotasks();
+  const linkAction = actions.find((a) => a.type === "linkNodes");
+  assert.equal(linkAction?.b, "acme/turso#99");
+
+  // 5. ACT picker prioritizes exact item.key matches (typing 'o' puts Open in Browser first).
+  vm.runInContext('openActOnUri("object:pr-1")', app.page);
+  const pickerInput = app.doc.querySelector("#picker-box textarea")!;
+  pickerInput.value = "o";
+  pickerInput.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(app.getState().pickerItems[0].key, "o");
+  assert.equal(app.getState().pickerItems[0].label, "Open in Browser");
+  vm.runInContext("closePicker()", app.page);
+
+  // 6. showStarted only closes a sheet matching its expected tag.
+  vm.runInContext("openHelpSheet()", app.page);
+  await vm.runInContext('showStarted("s1", "hello", "spawn:stale-tag")', app.page);
+  assert.equal(app.doc.getElementById("sheet-backdrop")!.hidden, false, "showStarted must not close unrelated Help sheet");
+  assert.equal(app.getState().sheetTag, "help");
+});
+
+test("UI contracts, shared badge counts, PR formatting, empty messages, and overlap pluralization stay consistent", async () => {
+  const g = sampleGraph({
+    objects: [
+      ...sampleGraph().objects,
+      {
+        id: "pr-rev-open",
+        kind: "pullRequest",
+        label: "#50 Open review PR",
+        url: "https://github.com/acme/turso/pull/50",
+        repository: "acme/turso",
+        state: "open",
+        authored: false,
+        reviewRequested: true,
+      },
+      {
+        id: "pr-rev-merged",
+        kind: "pullRequest",
+        label: "#51 Merged review PR",
+        url: "https://github.com/acme/turso/pull/51",
+        repository: "acme/turso",
+        state: "merged",
+        authored: false,
+        reviewRequested: true,
+      },
+    ],
+    edges: [
+      ...sampleGraph().edges,
+      { from: "object:pr-1", to: "worktree:wt-1", kind: "checkedOutIn", label: "feat/wal", main: true, weight: 8, manual: false },
+    ],
+  });
+  const app = await bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url.startsWith("/api/objects/pr-1")) {
+        return { ok: true, status: 200, json: async () => ({ ...g.objects[0], key: "acme/turso#42", title: "#42 Fix WAL race", sessions: [] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // 1. + Stream uses .rail-subbar-end (no inline style), and workstream overlap badge uses plural().
+  vm.runInContext('setRailMode("sessions", { sessionsGrouped: true })', app.page);
+  const plusStream = app.doc.querySelector("#rail-subbar .rail-subbar-end")!;
+  assert.ok(plusStream, "expected .rail-subbar-end on + Stream button");
+  assert.equal(plusStream.getAttribute("style"), null);
+  assert.ok(app.doc.getElementById("rail-list")!.textContent.includes("3 overlaps"));
+
+  // 2. Shared counts: merged reviewRequested PR excluded from #count-reviews, wkCommandBadge, and Reviews rail.
+  assert.equal(app.doc.getElementById("count-reviews")!.textContent, "1");
+  assert.equal(vm.runInContext('wkCommandBadge("sidebar.reviews")', app.page), "1");
+  assert.equal(app.doc.getElementById("count-prs")!.textContent, vm.runInContext('wkCommandBadge("sidebar.prs")', app.page));
+  vm.runInContext('setRailMode("reviews")', app.page);
+  assert.ok(app.doc.getElementById("rail-list")!.textContent.includes("#50 Open review PR"));
+  assert.equal(app.doc.getElementById("rail-list")!.textContent.includes("#51 Merged review PR"), false);
+
+  // 3. COMMAND_TITLES has mode.leader, and empty messages for prs/objects are clean.
+  assert.equal(vm.runInContext('COMMAND_TITLES["mode.leader"]', app.page), "Open leader key menu");
+  g.objects = [];
+  g.worktrees = [];
+  vm.runInContext('setRailMode("prs")', app.page);
+  assert.equal(app.doc.getElementById("rail-list")!.textContent, "No pull requests indexed yet.");
+  vm.runInContext('setRailMode("objects")', app.page);
+  assert.equal(app.doc.getElementById("rail-list")!.textContent.includes("PRs"), false);
+
+  // 4. Focus graph hop/mentions toggles set aria-pressed; PR detail formats reviewDecision & avoids duplicate branch pill.
+  g.objects = sampleGraph().objects;
+  g.worktrees = sampleGraph().worktrees;
+  vm.runInContext('openTarget({ type: "object", id: "pr-1", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  const hop1 = app.doc.querySelectorAll("#slot-0 button").find((b) => b.textContent === "1-hop")!;
+  const hop2 = app.doc.querySelectorAll("#slot-0 button").find((b) => b.textContent === "2-hop")!;
+  const mentions = app.doc.querySelectorAll("#slot-0 button").find((b) => b.textContent.includes("mentions"))!;
+  assert.equal(hop1.getAttribute("aria-pressed"), "false");
+  assert.equal(hop2.getAttribute("aria-pressed"), "true");
+  assert.equal(mentions.getAttribute("aria-pressed"), "false");
+  const slotText = app.doc.getElementById("slot-0")!.textContent;
+  assert.ok(slotText.includes("changes requested"));
+  assert.equal(slotText.includes("changesRequested"), false);
+  const wtCard = app.doc.querySelector('#slot-0 .entity-card[data-entity="worktree:wt-1"]')!;
+  const branchPills = wtCard.querySelectorAll(".grey-pill").filter((p) => p.textContent === "feat/wal");
+  assert.equal(branchPills.length, 1, "worktree card must not duplicate branch pill when edge label equals branch");
+});
