@@ -8145,3 +8145,149 @@ fn spawn_worktree_session_validates_harness_and_rolls_back_on_acp_failure() {
         "pre-existing branch must be preserved on rollback: {branches}"
     );
 }
+
+#[test]
+fn favicons_are_served_unauthenticated_without_401_or_404() {
+    let world = World::new();
+    let server = world.serve();
+
+    let svg = server.send("GET", "/favicon.svg", &[], "");
+    assert_eq!(svg.status, 200, "{}", svg.body);
+    assert!(
+        svg.head
+            .to_ascii_lowercase()
+            .contains("content-type: image/svg+xml"),
+        "{}",
+        svg.head
+    );
+    assert!(svg.body.starts_with("<svg "), "{}", svg.body);
+
+    let ico = server.send("GET", "/favicon.ico", &[], "");
+    assert_eq!(ico.status, 204, "{}", ico.body);
+}
+
+#[test]
+fn dump_session_filters_worktrees_and_artifacts_identically_online_and_offline() {
+    let world = World::new();
+    let repo_a = world.path("repo-a");
+    let repo_b = world.path("repo-b");
+    fs::create_dir_all(repo_a.join("plans")).unwrap();
+    fs::create_dir_all(repo_b.join("plans")).unwrap();
+    let plan_a = repo_a.join("plans/plan-a.md");
+    let plan_b = repo_b.join("plans/plan-b.md");
+    fs::write(&plan_a, "# Plan A\n\nDetails for A.\n").unwrap();
+    fs::write(&plan_b, "# Plan B\n\nDetails for B.\n").unwrap();
+
+    let status_file = world.path("wt-clean.bin");
+    fs::write(&status_file, "# branch.oid 1111\0# branch.head main\0").unwrap();
+    world.program(
+        "git",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *--show-toplevel*) printf '%s\\n' \"$2\" ;;\n\
+             *remote\\ get-url*) printf 'git@github.com:Acme/Widgets.git\\n' ;;\n\
+             *status*) exec cat '{}' ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+            status_file.display()
+        ),
+    );
+
+    world.session_with_header(
+        "s1",
+        "Session A",
+        json!({"cwd": repo_a}),
+        &[
+            user("u1", "write plan a"),
+            writes("a1", "c1", plan_a.to_str().unwrap()),
+        ],
+    );
+    world.session_with_header(
+        "s2",
+        "Session B",
+        json!({"cwd": repo_b}),
+        &[
+            user("u1", "write plan b"),
+            writes("a1", "c1", plan_b.to_str().unwrap()),
+        ],
+    );
+    world.hold(&["s1", "s2"]);
+
+    let assert_only_s1 = |graph: &Value, label: &str| {
+        let sessions = graph["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{label}: {graph}");
+        assert_eq!(sessions[0]["id"], "s1", "{label}: {graph}");
+        let wts = graph["worktrees"].as_array().unwrap();
+        assert_eq!(wts.len(), 1, "{label}: expected 1 worktree: {graph}");
+        assert_eq!(wts[0]["sessions"], json!(["s1"]), "{label}: {graph}");
+        let arts = graph["artifacts"].as_array().unwrap();
+        assert_eq!(arts.len(), 1, "{label}: expected 1 artifact: {graph}");
+        assert_eq!(arts[0]["title"], "Plan A", "{label}: {graph}");
+    };
+
+    // 1. Offline `dump --session s1`.
+    let offline = world.dump_with(&["--session", "s1"]);
+    assert_only_s1(&offline, "offline");
+
+    // 2. Online `dump --session s1` routed through `dump_via_daemon`.
+    let _server = world.serve();
+    let online = world.dump_with(&["--session", "s1"]);
+    assert_only_s1(&online, "online");
+}
+
+#[test]
+fn cli_validates_pipelines_offline_ids_watch_check_and_resolves_relative_paths() {
+    let world = World::new();
+
+    // 1. Unknown step in `--pipeline` fails fast on startup.
+    let bad_pipe = world.run(&["--pipeline", "bad=tighten,does_not_exist", "dump"]);
+    assert!(!bad_pipe.status.success());
+    let stderr = String::from_utf8_lossy(&bad_pipe.stderr);
+    assert!(stderr.contains("does_not_exist"), "{stderr}");
+
+    // 2. Offline `act pin` rejects malformed session IDs via `links::valid_id`.
+    let bad_id = world.run(&["act", "pin", "bad/id", "acme/widgets#1"]);
+    assert!(!bad_id.status.success());
+    let stderr = String::from_utf8_lossy(&bad_id.stderr);
+    assert!(stderr.contains("malformed session id"), "{stderr}");
+
+    // 3. Offline `watch check` errors cleanly instead of returning `ok: true`.
+    let offline_check = world.run(&["watch", "check", "w-1"]);
+    assert!(!offline_check.status.success());
+    let stderr = String::from_utf8_lossy(&offline_check.stderr);
+    assert!(stderr.contains("not running"), "{stderr}");
+
+    // 4. Relative path passed to `act open-editor` resolves against caller's cwd.
+    let rel_dir = world.path("caller-cwd");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let target_file = rel_dir.join("notes.md");
+    fs::write(&target_file, "hello\n").unwrap();
+    let editor_log = world.path("editor.log");
+    world.program(
+        "editor",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            editor_log.display()
+        ),
+    );
+    let _server = world.serve_with(&["--editor-bin", world.path("bin/editor").to_str().unwrap()]);
+    let open_out = world
+        .command()
+        .current_dir(&rel_dir)
+        .args(["act", "open-editor", "notes.md", "--line", "3"])
+        .output()
+        .unwrap();
+    assert!(
+        open_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    let logged_editor = fs::read_to_string(&editor_log).unwrap();
+    let canon_target = fs::canonicalize(&target_file).unwrap();
+    assert!(
+        logged_editor.contains(canon_target.to_str().unwrap()),
+        "expected canonical path {} in {logged_editor:?}",
+        canon_target.display()
+    );
+}

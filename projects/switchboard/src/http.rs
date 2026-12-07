@@ -365,6 +365,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/style.css",
             get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))),
         )
+        .route(
+            "/favicon.svg",
+            get(|| asset("image/svg+xml; charset=utf-8", FAVICON_SVG)),
+        )
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/login", post(login))
         .route(&format!("{TICKET_PATH}{{ticket}}"), get(redeem))
         .route("/api/config", get(ui_config))
@@ -404,9 +409,20 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
     ([(CONTENT_TYPE, content_type)], body)
 }
 
-/// Paths served without signing in: the page itself, which explains how to
-/// sign in, and the request that does it.
-const PUBLIC: [&str; 11] = [
+const FAVICON_SVG: &str = concat!(
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">"##,
+    r##"<rect width="32" height="32" rx="7" fill="#18202c"/>"##,
+    r##"<path d="M9 10h14M9 22h14M12 10l8 12" stroke="#5aa9e6" stroke-width="2.6" stroke-linecap="round"/>"##,
+    r##"<circle cx="9" cy="10" r="3" fill="#7dd3fc"/>"##,
+    r##"<circle cx="23" cy="10" r="3" fill="#34d399"/>"##,
+    r##"<circle cx="9" cy="22" r="3" fill="#fbbf24"/>"##,
+    r##"<circle cx="23" cy="22" r="3" fill="#7dd3fc"/>"##,
+    r##"</svg>"##,
+);
+
+/// Paths served without signing in: the page itself, its static assets and
+/// favicons, and the request that signs in.
+const PUBLIC: [&str; 13] = [
     "/",
     "/markdown.js",
     "/review.js",
@@ -417,6 +433,8 @@ const PUBLIC: [&str; 11] = [
     "/keys.js",
     "/app.js",
     "/style.css",
+    "/favicon.svg",
+    "/favicon.ico",
     "/api/login",
 ];
 
@@ -1025,7 +1043,8 @@ async fn prompt(
     if body.id.as_deref().is_some_and(|id| !links::valid_id(id)) {
         return failure(StatusCode::BAD_REQUEST, "malformed message id");
     }
-    let expanded = transform::expand_mentions(&body.text, &shared.live());
+    let live = shared.live();
+    let expanded = transform::expand_mentions(&body.text, &live, Some(&id)).await;
     let action = Action::Prompt {
         text: expanded.text,
         id: body.id,
@@ -1388,7 +1407,8 @@ async fn dispatch_session_prompt(
     deliver_as: DeliveryMode,
 ) -> Response {
     let target = standing_for(shared, session).await;
-    let expanded = transform::expand_mentions(&text, &shared.live());
+    let live = shared.live();
+    let expanded = transform::expand_mentions(&text, &live, Some(&target)).await;
     match deliver_prompt(shared, target, expanded.text, id, deliver_as).await {
         Ok(delivered) => {
             auto_pin_mentions(shared, &delivered.session, &expanded.pin_targets).await;
@@ -2626,7 +2646,21 @@ async fn dispatch_action(
                     "a message holds 1 to 32000 characters",
                 );
             }
-            let expanded = transform::expand_mentions(&text, &shared.live());
+            let live = shared.live();
+            let batch_session = {
+                let mut repos = sessions.iter().filter_map(|sid| {
+                    live.graph
+                        .sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .and_then(|s| s.repository.as_deref())
+                });
+                let first = repos.next();
+                (first.is_some() && repos.all(|r| Some(r) == first))
+                    .then(|| sessions.first().map(String::as_str))
+                    .flatten()
+            };
+            let expanded = transform::expand_mentions(&text, &live, batch_session).await;
             let mode = deliver_as.unwrap_or_default();
             let mut results = Vec::with_capacity(sessions.len());
             let mut batch_pins = Vec::new();

@@ -67,106 +67,253 @@ struct Cli {
 
 #[derive(Args)]
 struct Common {
-    /// Directory for the database [default: $XDG_STATE_HOME/switchboard]
+    /// Directory for the database [env: SWITCHBOARD_STATE_DIR, default: $XDG_STATE_HOME/switchboard]
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     /// omp agent directory holding `sessions/`; repeatable
     /// [default: ~/.omp/agent and every ~/.omp/profiles/*/agent]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     agent_dir: Vec<PathBuf>,
     /// Agent directory whose sessions have no ownership lease; repeatable
     /// [default: ~/.pi/agent]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     archive_dir: Vec<PathBuf>,
     /// Claude Code directory holding `projects/`; repeatable [default: ~/.claude]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     claude_dir: Vec<PathBuf>,
     /// Antigravity CLI directory holding `brain/`; repeatable
     /// [default: ~/.gemini/antigravity-cli]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     agy_dir: Vec<PathBuf>,
     /// Gemini CLI directory holding `tmp/`; repeatable [default: ~/.gemini]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     gemini_dir: Vec<PathBuf>,
     /// Codex directory holding `sessions/`; repeatable [default: ~/.codex]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     codex_dir: Vec<PathBuf>,
     /// The omp executable, asked which sessions are open
-    #[arg(long, global = true, default_value = "omp")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "omp",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     omp_bin: PathBuf,
     /// The Antigravity CLI executable (`agy acp`)
-    #[arg(long, global = true, default_value = "agy")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "agy",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     agy_bin: PathBuf,
     /// The Gemini CLI executable (`gemini --acp`)
-    #[arg(long, global = true, default_value = "gemini")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "gemini",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     gemini_bin: PathBuf,
     /// The Claude Code executable, asked which sessions are open
-    #[arg(long, global = true, default_value = "claude")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "claude",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     claude_bin: PathBuf,
     /// The Claude ACP adapter executable
-    #[arg(long, global = true, default_value = "claude-code-acp")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "claude-code-acp",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     claude_acp_bin: PathBuf,
     /// `lsof`, asked which lock and rollout files are open
-    #[arg(long, global = true, default_value = "lsof")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "lsof",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     lsof_bin: PathBuf,
     /// The GitHub CLI, asked for titles and states
-    #[arg(long, global = true, default_value = "gh")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "gh",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     gh_bin: PathBuf,
-    #[arg(long, global = true, default_value = "git")]
+    /// The git executable, used for worktree status, diffs, and commit reviews
+    #[arg(
+        long,
+        global = true,
+        default_value = "git",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     git_bin: PathBuf,
     /// trueflow, asked which blocks of a session's work have no approval
-    #[arg(long, global = true, default_value = "trueflow")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "trueflow",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     trueflow_bin: PathBuf,
     /// Host opener for external URLs [default: /usr/bin/open on macOS, xdg-open on Linux]
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Binaries", hide_short_help = true)]
     open_bin: Option<PathBuf>,
     /// Editor client for local file jumps
-    #[arg(long, global = true, default_value = "emacsclient")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "emacsclient",
+        help_heading = "Binaries",
+        hide_short_help = true
+    )]
     editor_bin: PathBuf,
     /// Do not look objects up on GitHub
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
     no_network: bool,
     // Stored rows are kept for the history window and a month more. The bound
     // keeps that sum inside what a timestamp can hold: past it the cutoff
     // wrapped around and the daily cleaning removed every row.
     /// Days the history list reaches back, at most 36500
-    #[arg(long, global = true, default_value_t = 7, value_parser = clap::value_parser!(u64).range(..=36_500))]
+    #[arg(long, global = true, default_value_t = 7, value_parser = clap::value_parser!(u64).range(..=36_500), help_heading = "Discovery", hide_short_help = true)]
     history_days: u64,
     /// Model that writes summaries, groups sessions and infers Slack threads
-    #[arg(long, global = true, default_value = "anthropic/claude-opus-5-5:low")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "anthropic/claude-opus-5-5:low",
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     model: String,
     /// Model that suggests what to type into a box; the one --model names when left out
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     suggest_model: Option<String>,
     /// Do not call the model
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     no_llm: bool,
     /// Model that reads a session's commits for the decisions a human should
     /// judge; repeatable. Each reads alone, and the first that answers merges
     /// what they return. Without one, nothing is read
-    #[arg(long = "review-model", global = true)]
+    #[arg(
+        long = "review-model",
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     review_models: Vec<String>,
     /// The brief every reader is given
     /// [default: ~/.omp/agent/skills/leverage-review/brief.md]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     review_brief: Option<PathBuf>,
     /// Read a session's own branch once it has gone quiet, without being asked
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     review_auto: bool,
     /// Do not look at open sessions' commits for work that waits to be read
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
     no_review_queue: bool,
     /// Modal directional keymap preset (`hjkl` default; `ijkl` binds Shift-I to insert)
-    #[arg(long, global = true, value_enum, default_value_t = KeymapPreset::Hjkl)]
+    #[arg(long, global = true, value_enum, default_value_t = KeymapPreset::Hjkl, help_heading = "UI & Transforms", hide_short_help = true)]
     keymap: KeymapPreset,
     /// Override a key binding (`normal:<keys>=<cmd>` or `leader:<keys>=<cmd>`; `=none` unbinds)
-    #[arg(long = "bind", global = true)]
+    #[arg(
+        long = "bind",
+        global = true,
+        help_heading = "UI & Transforms",
+        hide_short_help = true
+    )]
     bindings: Vec<BindingOverride>,
     /// Define or override a prompt transform (`<id>[|<name>]=<prompt>`)
-    #[arg(long = "transform", global = true)]
+    #[arg(
+        long = "transform",
+        global = true,
+        help_heading = "UI & Transforms",
+        hide_short_help = true
+    )]
     transforms: Vec<TransformOverride>,
     /// Define or override a prompt transform pipeline (`<id>[|<name>]=<step1,step2>`)
-    #[arg(long = "pipeline", global = true)]
+    #[arg(
+        long = "pipeline",
+        global = true,
+        help_heading = "UI & Transforms",
+        hide_short_help = true
+    )]
     pipelines: Vec<PipelineOverride>,
 }
 
@@ -461,7 +608,7 @@ fn config(common: Common) -> Result<Config, String> {
         },
         transforms: {
             let mut tc = TransformConfig::default();
-            tc.apply_overrides(&common.transforms, &common.pipelines);
+            tc.apply_overrides(&common.transforms, &common.pipelines)?;
             tc
         },
         network: !common.no_network,
@@ -502,12 +649,91 @@ async fn main() -> ExitCode {
     }
 }
 
+async fn daemon_request_async(
+    state_dir: PathBuf,
+    method: &'static str,
+    path: &'static str,
+    body: Option<serde_json::Value>,
+) -> Result<Option<actions::LoopbackReply>, String> {
+    tokio::task::spawn_blocking(move || {
+        actions::daemon_request(&state_dir, HOST_NAME, method, path, body.as_ref())
+    })
+    .await
+    .map_err(|err| format!("daemon request task stopped: {err}"))?
+}
+
+/// Filters a serialized `Graph` JSON object down to the single session matching
+/// `wanted`, plus only its objects, worktrees, and artifacts. Shared between
+/// offline `dump` and online `dump_via_daemon` so both outputs stay identical.
+fn filter_graph_for_session(
+    graph: &mut serde_json::Value,
+    wanted: &str,
+    history: bool,
+) -> Result<(), String> {
+    let scope = if history { "recent" } else { "open" };
+    let sessions = graph
+        .get_mut("sessions")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("graph missing sessions")?;
+    sessions.retain(|s| {
+        s.get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| id.starts_with(wanted))
+    });
+    match sessions.len() {
+        1 => {}
+        0 => return Err(format!("no {scope} session matches {wanted}")),
+        many => return Err(format!("{many} {scope} sessions match {wanted}")),
+    }
+    let sid = sessions[0]
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("session missing id")?
+        .to_owned();
+    let kept_objects: std::collections::HashSet<String> = sessions[0]
+        .get("objects")
+        .and_then(serde_json::Value::as_array)
+        .map(|edges| {
+            edges
+                .iter()
+                .filter_map(|e| e.get("object").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(objects) = graph
+        .get_mut("objects")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        objects.retain(|o| {
+            o.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| kept_objects.contains(id))
+        });
+    }
+    for key in ["worktrees", "artifacts"] {
+        let mut empty = false;
+        if let Some(items) = graph.get_mut(key).and_then(serde_json::Value::as_array_mut) {
+            items.retain(|item| {
+                item.get("sessions")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|sids| sids.iter().any(|v| v.as_str() == Some(sid.as_str())))
+            });
+            empty = items.is_empty();
+        }
+        if empty && let Some(obj) = graph.as_object_mut() {
+            obj.remove(key);
+        }
+    }
+    Ok(())
+}
+
 async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), String> {
     let state_dir = cfg.state_dir.clone();
     let mut engine = match Engine::open(cfg).await {
         Ok(engine) => engine,
         Err(store::Error::Locked) => {
-            return dump_via_daemon(&state_dir, session, history);
+            return dump_via_daemon(&state_dir, session, history).await;
         }
         Err(err) => return Err(err.to_string()),
     };
@@ -535,37 +761,27 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
             snapshot = engine.refresh().await.map_err(|e| e.to_string())?;
         }
     }
-    let mut graph = snapshot.graph.clone();
+    let mut graph = serde_json::to_value(&snapshot.graph).map_err(|e| e.to_string())?;
     if let Some(wanted) = session {
-        let scope = if history { "recent" } else { "open" };
-        graph.sessions.retain(|s| s.id.starts_with(wanted));
-        match graph.sessions.len() {
-            1 => {}
-            0 => return Err(format!("no {scope} session matches {wanted}")),
-            many => return Err(format!("{many} {scope} sessions match {wanted}")),
-        }
-        graph.objects.retain(|object| {
-            graph.sessions[0]
-                .objects
-                .iter()
-                .any(|edge| edge.object == object.id)
-        });
-        let sid = graph.sessions[0].id.clone();
-        graph.worktrees.retain(|wt| wt.sessions.contains(&sid));
-        graph.artifacts.retain(|art| art.sessions.contains(&sid));
+        filter_graph_for_session(&mut graph, wanted, history)?;
     }
     let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
     println!("{json}");
     Ok(())
 }
 
-fn dump_via_daemon(state_dir: &Path, session: Option<&str>, history: bool) -> Result<(), String> {
+async fn dump_via_daemon(
+    state_dir: &Path,
+    session: Option<&str>,
+    history: bool,
+) -> Result<(), String> {
     let path = if history {
         "/api/history"
     } else {
         "/api/graph"
     };
-    let Some(reply) = actions::daemon_request(state_dir, HOST_NAME, "GET", path, None)? else {
+    let Some(reply) = daemon_request_async(state_dir.to_path_buf(), "GET", path, None).await?
+    else {
         return Err(store::Error::Locked.to_string());
     };
     if reply.status != 200 {
@@ -574,42 +790,7 @@ fn dump_via_daemon(state_dir: &Path, session: Option<&str>, history: bool) -> Re
     let mut graph: serde_json::Value =
         serde_json::from_str(&reply.body).map_err(|e| e.to_string())?;
     if let Some(wanted) = session {
-        let scope = if history { "recent" } else { "open" };
-        let sessions = graph
-            .get_mut("sessions")
-            .and_then(serde_json::Value::as_array_mut)
-            .ok_or("daemon graph missing sessions")?;
-        sessions.retain(|s| {
-            s.get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| id.starts_with(wanted))
-        });
-        match sessions.len() {
-            1 => {}
-            0 => return Err(format!("no {scope} session matches {wanted}")),
-            many => return Err(format!("{many} {scope} sessions match {wanted}")),
-        }
-        let kept: std::collections::HashSet<String> = sessions[0]
-            .get("objects")
-            .and_then(serde_json::Value::as_array)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter_map(|e| e.get("object").and_then(serde_json::Value::as_str))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(objects) = graph
-            .get_mut("objects")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            objects.retain(|o| {
-                o.get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|id| kept.contains(id))
-            });
-        }
+        filter_graph_for_session(&mut graph, wanted, history)?;
     }
     let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
     println!("{json}");
@@ -715,6 +896,47 @@ fn full_cwd(cwd: &str) -> Result<String, String> {
         .map_err(|_| format!("--cwd {cwd} is not UTF-8"))
 }
 
+/// Resolves a CLI path argument (relative or absolute) against the caller's
+/// working directory before sending it to the daemon, whose own cwd may be `/`.
+fn resolve_cli_path(raw: &str, flag: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} cannot be empty"));
+    }
+    let p = Path::new(trimmed);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("cannot determine current directory: {err}"))?
+            .join(p)
+    };
+    let resolved = if abs.exists() {
+        std::fs::canonicalize(&abs).unwrap_or(abs)
+    } else if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if parent.exists() {
+            std::fs::canonicalize(parent)
+                .map(|p| p.join(name))
+                .unwrap_or(abs)
+        } else {
+            abs
+        }
+    } else {
+        abs
+    };
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("{flag} {raw} is not UTF-8"))
+}
+
+fn require_valid_id(id: &str, label: &str) -> Result<(), String> {
+    if !links::valid_id(id) {
+        return Err(format!("malformed {label}"));
+    }
+    Ok(())
+}
+
 async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
     let action = match cmd {
         ActCommand::Pin {
@@ -744,7 +966,10 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         }
         ActCommand::Unsupersede { donor } => DaemonAction::UnmarkSuperseded { donor },
         ActCommand::OpenUrl { url } => DaemonAction::OpenUrl { url },
-        ActCommand::OpenEditor { path, line } => DaemonAction::OpenEditor { path, line },
+        ActCommand::OpenEditor { path, line } => DaemonAction::OpenEditor {
+            path: resolve_cli_path(&path, "path")?,
+            line,
+        },
         ActCommand::Prompt {
             session,
             text,
@@ -814,10 +1039,14 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             } else {
                 full_cwd(&cwd)?
             };
+            let resolved_target = path
+                .as_deref()
+                .map(|p| resolve_cli_path(p, "--path"))
+                .transpose()?;
             DaemonAction::SpawnWorktreeSession {
                 source_cwd: resolved_cwd,
                 branch,
-                worktree_path: path,
+                worktree_path: resolved_target,
                 harness: kind,
                 prompt,
                 workstream,
@@ -864,13 +1093,9 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
 
 async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
     let body = serde_json::to_value(&action).map_err(|e| e.to_string())?;
-    if let Some(reply) = actions::daemon_request(
-        &cfg.state_dir,
-        HOST_NAME,
-        "POST",
-        "/api/actions",
-        Some(&body),
-    )? {
+    if let Some(reply) =
+        daemon_request_async(cfg.state_dir.clone(), "POST", "/api/actions", Some(body)).await?
+    {
         if (200..300).contains(&reply.status) {
             println!("{}", reply.body);
             return Ok(());
@@ -878,7 +1103,8 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
         return Err(actions::error_message(&reply));
     }
     // When the daemon is not running, apply offline-capable curation and host
-    // actions directly against the database or host binaries.
+    // actions directly against the database or host binaries, matching the
+    // daemon's input validation.
     match action {
         DaemonAction::OpenUrl { url } => {
             actions::open_external_url(&cfg.open, &url).await?;
@@ -895,48 +1121,71 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             target,
             note,
         } => {
+            require_valid_id(&session, "session id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let id = engine.pin_object(&session, &target, note).await?;
             println!("{}", actions::ok_response(Some(id), None));
             Ok(())
         }
         DaemonAction::UnpinObject { session, object } => {
+            require_valid_id(&session, "session id")?;
+            require_valid_id(&object, "object id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.unpin_object(&session, &object).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::MuteOverlap { sessions } => {
+            require_valid_id(&sessions[0], "session id")?;
+            require_valid_id(&sessions[1], "session id")?;
+            if sessions[0] == sessions[1] {
+                return Err("expected two distinct session ids".into());
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             engine.mute_overlap(&sessions[0], &sessions[1]).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::UnmuteOverlap { sessions } => {
+            require_valid_id(&sessions[0], "session id")?;
+            require_valid_id(&sessions[1], "session id")?;
+            if sessions[0] == sessions[1] {
+                return Err("expected two distinct session ids".into());
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.unmute_overlap(&sessions[0], &sessions[1]).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::MarkSuperseded { donor, survivor } => {
+            require_valid_id(&donor, "donor session id")?;
+            require_valid_id(&survivor, "survivor session id")?;
+            if donor == survivor {
+                return Err("expected distinct donor and survivor ids".into());
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             engine.mark_superseded(&donor, &survivor).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::UnmarkSuperseded { donor } => {
+            require_valid_id(&donor, "session id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.unmark_superseded(&donor).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::UpsertProject { id, name, hue } => {
+            if let Some(ref pid) = id {
+                require_valid_id(pid, "project id")?;
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let pid = engine.upsert_project(id, name, hue).await?;
             println!("{}", actions::ok_response(Some(pid), None));
             Ok(())
         }
         DaemonAction::DeleteProject { id } => {
+            require_valid_id(&id, "project id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.delete_project(&id).await?;
             println!("{}", actions::ok_response(None, None));
@@ -950,6 +1199,9 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             summary,
             decisions,
         } => {
+            if let Some(ref wid) = id {
+                require_valid_id(wid, "workstream id")?;
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let wid = engine
                 .upsert_workstream(id, name, project_id, status, summary, decisions)
@@ -958,6 +1210,7 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             Ok(())
         }
         DaemonAction::DeleteWorkstream { id } => {
+            require_valid_id(&id, "workstream id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.delete_workstream(&id).await?;
             println!("{}", actions::ok_response(None, None));
@@ -970,6 +1223,12 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
         } => {
             if let Some(s) = session {
                 sessions.push(s);
+            }
+            if sessions.is_empty() {
+                return Err("expected at least one session id".into());
+            }
+            for s in &sessions {
+                require_valid_id(s, "session id")?;
             }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             engine
@@ -995,6 +1254,10 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             repeat,
             evaluate_now,
         } => {
+            require_valid_id(&session, "session id")?;
+            if let Some(ref wid) = id {
+                require_valid_id(wid, "watch id")?;
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let snap = engine.refresh().await.map_err(|e| e.to_string())?;
             let runner = engine.runner();
@@ -1037,6 +1300,13 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             text,
             evaluate_now,
         } => {
+            require_valid_id(&id, "watch id")?;
+            if evaluate_now {
+                return Err(
+                    "switchboard serve is not running for this state directory; cannot evaluate watch offline"
+                        .into(),
+                );
+            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let snap = engine.refresh().await.map_err(|e| e.to_string())?;
             let Some(existing) = snap.graph.watches.iter().find(|w| w.id == id).cloned() else {
@@ -1057,7 +1327,12 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
                 }
                 None => None,
             };
-            let (_, current_fp) = watch::scope_snapshot_and_fingerprint(&existing, &snap);
+            let mut probe = existing;
+            if let Some((ref new_text, ref new_trigger)) = recompiled {
+                probe.raw_text.clone_from(new_text);
+                probe.trigger = new_trigger.clone();
+            }
+            let (_, current_fp) = watch::scope_snapshot_and_fingerprint(&probe, &snap);
             let updated = engine
                 .patch_watch(
                     &id,
@@ -1072,6 +1347,7 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             Ok(())
         }
         DaemonAction::DeleteWatch { id } => {
+            require_valid_id(&id, "watch id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.delete_watch(&id).await?;
             println!("{}", actions::ok_response(None, None));
@@ -1144,7 +1420,7 @@ async fn run_watch(cfg: Config, cmd: WatchCommand) -> Result<(), String> {
     match cmd {
         WatchCommand::List => {
             if let Some(reply) =
-                actions::daemon_request(&cfg.state_dir, HOST_NAME, "GET", "/api/watches", None)?
+                daemon_request_async(cfg.state_dir.clone(), "GET", "/api/watches", None).await?
             {
                 if (200..300).contains(&reply.status) {
                     let val: serde_json::Value =

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::artifact;
-use crate::engine::{ObjectDetail, SessionView, Snapshot};
+use crate::engine::{ObjectDetail, ObjectKind, SessionView, Snapshot};
 use crate::model::{self, Runner};
 use crate::object::EdgeKind;
 use crate::transcript::clip;
@@ -78,11 +78,7 @@ impl Default for TransformConfig {
                 PipelineDef {
                     id: "safe-dispatch".into(),
                     name: "Safe Dispatch (Collision Guard)".into(),
-                    steps: vec![
-                        "expert".into(),
-                        "collision-guard".into(),
-                        "tighten".into(),
-                    ],
+                    steps: vec!["expert".into(), "collision-guard".into(), "tighten".into()],
                 },
                 PipelineDef {
                     id: "tight".into(),
@@ -99,7 +95,7 @@ impl TransformConfig {
         &mut self,
         transforms: &[TransformOverride],
         pipelines: &[PipelineOverride],
-    ) {
+    ) -> Result<(), String> {
         for ov in transforms {
             let def = TransformDef {
                 id: ov.id.clone(),
@@ -113,6 +109,14 @@ impl TransformConfig {
             }
         }
         for ov in pipelines {
+            for step in &ov.steps {
+                if !self.transforms.iter().any(|t| &t.id == step) {
+                    return Err(format!(
+                        "pipeline {:?} references unknown transform step {:?}",
+                        ov.id, step
+                    ));
+                }
+            }
             let def = PipelineDef {
                 id: ov.id.clone(),
                 name: ov.name.clone(),
@@ -124,6 +128,7 @@ impl TransformConfig {
                 self.pipelines.push(def);
             }
         }
+        Ok(())
     }
 
     pub fn resolve_steps(
@@ -257,15 +262,56 @@ pub struct ExpandedMentions {
     pub pin_targets: Vec<String>,
 }
 
+fn resolve_numbered_mention<'a>(
+    snapshot: &'a Snapshot,
+    num: u64,
+    wanted_kind: ObjectKind,
+    session_repo: Option<&str>,
+) -> Option<&'a ObjectDetail> {
+    let suffix = format!("#{num}");
+    snapshot
+        .details
+        .values()
+        .filter(|d| d.key.ends_with(&suffix))
+        .filter_map(|d| {
+            let kind_rank = if d.view.kind == wanted_kind {
+                2u8
+            } else if d.view.kind == ObjectKind::IssueOrPullRequest {
+                1u8
+            } else {
+                return None;
+            };
+            let repo_rank =
+                u8::from(session_repo.is_some() && d.view.repository.as_deref() == session_repo);
+            Some((repo_rank, kind_rank, std::cmp::Reverse(d.key.as_str()), d))
+        })
+        .max_by_key(|(repo_rank, kind_rank, rev_key, _)| (*repo_rank, *kind_rank, *rev_key))
+        .map(|(_, _, _, detail)| detail)
+}
+
 /// Expands `@pr#<n>`, `@issue#<n>`, `@object:<id>`, `@session:<id>`,
 /// `@worktree:<id>`, `@workstream:<id>`, and `@artifact:<id>` tokens in `text`
 /// into a structured context appendix and returns external objects to auto-pin.
-pub fn expand_mentions(text: &str, snapshot: &Snapshot) -> ExpandedMentions {
+pub async fn expand_mentions(
+    text: &str,
+    snapshot: &Snapshot,
+    session_id: Option<&str>,
+) -> ExpandedMentions {
     let mut blocks: Vec<String> = Vec::new();
     let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
     let mut pin_targets: Vec<String> = Vec::new();
+    let session_repo = session_id.and_then(|sid| {
+        snapshot
+            .graph
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.repository.as_deref())
+    });
 
-    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')) {
+    for raw_tok in
+        text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
+    {
         let tok = raw_tok.trim_end_matches(['.', ':', '!', '?', '\'', '"']);
         if !tok.starts_with('@') || tok.len() < 3 {
             continue;
@@ -278,20 +324,17 @@ pub fn expand_mentions(text: &str, snapshot: &Snapshot) -> ExpandedMentions {
                 blocks.push(format_object_mention(tok, detail));
                 push_pin_target(&mut pin_targets, detail);
             }
-        } else if let Some(num_str) = tok
+        } else if let Some((wanted_kind, num_str)) = tok
             .strip_prefix("@pr#")
-            .or_else(|| tok.strip_prefix("@issue#"))
+            .map(|n| (ObjectKind::PullRequest, n))
+            .or_else(|| tok.strip_prefix("@issue#").map(|n| (ObjectKind::Issue, n)))
         {
-            if let Ok(num) = num_str.parse::<u64>() {
-                let suffix = format!("#{num}");
-                if let Some(detail) = snapshot
-                    .details
-                    .values()
-                    .find(|d| d.key.ends_with(&suffix))
-                {
-                    blocks.push(format_object_mention(tok, detail));
-                    push_pin_target(&mut pin_targets, detail);
-                }
+            if let Ok(num) = num_str.parse::<u64>()
+                && let Some(detail) =
+                    resolve_numbered_mention(snapshot, num, wanted_kind, session_repo)
+            {
+                blocks.push(format_object_mention(tok, detail));
+                push_pin_target(&mut pin_targets, detail);
             }
         } else if let Some(sid) = tok.strip_prefix("@session:") {
             if let Some(sess) = snapshot
@@ -311,7 +354,10 @@ pub fn expand_mentions(text: &str, snapshot: &Snapshot) -> ExpandedMentions {
             }
         } else if let Some(wsid) = tok.strip_prefix("@workstream:") {
             if let Some(ws) = snapshot.graph.workstreams.iter().find(|w| w.id == wsid) {
-                let mut line = format!("- {tok}: workstream \"{}\" (status {:?})", ws.name, ws.status);
+                let mut line = format!(
+                    "- {tok}: workstream \"{}\" (status {:?})",
+                    ws.name, ws.status
+                );
                 if let Some(ref sum) = ws.summary {
                     line.push_str(&format!("\n  Summary: {sum}"));
                 }
@@ -327,7 +373,11 @@ pub fn expand_mentions(text: &str, snapshot: &Snapshot) -> ExpandedMentions {
                 "- {tok}: {:?} artifact \"{}\" at `{}`",
                 art.kind, art.title, art.path
             );
-            if let Ok(detail) = artifact::read_artifact_detail(art) {
+            let art_owned = art.clone();
+            if let Ok(Ok(detail)) =
+                tokio::task::spawn_blocking(move || artifact::read_artifact_detail(&art_owned))
+                    .await
+            {
                 line.push_str(&format!(
                     "\n  Excerpt:\n  {}",
                     clip(detail.content.trim(), ARTIFACT_PREVIEW_CHARS).replace('\n', "\n  ")
@@ -403,7 +453,7 @@ fn format_session_mention(tok: &str, sess: &SessionView) -> String {
 }
 
 /// Builds live graph neighborhood context for prompt transformation.
-pub fn build_neighborhood_context(
+pub async fn build_neighborhood_context(
     session_id: Option<&str>,
     draft: &str,
     snapshot: &Snapshot,
@@ -434,7 +484,12 @@ pub fn build_neighborhood_context(
             }
             sections.push(ws_info);
         }
-        for edge in sess.objects.iter().filter(|e| e.kind >= EdgeKind::Pasted).take(6) {
+        for edge in sess
+            .objects
+            .iter()
+            .filter(|e| e.kind >= EdgeKind::Pasted)
+            .take(6)
+        {
             if let Some(detail) = snapshot.details.get(&edge.object) {
                 sections.push(format_object_mention("linked", detail));
             }
@@ -460,9 +515,11 @@ pub fn build_neighborhood_context(
         }
     }
 
-    let mentions = expand_mentions(draft, snapshot);
+    let mentions = expand_mentions(draft, snapshot, session_id).await;
     if mentions.text != draft
-        && let Some((_, appendix)) = mentions.text.split_once("Referenced Switchboard Context:\n")
+        && let Some((_, appendix)) = mentions
+            .text
+            .split_once("Referenced Switchboard Context:\n")
     {
         sections.push(format!("Explicit @-mentions:\n{appendix}"));
     }
@@ -490,7 +547,7 @@ pub async fn run_transform_pipeline(
     if steps_def.len() > 8 {
         return Err("at most 8 transform steps may be combined".into());
     }
-    let context = build_neighborhood_context(session_id, trimmed, snapshot);
+    let context = build_neighborhood_context(session_id, trimmed, snapshot).await;
 
     // Budget context so the user's draft prompt is NEVER silently truncated.
     const MAX_TOTAL_PROMPT_CHARS: usize = 12_000;
@@ -572,7 +629,14 @@ pub fn parse_transform_reply(reply: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::engine::{
+        Activity, Graph, Liveness, ObjectView, StateView, TitleOrigin, TitleSource,
+    };
+    use crate::harness::{ControlMode, HarnessKind};
 
     #[test]
     fn parses_transform_and_pipeline_cli_overrides() {
@@ -583,16 +647,195 @@ mod tests {
         let p_ov: PipelineOverride = "rust|Rust Polish=expert,rust-idioms,tighten"
             .parse()
             .unwrap();
-        cfg.apply_overrides(&[t_ov], &[p_ov]);
+        cfg.apply_overrides(&[t_ov], &[p_ov]).unwrap();
 
         let resolved = cfg.resolve_steps(Some("rust"), &[]).unwrap();
         let ids: Vec<&str> = resolved.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["expert", "rust-idioms", "tighten"]);
+
+        let bad_pipe: PipelineOverride = "broken=expert,missing_step".parse().unwrap();
+        let err = cfg.apply_overrides(&[], &[bad_pipe]).unwrap_err();
+        assert!(err.contains("missing_step"), "{err}");
 
         assert_eq!(
             parse_transform_reply("```json\n{\"transformed\": \"Check src/wal.rs line 42\"}\n```")
                 .as_deref(),
             Some("Check src/wal.rs line 42")
         );
+    }
+
+    fn dummy_object(id: &str, repo: &str, num: u64, kind: ObjectKind, title: &str) -> ObjectDetail {
+        let seg = match kind {
+            ObjectKind::PullRequest => "pull",
+            _ => "issues",
+        };
+        ObjectDetail {
+            view: ObjectView {
+                id: id.into(),
+                kind,
+                label: format!("#{num}"),
+                url: Some(format!("https://github.com/{repo}/{seg}/{num}")),
+                repository: Some(repo.into()),
+                author: None,
+                updated_at: None,
+                state: StateView::Open,
+                ci_state: None,
+                review_decision: None,
+                merge_state: None,
+                unresolved_threads: 0,
+                head_branch: None,
+                base_branch: None,
+                anchors: Vec::new(),
+                authored: false,
+                review_requested: false,
+                inferred: false,
+            },
+            key: format!("{repo}#{num}"),
+            title: title.into(),
+            title_source: TitleSource::Source,
+            inference: None,
+            fetched_at: None,
+            resolution: None,
+            sessions: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn expand_mentions_supports_brackets_and_prefers_session_repo_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("spec.md");
+        std::fs::write(&spec, "# Spec\n\nKeep locks short.\n").unwrap();
+
+        let mut details = BTreeMap::new();
+        details.insert(
+            "a-pr-42".into(),
+            dummy_object(
+                "a-pr-42",
+                "acme/alpha",
+                42,
+                ObjectKind::PullRequest,
+                "Alpha PR 42",
+            ),
+        );
+        details.insert(
+            "b-pr-42".into(),
+            dummy_object(
+                "b-pr-42",
+                "acme/beta",
+                42,
+                ObjectKind::PullRequest,
+                "Beta PR 42",
+            ),
+        );
+        details.insert(
+            "b-issue-99".into(),
+            dummy_object(
+                "b-issue-99",
+                "acme/beta",
+                99,
+                ObjectKind::Issue,
+                "Beta Issue 99",
+            ),
+        );
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "art-1".into(),
+            crate::artifact::ArtifactView {
+                id: "art-1".into(),
+                kind: crate::artifact::ArtifactKind::Plan,
+                title: "Spec".into(),
+                path: spec.to_str().unwrap().into(),
+                display_path: spec.to_str().unwrap().into(),
+                modified: 1,
+                sessions: vec!["s-beta".into()],
+                workstream_id: None,
+            },
+        );
+        let snap = Snapshot {
+            graph: Graph {
+                version: 1,
+                generated_at: 1,
+                lease_error: None,
+                history_count: 0,
+                history_days: 7,
+                projects: Vec::new(),
+                initiatives: Vec::new(),
+                workstreams: Vec::new(),
+                overlaps: Vec::new(),
+                muted_overlaps: Vec::new(),
+                pending_permissions: Vec::new(),
+                inbox: Vec::new(),
+                worktrees: Vec::new(),
+                artifacts: Vec::new(),
+                watches: Vec::new(),
+                watch_events: Vec::new(),
+                review_queue: Vec::new(),
+                review_seq: 0,
+                sessions: vec![SessionView {
+                    id: "s-beta".into(),
+                    harness: HarnessKind::Omp,
+                    root: "omp".into(),
+                    control_mode: ControlMode::BridgeAttached,
+                    resume_command: None,
+                    cwd: "/tmp/beta".into(),
+                    folder: "/tmp/beta".into(),
+                    repository: Some("acme/beta".into()),
+                    branch: Some("main".into()),
+                    worktree: None,
+                    title: "Beta work".into(),
+                    title_origin: TitleOrigin::Prompt,
+                    topic: None,
+                    short_summary: None,
+                    summary: None,
+                    initiative: None,
+                    workstream_id: None,
+                    unread: false,
+                    liveness: Liveness::Live,
+                    activity: Activity::Idle,
+                    tty: None,
+                    subagents: 0,
+                    created: None,
+                    modified: 1,
+                    unsupported: false,
+                    superseded_by: None,
+                    objects: Vec::new(),
+                    related: Vec::new(),
+                }],
+                objects: Vec::new(),
+                edges: Vec::new(),
+            },
+            details,
+            sightings: BTreeMap::new(),
+            worktrees: BTreeMap::new(),
+            artifacts,
+            transcripts: BTreeMap::new(),
+            written: BTreeMap::new(),
+            reviews: Arc::default(),
+        };
+
+        // Square-bracketed mentions (`[@pr#42]`, `[@issue#99]`, `[@artifact:art-1]`)
+        // expand cleanly, prefer the session's repository, and match ObjectKind.
+        let out = expand_mentions(
+            "Compare [@pr#42] with [@issue#99] and [@artifact:art-1]",
+            &snap,
+            Some("s-beta"),
+        )
+        .await;
+        assert!(out.text.contains("Beta PR 42"), "{}", out.text);
+        assert!(!out.text.contains("Alpha PR 42"), "{}", out.text);
+        assert!(out.text.contains("Beta Issue 99"), "{}", out.text);
+        assert!(out.text.contains("Keep locks short."), "{}", out.text);
+        assert_eq!(
+            out.pin_targets,
+            vec![
+                "https://github.com/acme/beta/pull/42",
+                "https://github.com/acme/beta/issues/99",
+            ]
+        );
+
+        // `@pr#99` must NOT match an Issue when no PullRequest #99 exists.
+        let mismatched = expand_mentions("Look at [@pr#99]", &snap, Some("s-beta")).await;
+        assert_eq!(mismatched.text, "Look at [@pr#99]");
+        assert!(mismatched.pin_targets.is_empty());
     }
 }

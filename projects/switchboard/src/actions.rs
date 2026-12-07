@@ -567,6 +567,11 @@ pub struct LoopbackReply {
     pub body: String,
 }
 
+/// Read timeout for loopback requests to the local daemon. Set above the
+/// daemon's longest LLM/ACP request waits (75-120s) so slow operations do not
+/// time out prematurely on the CLI side.
+const DAEMON_READ_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// Sends an authenticated HTTP/1.1 request to the running loopback daemon.
 /// Returns `Ok(None)` if no daemon is listening on the recorded port.
 pub fn daemon_request(
@@ -586,7 +591,7 @@ pub fn daemon_request(
         return Ok(None);
     };
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(DAEMON_READ_TIMEOUT))
         .map_err(|e| e.to_string())?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     let mut req = format!(
@@ -609,7 +614,19 @@ pub fn daemon_request(
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    stream.read_to_end(&mut raw).map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            format!(
+                "daemon did not reply within {}s; the action may still have been applied",
+                DAEMON_READ_TIMEOUT.as_secs()
+            )
+        } else {
+            err.to_string()
+        }
+    })?;
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("malformed HTTP response from daemon".into());
     };
