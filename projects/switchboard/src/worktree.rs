@@ -1,7 +1,7 @@
 //! Probes git working trees: their root directory, `origin` repository,
 //! checked-out branch, ahead/behind counts and uncommitted paths.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -182,6 +182,33 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Drops cached roots, repositories, samples, and sibling lists for
+    /// directories no longer referenced by any known session.
+    pub fn prune(&mut self, active_cwds: &HashSet<&str>) {
+        self.roots.retain(|cwd, lookup| {
+            active_cwds.contains(cwd.as_str())
+                || matches!(lookup, Lookup::Missing(at) if at.elapsed() < STATUS_TTL)
+        });
+        let mut live_roots: HashSet<String> = self
+            .roots
+            .values()
+            .filter_map(|lookup| match lookup {
+                Lookup::Found(root) => Some(root.clone()),
+                Lookup::Missing(_) => None,
+            })
+            .collect();
+        self.sibling_worktrees
+            .retain(|root, (at, _)| live_roots.contains(root) && at.elapsed() < STATUS_TTL);
+        for (_, siblings) in self.sibling_worktrees.values() {
+            for sib in siblings {
+                live_roots.insert(sib.clone());
+            }
+        }
+        self.repos.retain(|root, _| live_roots.contains(root));
+        self.samples
+            .retain(|root, (at, _)| live_roots.contains(root) || at.elapsed() < STATUS_TTL);
+    }
+
     /// Lists all git worktrees belonging to the repository of `root`, cached
     /// for `STATUS_TTL`. Returns canonical root paths of existing directories.
     pub async fn list_siblings(&mut self, git: &Path, root: &str) -> Vec<String> {
@@ -441,7 +468,8 @@ pub fn parse_unified_diff(
     let mut current_file: Option<DiffFileView> = None;
     let mut current_hunk: Option<(String, u32, Vec<String>)> = None;
 
-    let flush_hunk = |file: &mut Option<DiffFileView>, hunk: &mut Option<(String, u32, Vec<String>)>| {
+    let flush_hunk = |file: &mut Option<DiffFileView>,
+                      hunk: &mut Option<(String, u32, Vec<String>)>| {
         if let (Some(f), Some((header, start_line, lines))) = (file.as_mut(), hunk.take()) {
             f.hunks.push(DiffHunkView {
                 header,
@@ -744,7 +772,11 @@ index 1111111..2222222 100644
         assert_eq!(parsed[0].writers, ["s1"]);
         assert_eq!(parsed[0].hunks.len(), 1);
         assert_eq!(parsed[0].hunks[0].start_line, 42);
-        assert!(parsed[0].hunks[0].text.contains("+    verify_flag(&header)?;"));
+        assert!(
+            parsed[0].hunks[0]
+                .text
+                .contains("+    verify_flag(&header)?;")
+        );
         assert!(is_valid_branch_name("feat/wal-handshake"));
         assert!(!is_valid_branch_name("--upload-pack=bad"));
         assert!(!is_valid_branch_name("bad..branch"));
@@ -766,7 +798,13 @@ index 1111111..2222222 100644
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].path, "schema.sql");
         let text = &parsed[0].hunks[0].text;
-        assert!(text.contains("--- old sql comment"), "missing deleted line in {text:?}");
-        assert!(text.contains("+-- new sql comment"), "missing added line in {text:?}");
+        assert!(
+            text.contains("--- old sql comment"),
+            "missing deleted line in {text:?}"
+        );
+        assert!(
+            text.contains("+-- new sql comment"),
+            "missing added line in {text:?}"
+        );
     }
 }

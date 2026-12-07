@@ -21,7 +21,7 @@ use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use turso::transaction::TransactionBehavior;
+use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Builder, Connection, Database};
 
 use crate::github::Resolution;
@@ -726,17 +726,20 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_project(&self, id: &str) -> Result<bool, Error> {
-        self.conn
-            .execute(
-                "UPDATE durable_workstreams SET project_id = NULL WHERE project_id = ?1",
-                (id,),
-            )
-            .await?;
-        let removed = self
+    pub async fn delete_project(&mut self, id: &str) -> Result<bool, Error> {
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        tx.execute(
+            "UPDATE durable_workstreams SET project_id = NULL WHERE project_id = ?1",
+            (id,),
+        )
+        .await?;
+        let removed = tx
             .execute("DELETE FROM projects WHERE id = ?1", (id,))
             .await?;
+        tx.commit().await?;
         Ok(removed > 0)
     }
 
@@ -794,17 +797,20 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_durable_workstream(&self, id: &str) -> Result<bool, Error> {
-        self.conn
-            .execute(
-                "DELETE FROM workstream_sessions WHERE workstream_id = ?1",
-                (id,),
-            )
-            .await?;
-        let removed = self
+    pub async fn delete_durable_workstream(&mut self, id: &str) -> Result<bool, Error> {
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        tx.execute(
+            "DELETE FROM workstream_sessions WHERE workstream_id = ?1",
+            (id,),
+        )
+        .await?;
+        let removed = tx
             .execute("DELETE FROM durable_workstreams WHERE id = ?1", (id,))
             .await?;
+        tx.commit().await?;
         Ok(removed > 0)
     }
 
@@ -896,10 +902,7 @@ impl Store {
     pub async fn delete_triage_state(&self, item_key: &str) -> Result<bool, Error> {
         let removed = self
             .conn
-            .execute(
-                "DELETE FROM triage_states WHERE item_key = ?1",
-                (item_key,),
-            )
+            .execute("DELETE FROM triage_states WHERE item_key = ?1", (item_key,))
             .await?;
         Ok(removed > 0)
     }
@@ -939,14 +942,17 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_raw_watch(&self, id: &str) -> Result<bool, Error> {
-        self.conn
-            .execute("DELETE FROM watch_events WHERE watch_id = ?1", (id,))
-            .await?;
-        let removed = self
+    pub async fn delete_raw_watch(&mut self, id: &str) -> Result<bool, Error> {
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        tx.execute("DELETE FROM watch_events WHERE watch_id = ?1", (id,))
+            .await?;
+        let removed = tx
             .execute("DELETE FROM watches WHERE id = ?1", (id,))
             .await?;
+        tx.commit().await?;
         Ok(removed > 0)
     }
 
@@ -1162,130 +1168,153 @@ impl Store {
     /// sessions that were listed. Not being listed is not enough, because a
     /// directory that cannot be read lists nothing; and a file that cannot be
     /// examined is not taken as gone.
-    pub async fn prune(&self, cutoff: i64, sessions: &HashSet<&str>) -> Result<Pruned, Error> {
+    pub async fn prune(&mut self, cutoff: i64, sessions: &HashSet<&str>) -> Result<Pruned, Error> {
         let unused = |used_at: Option<i64>| used_at.is_some_and(|at| at < cutoff);
-        let mut deleted: HashSet<String> = HashSet::new();
-        let transcripts = self
-            .sweep(
-                "transcripts",
-                "path",
-                "session_id",
-                |path, session, used_at| {
-                    let gone = matches!(
-                        std::fs::metadata(path),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                    );
-                    if gone
-                        && let Some(id) = session
-                        && !sessions.contains(id)
-                    {
-                        deleted.insert(id.to_owned());
-                    }
-                    gone || unused(used_at)
-                },
-            )
+
+        // Read transcript rows first and check filesystem existence off the
+        // Tokio worker thread before opening the write transaction.
+        let mut rows = self
+            .conn
+            .query("SELECT path, session_id, used_at FROM transcripts", ())
             .await?;
-        let of_deleted = |session: Option<&str>| session.is_some_and(|id| deleted.contains(id));
-        for session_id in &deleted {
-            self.conn
-                .execute(
-                    "DELETE FROM pinned_edges WHERE session_id = ?1",
-                    (session_id.as_str(),),
-                )
-                .await?;
-            self.conn
-                .execute(
-                    "DELETE FROM muted_overlaps WHERE session_a = ?1 OR session_b = ?1",
-                    (session_id.as_str(),),
-                )
-                .await?;
-            self.conn
-                .execute(
-                    "DELETE FROM superseded_sessions WHERE donor_id = ?1 OR survivor_id = ?1",
-                    (session_id.as_str(),),
-                )
-                .await?;
-            self.conn
-                .execute(
-                    "DELETE FROM workstream_sessions WHERE session_id = ?1",
-                    (session_id.as_str(),),
-                )
+        let mut candidates: Vec<(String, Option<String>, Option<i64>)> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            candidates.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+        drop(rows);
+
+        let existing_sessions: HashSet<String> = sessions.iter().map(|s| (*s).to_owned()).collect();
+        let (doomed_transcripts, deleted) = tokio::task::spawn_blocking(move || {
+            let mut doomed = Vec::new();
+            let mut deleted = HashSet::new();
+            for (path, session, used_at) in candidates {
+                let gone = matches!(
+                    std::fs::metadata(&path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                );
+                if gone
+                    && let Some(ref id) = session
+                    && !existing_sessions.contains(id)
+                {
+                    deleted.insert(id.clone());
+                }
+                if gone || used_at.is_some_and(|at| at < cutoff) {
+                    doomed.push(path);
+                }
+            }
+            (doomed, deleted)
+        })
+        .await
+        .map_err(|err| Error::Corrupt(format!("prune metadata task stopped: {err}")))?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let mut transcripts = 0;
+        for path in doomed_transcripts {
+            transcripts += tx
+                .execute("DELETE FROM transcripts WHERE path = ?1", (path,))
                 .await?;
         }
-        let triage_states = self
-            .conn
+        let of_deleted = |session: Option<&str>| session.is_some_and(|id| deleted.contains(id));
+        for session_id in &deleted {
+            tx.execute(
+                "DELETE FROM pinned_edges WHERE session_id = ?1",
+                (session_id.as_str(),),
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM muted_overlaps WHERE session_a = ?1 OR session_b = ?1",
+                (session_id.as_str(),),
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM superseded_sessions WHERE donor_id = ?1 OR survivor_id = ?1",
+                (session_id.as_str(),),
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM workstream_sessions WHERE session_id = ?1",
+                (session_id.as_str(),),
+            )
+            .await?;
+        }
+        let triage_states = tx
             .execute("DELETE FROM triage_states WHERE updated_at < ?1", (cutoff,))
             .await?;
-        let watch_events = self
-            .conn
+        let watch_events = tx
             .execute("DELETE FROM watch_events WHERE fired_at < ?1", (cutoff,))
             .await?;
-        let readings = self
-            .conn
+        let readings = tx
             .execute(
                 "DELETE FROM leverage_readings WHERE updated_at < ?1",
                 (cutoff,),
             )
             .await?;
+        let objects = sweep_tx(&tx, "objects", "key", "NULL", |_, _, used_at| {
+            unused(used_at)
+        })
+        .await?;
+        let branches = sweep_tx(
+            &tx,
+            "branches",
+            "session_id",
+            "session_id",
+            |_, session, used_at| unused(used_at) || of_deleted(session),
+        )
+        .await?;
+        let model_replies = sweep_tx(
+            &tx,
+            "model_replies",
+            "digest",
+            "session_id",
+            |_, session, used_at| unused(used_at) || of_deleted(session),
+        )
+        .await?;
+        tx.commit().await?;
         Ok(Pruned {
             transcripts,
-            objects: self
-                .sweep("objects", "key", "NULL", |_, _, used_at| unused(used_at))
-                .await?,
-            branches: self
-                .sweep(
-                    "branches",
-                    "session_id",
-                    "session_id",
-                    |_, session, used_at| unused(used_at) || of_deleted(session),
-                )
-                .await?,
-            model_replies: self
-                .sweep(
-                    "model_replies",
-                    "digest",
-                    "session_id",
-                    |_, session, used_at| unused(used_at) || of_deleted(session),
-                )
-                .await?,
+            objects,
+            branches,
+            model_replies,
             triage_states,
             watch_events,
             readings,
         })
     }
+}
 
-    /// Deletes the rows of `table` for which `stale` holds, given the row's
-    /// key, its session and when it was last used. Returns how many.
-    async fn sweep(
-        &self,
-        table: &'static str,
-        key: &'static str,
-        session: &'static str,
-        mut stale: impl FnMut(&str, Option<&str>, Option<i64>) -> bool,
-    ) -> Result<u64, Error> {
-        let mut rows = self
-            .conn
-            .query(
-                &format!("SELECT {key}, {session}, used_at FROM {table}"),
-                (),
-            )
-            .await?;
-        let mut doomed = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let id: String = row.get(0)?;
-            let owner: Option<String> = row.get(1)?;
-            if stale(&id, owner.as_deref(), row.get(2)?) {
-                doomed.push(id);
-            }
+/// Deletes the rows of `table` inside `tx` for which `stale` holds, given the
+/// row's key, its session and when it was last used. Returns how many.
+async fn sweep_tx(
+    tx: &Transaction<'_>,
+    table: &'static str,
+    key: &'static str,
+    session: &'static str,
+    mut stale: impl FnMut(&str, Option<&str>, Option<i64>) -> bool,
+) -> Result<u64, Error> {
+    let mut rows = tx
+        .query(
+            &format!("SELECT {key}, {session}, used_at FROM {table}"),
+            (),
+        )
+        .await?;
+    let mut doomed = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let id: String = row.get(0)?;
+        let owner: Option<String> = row.get(1)?;
+        if stale(&id, owner.as_deref(), row.get(2)?) {
+            doomed.push(id);
         }
-        drop(rows);
-        let delete = format!("DELETE FROM {table} WHERE {key} = ?1");
-        let mut removed = 0;
-        for id in doomed {
-            removed += self.conn.execute(&delete, (id,)).await?;
-        }
-        Ok(removed)
     }
+    drop(rows);
+    let delete = format!("DELETE FROM {table} WHERE {key} = ?1");
+    let mut removed = 0;
+    for id in doomed {
+        removed += tx.execute(&delete, (id,)).await?;
+    }
+    Ok(removed)
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, Error> {
@@ -1491,7 +1520,7 @@ mod tests {
             }
         }
 
-        let store = Store::open(&path, 5000).await.unwrap();
+        let mut store = Store::open(&path, 5000).await.unwrap();
         assert_eq!(
             store.branches().await.unwrap(),
             [("s1".to_owned(), "feature".to_owned())]
@@ -1528,7 +1557,7 @@ mod tests {
     #[tokio::test]
     async fn prune_removes_what_is_unused_or_belongs_to_a_session_shown_to_be_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s.db"), 50).await.unwrap();
+        let mut store = Store::open(&dir.path().join("s.db"), 50).await.unwrap();
         let facts = Facts::default();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
         let file = |name: &str| {
@@ -1622,5 +1651,122 @@ mod tests {
             store.prune(2000, &sessions).await.unwrap(),
             Pruned::default()
         );
+    }
+
+    #[tokio::test]
+    async fn transactional_deletes_and_prune_remove_child_rows_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("tx.db"), 100).await.unwrap();
+
+        let project = ProjectRecord {
+            id: "proj-1".into(),
+            name: "Core".into(),
+            hue: Some("#112233".into()),
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.put_project(&project).await.unwrap();
+
+        let ws = DurableWorkstream {
+            id: "ws-1".into(),
+            project_id: Some("proj-1".into()),
+            name: "Perf".into(),
+            status: WorkstreamStatus::Active,
+            summary: None,
+            decisions: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.put_durable_workstream(&ws).await.unwrap();
+        store
+            .put_workstream_session("s1", Some("ws-1"), 100)
+            .await
+            .unwrap();
+
+        // Deleting a project atomically clears referencing workstreams.project_id.
+        assert!(store.delete_project("proj-1").await.unwrap());
+        assert!(!store.delete_project("proj-1").await.unwrap());
+        assert!(store.projects().await.unwrap().is_empty());
+        let streams = store.durable_workstreams().await.unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].project_id, None);
+
+        // Deleting a durable workstream atomically clears its session memberships.
+        assert!(store.delete_durable_workstream("ws-1").await.unwrap());
+        assert!(!store.delete_durable_workstream("ws-1").await.unwrap());
+        assert!(store.durable_workstreams().await.unwrap().is_empty());
+        assert!(store.workstream_sessions().await.unwrap().is_empty());
+
+        // Deleting a watch atomically clears its watch_events.
+        store
+            .put_raw_watch("w-1", r#"{"id":"w-1"}"#, 100, 100)
+            .await
+            .unwrap();
+        store
+            .put_raw_watch_event("wev-1", "w-1", 100, r#"{"id":"wev-1"}"#)
+            .await
+            .unwrap();
+        assert!(store.delete_raw_watch("w-1").await.unwrap());
+        assert!(store.raw_watches().await.unwrap().is_empty());
+        assert!(store.raw_watch_events(50).await.unwrap().is_empty());
+
+        // Transactional prune removes deleted-session links and aged rows together.
+        let gone_path = dir.path().join("gone-tx.jsonl");
+        let gone_str = gone_path.to_str().unwrap();
+        store
+            .put_facts(gone_str, "s-gone", &Facts::default(), 500)
+            .await
+            .unwrap();
+        store
+            .put_pinned_edge(
+                &PinnedEdge {
+                    session_id: "s-gone".into(),
+                    key: ObjectKey::GitHub {
+                        repo: "acme/widgets".into(),
+                        number: 42,
+                    },
+                    hint: Some(KindHint::PullRequest),
+                    note: None,
+                },
+                500,
+            )
+            .await
+            .unwrap();
+        store
+            .put_muted_overlap("s-gone", "s-other", 500)
+            .await
+            .unwrap();
+        store
+            .put_superseded_session("s-gone", "s-other", 500)
+            .await
+            .unwrap();
+        store
+            .put_workstream_session("s-gone", Some("ws-any"), 500)
+            .await
+            .unwrap();
+        store
+            .put_triage_state(&TriageRecord {
+                item_key: "old-item".into(),
+                disposition: TriageDisposition::Seen,
+                state_digest: "d".into(),
+                updated_at: 100,
+            })
+            .await
+            .unwrap();
+        store
+            .put_raw_watch_event("wev-old", "w-keep", 100, r#"{"id":"wev-old"}"#)
+            .await
+            .unwrap();
+
+        let pruned = store.prune(400, &HashSet::new()).await.unwrap();
+        assert_eq!(pruned.transcripts, 1);
+        assert_eq!(pruned.triage_states, 1);
+        assert_eq!(pruned.watch_events, 1);
+        assert!(store.pinned_edges().await.unwrap().is_empty());
+        assert!(store.muted_overlaps().await.unwrap().is_empty());
+        assert!(store.superseded_sessions().await.unwrap().is_empty());
+        assert!(store.workstream_sessions().await.unwrap().is_empty());
+        assert!(store.triage_states().await.unwrap().is_empty());
+        assert!(store.raw_watch_events(50).await.unwrap().is_empty());
     }
 }

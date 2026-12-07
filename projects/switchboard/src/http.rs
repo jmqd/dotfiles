@@ -58,6 +58,9 @@ pub enum Mutation {
         target: String,
         note: Option<String>,
     },
+    PinObjects {
+        pins: Vec<(String, String, Option<String>)>,
+    },
     UnpinObject {
         session: String,
         object: String,
@@ -1036,19 +1039,25 @@ async fn prompt(
 }
 
 async fn auto_pin_mentions(shared: &Shared, session: &str, targets: &[String]) {
-    for target in targets {
-        if actions::parse_pin_target(target).is_ok() {
-            let _ = run_mutation(
-                shared,
-                Mutation::PinObject {
-                    session: session.to_owned(),
-                    target: target.clone(),
-                    note: Some("Pinned from @-mention.".into()),
-                },
+    let pins: Vec<(String, String, Option<String>)> = targets
+        .iter()
+        .filter(|target| actions::parse_pin_target(target).is_ok())
+        .map(|target| {
+            (
+                session.to_owned(),
+                target.clone(),
+                Some("Pinned from @-mention.".into()),
             )
-            .await;
-        }
+        })
+        .collect();
+    auto_pin_mentions_batch(shared, pins).await;
+}
+
+async fn auto_pin_mentions_batch(shared: &Shared, pins: Vec<(String, String, Option<String>)>) {
+    if pins.is_empty() {
+        return;
     }
+    let _ = run_mutation(shared, Mutation::PinObjects { pins }).await;
 }
 
 /// Stops the turn an open session is in.
@@ -2604,11 +2613,20 @@ async fn dispatch_action(
             let expanded = transform::expand_mentions(&text, &shared.live());
             let mode = deliver_as.unwrap_or_default();
             let mut results = Vec::with_capacity(sessions.len());
+            let mut batch_pins = Vec::new();
             for sid in sessions {
                 let recipient = standing_for(&shared, sid.clone()).await;
                 match deliver_prompt(&shared, recipient, expanded.text.clone(), None, mode).await {
                     Ok(delivered) => {
-                        auto_pin_mentions(&shared, &delivered.session, &expanded.pin_targets).await;
+                        for target in &expanded.pin_targets {
+                            if actions::parse_pin_target(target).is_ok() {
+                                batch_pins.push((
+                                    delivered.session.clone(),
+                                    target.clone(),
+                                    Some("Pinned from @-mention.".into()),
+                                ));
+                            }
+                        }
                         results.push(json!({
                             "session": sid,
                             "ok": true,
@@ -2631,6 +2649,7 @@ async fn dispatch_action(
                     }
                 }
             }
+            auto_pin_mentions_batch(&shared, batch_pins).await;
             Json(json!({ "ok": true, "results": results })).into_response()
         }
         DaemonAction::BatchCloseAcp { sessions } => {

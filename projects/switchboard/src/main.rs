@@ -1333,11 +1333,28 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let mut ticks = tokio::time::interval(poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
+    // Coalesce follow-up full refreshes requested by rapid HTTP mutations so
+    // HTTP replies return immediately after cached republishing.
+    const MUTATION_REFRESH_COALESCE: Duration = Duration::from_millis(25);
+    let mut refresh_at: Option<tokio::time::Instant> = None;
     // Created once: a signal that arrives during a refresh must still be seen.
     let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
         tokio::select! {
             _ = ticks.tick() => {
+                refresh_at = None;
+                start_reviews(&mut engine, &shared, &review_tx);
+                publish(&mut engine, &shared).await;
+                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+            }
+            () = async {
+                match refresh_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
@@ -1345,12 +1362,14 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             }
             // A session finished a message: show it now, not at the next look.
             () = links.changed() => {
+                refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             () = acp.changed() => {
+                refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
@@ -1364,10 +1383,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             } => {
                 match engine.pin_object(&session, &target, None).await {
                     Ok(_) => {
+                        shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish(&mut engine, &shared).await;
-                        start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
-                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                        publish_cached(&mut engine, &shared).await;
+                        refresh_at.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
+                        });
                     }
                     Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
                 }
@@ -1377,6 +1398,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 if let Err(err) = engine.answered(digest, reply).await {
                     eprintln!("cannot store a model reply: {err}");
                 }
+                refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
@@ -1385,6 +1407,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             Some(done) = watch_rx.recv() => {
                 match engine.complete_watch_eval(done).await {
                     Ok(true) => {
+                        refresh_at = None;
                         start_reviews(&mut engine, &shared, &review_tx);
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
@@ -1421,7 +1444,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 // for the next.
                 let started = start_reviews(&mut engine, &shared, &review_tx);
                 if changed || started {
-                    publish(&mut engine, &shared).await;
+                    publish_cached(&mut engine, &shared).await;
                     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                 }
@@ -1433,13 +1456,20 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     drop(reply.send(built));
                 }
                 http::Job::Mutate { mutation, reply } => {
+                    let needs_full_refresh = mutation_needs_full_refresh(&mutation);
                     let outcome = apply_mutation(&mut engine, *mutation).await;
                     if outcome.is_ok() {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish(&mut engine, &shared).await;
-                        start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
-                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                        publish_cached(&mut engine, &shared).await;
+                        if needs_full_refresh {
+                            refresh_at.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
+                            });
+                        } else {
+                            start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                            start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                        }
                     }
                     drop(reply.send(outcome));
                 }
@@ -1471,6 +1501,10 @@ async fn apply_mutation(
         } => {
             let id = engine.pin_object(&session, &target, note).await?;
             Ok(actions::ok_response(Some(id), None))
+        }
+        http::Mutation::PinObjects { pins } => {
+            let ids = engine.pin_objects(&pins).await?;
+            Ok(json!({ "ok": true, "ids": ids }))
         }
         http::Mutation::UnpinObject { session, object } => {
             let removed = engine.unpin_object(&session, &object).await?;
@@ -1617,18 +1651,53 @@ async fn apply_mutation(
     }
 }
 
+fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
+    match mutation {
+        http::Mutation::PinObject { .. }
+        | http::Mutation::PinObjects { .. }
+        | http::Mutation::LinkNodes { .. } => true,
+        http::Mutation::CreateWatch { evaluate_now, .. }
+        | http::Mutation::PatchWatch { evaluate_now, .. } => *evaluate_now,
+        http::Mutation::UnpinObject { .. }
+        | http::Mutation::MuteOverlap { .. }
+        | http::Mutation::UnmuteOverlap { .. }
+        | http::Mutation::MarkSuperseded { .. }
+        | http::Mutation::UnmarkSuperseded { .. }
+        | http::Mutation::UpsertProject { .. }
+        | http::Mutation::DeleteProject { .. }
+        | http::Mutation::UpsertWorkstream { .. }
+        | http::Mutation::DeleteWorkstream { .. }
+        | http::Mutation::MoveSession { .. }
+        | http::Mutation::TriageMark { .. }
+        | http::Mutation::DeleteWatch { .. }
+        | http::Mutation::UnlinkNodes { .. }
+        | http::Mutation::AskReading { .. }
+        | http::Mutation::AnswerFlag { .. }
+        | http::Mutation::ReviewMarked { .. } => false,
+    }
+}
+
+fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
+    let version = snapshot.graph.version;
+    *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    shared.version.send_if_modified(|held| {
+        let changed = *held != version;
+        *held = version;
+        changed
+    });
+}
+
 async fn publish(engine: &mut Engine, shared: &http::Shared) {
     match engine.refresh().await {
-        Ok(snapshot) => {
-            let version = snapshot.graph.version;
-            *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-            shared.version.send_if_modified(|held| {
-                let changed = *held != version;
-                *held = version;
-                changed
-            });
-        }
+        Ok(snapshot) => store_snapshot(shared, snapshot),
         Err(err) => eprintln!("refresh failed: {err}"),
+    }
+}
+
+async fn publish_cached(engine: &mut Engine, shared: &http::Shared) {
+    match engine.refresh_cached().await {
+        Ok(snapshot) => store_snapshot(shared, snapshot),
+        Err(err) => eprintln!("cached refresh failed: {err}"),
     }
 }
 

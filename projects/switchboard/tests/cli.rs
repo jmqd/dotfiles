@@ -7892,3 +7892,85 @@ fn newly_closed_session_is_resumable_and_superseded_redirects_after_history_was_
         assert_eq!(reply.status, 200, "{}", reply.body);
     });
 }
+
+#[test]
+fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
+    let world = World::new();
+    world.session("s1", "First", &[user("u1", "work on repo")]);
+    world.session("s2", "Second", &[user("u1", "also work on repo")]);
+    world.hold(&["s1", "s2"]);
+    let server = world.serve();
+
+    // Replace `omp` and `gh` after startup with slow stand-ins (1.5s sleep) so
+    // any HTTP mutation that synchronously awaited a full `Engine::refresh()`
+    // would blow well past the 500ms budget.
+    world.program(
+        "omp",
+        &format!(
+            "#!/bin/sh\nsleep 1.5\nexec cat '{}'\n",
+            world.path("lease.json").display()
+        ),
+    );
+    world.program(
+        "gh",
+        &format!(
+            "#!/bin/sh\nsleep 1.5\nexec cat '{}'\n",
+            world.path("gh.json").display()
+        ),
+    );
+
+    let t0 = std::time::Instant::now();
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({"type": "upsertProject", "name": "Fast Path"}),
+    );
+    let elapsed_proj = t0.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed_proj < std::time::Duration::from_millis(500),
+        "upsertProject blocked for {elapsed_proj:?} on slow subprocesses"
+    );
+
+    let g1 = server.get("/api/graph");
+    assert!(
+        g1["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "Fast Path"),
+        "project missing from immediate graph read: {g1}"
+    );
+
+    let t1 = std::time::Instant::now();
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({"type": "muteOverlap", "sessions": ["s1", "s2"]}),
+    );
+    let elapsed_mute = t1.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed_mute < std::time::Duration::from_millis(500),
+        "muteOverlap blocked for {elapsed_mute:?} on slow subprocesses"
+    );
+
+    let t2 = std::time::Instant::now();
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({
+            "type": "pinObject",
+            "session": "s1",
+            "target": "https://github.com/acme/widgets/pull/77"
+        }),
+    );
+    let elapsed_pin = t2.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed_pin < std::time::Duration::from_millis(500),
+        "pinObject blocked for {elapsed_pin:?} on slow subprocesses"
+    );
+    let g2 = server.get("/api/graph");
+    assert!(
+        edges(&g2, "s1").contains(&pair("acme/widgets#77", "pinned")),
+        "pin missing from immediate graph read: {g2}"
+    );
+}

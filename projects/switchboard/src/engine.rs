@@ -599,10 +599,26 @@ struct Loaded {
     facts: Facts,
 }
 
+#[derive(Clone)]
 pub(crate) struct Discovered {
     pub(crate) file: SessionFile,
     pub(crate) head: Head,
     pub(crate) liveness: Liveness,
+}
+
+#[derive(Clone)]
+struct CachedSessionMeta {
+    repository: Option<String>,
+    worktree: Option<Worktree>,
+    subagents: Vec<PathBuf>,
+}
+
+/// Whether a build performs full subprocess/filesystem/network discovery or
+/// rebuilds the graph immediately from cached discovery and in-memory state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    Full,
+    Cached,
 }
 
 pub(crate) struct MergedEdge {
@@ -712,6 +728,14 @@ pub struct Engine {
     replies_used: Vec<String>,
     pub(crate) reviews: ReviewQueue,
     pruned: Option<Instant>,
+    /// Cached output of the last full refresh so HTTP mutations can republish
+    /// immediately without blocking on subprocesses, network, or disk scans.
+    last_discovered: Option<(Vec<Discovered>, Option<String>)>,
+    last_terminals: Vec<HashMap<PathBuf, String>>,
+    last_assembled_meta: HashMap<String, CachedSessionMeta>,
+    last_extra_worktrees: Vec<Worktree>,
+    last_artifacts: BTreeMap<String, ArtifactView>,
+    last_canon: HashMap<String, PathBuf>,
 }
 
 /// When each stored row was last marked as used, in Unix seconds.
@@ -789,6 +813,12 @@ impl Engine {
             replies_used: Vec::new(),
             reviews,
             pruned: None,
+            last_discovered: None,
+            last_terminals: Vec::new(),
+            last_assembled_meta: HashMap::new(),
+            last_extra_worktrees: Vec::new(),
+            last_artifacts: BTreeMap::new(),
+            last_canon: HashMap::new(),
         };
         engine.load().await?;
         Ok(engine)
@@ -891,6 +921,39 @@ impl Engine {
             .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
         self.pinned.push(edge);
         Ok(id)
+    }
+
+    /// Pins several `(session_id, target, note)` pairs in one engine mutation.
+    pub async fn pin_objects(
+        &mut self,
+        pins: &[(String, String, Option<String>)],
+    ) -> Result<Vec<String>, String> {
+        let mut ids = Vec::with_capacity(pins.len());
+        let now = unix_seconds();
+        for (session_id, target, note) in pins {
+            let Ok((key, hint)) = actions::parse_pin_target(target) else {
+                continue;
+            };
+            let id = key.id();
+            let edge = PinnedEdge {
+                session_id: session_id.clone(),
+                key,
+                hint,
+                note: note
+                    .as_deref()
+                    .map(|n| n.trim().to_owned())
+                    .filter(|n| !n.is_empty()),
+            };
+            self.store
+                .put_pinned_edge(&edge, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.pinned
+                .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
+            self.pinned.push(edge);
+            ids.push(id);
+        }
+        Ok(ids)
     }
 
     /// Creates a bidirectional manual link between any two graph nodes (or a
@@ -1637,22 +1700,40 @@ impl Engine {
             // What was read at start may name rows that are now gone.
             self.load().await?;
         }
+        // Trim in-memory caches so long-running daemons do not grow without bound.
+        let mark_cutoff = unix_seconds() - kept;
+        self.pastes
+            .retain(|digest, _| self.replies.contains_key(digest));
+        self.marked
+            .transcripts
+            .retain(|path, _| self.transcripts.contains_key(path) || self.heads.contains_key(path));
+        self.marked
+            .objects
+            .retain(|key, &mut at| at >= mark_cutoff || self.resolutions.contains_key(key));
+        self.marked
+            .branches
+            .retain(|id, _| existing.contains(id.as_str()) || self.branches.contains_key(id));
+        self.marked
+            .replies
+            .retain(|digest, _| self.replies.contains_key(digest));
+        self.branch_prs
+            .retain(|_, (at, _)| at.elapsed() < BRANCH_PR_TTL);
+        let active_cwds: HashSet<&str> = sessions
+            .iter()
+            .map(|session| session.head.header.cwd.as_str())
+            .collect();
+        self.worktrees.prune(&active_cwds);
+        self.last_assembled_meta
+            .retain(|id, _| existing.contains(id.as_str()));
         Ok(())
     }
 
-    /// Brings the graph of open sessions up to date and returns it.
-    pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        let (sessions, lease_error) = self.discover().await;
-        let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
-        let live: Vec<&Discovered> = sessions
-            .iter()
-            .filter(|s| s.liveness == Liveness::Live)
-            .collect();
-        let shown = vec![true; live.len()];
-        self.wanted.clear();
-        let mut snapshot = self.build(&live, &shown, Thinking::Ask).await?;
-        self.mark_replies().await?;
-        self.prune(&sessions).await?;
+    fn finalize_live_snapshot(
+        &mut self,
+        mut snapshot: Snapshot,
+        history_count: usize,
+        lease_error: Option<String>,
+    ) -> Arc<Snapshot> {
         snapshot.graph.lease_error = lease_error;
         snapshot.graph.history_count = history_count;
 
@@ -1665,7 +1746,52 @@ impl Engine {
         }
         snapshot.graph.version = self.version;
         snapshot.graph.generated_at = unix_millis(SystemTime::now());
-        Ok(Arc::new(snapshot))
+        Arc::new(snapshot)
+    }
+
+    /// Brings the graph of open sessions up to date and returns it.
+    pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        let (sessions, lease_error) = self.discover().await;
+        self.last_discovered = Some((sessions.clone(), lease_error.clone()));
+        let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
+        let live: Vec<&Discovered> = sessions
+            .iter()
+            .filter(|s| s.liveness == Liveness::Live)
+            .collect();
+        let shown = vec![true; live.len()];
+        self.wanted.clear();
+        let snapshot = self
+            .build(&live, &shown, Thinking::Ask, RefreshMode::Full)
+            .await?;
+        self.mark_replies().await?;
+        self.prune(&sessions).await?;
+        Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
+    }
+
+    /// Rebuilds the live graph immediately from cached discovery and in-memory
+    /// curation state without spawning subprocesses, network requests, or disk
+    /// scans. Falls back to [`Self::refresh`] if no discovery has run yet.
+    pub async fn refresh_cached(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        let Some((mut sessions, lease_error)) = self.last_discovered.clone() else {
+            return self.refresh().await;
+        };
+        self.hosted = self
+            .acp
+            .as_ref()
+            .map(|hub| hub.snapshot())
+            .unwrap_or_default();
+        self.apply_hosted_sessions(&mut sessions);
+        let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
+        let live: Vec<&Discovered> = sessions
+            .iter()
+            .filter(|s| s.liveness == Liveness::Live)
+            .collect();
+        let shown = vec![true; live.len()];
+        self.wanted.clear();
+        let snapshot = self
+            .build(&live, &shown, Thinking::Ask, RefreshMode::Cached)
+            .await?;
+        Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
     }
 
     /// Sessions that are not open and were written within the history window,
@@ -1681,7 +1807,12 @@ impl Engine {
             .map(|s| s.liveness != Liveness::Live)
             .collect();
         let mut snapshot = self
-            .build(&participants, &shown, Thinking::StoredOnly)
+            .build(
+                &participants,
+                &shown,
+                Thinking::StoredOnly,
+                RefreshMode::Full,
+            )
             .await?;
         self.mark_replies().await?;
         snapshot.graph.sessions.sort_by(|a, b| {
@@ -1707,12 +1838,26 @@ impl Engine {
         participants: &[&Discovered],
         shown: &[bool],
         thinking: Thinking,
+        mode: RefreshMode,
     ) -> Result<Snapshot, store::Error> {
-        let terminals: Vec<HashMap<PathBuf, String>> =
-            self.cfg.roots.iter().map(discover::terminals).collect();
+        let terminals: Vec<HashMap<PathBuf, String>> = match mode {
+            RefreshMode::Full => {
+                let roots = self.cfg.roots.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    roots.iter().map(discover::terminals).collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                if thinking == Thinking::Ask {
+                    self.last_terminals.clone_from(&loaded);
+                }
+                loaded
+            }
+            RefreshMode::Cached => self.last_terminals.clone(),
+        };
         let mut assembled = Vec::new();
         for session in participants {
-            assembled.push(self.assemble(session).await?);
+            assembled.push(self.assemble(session, mode).await?);
         }
         for (session, parts) in participants.iter().zip(&mut assembled) {
             for pin in self
@@ -1772,7 +1917,9 @@ impl Engine {
             }
         }
         let discover_prs = thinking == Thinking::Ask;
-        self.resolve(wanted, wanted_branches, discover_prs).await?;
+        if mode == RefreshMode::Full {
+            self.resolve(wanted, wanted_branches, discover_prs).await?;
+        }
 
         for (session, parts) in participants.iter().zip(&mut assembled) {
             if let (Some(repo), Some(branch)) = (&parts.repository, &parts.branch)
@@ -1944,8 +2091,9 @@ impl Engine {
             // A breadcrumb outlives its session; only an open one has a terminal.
             let tty = (session.liveness == Liveness::Live)
                 .then(|| {
-                    terminals[session.file.root]
-                        .get(&session.file.path)
+                    terminals
+                        .get(session.file.root)
+                        .and_then(|map| map.get(&session.file.path))
                         .cloned()
                 })
                 .flatten();
@@ -2126,12 +2274,14 @@ impl Engine {
             }
         }
 
-        let mut group_urgency: HashMap<String, (Activity, std::cmp::Reverse<u64>)> = HashMap::new();
         for v in &views {
-            let slot = group_slot
-                .get(&v.id)
-                .cloned()
-                .unwrap_or_else(|| format!("1:{}", v.id));
+            group_slot
+                .entry(v.id.clone())
+                .or_insert_with(|| format!("1:{}", v.id));
+        }
+        let mut group_urgency: HashMap<&str, (Activity, std::cmp::Reverse<u64>)> = HashMap::new();
+        for v in &views {
+            let slot = group_slot.get(&v.id).map(String::as_str).unwrap_or("");
             let rank = (v.activity, std::cmp::Reverse(v.modified));
             group_urgency
                 .entry(slot)
@@ -2144,27 +2294,29 @@ impl Engine {
         }
         // Sessions that need the user first; members of one group stay adjacent.
         views.sort_by(|a, b| {
-            let slot_a = group_slot
-                .get(&a.id)
-                .cloned()
-                .unwrap_or_else(|| format!("1:{}", a.id));
-            let slot_b = group_slot
-                .get(&b.id)
-                .cloned()
-                .unwrap_or_else(|| format!("1:{}", b.id));
+            let slot_a = group_slot.get(&a.id).map(String::as_str).unwrap_or("");
+            let slot_b = group_slot.get(&b.id).map(String::as_str).unwrap_or("");
+            let urgency_a = group_urgency
+                .get(slot_a)
+                .copied()
+                .unwrap_or((a.activity, std::cmp::Reverse(a.modified)));
+            let urgency_b = group_urgency
+                .get(slot_b)
+                .copied()
+                .unwrap_or((b.activity, std::cmp::Reverse(b.modified)));
             (
-                group_urgency[&slot_a],
-                &slot_a,
+                urgency_a,
+                slot_a,
                 a.activity,
                 std::cmp::Reverse(a.modified),
-                &a.id,
+                a.id.as_str(),
             )
                 .cmp(&(
-                    group_urgency[&slot_b],
-                    &slot_b,
+                    urgency_b,
+                    slot_b,
                     b.activity,
                     std::cmp::Reverse(b.modified),
-                    &b.id,
+                    b.id.as_str(),
                 ))
         });
         // Keep each workstream's session list in the same display order.
@@ -2178,7 +2330,7 @@ impl Engine {
             ws.sessions
                 .sort_by_key(|sid| order.get(sid.as_str()).copied().unwrap_or(usize::MAX));
         }
-        workstreams.sort_by_key(|ws| {
+        let ws_rank = |ws: &WorkstreamView| -> (usize, usize) {
             let status_rank = match ws.status {
                 WorkstreamStatus::Active => 0usize,
                 WorkstreamStatus::Parked => 1,
@@ -2189,8 +2341,10 @@ impl Engine {
                 .first()
                 .and_then(|sid| order.get(sid.as_str()).copied())
                 .unwrap_or(usize::MAX);
-            (status_rank, first_order, ws.name.clone())
-        });
+            (status_rank, first_order)
+        };
+        workstreams
+            .sort_by(|a, b| (ws_rank(a), a.name.as_str()).cmp(&(ws_rank(b), b.name.as_str())));
         if thinking == Thinking::Ask {
             self.last_workstreams.clone_from(&workstreams);
         }
@@ -2201,31 +2355,113 @@ impl Engine {
         // immediately link to their checked-out local worktrees via `CheckedOutIn`.
         let mut extra_worktrees = Vec::new();
         if thinking == Thinking::Ask {
-            let mut seen_roots: HashSet<String> = HashSet::new();
-            let mut probe_roots: Vec<String> = Vec::new();
-            for v in &views {
-                if let Some(ref wt) = v.worktree
-                    && seen_roots.insert(wt.path.clone())
-                {
-                    probe_roots.push(wt.path.clone());
-                }
-            }
-            let mut sibling_paths: BTreeSet<String> = BTreeSet::new();
-            for root in &probe_roots {
-                for sib in self.worktrees.list_siblings(&self.cfg.git, root).await {
-                    if !seen_roots.contains(&sib) {
-                        sibling_paths.insert(sib);
+            match mode {
+                RefreshMode::Full => {
+                    let mut seen_roots: HashSet<String> = HashSet::new();
+                    let mut probe_roots: Vec<String> = Vec::new();
+                    for v in &views {
+                        if let Some(ref wt) = v.worktree
+                            && seen_roots.insert(wt.path.clone())
+                        {
+                            probe_roots.push(wt.path.clone());
+                        }
                     }
+                    let mut sibling_paths: BTreeSet<String> = BTreeSet::new();
+                    for root in &probe_roots {
+                        for sib in self.worktrees.list_siblings(&self.cfg.git, root).await {
+                            if !seen_roots.contains(&sib) {
+                                sibling_paths.insert(sib);
+                            }
+                        }
+                    }
+                    for sib in sibling_paths {
+                        if let Some(wt) = self.worktrees.probe(&self.cfg.git, &sib, true).await {
+                            extra_worktrees.push(wt);
+                        }
+                    }
+                    self.last_extra_worktrees.clone_from(&extra_worktrees);
                 }
-            }
-            for sib in sibling_paths {
-                if let Some(wt) = self.worktrees.probe(&self.cfg.git, &sib, true).await {
-                    extra_worktrees.push(wt);
+                RefreshMode::Cached => {
+                    extra_worktrees.clone_from(&self.last_extra_worktrees);
                 }
             }
         }
+        let artifact_nodes = match mode {
+            RefreshMode::Full => {
+                let views_cloned = views.clone();
+                let transcripts_cloned = transcripts.clone();
+                let written_cloned = written.clone();
+                let home_cloned = self.cfg.home.clone();
+                let collected = tokio::task::spawn_blocking(move || {
+                    artifact::collect_artifacts(
+                        &views_cloned,
+                        &transcripts_cloned,
+                        &written_cloned,
+                        &home_cloned,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                if thinking == Thinking::Ask {
+                    self.last_artifacts.clone_from(&collected);
+                }
+                collected
+            }
+            RefreshMode::Cached => {
+                let session_ws: HashMap<&str, Option<&str>> = views
+                    .iter()
+                    .map(|v| (v.id.as_str(), v.workstream_id.as_deref()))
+                    .collect();
+                let mut cached = self.last_artifacts.clone();
+                for art in cached.values_mut() {
+                    art.workstream_id = art
+                        .sessions
+                        .iter()
+                        .find_map(|sid| session_ws.get(sid.as_str()).copied().flatten())
+                        .map(str::to_owned);
+                }
+                cached
+            }
+        };
+        let canon = match mode {
+            RefreshMode::Full => {
+                let mut paths_to_canon: HashSet<String> = HashSet::new();
+                for v in &views {
+                    if let Some(ref wt) = v.worktree {
+                        paths_to_canon.insert(wt.path.clone());
+                    }
+                }
+                for wt in &extra_worktrees {
+                    paths_to_canon.insert(wt.root.clone());
+                }
+                for art in artifact_nodes.values() {
+                    paths_to_canon.insert(art.path.clone());
+                }
+                for files in written.values() {
+                    for abs in files {
+                        paths_to_canon.insert(abs.clone());
+                    }
+                }
+                let resolved = tokio::task::spawn_blocking(move || {
+                    let mut map = HashMap::with_capacity(paths_to_canon.len());
+                    for raw in paths_to_canon {
+                        if let Ok(canon_path) = std::fs::canonicalize(&raw) {
+                            map.insert(raw, canon_path);
+                        }
+                    }
+                    map
+                })
+                .await
+                .unwrap_or_default();
+                if thinking == Thinking::Ask {
+                    self.last_canon.clone_from(&resolved);
+                }
+                resolved
+            }
+            RefreshMode::Cached => self.last_canon.clone(),
+        };
         let worktree_nodes =
-            build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home);
+            build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home, &canon);
         let mut worktree_list: Vec<WorktreeNodeView> = worktree_nodes.values().cloned().collect();
         worktree_list.sort_by(|a, b| {
             (std::cmp::Reverse(a.dirty_count), &a.folder, &a.id).cmp(&(
@@ -2234,8 +2470,6 @@ impl Engine {
                 &b.id,
             ))
         });
-        let artifact_nodes =
-            artifact::collect_artifacts(&views, &transcripts, &written, &self.cfg.home);
         let mut artifact_list: Vec<ArtifactView> = artifact_nodes.values().cloned().collect();
         artifact_list.sort_by(|a, b| {
             (std::cmp::Reverse(a.modified), &a.title, &a.id).cmp(&(
@@ -2291,6 +2525,7 @@ impl Engine {
             &workstreams,
             &overlaps,
             &self.node_edges,
+            &canon,
         );
         Ok(Snapshot {
             graph: Graph {
@@ -2326,179 +2561,20 @@ impl Engine {
         })
     }
 
-    /// Lists sessions across all configured roots and queries each harness for
-    /// open sessions. A failed omp lease query leaves leased sessions with
-    /// unknown liveness and returns the reason.
-    async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
-        self.hosted = self
-            .acp
-            .as_ref()
-            .map(|hub| hub.snapshot())
-            .unwrap_or_default();
-        let indices: Vec<RootIndex> = self
-            .cfg
-            .roots
-            .iter()
-            .map(|r| RootIndex::load(r.harness, &r.base))
-            .collect();
-        let files = discover::session_files(&self.cfg.roots);
-        let present: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
-        self.heads.retain(|path, _| present.contains(path));
-        self.transcripts
-            .retain(|path, _| path.exists() || present.contains(path));
-
-        // One file per session id; a copied file keeps its id, so the newest wins.
-        let mut by_id: BTreeMap<String, (SessionFile, Head)> = BTreeMap::new();
-        for file in files {
-            let harness = self.cfg.roots[file.root].harness;
-            let cached = self.heads.get(&file.path);
-            let missing_sidecar_cwd =
-                matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
-                    && cached.is_some_and(|c| {
-                        c.head
-                            .as_ref()
-                            .is_some_and(|h| h.header.cwd.trim().is_empty())
-                    });
-            if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size)
-                || missing_sidecar_cwd
-            {
-                let head = match discover::read_head_for(harness, &file.path, &indices[file.root]) {
-                    Ok(head) => head,
-                    Err(err) => {
-                        eprintln!("cannot read {}: {err}", file.path.display());
-                        None
-                    }
-                };
-                self.heads.insert(
-                    file.path.clone(),
-                    CachedHead {
-                        modified: file.modified,
-                        size: file.size,
-                        head,
-                    },
-                );
-            }
-            let Some(head) = self.heads.get(&file.path).and_then(|c| c.head.clone()) else {
-                continue;
-            };
-            match by_id.get(&head.header.id) {
-                Some((held, _)) if held.modified >= file.modified => {}
-                _ => {
-                    by_id.insert(head.header.id.clone(), (file, head));
-                }
-            }
-        }
-
-        let leased: Vec<&str> = by_id
-            .iter()
-            .filter(|(_, (file, _))| self.cfg.roots[file.root].leased)
-            .map(|(id, _)| id.as_str())
-            .collect();
-        let held = if leased.is_empty() {
-            Ok(HashSet::new())
-        } else {
-            discover::held_leases(&self.cfg.omp, &leased).await
-        };
-        let lease_error = held.as_ref().err().cloned();
-
-        let has_harness = |wanted: HarnessKind| {
-            by_id
-                .values()
-                .any(|(file, _)| self.cfg.roots[file.root].harness == wanted)
-        };
-        let claude_live = if has_harness(HarnessKind::Claude) {
-            Some(harness::active_claude_sessions(&self.cfg.claude).await)
-        } else {
-            None
-        };
-        let mut agy_live_ids: Option<Result<HashSet<String>, String>> = None;
-        if has_harness(HarnessKind::Antigravity) {
-            let mut ids = HashSet::new();
-            let mut err_out = None;
-            for root in self
-                .cfg
-                .roots
-                .iter()
-                .filter(|r| r.harness == HarnessKind::Antigravity)
-            {
-                match harness::open_files_in_dir(&self.cfg.lsof, &root.base.join("presence"), false)
-                    .await
-                {
-                    Ok(paths) => {
-                        for path in paths {
-                            if path.extension().is_some_and(|e| e == "lock")
-                                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                            {
-                                ids.insert(HarnessKind::Antigravity.format_id(stem));
-                            }
-                        }
-                    }
-                    Err(err) => err_out = Some(err),
-                }
-            }
-            agy_live_ids = Some(match err_out {
-                Some(err) if ids.is_empty() => Err(err),
-                _ => Ok(ids),
-            });
-        }
-        let mut open_transcript_paths: HashMap<usize, Result<HashSet<PathBuf>, String>> =
-            HashMap::new();
-        for (root_idx, root) in self.cfg.roots.iter().enumerate() {
-            if matches!(root.harness, HarnessKind::Codex | HarnessKind::Gemini)
-                && by_id.values().any(|(f, _)| f.root == root_idx)
-            {
-                let res = harness::open_files_in_dir(&self.cfg.lsof, &root.sessions, true).await;
-                open_transcript_paths.insert(root_idx, res);
-            }
-        }
-
+    /// Marks ACP-hosted sessions live and adds newly spawned ACP sessions whose
+    /// transcript files have not yet been flushed to disk.
+    fn apply_hosted_sessions(&self, sessions: &mut Vec<Discovered>) {
         let acp_hosted: HashMap<String, acp::AcpSessionView> = self
             .hosted
             .sessions
             .iter()
             .map(|s| (s.session.clone(), s.clone()))
             .collect();
-
-        let mut sessions: Vec<Discovered> = by_id
-            .into_iter()
-            .map(|(id, (file, head))| {
-                let root = &self.cfg.roots[file.root];
-                let liveness = if acp_hosted.contains_key(&id) {
-                    Liveness::Live
-                } else {
-                    match root.harness {
-                        HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
-                            (Ok(held), true) if held.contains(&id) => Liveness::Live,
-                            (Ok(_), true) => Liveness::NotLive,
-                            (Err(_), true) | (_, false) => Liveness::Unknown,
-                        },
-                        HarnessKind::Claude => match &claude_live {
-                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                            Some(Ok(_)) => Liveness::NotLive,
-                            Some(Err(_)) | None => Liveness::Unknown,
-                        },
-                        HarnessKind::Antigravity => match &agy_live_ids {
-                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                            Some(Ok(_)) => Liveness::NotLive,
-                            Some(Err(_)) | None => Liveness::Unknown,
-                        },
-                        HarnessKind::Codex | HarnessKind::Gemini => {
-                            match open_transcript_paths.get(&file.root) {
-                                Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
-                                Some(Ok(_)) => Liveness::NotLive,
-                                Some(Err(_)) | None => Liveness::Unknown,
-                            }
-                        }
-                    }
-                };
-                Discovered {
-                    file,
-                    head,
-                    liveness,
-                }
-            })
-            .collect();
-
+        for sess in sessions.iter_mut() {
+            if acp_hosted.contains_key(&sess.head.header.id) {
+                sess.liveness = Liveness::Live;
+            }
+        }
         // Include brand-new ACP sessions before their first transcript flush.
         for (id, hosted) in acp_hosted {
             if sessions.iter().any(|s| s.head.header.id == id) {
@@ -2542,39 +2618,312 @@ impl Engine {
                 liveness: Liveness::Live,
             });
         }
+    }
+
+    /// Lists sessions across all configured roots and queries each harness for
+    /// open sessions. A failed omp lease query leaves leased sessions with
+    /// unknown liveness and returns the reason.
+    async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
+        self.hosted = self
+            .acp
+            .as_ref()
+            .map(|hub| hub.snapshot())
+            .unwrap_or_default();
+        let roots = self.cfg.roots.clone();
+        let (indices, files) = tokio::task::spawn_blocking(move || {
+            let indices: Vec<RootIndex> = roots
+                .iter()
+                .map(|r| RootIndex::load(r.harness, &r.base))
+                .collect();
+            let files = discover::session_files(&roots);
+            (indices, files)
+        })
+        .await
+        .unwrap_or_default();
+        let present: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
+        self.heads.retain(|path, _| present.contains(path));
+        self.transcripts
+            .retain(|path, _| present.contains(path) || path.exists());
+
+        // Read any uncached or modified session headers off the Tokio worker thread.
+        let mut to_read: Vec<(usize, HarnessKind, PathBuf, SystemTime, u64)> = Vec::new();
+        for file in &files {
+            let harness = self.cfg.roots[file.root].harness;
+            let cached = self.heads.get(&file.path);
+            let missing_sidecar_cwd =
+                matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
+                    && cached.is_some_and(|c| {
+                        c.head
+                            .as_ref()
+                            .is_some_and(|h| h.header.cwd.trim().is_empty())
+                    });
+            if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size)
+                || missing_sidecar_cwd
+            {
+                to_read.push((
+                    file.root,
+                    harness,
+                    file.path.clone(),
+                    file.modified,
+                    file.size,
+                ));
+            }
+        }
+        if !to_read.is_empty() {
+            let loaded_heads = tokio::task::spawn_blocking(move || {
+                to_read
+                    .into_iter()
+                    .map(|(root_idx, harness, path, modified, size)| {
+                        let head = match discover::read_head_for(harness, &path, &indices[root_idx])
+                        {
+                            Ok(head) => head,
+                            Err(err) => {
+                                eprintln!("cannot read {}: {err}", path.display());
+                                None
+                            }
+                        };
+                        (
+                            path,
+                            CachedHead {
+                                modified,
+                                size,
+                                head,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for (path, cached) in loaded_heads {
+                self.heads.insert(path, cached);
+            }
+        }
+
+        // One file per session id; a copied file keeps its id, so the newest wins.
+        let mut by_id: BTreeMap<String, (SessionFile, Head)> = BTreeMap::new();
+        for file in files {
+            let Some(head) = self.heads.get(&file.path).and_then(|c| c.head.clone()) else {
+                continue;
+            };
+            match by_id.get(&head.header.id) {
+                Some((held, _)) if held.modified >= file.modified => {}
+                _ => {
+                    by_id.insert(head.header.id.clone(), (file, head));
+                }
+            }
+        }
+
+        let leased: Vec<&str> = by_id
+            .iter()
+            .filter(|(_, (file, _))| self.cfg.roots[file.root].leased)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let has_harness = |wanted: HarnessKind| {
+            by_id
+                .values()
+                .any(|(file, _)| self.cfg.roots[file.root].harness == wanted)
+        };
+        let check_claude = has_harness(HarnessKind::Claude);
+        let agy_dirs: Vec<PathBuf> = if has_harness(HarnessKind::Antigravity) {
+            self.cfg
+                .roots
+                .iter()
+                .filter(|r| r.harness == HarnessKind::Antigravity)
+                .map(|r| r.base.join("presence"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let transcript_lsof_roots: Vec<(usize, PathBuf)> = self
+            .cfg
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(root_idx, root)| {
+                matches!(root.harness, HarnessKind::Codex | HarnessKind::Gemini)
+                    && by_id.values().any(|(f, _)| f.root == *root_idx)
+            })
+            .map(|(root_idx, root)| (root_idx, root.sessions.clone()))
+            .collect();
+        let omp_bin = self.cfg.omp.clone();
+        let claude_bin = self.cfg.claude.clone();
+        let lsof_bin = self.cfg.lsof.clone();
+
+        let omp_fut = async {
+            if leased.is_empty() {
+                Ok(HashSet::new())
+            } else {
+                discover::held_leases(&omp_bin, &leased).await
+            }
+        };
+        let claude_fut = async {
+            if check_claude {
+                Some(harness::active_claude_sessions(&claude_bin).await)
+            } else {
+                None
+            }
+        };
+        let agy_fut = async {
+            if agy_dirs.is_empty() {
+                return None;
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for dir in agy_dirs {
+                let lsof = lsof_bin.clone();
+                set.spawn(async move { harness::open_files_in_dir(&lsof, &dir, false).await });
+            }
+            let mut ids = HashSet::new();
+            let mut err_out = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(paths)) => {
+                        for path in paths {
+                            if path.extension().is_some_and(|e| e == "lock")
+                                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                            {
+                                ids.insert(HarnessKind::Antigravity.format_id(stem));
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => err_out = Some(err),
+                    Err(err) => err_out = Some(err.to_string()),
+                }
+            }
+            Some(match err_out {
+                Some(err) if ids.is_empty() => Err(err),
+                _ => Ok(ids),
+            })
+        };
+        let transcript_lsof_fut = async {
+            let mut set = tokio::task::JoinSet::new();
+            for (root_idx, dir) in transcript_lsof_roots {
+                let lsof = lsof_bin.clone();
+                set.spawn(async move {
+                    let res = harness::open_files_in_dir(&lsof, &dir, true).await;
+                    (root_idx, res)
+                });
+            }
+            let mut out = HashMap::new();
+            while let Some(joined) = set.join_next().await {
+                if let Ok((root_idx, res)) = joined {
+                    out.insert(root_idx, res);
+                }
+            }
+            out
+        };
+
+        let (held, claude_live, agy_live_ids, open_transcript_paths) =
+            tokio::join!(omp_fut, claude_fut, agy_fut, transcript_lsof_fut);
+        let lease_error = held.as_ref().err().cloned();
+
+        let acp_hosted: HashSet<&str> = self
+            .hosted
+            .sessions
+            .iter()
+            .map(|s| s.session.as_str())
+            .collect();
+
+        let mut sessions: Vec<Discovered> = by_id
+            .into_iter()
+            .map(|(id, (file, head))| {
+                let root = &self.cfg.roots[file.root];
+                let liveness = if acp_hosted.contains(id.as_str()) {
+                    Liveness::Live
+                } else {
+                    match root.harness {
+                        HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
+                            (Ok(held), true) if held.contains(&id) => Liveness::Live,
+                            (Ok(_), true) => Liveness::NotLive,
+                            (Err(_), true) | (_, false) => Liveness::Unknown,
+                        },
+                        HarnessKind::Claude => match &claude_live {
+                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                            Some(Ok(_)) => Liveness::NotLive,
+                            Some(Err(_)) | None => Liveness::Unknown,
+                        },
+                        HarnessKind::Antigravity => match &agy_live_ids {
+                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                            Some(Ok(_)) => Liveness::NotLive,
+                            Some(Err(_)) | None => Liveness::Unknown,
+                        },
+                        HarnessKind::Codex | HarnessKind::Gemini => {
+                            match open_transcript_paths.get(&file.root) {
+                                Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
+                                Some(Ok(_)) => Liveness::NotLive,
+                                Some(Err(_)) | None => Liveness::Unknown,
+                            }
+                        }
+                    }
+                };
+                Discovered {
+                    file,
+                    head,
+                    liveness,
+                }
+            })
+            .collect();
+
+        self.apply_hosted_sessions(&mut sessions);
         (sessions, lease_error)
     }
 
     /// Scans a session's transcripts and merges their facts.
-    async fn assemble(&mut self, session: &Discovered) -> Result<Assembled, store::Error> {
+    async fn assemble(
+        &mut self,
+        session: &Discovered,
+        mode: RefreshMode,
+    ) -> Result<Assembled, store::Error> {
         let harness = self.cfg.roots[session.file.root].harness;
         let header = &session.head.header;
-        let is_live = session.liveness == Liveness::Live;
-        let worktree = self
-            .worktrees
-            .probe(&self.cfg.git, &header.cwd, is_live)
-            .await;
-        let repository = worktree.as_ref().and_then(|wt| wt.repository.clone());
-        let subagents = match harness {
-            HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Claude => {
-                discover::subagent_transcripts(&session.file.path)
-            }
-            HarnessKind::Antigravity | HarnessKind::Gemini | HarnessKind::Codex => Vec::new(),
-        };
         let id = &header.id;
-        self.scan(
-            harness,
-            &session.file.path,
-            id,
-            repository.as_deref(),
-            &header.cwd,
-            true,
-        )
-        .await?;
-        for path in &subagents {
-            self.scan(harness, path, id, repository.as_deref(), &header.cwd, false)
+        let (worktree, repository, subagents) = match mode {
+            RefreshMode::Full => {
+                let is_live = session.liveness == Liveness::Live;
+                let worktree = self
+                    .worktrees
+                    .probe(&self.cfg.git, &header.cwd, is_live)
+                    .await;
+                let repository = worktree.as_ref().and_then(|wt| wt.repository.clone());
+                let subagents = match harness {
+                    HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Claude => {
+                        let path = session.file.path.clone();
+                        tokio::task::spawn_blocking(move || discover::subagent_transcripts(&path))
+                            .await
+                            .unwrap_or_default()
+                    }
+                    HarnessKind::Antigravity | HarnessKind::Gemini | HarnessKind::Codex => {
+                        Vec::new()
+                    }
+                };
+                self.scan(
+                    harness,
+                    &session.file.path,
+                    id,
+                    repository.as_deref(),
+                    &header.cwd,
+                    true,
+                )
                 .await?;
-        }
+                for path in &subagents {
+                    self.scan(harness, path, id, repository.as_deref(), &header.cwd, false)
+                        .await?;
+                }
+                self.last_assembled_meta.insert(
+                    id.clone(),
+                    CachedSessionMeta {
+                        repository: repository.clone(),
+                        worktree: worktree.clone(),
+                        subagents: subagents.clone(),
+                    },
+                );
+                (worktree, repository, subagents)
+            }
+            RefreshMode::Cached => match self.last_assembled_meta.get(id).cloned() {
+                Some(meta) => (meta.worktree, meta.repository, meta.subagents),
+                None => (None, None, Vec::new()),
+            },
+        };
 
         let mut edges: BTreeMap<ObjectKey, MergedEdge> = BTreeMap::new();
         let mut files = BTreeSet::new();
@@ -2618,12 +2967,19 @@ impl Engine {
             });
         }
 
-        let branch = self
-            .record_branch(
-                session,
-                worktree.as_ref().and_then(|wt| wt.sample.branch.as_deref()),
-            )
-            .await?;
+        let branch = match mode {
+            RefreshMode::Full => {
+                self.record_branch(
+                    session,
+                    worktree.as_ref().and_then(|wt| wt.sample.branch.as_deref()),
+                )
+                .await?
+            }
+            RefreshMode::Cached => worktree
+                .as_ref()
+                .and_then(|wt| wt.sample.branch.clone())
+                .or_else(|| self.branches.get(id).cloned()),
+        };
         Ok(Assembled {
             repository,
             branch,
@@ -2645,7 +3001,9 @@ impl Engine {
         cwd: &str,
         human: bool,
     ) -> Result<(), store::Error> {
-        let Ok(meta) = std::fs::metadata(path) else {
+        let meta_path = path.to_path_buf();
+        let Ok(Ok(meta)) = tokio::task::spawn_blocking(move || std::fs::metadata(&meta_path)).await
+        else {
             self.transcripts.remove(path);
             return Ok(());
         };
@@ -2677,13 +3035,24 @@ impl Engine {
             },
         };
         let before = previous.as_ref().map(|facts| facts.cursor.clone());
-        let context = Context {
-            default_repo,
-            human,
-            cwd,
-        };
-        let facts = match harness::scan(harness, path, previous, &context) {
-            Ok(facts) => facts,
+        let scan_path = path.to_path_buf();
+        let scan_repo = default_repo.map(str::to_owned);
+        let scan_cwd = cwd.to_owned();
+        let facts = match tokio::task::spawn_blocking(move || {
+            let context = Context {
+                default_repo: scan_repo.as_deref(),
+                human,
+                cwd: &scan_cwd,
+            };
+            harness::scan(harness, &scan_path, previous, &context)
+        })
+        .await
+        {
+            Ok(Ok(facts)) => facts,
+            Ok(Err(err)) => {
+                eprintln!("cannot scan {}: {err}", path.display());
+                return Ok(());
+            }
             Err(err) => {
                 eprintln!("cannot scan {}: {err}", path.display());
                 return Ok(());
@@ -3713,6 +4082,7 @@ fn build_worktree_nodes(
     extra_worktrees: &[Worktree],
     written: &BTreeMap<String, BTreeSet<String>>,
     home: &Path,
+    canon: &HashMap<String, PathBuf>,
 ) -> BTreeMap<String, WorktreeNodeView> {
     let mut nodes: BTreeMap<String, WorktreeNodeView> = BTreeMap::new();
     for v in views {
@@ -3767,7 +4137,7 @@ fn build_worktree_nodes(
 
     for node in nodes.values_mut() {
         let root_path = Path::new(&node.path);
-        let canon_root = std::fs::canonicalize(root_path).ok();
+        let canon_root = canon.get(&node.path).map(PathBuf::as_path);
         for v in views {
             let Some(files) = written.get(&v.id) else {
                 continue;
@@ -3779,8 +4149,8 @@ fn build_worktree_nodes(
                     .ok()
                     .and_then(|r| r.to_str().map(str::to_owned))
                     .or_else(|| {
-                        let cr = canon_root.as_deref()?;
-                        let cp = std::fs::canonicalize(p).ok()?;
+                        let cr = canon_root?;
+                        let cp = canon.get(abs)?;
                         cp.strip_prefix(cr).ok()?.to_str().map(str::to_owned)
                     });
                 let Some(rel_str) = owned_rel.filter(|s| !s.is_empty()) else {
@@ -3812,6 +4182,7 @@ fn edge_relation_and_weight(kind: EdgeKind) -> (RelationKind, u8) {
 }
 
 /// Builds the unified bidirectional edge list across every node type in `Graph`.
+#[allow(clippy::too_many_arguments)]
 fn build_graph_edges(
     sessions: &[SessionView],
     details: &BTreeMap<String, ObjectDetail>,
@@ -3820,6 +4191,7 @@ fn build_graph_edges(
     workstreams: &[WorkstreamView],
     overlaps: &[OverlapView],
     manual_edges: &[NodeEdgeRecord],
+    canon: &HashMap<String, PathBuf>,
 ) -> Vec<GraphEdge> {
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut seen: HashSet<(String, String, RelationKind)> = HashSet::new();
@@ -4025,15 +4397,13 @@ fn build_graph_edges(
     for art in artifacts {
         let art_uri = format!("artifact:{}", art.id);
         let art_path = Path::new(&art.path);
-        let canon_art = std::fs::canonicalize(art_path).ok();
+        let canon_art = canon.get(&art.path).map(PathBuf::as_path);
         for wt in worktrees {
             let wt_path = Path::new(&wt.path);
             let inside = art_path.starts_with(wt_path)
-                || canon_art.as_deref().is_some_and(|ca| {
-                    std::fs::canonicalize(wt_path)
-                        .ok()
-                        .is_some_and(|cw| ca.starts_with(cw))
-                });
+                || canon_art
+                    .zip(canon.get(&wt.path).map(PathBuf::as_path))
+                    .is_some_and(|(ca, cw)| ca.starts_with(cw));
             if inside {
                 push(GraphEdge {
                     from: format!("worktree:{}", wt.id),
