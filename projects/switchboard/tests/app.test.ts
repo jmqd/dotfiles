@@ -875,8 +875,8 @@ interface FetchCall {
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 8; i += 1) {
-    await Promise.resolve();
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
@@ -1185,4 +1185,347 @@ test("topology view scrolls #topology-view on stage nav and gates nav.right sect
   assert.equal(getState().folded.has(secKey), true);
   vm.runInContext('executeCommand("nav.right")', page);
   assert.equal(getState().folded.has(secKey), true);
+});
+
+test("malformed location hash does not block startup, and 401 gates SSE until #token= hashchange", async () => {
+  const malformed = await bootApp({ hash: "#session=%E0%A4%A" });
+  assert.equal(malformed.getState().graph.version, 1);
+  assert.equal(malformed.eventSources.length, 1);
+
+  let signedIn = false;
+  const g = sampleGraph();
+  const unauth = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/login" && init?.method === "POST") {
+        signedIn = true;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (!signedIn) {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      if (url === "/api/config") {
+        return { ok: true, status: 200, json: async () => ({ harnesses: [] }) };
+      }
+      if (url === "/api/graph") {
+        return { ok: true, status: 200, json: async () => g };
+      }
+      if (url.includes("/conversation")) {
+        return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  assert.equal(unauth.eventSources.length, 0, "must not open EventSource while unauthenticated");
+  assert.equal(unauth.doc.getElementById("status")!.textContent, "Not signed in.");
+  assert.equal(unauth.doc.getElementById("notice")!.hidden, false);
+
+  unauth.triggerHashChange("#token=deadbeef");
+  await unauth.flushMicrotasks();
+  assert.ok(unauth.fetchCalls.some((c) => c.url === "/api/login"), "hashchange #token= must POST /api/login");
+  assert.equal(unauth.eventSources.length, 1, "EventSource should open after hashchange sign-in");
+  assert.equal(unauth.doc.getElementById("notice")!.hidden, true);
+  assert.equal(unauth.getState().configLoaded, true);
+});
+
+test("SSE reconnect reloads config and version-1 graph, backs off when closed, prunes acp partials, and coalesces partial rAF", async () => {
+  let configOk = false;
+  let graphLoads = 0;
+  let daemonTitle = "Primary session";
+  const app = await bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/config") {
+        if (!configOk) return { ok: false, status: 503, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ harnesses: [{ harness: "omp", program: "omp", missing: null }] }) };
+      }
+      if (url === "/api/graph") {
+        graphLoads += 1;
+        const g = sampleGraph();
+        g.sessions[0].title = daemonTitle;
+        return { ok: true, status: 200, json: async () => g };
+      }
+      if (url.includes("/conversation")) {
+        return { ok: true, status: 200, json: async () => ({ turns: [{ id: "t1", role: "user", text: "hi" }], earlier: null }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  assert.equal(graphLoads, 1);
+  assert.equal(app.getState().configLoaded, false);
+  const es1 = app.eventSources[0];
+
+  // Transient disconnect shows offline status & notice; reconnect forces reload even when restarted daemon emits version: 1.
+  es1.emit("error");
+  assert.equal(app.doc.getElementById("notice")!.hidden, false);
+  assert.match(app.doc.getElementById("status")!.textContent, /Reconnecting/);
+
+  configOk = true;
+  daemonTitle = "Restarted daemon title";
+  es1.emit("open");
+  await app.flushMicrotasks();
+  assert.equal(graphLoads, 2, "onopen after disconnect must force loadGraph even at version 1");
+  assert.equal(app.getState().configLoaded, true, "onopen must retry loadConfig when not yet loaded");
+  assert.equal(app.getState().graph.sessions[0].title, "Restarted daemon title");
+  assert.equal(app.doc.getElementById("notice")!.hidden, true);
+
+  // Rapid partial frames coalesce into a single rAF render, and acp idle prunes stale partial.
+  es1.emit("acp", JSON.stringify({ sessions: [{ session: "s1", working: true }], permissions: [] }));
+  for (let i = 1; i <= 5; i += 1) {
+    es1.emit("partial", JSON.stringify({ session: "s1", text: `chunk-${i}` }));
+  }
+  const slotBody = app.doc.querySelector("#slot-0 > .slot-body")!;
+  assert.ok(!slotBody.textContent.includes("chunk-5"), "partial should wait for requestAnimationFrame");
+  app.runRaf();
+  assert.ok(slotBody.textContent.includes("chunk-5"), "coalesced rAF should render latest partial chunk");
+
+  es1.emit("acp", JSON.stringify({ sessions: [{ session: "s1", working: false }], permissions: [] }));
+  assert.equal(app.getState().partials.has("s1"), false, "acp idle event must prune state.partials");
+
+  // Closed EventSource schedules bounded backoff reconnect.
+  es1.readyState = FakeEventSource.CLOSED;
+  es1.emit("error");
+  assert.equal(app.eventSources.length, 1);
+  app.runTimers(2000);
+  await app.flushMicrotasks();
+  assert.equal(app.eventSources.length, 2, "closed EventSource should reconnect after backoff timer");
+});
+
+test("chat and review fetches recover from failure, follow up mid-flight updates, and preserve turn DOM on activeTool changes", async () => {
+  let convCalls = 0;
+  let releaseFirstConv!: () => void;
+  let reviewCalls = 0;
+  const g = sampleGraph();
+  const app = await bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) {
+        convCalls += 1;
+        if (convCalls === 1) {
+          return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+        }
+        if (convCalls === 2) {
+          await new Promise<void>((r) => {
+            releaseFirstConv = r;
+          });
+          return { ok: true, status: 200, json: async () => ({ turns: [{ id: "t1", role: "user", text: "first" }], earlier: null }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            turns: [
+              { id: "t1", role: "user", text: "first" },
+              { id: "t2", role: "user", text: "second" },
+            ],
+            earlier: null,
+          }),
+        };
+      }
+      if (url.includes("/review")) {
+        reviewCalls += 1;
+        if (reviewCalls === 1) return { ok: false, status: 500, json: async () => ({}) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "noChanges", scope: { basis: "sessionStart", branch: "feat/wal", head: "abcdef1" } }),
+        };
+      }
+      if (url.includes("/leverage")) {
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // Initial conversation 500 must NOT poison seen, so next render retries.
+  assert.equal(convCalls, 1);
+  assert.equal(vm.runInContext("paneChat.seen", app.page), null);
+
+  // Trigger retry (call #2) and bump session.modified while call #2 is still in flight.
+  vm.runInContext("render()", app.page);
+  assert.equal(convCalls, 2);
+  g.sessions[0].modified += 5000;
+  releaseFirstConv();
+  await app.flushMicrotasks();
+  assert.equal(convCalls, 3, "mid-flight modified bump must trigger one follow-up conversation fetch");
+
+  // Changing link activeTool must NOT rebuild turn DOM nodes in drawPaneChat.
+  const firstTurnEl = app.doc.querySelector("#slot-0 > .slot-body .turn.user")!;
+  assert.ok(firstTurnEl, "expected rendered turn node");
+  app.eventSources[0].emit("links", JSON.stringify([{ session: "s1", working: true, activeTool: "bash", queued: [] }]));
+  assert.ok(
+    app.doc.querySelector("#slot-0 > .slot-body .turn.user") === firstTurnEl,
+    "activeTool change must preserve existing turn DOM nodes",
+  );
+
+  // Switch to Review tab: initial 500 renders Retry button without looping or poisoning seen.
+  vm.runInContext('showSlotTab("review")', app.page);
+  await app.flushMicrotasks();
+  assert.equal(reviewCalls, 1, "failed review fetch must not loop immediately");
+  assert.equal(vm.runInContext("paneReview.seen", app.page), null);
+  const retryBtn = app.doc.querySelectorAll("#slot-0 > .slot-body button").find((b) => b.textContent === "Retry");
+  assert.ok(retryBtn, "expected Retry button when initial review load fails");
+  retryBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(reviewCalls, 2);
+  assert.ok(app.doc.querySelector("#slot-0 > .slot-body")!.textContent.includes("made no commit"));
+});
+
+test("entity panes avoid refetches on unrelated graph ticks, preserve mid-fetch scroll, cache sightings, memoize topology, cap LRU, and update watch rows", async () => {
+  let diffCalls = 0;
+  let objCalls = 0;
+  let sightingCalls = 0;
+  let svgCalls = 0;
+  let releaseSecondDiff!: () => void;
+  const g = sampleGraph({
+    watches: [
+      {
+        id: "w1",
+        status: "active",
+        repeat: "once",
+        rawText: "when ci done",
+        targetSession: "s1",
+        fireCount: 0,
+        trigger: { condition: "CI done", promptTemplate: "check", on: ["ci"] },
+      },
+    ],
+  });
+
+  const app = await bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/worktrees/wt-1/diff") {
+        diffCalls += 1;
+        if (diffCalls === 2) {
+          await new Promise<void>((r) => {
+            releaseSecondDiff = r;
+          });
+        }
+        return { ok: true, status: 200, json: async () => ({ files: [] }) };
+      }
+      if (url.startsWith("/api/objects/pr-1/sightings/")) {
+        sightingCalls += 1;
+        return { ok: true, status: 200, json: async () => ({ text: "Excerpt text", partial: false }) };
+      }
+      if (url.startsWith("/api/objects/pr-1")) {
+        objCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...g.objects[0],
+            key: "acme/turso#42",
+            title: "#42 Fix WAL race",
+            sessions: [
+              {
+                session: "s1",
+                title: "Primary session",
+                kind: "branch",
+                sightings: [
+                  { index: 0, kind: "branch", entryId: "e0" },
+                  { index: 1, kind: "viewed", entryId: "e1" },
+                  { index: 2, kind: "viewed", entryId: "e2" },
+                  { index: 3, kind: "viewed", entryId: "e3" },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith("/graph.svg")) {
+        svgCalls += 1;
+        return { ok: true, status: 200, text: async () => "<svg></svg>" };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // 1. Worktree pane: unrelated graph version bump triggers 0 refetches; scroll during in-flight diff survives.
+  vm.runInContext('openTarget({ type: "worktree", id: "wt-1", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  assert.equal(diffCalls, 1);
+
+  g.version = 2;
+  g.sessions[1].title = "Unrelated update";
+  vm.runInContext("render()", app.page);
+  await app.flushMicrotasks();
+  assert.equal(diffCalls, 1, "unrelated graph.version bump must not refetch /diff");
+
+  // Mutate wt-1 dirtyCount to trigger diff refresh #2, scroll while fetch is in flight, then resolve.
+  g.version = 3;
+  g.worktrees[0].dirtyCount = 2;
+  vm.runInContext("render()", app.page);
+  assert.equal(diffCalls, 2);
+  const wtBodyBefore = app.doc.querySelector("#slot-0 > .slot-body")!;
+  wtBodyBefore.scrollTop = 340;
+  releaseSecondDiff();
+  await app.flushMicrotasks();
+  assert.equal(
+    app.doc.querySelector("#slot-0 > .slot-body")!.scrollTop,
+    340,
+    "scrollTop captured after await must preserve scroll made during in-flight fetch",
+  );
+
+  // 2. Object pane: unrelated graph bump triggers 0 refetches, and expanded sighting survives re-render.
+  vm.runInContext('openTarget({ type: "object", id: "pr-1", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  assert.equal(objCalls, 1);
+  assert.equal(sightingCalls, 3, "first 3 sightings load eagerly");
+  const showBtn = app.doc.querySelectorAll("#slot-0 button").find((b) => b.textContent === "Show excerpt");
+  assert.ok(showBtn, "4th sighting starts collapsed");
+  showBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(sightingCalls, 4);
+
+  // Unrelated graph tick -> 0 refetches.
+  g.version = 4;
+  g.sessions[1].modified += 1000;
+  vm.runInContext("render()", app.page);
+  await app.flushMicrotasks();
+  assert.equal(objCalls, 1, "unrelated graph.version bump must not refetch /api/objects/:id");
+
+  // Toggling includeMentioned re-renders pane from cache (0 object/sighting refetches) and keeps 4th sighting expanded.
+  vm.runInContext("state.graphIncludeMentioned = true; render()", app.page);
+  await app.flushMicrotasks();
+  assert.equal(objCalls, 1, "graph toggle should reuse objectDetailCache");
+  assert.equal(sightingCalls, 4, "expanded sightings should reuse sightingCache across re-renders");
+  assert.equal(
+    app.doc.querySelectorAll("#slot-0 button").some((b) => b.textContent === "Show excerpt"),
+    false,
+    "previously expanded sighting must remain expanded",
+  );
+
+  // 3. Topology Global Map memoizes /graph.svg across links/acp SSE updates at same graph version.
+  vm.runInContext('state.view = "topology"; state.graphMode = "global"; render()', app.page);
+  await app.flushMicrotasks();
+  assert.equal(svgCalls, 1);
+  app.eventSources[0].emit("links", JSON.stringify([]));
+  app.eventSources[0].emit("acp", JSON.stringify({ sessions: [], permissions: [] }));
+  await app.flushMicrotasks();
+  assert.equal(svgCalls, 1, "links/acp SSE events must not refetch /graph.svg when version & filters are unchanged");
+
+  // 4. fullEntries bounded LRU stays <= 32.
+  vm.runInContext(
+    'for (let i = 0; i < 40; i += 1) cacheSet(fullEntries, `k${i}`, `v${i}`, FULL_ENTRIES_MAX);',
+    app.page,
+  );
+  assert.equal(vm.runInContext("fullEntries.size", app.page), 32);
+  assert.equal(vm.runInContext('fullEntries.has("k0")', app.page), false);
+  assert.equal(vm.runInContext('fullEntries.has("k39")', app.page), true);
+
+  // 5. Watch rail row updates when repeat / condition / target session title change.
+  vm.runInContext('setRailMode("watches")', app.page);
+  assert.ok(app.doc.getElementById("rail-list")!.textContent.includes("CI done"));
+  assert.equal(app.doc.getElementById("rail-list")!.textContent.includes("standing"), false);
+  g.watches[0].repeat = "standing";
+  g.watches[0].trigger.condition = "PR approved";
+  g.sessions[0].title = "Renamed target";
+  vm.runInContext("render()", app.page);
+  const watchText = app.doc.getElementById("rail-list")!.textContent;
+  assert.ok(watchText.includes("PR approved"));
+  assert.ok(watchText.includes("standing"));
+  assert.ok(watchText.includes("Renamed target"));
 });

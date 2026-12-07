@@ -222,13 +222,43 @@ const state = {
   pickerIndex: 0,
   pickerBadge: "JUMP",
   sheetTag: null,
+  configLoaded: false,
+  unauth: false,
+  offline: false,
+  clockMinute: Math.floor(Date.now() / 60000),
 };
+
+const FULL_ENTRIES_MAX = 32;
+const ENTITY_CACHE_MAX = 32;
+const SIGHTING_CACHE_MAX = 64;
+
+function cacheGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function cacheSet(map, key, value, max) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    map.delete(map.keys().next().value);
+  }
+}
 
 let paneChat = null;
 const partialNode = document.createElement("div");
 partialNode.className = "turn assistant partial";
+let partialRafId = 0;
 const unfoldedTools = new Set();
-const fullEntries = new Map(); // `${scope}:${sessionId}:${entryId}` -> string
+const fullEntries = new Map(); // `${scope}:${sessionId}:${entryId}` -> string (bounded LRU)
+let fullEntriesVersion = 0;
+const worktreeDiffCache = new Map(); // wtId -> { stamp, diff }
+const artifactDetailCache = new Map(); // artId -> { stamp, detail }
+const objectDetailCache = new Map(); // `${scope}:${id}` -> { stamp, detail }
+const sightingCache = new Map(); // `${scope}:${objId}:${index}:${entryId}` -> { entry, full }
 const drafts = new Map();
 const transformHistory = new Map(); // sessionId -> { original, transformed, steps }
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
@@ -1193,6 +1223,7 @@ function buildRailModel() {
 
   if (state.railMode === "prs" || state.railMode === "reviews") {
     const isReviews = state.railMode === "reviews";
+    const anyAuthored = graph.objects.some((x) => x.authored);
     const prs = graph.objects
       .filter((o) => {
         if (isReviews) {
@@ -1200,7 +1231,7 @@ function buildRailModel() {
         }
         if (o.kind !== "pullRequest" && o.kind !== "issueOrPullRequest") return false;
         if (state.prsFilter === "mine") {
-          return o.authored || (!o.reviewRequested && (sessionCounts.get(o.id) ?? 0) > 0) || (!o.reviewRequested && !graph.objects.some((x) => x.authored));
+          return o.authored || (!o.reviewRequested && (sessionCounts.get(o.id) ?? 0) > 0) || (!o.reviewRequested && !anyAuthored);
         }
         return true;
       })
@@ -1689,7 +1720,17 @@ function patchRailNode(node, item, active) {
       .filter(Boolean)
       .join(" ");
     const tone = w.status === "active" ? "ok" : w.status === "triggered" ? "warn" : "";
-    const sig = JSON.stringify([w.id, w.status, w.fireCount, w.rawText, w.lastReason]);
+    const sig = JSON.stringify([
+      w.id,
+      w.status,
+      w.repeat,
+      w.fireCount,
+      w.rawText,
+      w.lastReason,
+      w.trigger.condition,
+      w.trigger.promptTemplate,
+      item.session?.title ?? null,
+    ]);
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
       fill(
@@ -2039,6 +2080,7 @@ function patchRailNode(node, item, active) {
       s.branch,
       dirtyCount,
       s.modified,
+      state.clockMinute,
       s.unread,
       s.supersededBy,
       marked,
@@ -2274,10 +2316,12 @@ function renderMainPane(container) {
       key,
       seen: null,
       turns: null,
+      turnsVersion: 0,
       earlier: null,
       failed: null,
       drawn: null,
       loading: false,
+      earlierLoading: false,
     };
   }
   const chat = paneChat;
@@ -2486,6 +2530,7 @@ async function refreshPaneChat(target, session) {
   const current = paneChat;
   if (!current || current.loading || current.seen === session.modified) return;
   current.loading = true;
+  const requestedModified = session.modified;
   let response = null;
   let page = null;
   try {
@@ -2499,44 +2544,60 @@ async function refreshPaneChat(target, session) {
     current.loading = false;
   }
   if (paneChat !== current) return;
-  current.seen = session.modified;
-  current.failed = page ? null : response?.status ?? "network";
-  const at = current.turns?.findIndex((t) => t.id === page?.turns[0]?.id) ?? -1;
-  if (page && at > 0) {
-    current.turns = [...current.turns.slice(0, at), ...page.turns];
-  } else if (page) {
-    current.turns = page.turns;
-    current.earlier = page.earlier;
+  if (page) {
+    current.seen = requestedModified;
+    current.failed = null;
+    const at = current.turns?.findIndex((t) => t.id === page.turns[0]?.id) ?? -1;
+    if (at > 0) {
+      current.turns = [...current.turns.slice(0, at), ...page.turns];
+    } else {
+      current.turns = page.turns;
+      current.earlier = page.earlier;
+    }
+    current.turnsVersion += 1;
+  } else {
+    current.failed = response?.status ?? "network";
+    current.turns ??= [];
+    current.turnsVersion += 1;
   }
-  current.turns ??= [];
+  const latestSession =
+    scopeData(target.scope)?.sessions.find((s) => s.id === session.id) ?? session;
   const body = chatBody(current);
-  if (!body) return;
-  drawPaneChat(body, session, target.scope, false);
-  drawPanePartial(body, session);
+  if (body) {
+    drawPaneChat(body, latestSession, target.scope, false);
+    drawPanePartial(body, latestSession);
+  }
+  if (page && latestSession.modified !== requestedModified) {
+    void refreshPaneChat(target, latestSession);
+  }
 }
 
 async function loadEarlierTurns(target, session) {
   const current = paneChat;
-  if (!current?.earlier || current.loading) return;
-  current.loading = true;
+  if (!current?.earlier || current.earlierLoading) return;
+  current.earlierLoading = true;
+  const before = current.earlier;
   let page = null;
   try {
     const response = await fetch(
-      `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}&before=${encodeURIComponent(current.earlier)}`,
+      `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}&before=${encodeURIComponent(before)}`,
     );
     page = response.ok ? await response.json() : null;
   } catch {
     page = null;
   } finally {
-    current.loading = false;
+    current.earlierLoading = false;
   }
   if (paneChat !== current) return;
-  if (page) {
-    current.turns = [...page.turns, ...current.turns];
+  if (page && current.earlier === before) {
+    current.turns = [...page.turns, ...(current.turns ?? [])];
     current.earlier = page.earlier;
+    current.turnsVersion += 1;
   }
+  const latestSession =
+    scopeData(target.scope)?.sessions.find((s) => s.id === session.id) ?? session;
   const body = chatBody(current);
-  if (body) drawPaneChat(body, session, target.scope, true);
+  if (body) drawPaneChat(body, latestSession, target.scope, true);
 }
 
 function drawPaneChat(body, session, scope, grewAbove) {
@@ -2544,13 +2605,12 @@ function drawPaneChat(body, session, scope, grewAbove) {
   if (!current?.turns) return;
   const linkInfo = state.links.get(session.id);
   const drawn = JSON.stringify([
-    current.turns,
+    current.turnsVersion,
     current.earlier,
     current.failed,
     session.activity,
-    linkInfo?.queued,
-    linkInfo?.activeTool,
-    fullEntries.size,
+    linkInfo?.queued?.length ? linkInfo.queued : null,
+    fullEntriesVersion,
   ]);
   if (current.drawn === drawn) return;
   const first = current.drawn === null;
@@ -2606,7 +2666,7 @@ function drawPaneChat(body, session, scope, grewAbove) {
 
 function renderTurnNode(session, scope, turn, running, rerender) {
   const fullKey = `${scope}:${session.id}:${turn.id}`;
-  const loadedFull = fullEntries.get(fullKey);
+  const loadedFull = cacheGet(fullEntries, fullKey);
   const expandBtn = () =>
     el(
       "button",
@@ -2619,7 +2679,8 @@ function renderTurnNode(session, scope, turn, running, rerender) {
           );
           if (resp.ok) {
             const entry = await resp.json();
-            fullEntries.set(fullKey, entry.text);
+            cacheSet(fullEntries, fullKey, entry.text, FULL_ENTRIES_MAX);
+            fullEntriesVersion += 1;
             rerender();
           }
         },
@@ -2718,7 +2779,36 @@ function drawPanePartial(body, session) {
   }
 }
 
+function schedulePanePartial() {
+  if (partialRafId) return;
+  const run = () => {
+    partialRafId = 0;
+    const t = currentTarget();
+    if (t?.type !== "session" || state.slot.tab !== "chat") return;
+    const body = $("slot-0")?.querySelector(":scope > .slot-body");
+    const sess = scopeData(t.scope)?.sessions.find((s) => s.id === t.id);
+    if (body && sess) drawPanePartial(body, sess);
+  };
+  if (typeof requestAnimationFrame === "function") {
+    partialRafId = requestAnimationFrame(run);
+  } else {
+    run();
+  }
+}
+
 // --- Modal Composer with @-Entity Autocomplete, Prompt Transforms & Automatic ACP ---
+
+let mentionCandidatesCache = { graph: null, version: null, items: [] };
+
+function cachedMentionCandidates(graph) {
+  if (!graph) return [];
+  if (mentionCandidatesCache.graph === graph && mentionCandidatesCache.version === graph.version) {
+    return mentionCandidatesCache.items;
+  }
+  const items = buildMentionCandidates(graph);
+  mentionCandidatesCache = { graph, version: graph.version, items };
+  return items;
+}
 
 /**
  * What completes the @-mention at the caret: the things of the graph it
@@ -2729,7 +2819,7 @@ function mentionsAt(text, caret) {
   const span = findMentionSpan(text, caret);
   if (!span || !state.graph) return null;
   return {
-    items: filterOrderless(buildMentionCandidates(state.graph), span.query).slice(0, 12),
+    items: filterOrderless(cachedMentionCandidates(state.graph), span.query).slice(0, 12),
     take: (item) => {
       const put = applyMentionInsertion(text, span, item.token);
       return { text: put.text, caret: put.cursor };
@@ -3219,9 +3309,18 @@ async function refreshPaneReading(scope, session, force) {
     // The daemon did not answer. The review itself says so.
   }
   current.readingLoading = false;
-  current.readingSeen = stamp;
-  if (reading) adoptReading(current, reading);
-  if (paneReview === current) renderWorkspace();
+  if (reading) {
+    current.readingSeen = stamp;
+    adoptReading(current, reading);
+  }
+  if (paneReview !== current) return;
+  const latest = scopeData(scope)?.sessions.find((s) => s.id === session.id) ?? session;
+  const body = reviewBody(current);
+  if (body) drawPaneReview(body, latest, scope);
+  if (reading) {
+    const latestStamp = leverageStamp(latest, current.asked?.plan ?? null, state.graph?.reviewSeq);
+    if (latestStamp !== stamp) void refreshPaneReading(scope, latest, false);
+  }
 }
 
 /**
@@ -3262,6 +3361,12 @@ async function refreshPaneReview(scope, session, force) {
   const stamp = reviewStamp(session, plan);
   if (!current || current.loading || (!force && current.seen === stamp)) return;
   current.loading = true;
+  if (force && !current.review && current.failed) {
+    current.failed = null;
+    current.version += 1;
+    const body = reviewBody(current);
+    if (body) drawPaneReview(body, session, scope);
+  }
   let review = null;
   let failed = null;
   try {
@@ -3274,11 +3379,21 @@ async function refreshPaneReview(scope, session, force) {
     failed = "Switchboard daemon did not answer.";
   }
   current.loading = false;
-  current.seen = stamp;
   current.failed = failed;
-  if (review) adoptReview(current, review);
-  else current.version += 1;
-  if (paneReview === current) renderWorkspace();
+  if (review) {
+    current.seen = stamp;
+    adoptReview(current, review);
+  } else {
+    current.version += 1;
+  }
+  if (paneReview !== current) return;
+  const latest = scopeData(scope)?.sessions.find((s) => s.id === session.id) ?? session;
+  const body = reviewBody(current);
+  if (body) drawPaneReview(body, latest, scope);
+  if (review) {
+    const latestStamp = reviewStamp(latest, current.asked?.plan ?? null);
+    if (latestStamp !== stamp) void refreshPaneReview(scope, latest, false);
+  }
 }
 
 function drawPaneReview(body, session, scope) {
@@ -3454,7 +3569,27 @@ function leverageMapNodes(report, root) {
 function reviewHeadNode(current, session, scope) {
   const review = current.review;
   if (!review) {
-    return el("p", { class: "muted" }, current.failed ?? "Asking trueflow what needs review…");
+    if (current.failed) {
+      return el(
+        "div",
+        { class: "review-head" },
+        el(
+          "div",
+          { class: "review-scope" },
+          el("p", { class: "review-outcome is-bad m0" }, current.failed),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () => void refreshPaneReview(scope, session, true),
+            },
+            "Retry",
+          ),
+        ),
+      );
+    }
+    return el("p", { class: "muted" }, "Asking trueflow what needs review…");
   }
   const refresh = el(
     "button",
@@ -4899,35 +5034,77 @@ function renderWorkstreamInPane(container, target) {
   }
 }
 
+function focusGraphSignature(graph, focusUri) {
+  if (!graph || !focusUri) return null;
+  if (typeof retopologizeAround === "function") {
+    const layout = retopologizeAround(graph, focusUri, {
+      maxDepth: state.graphDepth,
+      includeMentioned: state.graphIncludeMentioned,
+    });
+    if (!layout) return null;
+    return [
+      layout.placed.map((p) => [p.uri, p.node.label, p.node.sub, p.node.dotClass, p.hop]),
+      layout.links.map((l) => [l.fromUri, l.toUri, l.kind, l.label, l.manual, l.hop]),
+    ];
+  }
+  return (graph.edges ?? [])
+    .filter((e) => e.from === focusUri || e.to === focusUri)
+    .map((e) => [e.from, e.to, e.kind, e.label, e.manual]);
+}
+
 async function renderWorktreeInPane(container, target) {
   const graph = state.graph;
   const wt = (graph?.worktrees ?? []).find((w) => w.id === target.id);
   const entityKey = `worktree:${target.id}`;
-  const key = `${entityKey}:${graph?.version ?? 0}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const wtSessionsSig = (wt?.sessions ?? []).map((id) => {
+    const s = sessionsById.get(id);
+    return s ? [s.id, s.title, s.activity, s.modified, s.branch, s.worktree?.dirtyCount ?? 0, s.objects.length] : [id];
+  });
+  const fetchStamp = wt
+    ? JSON.stringify([wt.id, wt.path, wt.headOid, wt.branch, wt.dirtyCount, wt.modifiedFiles ?? []])
+    : null;
+  const key = JSON.stringify([
+    entityKey,
+    wt ?? null,
+    wtSessionsSig,
+    focusGraphSignature(graph, entityKey),
+    state.graphDepth,
+    state.graphIncludeMentioned,
+    state.navStack.map((c) => `${c.type}:${c.id}`),
+  ]);
   if (container.dataset.kind === key) return;
   const sameEntity = container.dataset.entityKey === entityKey;
-  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = key;
   container.dataset.entityKey = entityKey;
   if (!wt) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Worktree is no longer active.")));
     return;
   }
-  if (!sameEntity) {
-    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Reading uncommitted diff hunks…")));
+  const cached = cacheGet(worktreeDiffCache, wt.id);
+  let diff = cached && cached.stamp === fetchStamp ? cached.diff : undefined;
+  if (diff === undefined) {
+    if (!sameEntity) {
+      fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Reading uncommitted diff hunks…")));
+    }
+    diff = null;
+    try {
+      const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`);
+      if (container.dataset.kind !== key) return;
+      if (resp.ok) {
+        diff = await resp.json();
+        cacheSet(worktreeDiffCache, wt.id, { stamp: fetchStamp, diff }, ENTITY_CACHE_MAX);
+      }
+    } catch {
+      if (container.dataset.kind !== key) return;
+    }
   }
-  let diff = null;
-  try {
-    const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`);
-    if (container.dataset.kind !== key) return;
-    diff = resp.ok ? await resp.json() : null;
-  } catch {
-    if (container.dataset.kind !== key) return;
-  }
-  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
-  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
-  const wtSessions = (wt.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
+  const liveGraph = state.graph ?? graph;
+  const liveSessionsById = new Map((liveGraph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((liveGraph?.objects ?? []).map((o) => [o.id, o]));
+  const wtSessions = (wt.sessions ?? []).map((id) => liveSessionsById.get(id)).filter(Boolean);
   const rootClean = wt.path.replace(/\/$/, "");
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
 
   fill(
     container,
@@ -4976,7 +5153,7 @@ async function renderWorktreeInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
-      renderFocusGraphSection(`worktree:${wt.id}`, "live", graph, {
+      renderFocusGraphSection(`worktree:${wt.id}`, "live", liveGraph, {
         title: "Worktree Graph",
       }),
       wtSessions.length > 0 &&
@@ -5015,7 +5192,7 @@ async function renderWorktreeInPane(container, target) {
                           class: "grey-pill",
                           onclick: () => openTarget({ type: "session", id: sid, scope: "live" }),
                         },
-                        `edited by ${sessionsById.get(sid)?.title ?? sid}`,
+                        `edited by ${liveSessionsById.get(sid)?.title ?? sid}`,
                       ),
                     ),
                   ),
@@ -5047,30 +5224,52 @@ async function renderArtifactInPane(container, target) {
   const graph = state.graph;
   const art = (graph?.artifacts ?? []).find((a) => a.id === target.id);
   const entityKey = `artifact:${target.id}`;
-  const key = `${entityKey}:${art?.modified ?? 0}:${graph?.version ?? 0}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const writersSig = (art?.sessions ?? []).map((id) => {
+    const s = sessionsById.get(id);
+    return s ? [s.id, s.title, s.activity, s.modified, s.branch] : [id];
+  });
+  const fetchStamp = art ? JSON.stringify([art.id, art.path, art.modified, art.kind]) : null;
+  const key = JSON.stringify([
+    entityKey,
+    art ?? null,
+    writersSig,
+    focusGraphSignature(graph, entityKey),
+    state.graphDepth,
+    state.graphIncludeMentioned,
+    state.navStack.map((c) => `${c.type}:${c.id}`),
+  ]);
   if (container.dataset.kind === key) return;
   const sameEntity = container.dataset.entityKey === entityKey;
-  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = key;
   container.dataset.entityKey = entityKey;
   if (!art) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Artifact no longer listed.")));
     return;
   }
-  if (!sameEntity) {
-    fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading artifact…")));
+  const cached = cacheGet(artifactDetailCache, art.id);
+  let detail = cached && cached.stamp === fetchStamp ? cached.detail : undefined;
+  if (detail === undefined) {
+    if (!sameEntity) {
+      fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading artifact…")));
+    }
+    detail = null;
+    try {
+      const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
+      if (container.dataset.kind !== key) return;
+      if (resp.ok) {
+        detail = await resp.json();
+        cacheSet(artifactDetailCache, art.id, { stamp: fetchStamp, detail }, ENTITY_CACHE_MAX);
+      }
+    } catch {
+      if (container.dataset.kind !== key) return;
+    }
   }
-  let detail = null;
-  try {
-    const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
-    if (container.dataset.kind !== key) return;
-    detail = resp.ok ? await resp.json() : null;
-  } catch {
-    if (container.dataset.kind !== key) return;
-  }
-  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
-  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
-  const writers = (art.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
+  const liveGraph = state.graph ?? graph;
+  const liveSessionsById = new Map((liveGraph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((liveGraph?.objects ?? []).map((o) => [o.id, o]));
+  const writers = (art.sessions ?? []).map((id) => liveSessionsById.get(id)).filter(Boolean);
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
 
   fill(
     container,
@@ -5103,7 +5302,7 @@ async function renderArtifactInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
-      renderFocusGraphSection(`artifact:${art.id}`, "live", graph, {
+      renderFocusGraphSection(`artifact:${art.id}`, "live", liveGraph, {
         title: "Artifact Graph",
       }),
       writers.length > 0 &&
@@ -5387,43 +5586,60 @@ function renderSessionSummaryCard(s, objectsById, scope, extraTag = null) {
  * status/checks/threads, every connected session, worktree, and sibling object. */
 async function renderObjectInPane(container, target) {
   const data = scopeData(target.scope) ?? state.graph;
-  const graphVer = data?.version ?? 0;
   const entityKey = `object:${target.scope}:${target.id}`;
-  const key = `${entityKey}:${graphVer}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
+  const targetFocusUri = `object:${target.id}`;
+  const obj = (data?.objects ?? []).find((o) => o.id === target.id) ?? null;
+  const touchingSessions = (data?.sessions ?? []).flatMap((s) => {
+    const edge = s.objects.find((e) => e.object === target.id);
+    return edge ? [[s.id, s.title, s.activity, s.modified, edge.kind, edge.main]] : [];
+  });
+  const fetchStamp = JSON.stringify([target.scope, target.id, obj, touchingSessions]);
+  const key = JSON.stringify([
+    entityKey,
+    fetchStamp,
+    focusGraphSignature(data, targetFocusUri),
+    state.graphDepth,
+    state.graphIncludeMentioned,
+    state.navStack.map((c) => `${c.type}:${c.id}`),
+  ]);
   if (container.dataset.kind === key) return;
   const sameEntity = container.dataset.entityKey === entityKey;
-  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = key;
   container.dataset.entityKey = entityKey;
-  if (!sameEntity) {
-    fill(
-      container,
-      el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object backtrace…")),
-    );
-  }
-  let detail = null;
-  try {
-    const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
-    if (container.dataset.kind !== key) return;
-    if (!resp.ok) {
-      fill(
-        container,
-        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Object no longer linked.")),
-      );
-      return;
-    }
-    detail = await resp.json();
-  } catch {
-    if (container.dataset.kind !== key) return;
+  const cacheKey = `${target.scope}:${target.id}`;
+  const cached = cacheGet(objectDetailCache, cacheKey);
+  let detail = cached && cached.stamp === fetchStamp ? cached.detail : null;
+  if (!detail) {
     if (!sameEntity) {
       fill(
         container,
-        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Could not reach Switchboard daemon.")),
+        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object backtrace…")),
       );
     }
-    return;
+    try {
+      const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
+      if (container.dataset.kind !== key) return;
+      if (!resp.ok) {
+        fill(
+          container,
+          el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Object no longer linked.")),
+        );
+        return;
+      }
+      detail = await resp.json();
+      cacheSet(objectDetailCache, cacheKey, { stamp: fetchStamp, detail }, ENTITY_CACHE_MAX);
+    } catch {
+      if (container.dataset.kind !== key) return;
+      if (!sameEntity) {
+        fill(
+          container,
+          el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Could not reach Switchboard daemon.")),
+        );
+      }
+      return;
+    }
+    if (container.dataset.kind !== key) return;
   }
-  if (container.dataset.kind !== key) return;
 
   const liveData = scopeData(target.scope) ?? state.graph;
   const sessionsById = new Map((liveData?.sessions ?? []).map((s) => [s.id, s]));
@@ -5494,6 +5710,7 @@ async function renderObjectInPane(container, target) {
   const isPr = detail.kind === "pullRequest" || detail.kind === "issueOrPullRequest";
   const driveLabel =
     isPr && detail.reviewRequested && !detail.authored ? "+ Review in Session" : "+ Drive in Session";
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
 
   let eager = 3;
   fill(
@@ -5935,7 +6152,25 @@ async function renderObjectInPane(container, target) {
 
 function renderSightingItem(objectId, scope, sighting, eager) {
   const holder = el("div", {});
+  const cacheKey = `${scope}:${objectId}:${sighting.index}:${sighting.entryId ?? ""}`;
+  const renderEntry = (entry) => {
+    fill(
+      holder,
+      el("pre", {}, ...linkifyText(entry.text)),
+      entry.partial &&
+        el(
+          "button",
+          { type: "button", class: "btn", onclick: () => void load(true) },
+          "Show whole entry",
+        ),
+    );
+  };
   const load = async (full) => {
+    const cached = cacheGet(sightingCache, cacheKey);
+    if (cached && (!full || cached.full || !cached.entry.partial)) {
+      renderEntry(cached.entry);
+      return;
+    }
     fill(holder, el("span", { class: "muted" }, "Loading…"));
     try {
       const resp = await fetch(
@@ -5946,22 +6181,18 @@ function renderSightingItem(objectId, scope, sighting, eager) {
         return;
       }
       const entry = await resp.json();
-      fill(
-        holder,
-        el("pre", {}, ...linkifyText(entry.text)),
-        entry.partial &&
-          el(
-            "button",
-            { type: "button", class: "btn", onclick: () => void load(true) },
-            "Show whole entry",
-          ),
-      );
+      cacheSet(sightingCache, cacheKey, { entry, full: full || !entry.partial }, SIGHTING_CACHE_MAX);
+      renderEntry(entry);
     } catch {
       fill(holder, el("span", { class: "muted" }, "Could not reach daemon."));
     }
   };
-  if (eager) void load(false);
-  else {
+  const cached = cacheGet(sightingCache, cacheKey);
+  if (cached) {
+    renderEntry(cached.entry);
+  } else if (eager) {
+    void load(false);
+  } else {
     holder.append(
       el("button", { type: "button", class: "btn", onclick: () => void load(false) }, "Show excerpt"),
     );
@@ -5983,6 +6214,17 @@ function renderSightingItem(objectId, scope, sighting, eager) {
 // --- Interactive Topology View (SPC v g): Focused Re-Topological Graph + Global SVG Map ---
 
 let graphDrawSeq = 0;
+let graphDrawPendingSig = null;
+
+function topologyGlobalSig() {
+  return JSON.stringify([
+    "global",
+    state.graph?.version ?? null,
+    $("strength")?.value ?? "",
+    $("folder")?.value ?? "",
+    $("cluster-mode")?.value ?? "",
+  ]);
+}
 
 function renderTopologyView() {
   const focusBtn = $("btn-graph-focus");
@@ -5994,23 +6236,44 @@ function renderTopologyView() {
 
   const host = $("graph");
   if (!state.graph) {
+    graphDrawPendingSig = null;
+    delete host.dataset.topoSig;
     fill(host, el("p", { class: "muted" }, "Loading…"));
     return;
   }
 
   if (state.graphMode === "global") {
-    void loadGraphDrawing();
+    const sig = topologyGlobalSig();
+    if (host.dataset.topoSig === sig) {
+      markTopologySelection();
+      return;
+    }
+    void loadGraphDrawing(sig);
     return;
   }
 
+  graphDrawPendingSig = null;
   const target = currentTarget() ?? defaultTarget();
   const focusUri = nodeUriOf(target);
   if (!target || !focusUri) {
+    delete host.dataset.topoSig;
     fill(host, el("p", { class: "muted" }, emptyWorkspaceExplanation()));
     return;
   }
-  const data = scopeData(target.scope ?? "live") ?? state.graph;
-  const graphCard = renderFocusGraphSection(focusUri, target.scope ?? "live", data, {
+  const scope = target.scope ?? "live";
+  const data = scopeData(scope) ?? state.graph;
+  const sig = JSON.stringify([
+    "focus",
+    scope,
+    focusUri,
+    data?.version ?? null,
+    state.graphDepth,
+    state.graphIncludeMentioned,
+    state.navStack.map((c) => `${c.type}:${c.id}`),
+  ]);
+  if (host.dataset.topoSig === sig) return;
+  host.dataset.topoSig = sig;
+  const graphCard = renderFocusGraphSection(focusUri, scope, data, {
     title: `Focused Graph — ${targetLabel(target)}`,
     keepView: true,
     showOpenWorkspace: true,
@@ -6022,8 +6285,14 @@ function renderTopologyView() {
   );
 }
 
-async function loadGraphDrawing() {
+async function loadGraphDrawing(expectedSig = topologyGlobalSig()) {
   if (!state.graph) return;
+  const host = $("graph");
+  if (host.dataset.topoSig === expectedSig || graphDrawPendingSig === expectedSig) {
+    markTopologySelection();
+    return;
+  }
+  graphDrawPendingSig = expectedSig;
   const seq = ++graphDrawSeq;
   const query = new URLSearchParams({
     min: $("strength").value,
@@ -6038,11 +6307,14 @@ async function loadGraphDrawing() {
     text = await response.text();
   } catch {
     return;
+  } finally {
+    if (graphDrawPendingSig === expectedSig) graphDrawPendingSig = null;
   }
   if (seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global") return;
   const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
   if (parsed.querySelector("parsererror")) {
-    fill($("graph"), el("p", { class: "muted" }, "Could not draw topology SVG."));
+    delete host.dataset.topoSig;
+    fill(host, el("p", { class: "muted" }, "Could not draw topology SVG."));
     return;
   }
   const svg = document.importNode(parsed.documentElement, true);
@@ -6052,7 +6324,8 @@ async function loadGraphDrawing() {
     node.setAttribute("tabindex", "0");
     node.setAttribute("role", "button");
   }
-  fill($("graph"), svg);
+  fill(host, svg);
+  host.dataset.topoSig = expectedSig;
   markTopologySelection();
 }
 
@@ -8541,6 +8814,7 @@ function render() {
   ]).size;
   const overlaps = (graph.overlaps ?? []).length;
   $("status").textContent = [
+    state.offline && "Offline (reconnecting…)",
     plural(activeSessions.length, "live session"),
     (graph.workstreams?.length ?? 0) > 0 && plural(graph.workstreams.length, "workstream"),
     plural(graph.objects.length, "object"),
@@ -8567,7 +8841,7 @@ function render() {
 async function loadConfig() {
   try {
     const resp = await fetch("/api/config");
-    if (!resp.ok) return;
+    if (!resp.ok) return false;
     const cfg = await resp.json();
     if (cfg.bindings?.normal && cfg.bindings?.leader) {
       state.keymap = cfg.bindings;
@@ -8575,9 +8849,31 @@ async function loadConfig() {
     if (Array.isArray(cfg.transforms)) state.transforms = cfg.transforms;
     if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
     if (Array.isArray(cfg.harnesses)) state.harnesses = cfg.harnesses;
+    state.configLoaded = true;
     updateModeBar();
+    return true;
   } catch {
     // Keep built-in default keymap until connected.
+    return false;
+  }
+}
+
+function showOfflineNotice(msg) {
+  const notice = $("notice");
+  if (!notice) return;
+  notice.hidden = false;
+  notice.textContent = msg;
+}
+
+function clearTransientNotices() {
+  const notice = $("notice");
+  if (!notice) return;
+  if (
+    notice.textContent.startsWith("Disconnected from Switchboard daemon") ||
+    notice.textContent.startsWith("Not signed in.")
+  ) {
+    notice.hidden = true;
+    notice.textContent = "";
   }
 }
 
@@ -8588,29 +8884,37 @@ async function loadGraph() {
     response = await fetch("/api/graph");
   } catch {
     if (seq === state.graphLoadSeq) {
+      state.offline = true;
       $("status").textContent = "Reconnecting to daemon…";
+      showOfflineNotice("Disconnected from Switchboard daemon — reconnecting…");
     }
-    return;
+    return "error";
   }
-  if (seq !== state.graphLoadSeq) return;
+  if (seq !== state.graphLoadSeq) return "stale";
   if (response.status === 401) {
+    state.unauth = true;
+    state.offline = false;
+    closeEventStream();
     $("status").textContent = "Not signed in.";
     $("notice").hidden = false;
     $("notice").textContent =
       "Not signed in. Run `switchboard open` or `switchboard login-url` in a terminal.";
-    return;
+    return "unauth";
   }
   if (!response.ok) {
     $("status").textContent = `Could not load graph (${response.status}).`;
-    return;
+    return "error";
   }
   let nextGraph;
   try {
     nextGraph = await response.json();
   } catch {
-    return;
+    return "error";
   }
-  if (seq !== state.graphLoadSeq) return;
+  if (seq !== state.graphLoadSeq) return "stale";
+  state.unauth = false;
+  state.offline = false;
+  clearTransientNotices();
   const beforeHist = state.graph?.historyCount;
   state.graph = nextGraph;
   if (
@@ -8622,6 +8926,7 @@ async function loadGraph() {
   }
   renderFoldersMenu();
   render();
+  return "ok";
 }
 
 async function loadHistory() {
@@ -8658,19 +8963,24 @@ function adoptLocationHash() {
   const match = /^#(session|object|workstream|overlap|worktree|artifact|watch)=([^&]+)(&history)?$/.exec(
     location.hash,
   );
-  if (match) {
-    const scope = match[3] ? "history" : "live";
-    if (scope === "history") {
-      state.folded.delete("sec:history");
-      if (!state.history && !state.historyLoading) void loadHistory();
-    }
-    state.slot.target = {
-      type: match[1],
-      id: decodeURIComponent(match[2]),
-      scope,
-    };
-    render();
+  if (!match) return;
+  let id;
+  try {
+    id = decodeURIComponent(match[2]);
+  } catch {
+    return;
   }
+  const scope = match[3] ? "history" : "live";
+  if (scope === "history") {
+    state.folded.delete("sec:history");
+    if (!state.history && !state.historyLoading) void loadHistory();
+  }
+  state.slot.target = {
+    type: match[1],
+    id,
+    scope,
+  };
+  render();
 }
 
 // Toolbar, modal sidebar tabs & static event wiring
@@ -8767,43 +9077,156 @@ $("graph").addEventListener("keydown", (e) => {
   openSvgNode(node);
 });
 addEventListener("hashchange", () => {
-  if (!location.hash.startsWith("#token=")) adoptLocationHash();
+  if (location.hash.startsWith("#token=")) {
+    state.unauth = false;
+    void bootstrap();
+  } else {
+    adoptLocationHash();
+  }
 });
 
-signInFromHash().then(async () => {
-  adoptLocationHash();
-  await Promise.all([loadConfig(), loadGraph()]);
+let eventSource = null;
+let sseReconnectTimer = null;
+let sseBackoffMs = 1000;
+let sseHadDisconnect = false;
+const SSE_BACKOFF_MAX_MS = 15000;
+
+function closeEventStream() {
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = null;
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function prunePartials() {
+  for (const [sid] of state.partials) {
+    if (
+      state.links.get(sid)?.working !== true &&
+      !state.acp.sessions.some((s) => s.session === sid && s.working)
+    ) {
+      state.partials.delete(sid);
+    }
+  }
+}
+
+function scheduleSseReconnect() {
+  if (sseReconnectTimer || state.unauth) return;
+  const delay = sseBackoffMs;
+  sseBackoffMs = Math.min(sseBackoffMs * 2, SSE_BACKOFF_MAX_MS);
+  sseReconnectTimer = setTimeout(async () => {
+    sseReconnectTimer = null;
+    if (state.unauth) return;
+    const status = await loadGraph();
+    if (status === "unauth") return;
+    if (!state.configLoaded) void loadConfig();
+    if (status === "ok") {
+      sseBackoffMs = 1000;
+      connectEvents();
+    } else {
+      scheduleSseReconnect();
+    }
+  }, delay);
+}
+
+function connectEvents() {
+  if (state.unauth) return;
+  closeEventStream();
   const events = new EventSource("/api/events");
+  eventSource = events;
+  events.onopen = () => {
+    if (eventSource !== events) return;
+    const wasDisconnected = sseHadDisconnect || state.offline;
+    sseHadDisconnect = false;
+    sseBackoffMs = 1000;
+    state.offline = false;
+    clearTransientNotices();
+    if (!state.configLoaded) void loadConfig();
+    if (wasDisconnected || !state.graph) {
+      // Force reload on reconnect even if a restarted daemon reset version to 1.
+      void loadGraph();
+    }
+  };
+  events.onerror = () => {
+    if (eventSource !== events) return;
+    sseHadDisconnect = true;
+    state.offline = true;
+    if ($("status")) $("status").textContent = "Reconnecting to daemon…";
+    showOfflineNotice("Disconnected from Switchboard daemon — reconnecting…");
+    const closedState = typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
+    if (events.readyState === closedState) {
+      closeEventStream();
+      scheduleSseReconnect();
+    }
+  };
   events.addEventListener("version", (event) => {
+    if (eventSource !== events) return;
     if (Number(event.data) !== state.graph?.version) void loadGraph();
   });
   events.addEventListener("links", (event) => {
-    const list = JSON.parse(event.data);
-    state.links = new Map(list.map((entry) => [entry.session, entry]));
-    for (const [sid] of state.partials) {
-      if (
-        state.links.get(sid)?.working !== true &&
-        !state.acp.sessions.some((s) => s.session === sid && s.working)
-      ) {
-        state.partials.delete(sid);
-      }
+    if (eventSource !== events) return;
+    let list;
+    try {
+      list = JSON.parse(event.data);
+    } catch {
+      return;
     }
+    state.links = new Map(list.map((entry) => [entry.session, entry]));
+    prunePartials();
     render();
   });
   events.addEventListener("acp", (event) => {
-    state.acp = JSON.parse(event.data);
+    if (eventSource !== events) return;
+    let next;
+    try {
+      next = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    state.acp = next;
     state.acpLoaded = true;
+    prunePartials();
     render();
   });
   events.addEventListener("partial", (event) => {
-    const p = JSON.parse(event.data);
+    if (eventSource !== events) return;
+    let p;
+    try {
+      p = JSON.parse(event.data);
+    } catch {
+      return;
+    }
     if (p.text) state.partials.set(p.session, p.text);
     else state.partials.delete(p.session);
     const t = currentTarget();
     if (t?.type === "session" && t.id === p.session && state.slot.tab === "chat") {
-      const body = $("slot-0")?.querySelector(":scope > .slot-body");
-      const sess = scopeData(t.scope)?.sessions.find((s) => s.id === p.session);
-      if (body && sess) drawPanePartial(body, sess);
+      schedulePanePartial();
     }
   });
-});
+}
+
+async function bootstrap() {
+  await signInFromHash();
+  adoptLocationHash();
+  const [, graphStatus] = await Promise.all([loadConfig(), loadGraph()]);
+  if (graphStatus === "unauth") {
+    closeEventStream();
+    return;
+  }
+  if (graphStatus === "ok") {
+    connectEvents();
+  } else {
+    scheduleSseReconnect();
+  }
+}
+
+const clockTimer = setInterval(() => {
+  const minute = Math.floor(Date.now() / 60000);
+  if (minute === state.clockMinute) return;
+  state.clockMinute = minute;
+  if (state.graph) renderRail();
+}, 60000);
+if (typeof clockTimer?.unref === "function") clockTimer.unref();
+
+void bootstrap();
