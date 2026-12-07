@@ -136,7 +136,23 @@ static NSString *readToken(NSString *stateDir) {
   [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
   editItem.submenu = editMenu;
 
+  NSMenuItem *windowItem = [[NSMenuItem alloc] init];
+  [menubar addItem:windowItem];
+  NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+  [windowMenu addItemWithTitle:@"Minimize"
+                        action:@selector(performMiniaturize:)
+                 keyEquivalent:@"m"];
+  [windowMenu addItemWithTitle:@"Zoom"
+                        action:@selector(performZoom:)
+                 keyEquivalent:@""];
+  [windowMenu addItem:[NSMenuItem separatorItem]];
+  [windowMenu addItemWithTitle:@"Bring All to Front"
+                        action:@selector(arrangeInFront:)
+                 keyEquivalent:@""];
+  windowItem.submenu = windowMenu;
+
   NSApp.mainMenu = menubar;
+  NSApp.windowsMenu = windowMenu;
 }
 
 - (void)buildStatusItem {
@@ -175,12 +191,35 @@ static NSString *readToken(NSString *stateDir) {
   why = [why stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
   why = [why stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
   NSString *page = [NSString
-      stringWithFormat:@"<!doctype html><meta charset=\"utf-8\"><title>Switchboard</title>"
-                        "<body style=\"font: 15px -apple-system, sans-serif; margin: 3em\">"
-                        "<h2>Switchboard is not answering</h2>"
-                        "<p>Port %lu: %@</p>"
-                        "<p>The dashboard loads by itself once the daemon is up.</p>",
-                       (unsigned long)resolvePort(self.stateDir, self.explicitPort), why];
+      stringWithFormat:
+          @"<!doctype html><meta charset=\"utf-8\">"
+           "<meta name=\"color-scheme\" content=\"light dark\">"
+           "<title>Switchboard</title>"
+           "<style>"
+           ":root{color-scheme:light dark;--bg:#f3f4f6;--fg:#18181b;--muted:#686b76;"
+           "--btn:#ffffff;--border:#d8dae2;--accent:#2563eb;}"
+           "@media(prefers-color-scheme:dark){:root{--bg:#111216;--fg:#ededf2;"
+           "--muted:#9497a4;--btn:#21232b;--border:#2a2c35;--accent:#7aa2ff;}}"
+           "body{margin:3em;background:var(--bg);color:var(--fg);"
+           "font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;}"
+           "h2{margin:0 0 0.5em;font-size:18px;}"
+           "p{margin:0.5em 0;color:var(--muted);}"
+           ".actions{margin-top:1.25em;display:flex;align-items:center;gap:12px;}"
+           ".btn{display:inline-block;padding:6px 14px;border-radius:6px;"
+           "border:1px solid var(--border);background:var(--btn);color:var(--fg);"
+           "text-decoration:none;font-size:13px;font-weight:600;}"
+           ".btn:hover{border-color:var(--accent);}"
+           ".btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px;}"
+           "kbd{font:600 12px ui-monospace,SFMono-Regular,Menlo,monospace;"
+           "padding:1px 5px;border-radius:4px;border:1px solid var(--border);"
+           "background:var(--btn);color:var(--fg);}"
+           "</style>"
+           "<body><h2>Switchboard is not answering</h2>"
+           "<p>Port %lu: %@</p>"
+           "<p>The dashboard loads by itself once the daemon is up.</p>"
+           "<div class=\"actions\"><a class=\"btn\" href=\"about:retry\">Retry</a>"
+           "<span>or press <kbd>&#8984;R</kbd></span></div></body>",
+          (unsigned long)resolvePort(self.stateDir, self.explicitPort), why];
   [webView loadHTMLString:page baseURL:nil];
 }
 
@@ -267,8 +306,10 @@ static NSString *readToken(NSString *stateDir) {
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
   self.window.title = @"Switchboard";
+  self.window.minSize = NSMakeSize(480, 400);
   self.window.releasedWhenClosed = NO;
   [self.window center];
+  [self.window setFrameAutosaveName:@"SwitchboardMainWindow"];
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
   self.webView = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
@@ -299,6 +340,11 @@ static NSString *readToken(NSString *stateDir) {
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
   (void)webView;
   NSURL *url = navigationAction.request.URL;
+  if ([url.absoluteString isEqualToString:@"about:retry"]) {
+    [self reloadPage:nil];
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
   NSString *scheme = url.scheme.lowercaseString;
   NSString *host = url.host.lowercaseString;
   BOOL isDaemon =
