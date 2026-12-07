@@ -9,6 +9,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -537,14 +539,16 @@ pub fn remove_daemon_info(state_dir: &Path) {
     drop(fs::remove_file(state_dir.join(DAEMON_INFO)));
 }
 
+/// Calls kill(2) directly: NixOS has no `/bin/kill` to spawn.
 fn pid_is_alive(pid: u32) -> bool {
-    // Check via `/bin/kill -0 <pid>` without adding libc/unsafe dependencies.
-    std::process::Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    match test_kill_process(pid) {
+        Ok(()) => true,
+        // The process exists but belongs to another user.
+        Err(err) => err == Errno::PERM,
+    }
 }
 
 pub fn daemon_port(state_dir: &Path) -> Option<u16> {
