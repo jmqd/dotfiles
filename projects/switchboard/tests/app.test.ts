@@ -1,0 +1,1188 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import vm from "node:vm";
+
+type Handler = (event: FakeEvent) => void;
+
+class FakeEvent {
+  type: string;
+  target: FakeNode | null = null;
+  currentTarget: FakeNode | null = null;
+  relatedTarget: FakeNode | null = null;
+  bubbles: boolean;
+  cancelable: boolean;
+  defaultPrevented = false;
+  propagationStopped = false;
+  key = "";
+  shiftKey = false;
+  ctrlKey = false;
+  altKey = false;
+  metaKey = false;
+  isComposing = false;
+
+  constructor(type: string, init: Record<string, unknown> = {}) {
+    this.type = type;
+    this.bubbles = init.bubbles !== undefined ? Boolean(init.bubbles) : true;
+    this.cancelable = init.cancelable !== undefined ? Boolean(init.cancelable) : true;
+    Object.assign(this, init);
+  }
+
+  preventDefault(): void {
+    if (this.cancelable) this.defaultPrevented = true;
+  }
+
+  stopPropagation(): void {
+    this.propagationStopped = true;
+  }
+}
+
+function camelToDataAttr(prop: string): string {
+  return `data-${prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+}
+
+function splitTopLevel(selector: string, sep: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[" || ch === "(") depth += 1;
+    else if (ch === "]" || ch === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === sep) {
+      out.push(selector.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  out.push(selector.slice(start).trim());
+  return out.filter(Boolean);
+}
+
+function matchesSimple(el: FakeElement, simple: string): boolean {
+  let rest = simple.trim();
+  if (!rest || rest === "*") return true;
+  const tagMatch = /^[A-Za-z0-9_-]+/.exec(rest);
+  if (tagMatch) {
+    if (el.localName !== tagMatch[0].toLowerCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  while (rest.length > 0) {
+    if (rest.startsWith("#")) {
+      const m = /^#([A-Za-z0-9_-]+)/.exec(rest)!;
+      if (el.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith(".")) {
+      const m = /^\.([A-Za-z0-9_-]+)/.exec(rest)!;
+      if (!el.classList.contains(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith("[")) {
+      const end = rest.indexOf("]");
+      const inner = rest.slice(1, end);
+      const eq = inner.indexOf("=");
+      if (eq === -1) {
+        if (!el.hasAttribute(inner.trim())) return false;
+      } else {
+        const attr = inner.slice(0, eq).trim();
+        const rawVal = inner.slice(eq + 1).trim();
+        const want = rawVal.replace(/^["']|["']$/g, "");
+        if (el.getAttribute(attr) !== want) return false;
+      }
+      rest = rest.slice(end + 1);
+    } else if (rest.startsWith(":not(")) {
+      let depth = 0;
+      let end = 4;
+      while (end < rest.length) {
+        if (rest[end] === "(") depth += 1;
+        else if (rest[end] === ")") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+        end += 1;
+      }
+      const inner = rest.slice(5, end);
+      if (matchesSimple(el, inner)) return false;
+      rest = rest.slice(end + 1);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el: FakeElement, selector: string, scopeRoot?: FakeElement): boolean {
+  for (const part of splitTopLevel(selector, ",")) {
+    let s = part;
+    let scoped = false;
+    if (s.startsWith(":scope")) {
+      scoped = true;
+      s = s.slice(":scope".length).trim();
+    }
+    if (scoped && s.startsWith(">")) {
+      const rhs = s.slice(1).trim();
+      if (el.parentElement === scopeRoot && matchesSimple(el, rhs)) return true;
+      continue;
+    }
+    const tokens = s.replace(/\s*>\s*/g, " > ").split(/\s+/).filter(Boolean);
+    const matchChain = (node: FakeElement | null, idx: number): boolean => {
+      if (!node || idx < 0) return false;
+      const tok = tokens[idx];
+      if (!matchesSimple(node, tok)) return false;
+      if (idx === 0) return true;
+      if (tokens[idx - 1] === ">") {
+        return matchChain(node.parentElement, idx - 2);
+      }
+      let cur = node.parentElement;
+      while (cur) {
+        if (matchChain(cur, idx - 1)) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    if (matchChain(el, tokens.length - 1)) return true;
+  }
+  return false;
+}
+
+class FakeNode {
+  ownerDocument: FakeDocument;
+  parentNode: FakeElement | null = null;
+  childNodes: FakeNode[] = [];
+  private listeners = new Map<string, Handler[]>();
+
+  constructor(doc: FakeDocument) {
+    this.ownerDocument = doc;
+  }
+
+  get parentElement(): FakeElement | null {
+    return this.parentNode;
+  }
+
+  get isConnected(): boolean {
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument.documentElement || cur === this.ownerDocument.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  addEventListener(type: string, fn: Handler): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, fn: Handler): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+
+  dispatchEvent(event: FakeEvent): boolean {
+    if (!event.target) event.target = this;
+    const path: FakeNode[] = [];
+    let cur: FakeNode | null = this;
+    while (cur) {
+      path.push(cur);
+      cur = cur.parentNode;
+    }
+    if (this !== (this.ownerDocument as unknown as FakeNode)) {
+      path.push(this.ownerDocument as unknown as FakeNode);
+    }
+    for (const node of path) {
+      if (event.propagationStopped) break;
+      event.currentTarget = node;
+      const onProp = (node as unknown as Record<string, unknown>)[`on${event.type}`];
+      if (typeof onProp === "function") (onProp as Handler).call(node, event);
+      for (const fn of [...(node.listeners.get(event.type) ?? [])]) {
+        fn.call(node, event);
+      }
+      if (!event.bubbles) break;
+    }
+    return !event.defaultPrevented;
+  }
+}
+
+class FakeText extends FakeNode {
+  data: string;
+  constructor(doc: FakeDocument, data: string) {
+    super(doc);
+    this.data = data;
+  }
+  get textContent(): string {
+    return this.data;
+  }
+  set textContent(val: string) {
+    this.data = String(val ?? "");
+  }
+}
+
+class FakeElement extends FakeNode {
+  localName: string;
+  tagName: string;
+  namespaceURI: string;
+  private attrs = new Map<string, string>();
+  private _value = "";
+  private _checked = false;
+  selectionStart = 0;
+  selectionEnd = 0;
+  scrollTop = 0;
+  scrollLeft = 0;
+  scrollHeight = 400;
+  clientHeight = 200;
+  rows = 1;
+  spellcheck = false;
+  autocapitalize = "";
+  wrap = "";
+  maxLength = -1;
+  scrolledBy: Array<{ top: number }> = [];
+  scrolledTo: Array<{ top: number }> = [];
+  scrolledIntoView = 0;
+  onclick: Handler | null = null;
+  onsubmit: Handler | null = null;
+  dataset: Record<string, string>;
+
+  constructor(doc: FakeDocument, tag: string, ns = "http://www.w3.org/1999/xhtml") {
+    super(doc);
+    this.namespaceURI = ns;
+    this.localName = tag.toLowerCase();
+    this.tagName = ns === "http://www.w3.org/2000/svg" ? tag : tag.toUpperCase();
+    this.dataset = new Proxy(
+      {},
+      {
+        get: (_t, prop) => {
+          if (typeof prop !== "string") return undefined;
+          return this.attrs.get(camelToDataAttr(prop));
+        },
+        set: (_t, prop, value) => {
+          if (typeof prop !== "string") return true;
+          this.attrs.set(camelToDataAttr(prop), String(value));
+          return true;
+        },
+        deleteProperty: (_t, prop) => {
+          if (typeof prop !== "string") return true;
+          this.attrs.delete(camelToDataAttr(prop));
+          return true;
+        },
+        has: (_t, prop) => typeof prop === "string" && this.attrs.has(camelToDataAttr(prop)),
+      },
+    );
+  }
+
+  get id(): string {
+    return this.attrs.get("id") ?? "";
+  }
+  set id(v: string) {
+    this.attrs.set("id", String(v));
+  }
+
+  get className(): string {
+    return this.attrs.get("class") ?? "";
+  }
+  set className(v: string) {
+    this.attrs.set("class", String(v));
+  }
+
+  get classList() {
+    const read = () => this.className.split(/\s+/).filter(Boolean);
+    const write = (list: string[]) => {
+      this.className = list.join(" ");
+    };
+    return {
+      contains: (c: string) => read().includes(c),
+      add: (...cs: string[]) => {
+        const cur = read();
+        for (const c of cs) if (c && !cur.includes(c)) cur.push(c);
+        write(cur);
+      },
+      remove: (...cs: string[]) => write(read().filter((c) => !cs.includes(c))),
+      toggle: (c: string, force?: boolean) => {
+        const cur = read();
+        const has = cur.includes(c);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want && !has) cur.push(c);
+        else if (!want && has) cur.splice(cur.indexOf(c), 1);
+        write(cur);
+        return want;
+      },
+    };
+  }
+
+  get hidden(): boolean {
+    return this.attrs.has("hidden");
+  }
+  set hidden(v: boolean) {
+    if (v) this.attrs.set("hidden", "");
+    else this.attrs.delete("hidden");
+  }
+
+  get disabled(): boolean {
+    return this.attrs.has("disabled");
+  }
+  set disabled(v: boolean) {
+    if (v) this.attrs.set("disabled", "");
+    else this.attrs.delete("disabled");
+  }
+
+  get readOnly(): boolean {
+    return this.attrs.has("readonly");
+  }
+  set readOnly(v: boolean) {
+    if (v) this.attrs.set("readonly", "");
+    else this.attrs.delete("readonly");
+  }
+
+  get placeholder(): string {
+    return this.attrs.get("placeholder") ?? "";
+  }
+  set placeholder(v: string) {
+    this.attrs.set("placeholder", String(v));
+  }
+
+  get checked(): boolean {
+    return this._checked;
+  }
+  set checked(v: boolean) {
+    this._checked = Boolean(v);
+  }
+
+  get value(): string {
+    if (this.localName === "select") {
+      const opts = this.querySelectorAll("option");
+      if (this._value && opts.some((o) => o.value === this._value)) return this._value;
+      const sel = opts.find((o) => o.hasAttribute("selected")) ?? opts[0];
+      return sel ? sel.value : this._value;
+    }
+    if (this.localName === "option") {
+      return this.attrs.get("value") ?? this.textContent;
+    }
+    return this._value;
+  }
+  set value(v: string) {
+    this._value = String(v ?? "");
+    if (this.localName === "textarea" || this.localName === "input") {
+      this.selectionStart = this._value.length;
+      this.selectionEnd = this._value.length;
+    }
+  }
+
+  get children(): FakeElement[] {
+    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
+  }
+  get childElementCount(): number {
+    return this.children.length;
+  }
+  get firstElementChild(): FakeElement | null {
+    return this.children[0] ?? null;
+  }
+  get lastElementChild(): FakeElement | null {
+    const ch = this.children;
+    return ch[ch.length - 1] ?? null;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((n) => (n instanceof FakeText ? n.data : (n as FakeElement).textContent)).join("");
+  }
+  set textContent(v: string) {
+    this.replaceChildren();
+    const s = String(v ?? "");
+    if (s) this.append(s);
+  }
+
+  setAttribute(name: string, val: string): void {
+    const key = name.toLowerCase();
+    this.attrs.set(key, String(val));
+    if (key === "value") this._value = String(val);
+    if (key === "checked") this._checked = true;
+  }
+  getAttribute(name: string): string | null {
+    const key = name.toLowerCase();
+    return this.attrs.has(key) ? this.attrs.get(key)! : null;
+  }
+  hasAttribute(name: string): boolean {
+    return this.attrs.has(name.toLowerCase());
+  }
+  removeAttribute(name: string): void {
+    this.attrs.delete(name.toLowerCase());
+  }
+
+  private detachFromParent(node: FakeNode): void {
+    if (node.parentNode) {
+      const idx = node.parentNode.childNodes.indexOf(node);
+      if (idx !== -1) node.parentNode.childNodes.splice(idx, 1);
+      node.parentNode = null;
+    }
+  }
+
+  private fixFocusAfterRemoval(): void {
+    // Match real browser behavior: detaching the focused element drops activeElement
+    // back to document.body WITHOUT dispatching a blur event.
+    const active = this.ownerDocument.activeElement;
+    if (active && active !== this.ownerDocument.body && !active.isConnected) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  append(...items: Array<FakeNode | string | number>): void {
+    for (const item of items) {
+      const node =
+        item instanceof FakeNode ? item : new FakeText(this.ownerDocument, String(item));
+      this.detachFromParent(node);
+      node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+
+  prepend(...items: Array<FakeNode | string | number>): void {
+    const nodes = items.map((item) => {
+      const node =
+        item instanceof FakeNode ? item : new FakeText(this.ownerDocument, String(item));
+      this.detachFromParent(node);
+      node.parentNode = this;
+      return node;
+    });
+    this.childNodes.unshift(...nodes);
+  }
+
+  insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode {
+    this.detachFromParent(node);
+    node.parentNode = this;
+    if (!ref) {
+      this.childNodes.push(node);
+    } else {
+      const idx = this.childNodes.indexOf(ref);
+      if (idx === -1) this.childNodes.push(node);
+      else this.childNodes.splice(idx, 0, node);
+    }
+    return node;
+  }
+
+  replaceChildren(...items: Array<FakeNode | string | number>): void {
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    this.append(...items);
+    this.fixFocusAfterRemoval();
+  }
+
+  remove(): void {
+    this.detachFromParent(this);
+    this.fixFocusAfterRemoval();
+  }
+
+  contains(other: FakeNode | null): boolean {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  matches(selector: string): boolean {
+    return matchesSelector(this, selector);
+  }
+
+  closest(selector: string): FakeElement | null {
+    let cur: FakeElement | null = this;
+    while (cur) {
+      if (matchesSelector(cur, selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    const out: FakeElement[] = [];
+    const walk = (node: FakeElement) => {
+      for (const child of node.children) {
+        if (matchesSelector(child, selector, this)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  focus(): void {
+    if (this.disabled) return;
+    const prev = this.ownerDocument.activeElement;
+    if (prev === this) return;
+    this.ownerDocument.activeElement = this;
+    if (prev && prev !== this.ownerDocument.body) {
+      prev.dispatchEvent(new FakeEvent("blur", { bubbles: false }));
+    }
+    this.dispatchEvent(new FakeEvent("focus", { bubbles: false }));
+    this.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  }
+
+  blur(): void {
+    if (this.ownerDocument.activeElement !== this) return;
+    this.ownerDocument.activeElement = this.ownerDocument.body;
+    this.dispatchEvent(new FakeEvent("blur", { bubbles: false }));
+  }
+
+  select(): void {
+    this.selectionStart = 0;
+    this.selectionEnd = this._value.length;
+  }
+
+  setSelectionRange(start: number, end: number): void {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+
+  scrollBy(opts: { top?: number }): void {
+    this.scrollTop += opts.top ?? 0;
+    this.scrolledBy.push({ top: opts.top ?? 0 });
+  }
+
+  scrollTo(opts: { top?: number }): void {
+    this.scrollTop = opts.top ?? 0;
+    this.scrolledTo.push({ top: opts.top ?? 0 });
+  }
+
+  scrollIntoView(): void {
+    this.scrolledIntoView += 1;
+  }
+
+  getBoundingClientRect() {
+    return { top: 0, bottom: 50, left: 0, right: 200, width: 200, height: 50 };
+  }
+
+  click(): void {
+    this.dispatchEvent(new FakeEvent("click", { bubbles: true, cancelable: true }));
+  }
+
+  requestSubmit(): void {
+    this.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+  }
+}
+
+class FakeDocument extends FakeNode {
+  documentElement: FakeElement;
+  body: FakeElement;
+  activeElement: FakeElement;
+
+  constructor() {
+    super(null as unknown as FakeDocument);
+    this.ownerDocument = this;
+    this.documentElement = new FakeElement(this, "html");
+    this.body = new FakeElement(this, "body");
+    this.documentElement.append(this.body);
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string): FakeElement {
+    return new FakeElement(this, tag);
+  }
+
+  createElementNS(ns: string, tag: string): FakeElement {
+    return new FakeElement(this, tag, ns);
+  }
+
+  createTextNode(data: string): FakeText {
+    return new FakeText(this, String(data));
+  }
+
+  getElementById(id: string): FakeElement | null {
+    return this.body.querySelector(`#${id}`);
+  }
+
+  querySelector(selector: string): FakeElement | null {
+    return this.body.querySelector(selector);
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    return this.body.querySelectorAll(selector);
+  }
+
+  importNode(node: FakeElement): FakeElement {
+    return node;
+  }
+}
+
+function buildIndexDom(doc: FakeDocument): void {
+  const mk = (tag: string, attrs: Record<string, string | boolean> = {}, ...children: Array<FakeElement | string>) => {
+    const node = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === false) continue;
+      if (v === true) node.setAttribute(k, "");
+      else node.setAttribute(k, v);
+    }
+    node.append(...children);
+    return node;
+  };
+  const topbar = mk(
+    "header",
+    { id: "topbar" },
+    mk(
+      "div",
+      { class: "brand-group" },
+      mk("h1", {}, "switchboard"),
+      mk("span", { id: "mode-pill", class: "mode-pill mode-normal" }, "NORMAL"),
+      mk("span", { id: "mark-pill", class: "mark-pill", hidden: true }),
+    ),
+    mk("p", { id: "status", role: "status" }, "Loading…"),
+    mk(
+      "div",
+      { class: "toolbar", role: "toolbar" },
+      mk("button", { type: "button", id: "btn-view-workspace", class: "tool-btn", "aria-pressed": "true" }, "Workspace"),
+      mk("button", { type: "button", id: "btn-view-topology", class: "tool-btn", "aria-pressed": "false" }, "Graph"),
+      mk("button", { type: "button", id: "btn-picker", class: "tool-btn" }, "Jump"),
+      mk("button", { type: "button", id: "btn-spawn", class: "tool-btn" }, "+ Session"),
+      mk("button", { type: "button", id: "btn-help", class: "tool-btn" }, "?"),
+    ),
+  );
+  const rail = mk(
+    "nav",
+    { id: "rail" },
+    mk(
+      "div",
+      { id: "rail-modes", role: "tablist" },
+      ...["inbox", "sessions", "prs", "reviews", "objects"].map((m) =>
+        mk(
+          "button",
+          {
+            type: "button",
+            class: `rail-mode-btn${m === "sessions" ? " is-active" : ""}`,
+            "data-rail-mode": m,
+            role: "tab",
+            "aria-selected": String(m === "sessions"),
+          },
+          mk("span", { class: "mode-label" }, m),
+          mk("span", { id: `count-${m}`, class: "mode-count" }, "0"),
+        ),
+      ),
+    ),
+    mk("div", { id: "rail-subbar", hidden: true }),
+    mk("div", { id: "rail-filter-bar" }),
+    mk("div", { id: "rail-list", tabindex: "0", role: "listbox" }),
+  );
+  const stage = mk(
+    "section",
+    { id: "stage" },
+    mk("div", { id: "slots" }, mk("article", { id: "slot-0", class: "slot is-focused", "data-slot": "0" })),
+    mk(
+      "div",
+      { id: "topology-view", hidden: true },
+      mk(
+        "div",
+        { class: "topology-bar" },
+        mk(
+          "div",
+          { class: "seg-group", role: "group" },
+          mk("button", { type: "button", id: "btn-graph-focus", class: "btn", "aria-pressed": "true" }, "Focused"),
+          mk("button", { type: "button", id: "btn-graph-global", class: "btn", "aria-pressed": "false" }, "Global Map"),
+        ),
+        mk(
+          "div",
+          { id: "global-graph-controls", class: "topology-controls", hidden: true },
+          mk("select", { id: "cluster-mode" }, mk("option", { value: "workstream", selected: true }, "workstreams")),
+          mk("select", { id: "strength" }, mk("option", { value: "viewed", selected: true }, "+ looked at")),
+          mk("select", { id: "folder" }, mk("option", { value: "" }, "all")),
+        ),
+      ),
+      mk("div", { id: "graph" }),
+    ),
+  );
+  doc.body.append(
+    topbar,
+    mk("p", { id: "notice", hidden: true }),
+    mk("main", { id: "layout" }, rail, stage),
+    mk("aside", { id: "hover-card", role: "dialog", hidden: true }),
+    mk("aside", { id: "which-key", role: "dialog", hidden: true }),
+    mk(
+      "div",
+      { id: "picker-backdrop", class: "modal-backdrop", hidden: true },
+      mk(
+        "div",
+        { id: "picker-modal", role: "dialog", "aria-modal": "true" },
+        mk("div", { class: "picker-head" }, mk("span", { class: "picker-badge" }, "JUMP"), mk("div", { id: "picker-box", class: "grow" })),
+        mk("ul", { id: "picker-results", role: "listbox" }),
+      ),
+    ),
+    mk(
+      "div",
+      { id: "sheet-backdrop", class: "modal-backdrop", hidden: true },
+      mk("div", { id: "sheet-modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "sheet-title" }),
+    ),
+  );
+}
+
+class FakeEventSource {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 2;
+  url: string;
+  readyState = FakeEventSource.CONNECTING;
+  onopen: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  private listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  addEventListener(type: string, fn: (ev: { data: string }) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  emit(type: string, data = ""): void {
+    if (type === "open") {
+      this.readyState = FakeEventSource.OPEN;
+      this.onopen?.({});
+    } else if (type === "error") {
+      this.onerror?.({});
+    }
+    for (const fn of this.listeners.get(type) ?? []) fn({ data });
+  }
+
+  close(): void {
+    this.readyState = FakeEventSource.CLOSED;
+  }
+}
+
+export function sampleGraph(overrides: Record<string, unknown> = {}) {
+  return {
+    version: 1,
+    generatedAt: 1_700_000_000_000,
+    leaseError: null,
+    historyCount: 2,
+    historyDays: 7,
+    reviewSeq: 1,
+    projects: [],
+    initiatives: [],
+    workstreams: [
+      {
+        id: "ws-1",
+        name: "WAL Core",
+        status: "active",
+        durable: true,
+        inferred: false,
+        sessions: ["s1"],
+        objects: ["pr-1"],
+        overlaps: 3,
+      },
+    ],
+    overlaps: [],
+    pendingPermissions: [],
+    inbox: [],
+    worktrees: [
+      {
+        id: "wt-1",
+        folder: "~/src/turso",
+        path: "/u/src/turso",
+        branch: "feat/wal",
+        headOid: "abc1234",
+        ahead: 1,
+        behind: 0,
+        dirtyCount: 1,
+        modifiedFiles: ["src/lib.rs"],
+        sessions: ["s1"],
+      },
+    ],
+    artifacts: [],
+    watches: [],
+    watchEvents: [],
+    reviewQueue: [],
+    sessions: [
+      {
+        id: "s1",
+        harness: "omp",
+        controlMode: "bridgeAttached",
+        cwd: "/u/src/turso",
+        folder: "~/src/turso",
+        repository: "acme/turso",
+        branch: "feat/wal",
+        worktree: {
+          id: "wt-1",
+          folder: "~/src/turso",
+          path: "/u/src/turso",
+          branch: "feat/wal",
+          headOid: "abc1234",
+          ahead: 1,
+          behind: 0,
+          dirtyCount: 1,
+          modifiedFiles: ["src/lib.rs"],
+        },
+        title: "Primary session",
+        activity: "idle",
+        liveness: "live",
+        modified: 1_700_000_000_000,
+        unread: false,
+        objects: [{ object: "pr-1", kind: "branch", main: true, count: 1, anchors: [], anchorDetails: [] }],
+        related: [],
+      },
+      {
+        id: "s2",
+        harness: "claude",
+        controlMode: "resumableViaAcp",
+        cwd: "/u/src/other",
+        folder: "~/src/other",
+        repository: "acme/other",
+        branch: "main",
+        title: "Secondary session",
+        activity: "idle",
+        liveness: "live",
+        modified: 1_700_000_000_000,
+        unread: false,
+        objects: [],
+        related: [],
+      },
+    ],
+    objects: [
+      {
+        id: "pr-1",
+        kind: "pullRequest",
+        label: "#42 Fix WAL race",
+        url: "https://github.com/acme/turso/pull/42",
+        repository: "acme/turso",
+        state: "open",
+        ciState: "failure",
+        reviewDecision: "changesRequested",
+        unresolvedThreads: 1,
+        authored: true,
+        reviewRequested: false,
+        inferred: false,
+        headBranch: "feat/wal",
+        baseBranch: "main",
+      },
+    ],
+    edges: [
+      { from: "session:s1", to: "object:pr-1", kind: "branch", main: true, weight: 8, manual: false },
+      { from: "session:s1", to: "worktree:wt-1", kind: "runsIn", main: true, weight: 5, manual: false },
+    ],
+    ...overrides,
+  };
+}
+
+interface FetchCall {
+  url: string;
+  init?: Record<string, unknown>;
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 8; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+async function bootApp(options: {
+  hash?: string;
+  fetchImpl?: (url: string, init?: Record<string, unknown>) => Promise<{ ok: boolean; status: number; json?: () => Promise<unknown>; text?: () => Promise<string> }>;
+} = {}) {
+  const doc = new FakeDocument();
+  buildIndexDom(doc);
+  const eventSources: FakeEventSource[] = [];
+  const fetchCalls: FetchCall[] = [];
+  const timers = new Map<number, { fn: () => void; ms: number; repeat: boolean }>();
+  let nextTimerId = 1;
+  const rafQueue: Array<{ id: number; fn: () => void }> = [];
+  let nextRafId = 1;
+  const hashListeners: Array<() => void> = [];
+  const locationObj = { hash: options.hash ?? "", pathname: "/" };
+
+  const defaultGraph = sampleGraph();
+  const fetchMock = async (url: string, init?: Record<string, unknown>) => {
+    fetchCalls.push({ url, init });
+    if (options.fetchImpl) return options.fetchImpl(url, init);
+    if (url === "/api/config") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ harnesses: [{ harness: "omp", program: "omp acp", missing: null }] }),
+      };
+    }
+    if (url === "/api/graph") {
+      return { ok: true, status: 200, json: async () => defaultGraph };
+    }
+    if (url.includes("/conversation")) {
+      return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+    }
+    if (url.startsWith("/api/objects/")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...defaultGraph.objects[0],
+          key: "acme/turso#42",
+          title: "#42 Fix WAL race",
+          sessions: [],
+        }),
+      };
+    }
+    if (url === "/api/actions") {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+  };
+
+  let uuidSeq = 1;
+  const ctx: Record<string, unknown> = {
+    document: doc,
+    window: undefined as unknown,
+    location: locationObj,
+    history: {
+      replaceState: (_s: unknown, _t: string, url: string) => {
+        if (url.startsWith("#")) locationObj.hash = url;
+        else if (url === "/") locationObj.hash = "";
+      },
+    },
+    addEventListener: (type: string, fn: () => void) => {
+      if (type === "hashchange") hashListeners.push(fn);
+    },
+    fetch: fetchMock,
+    EventSource: class extends FakeEventSource {
+      constructor(url: string) {
+        super(url);
+        eventSources.push(this);
+      }
+    },
+    URLSearchParams,
+    AbortController,
+    CSS: { escape: (s: string) => s.replace(/[^A-Za-z0-9_-]/g, "\\$&") },
+    crypto: { randomUUID: () => `uuid-${uuidSeq++}` },
+    DOMParser: class {
+      parseFromString() {
+        const svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const node = doc.createElementNS("http://www.w3.org/2000/svg", "g");
+        node.className = "node";
+        node.dataset.session = "s2";
+        svg.append(node);
+        return { documentElement: svg, querySelector: () => null };
+      }
+    },
+    setTimeout: (fn: () => void, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms, repeat: false });
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
+    },
+    setInterval: (fn: () => void, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms, repeat: true });
+      return id;
+    },
+    clearInterval: (id: number) => {
+      timers.delete(id);
+    },
+    requestAnimationFrame: (fn: () => void) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, fn });
+      return id;
+    },
+    cancelAnimationFrame: (id: number) => {
+      const idx = rafQueue.findIndex((item) => item.id === id);
+      if (idx !== -1) rafQueue.splice(idx, 1);
+    },
+    console,
+  };
+  ctx.window = ctx;
+  const page = vm.createContext(ctx);
+  for (const script of [
+    "markdown.js",
+    "review.js",
+    "leverage.js",
+    "entities.js",
+    "graph.js",
+    "textbox.js",
+    "keys.js",
+    "app.js",
+  ]) {
+    vm.runInContext(
+      readFileSync(new URL(`../web/${script}`, import.meta.url), "utf8"),
+      page,
+      { filename: script },
+    );
+  }
+  await flushMicrotasks();
+
+  const runTimers = (maxMs = Infinity) => {
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.ms <= maxMs) {
+        if (!entry.repeat) timers.delete(id);
+        entry.fn();
+      }
+    }
+  };
+  const runRaf = () => {
+    const batch = rafQueue.splice(0, rafQueue.length);
+    for (const item of batch) item.fn();
+  };
+  const fireKey = (target: FakeNode, key: string, opts: Record<string, unknown> = {}) => {
+    const ev = new FakeEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    target.dispatchEvent(ev);
+    return ev;
+  };
+  const triggerHashChange = (hash: string) => {
+    locationObj.hash = hash;
+    for (const fn of hashListeners) fn();
+  };
+  const getState = () => vm.runInContext("state", page);
+
+  return {
+    doc,
+    page,
+    getState,
+    eventSources,
+    fetchCalls,
+    timers,
+    runTimers,
+    runRaf,
+    fireKey,
+    triggerHashChange,
+    flushMicrotasks,
+  };
+}
+
+test("Tab and Enter/Space pass through on buttons and SVG graph nodes without rail hijack", async () => {
+  const { doc, getState, fireKey } = await bootApp();
+  const railList = doc.getElementById("rail-list")!;
+  const helpBtn = doc.getElementById("btn-help")!;
+
+  // On #rail-list pointing at a non-section session row, Tab does NOT get hijacked.
+  railList.focus();
+  const tabOnSession = fireKey(railList, "Tab");
+  assert.equal(tabOnSession.defaultPrevented, false);
+
+  // Move point to the Closed history section row: unshifted Tab toggles fold, Shift+Tab does not.
+  const secKey = getState().railItems.find((it: { kind: string }) => it.kind === "section")?.key;
+  assert.ok(secKey, "expected history section row");
+  getState().pointKey = secKey;
+  const shiftTabOnSection = fireKey(railList, "Tab", { shiftKey: true });
+  assert.equal(shiftTabOnSection.defaultPrevented, false);
+  const tabOnSection = fireKey(railList, "Tab");
+  assert.equal(tabOnSection.defaultPrevented, true);
+
+  // Focused toolbar button keeps Enter and Space native activation.
+  helpBtn.focus();
+  const enterOnBtn = fireKey(helpBtn, "Enter");
+  assert.equal(enterOnBtn.defaultPrevented, false);
+  const spaceOnBtn = fireKey(helpBtn, " ");
+  assert.equal(spaceOnBtn.defaultPrevented, false);
+  assert.equal(getState().mode, "normal");
+});
+
+test("SVG focus-graph node keyboard Enter pivots without bubbling to rail entity.open", async () => {
+  const { doc, page, getState, fireKey, flushMicrotasks } = await bootApp();
+  vm.runInContext('showSlotTab("details")', page);
+  await flushMicrotasks();
+
+  // Point rail at s2 while slot displays s1's Graph tab.
+  getState().pointKey = "live:s2";
+  const prNode = doc.querySelector('.fg-node[data-entity="object:pr-1"]')!;
+  assert.ok(prNode, "expected PR node in focus graph");
+  prNode.focus();
+  const enterEv = fireKey(prNode, "Enter");
+  assert.equal(enterEv.defaultPrevented, true);
+  assert.equal(enterEv.propagationStopped, true);
+  assert.equal(getState().slot.target.type, "object");
+  assert.equal(getState().slot.target.id, "pr-1");
+  assert.equal(getState().mode, "normal");
+
+  // Space on a focus-graph node must not bubble to open the SPC leader menu.
+  vm.runInContext('showSlotTab("details"); openTarget({ type: "session", id: "s1", scope: "live" })', page);
+  await flushMicrotasks();
+  const prNode2 = doc.querySelector('.fg-node[data-entity="object:pr-1"]')!;
+  prNode2.focus();
+  const spaceEv = fireKey(prNode2, " ");
+  assert.equal(spaceEv.defaultPrevented, true);
+  assert.equal(spaceEv.propagationStopped, true);
+  assert.equal(getState().mode, "normal");
+  assert.equal(doc.getElementById("which-key")!.hidden, true);
+});
+
+test("modals trap Tab focus, label #sheet-title, cancel hover timer, and restore trigger focus", async () => {
+  const { doc, page, getState, fireKey, runTimers } = await bootApp();
+  const helpBtn = doc.getElementById("btn-help")!;
+  helpBtn.focus();
+
+  // Hover an entity to start the 240ms hover timer, then immediately open Help sheet.
+  const railItem = doc.querySelector('#rail-list [data-entity]')!;
+  railItem.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+  vm.runInContext("openHelpSheet()", page);
+  runTimers(500);
+  assert.equal(doc.getElementById("hover-card")!.hidden, true, "hover card must not appear over modal");
+
+  const sheetModal = doc.getElementById("sheet-modal")!;
+  assert.equal(doc.getElementById("sheet-title")?.tagName, "H3");
+  assert.ok(sheetModal.contains(doc.activeElement), "initial focus must move inside #sheet-modal");
+
+  // Pressing Tab inside sheet stays trapped within #sheet-modal.
+  const tabEv = fireKey(doc.activeElement, "Tab");
+  assert.equal(tabEv.defaultPrevented, true);
+  assert.ok(sheetModal.contains(doc.activeElement), "Tab must stay trapped inside #sheet-modal");
+
+  // Escape closes sheet and restores focus to trigger button.
+  fireKey(doc.activeElement, "Escape");
+  assert.equal(doc.getElementById("sheet-backdrop")!.hidden, true);
+  assert.equal(doc.activeElement, helpBtn);
+
+  // Picker modal also traps Tab, exposes ARIA options + activedescendant, and restores focus.
+  vm.runInContext('openPicker("all")', page);
+  const pickerList = doc.getElementById("picker-results")!;
+  assert.equal(pickerList.getAttribute("aria-activedescendant"), "picker-opt-0");
+  assert.equal(pickerList.firstElementChild?.getAttribute("role"), "option");
+  assert.equal(pickerList.firstElementChild?.getAttribute("aria-selected"), "true");
+  const pickerTab = fireKey(doc.activeElement, "Tab");
+  assert.equal(pickerTab.defaultPrevented, true);
+  assert.ok(doc.getElementById("picker-modal")!.contains(doc.activeElement));
+  fireKey(doc.activeElement, "Escape");
+  assert.equal(doc.activeElement, helpBtn);
+  assert.equal(getState().mode, "normal");
+});
+
+test("rail exposes listbox ARIA attributes and ignores mouseover inside #hover-card", async () => {
+  const { doc, page, runTimers } = await bootApp();
+  const railList = doc.getElementById("rail-list")!;
+  const firstOpt = railList.firstElementChild!;
+  assert.equal(firstOpt.getAttribute("role"), "option");
+  assert.equal(firstOpt.getAttribute("aria-selected"), "true");
+  assert.equal(railList.getAttribute("aria-activedescendant"), firstOpt.id);
+
+  const secHead = railList.querySelector(".rail-section-head")!;
+  assert.equal(secHead.getAttribute("role"), "button");
+  assert.equal(secHead.getAttribute("aria-expanded"), "false");
+
+  // Show hover card for s1 (which contains an object chip with data-entity="object:pr-1").
+  vm.runInContext('showHoverCard("session:s1", false)', page);
+  const hoverCard = doc.getElementById("hover-card")!;
+  const innerChip = hoverCard.querySelector('[data-entity="object:pr-1"]')!;
+  assert.ok(innerChip, "expected inner entity chip in hover card");
+  innerChip.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+  runTimers(500);
+  assert.equal(vm.runInContext("state.hoverUri", page), "session:s1");
+});
+
+test("topology view scrolls #topology-view on stage nav and gates nav.right section unfold on rail focus", async () => {
+  const { doc, page, getState } = await bootApp();
+  const topo = doc.getElementById("topology-view")!;
+  getState().view = "topology";
+  getState().focusPane = "stage";
+  const secKey = getState().railItems.find((it: { kind: string }) => it.kind === "section")!.key;
+  getState().pointKey = secKey;
+
+  vm.runInContext('executeCommand("nav.down")', page);
+  assert.equal(topo.scrolledBy.length, 1);
+  assert.equal(topo.scrolledBy[0].top, 96);
+
+  // With stage focused, nav.right must NOT unfold a sidebar section.
+  assert.equal(getState().folded.has(secKey), true);
+  vm.runInContext('executeCommand("nav.right")', page);
+  assert.equal(getState().folded.has(secKey), true);
+});

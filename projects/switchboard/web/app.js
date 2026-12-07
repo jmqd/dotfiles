@@ -1485,6 +1485,12 @@ function buildRailModel() {
   return items;
 }
 
+function domId(prefix, key) {
+  return `${prefix}-${Array.from(String(key), (ch) =>
+    /[A-Za-z0-9_-]/.test(ch) ? ch : `_${ch.codePointAt(0).toString(16)}_`,
+  ).join("")}`;
+}
+
 function renderRail() {
   renderRailSubbar();
   const container = $("rail-list");
@@ -1509,6 +1515,7 @@ function renderRail() {
   }
 
   if (items.length === 0) {
+    container.removeAttribute("aria-activedescendant");
     const emptyMsg = {
       inbox: state.filterText ? "No matching inbox items." : "Inbox zero — nothing awaiting disposition.",
       sessions: state.filterText ? "No matching sessions." : "No open sessions.",
@@ -1542,14 +1549,34 @@ function renderRail() {
   while (container.children.length > nextNodes.length) {
     container.lastElementChild.remove();
   }
+  const activeItem = items.find((it) => it.key === state.pointKey) ?? items[0];
+  if (activeItem) {
+    container.setAttribute("aria-activedescendant", domId("rail-item", activeItem.key));
+  } else {
+    container.removeAttribute("aria-activedescendant");
+  }
 }
 
 function patchRailNode(node, item, active) {
+  node.id = domId("rail-item", item.key);
   node.dataset.key = item.key;
   if (item.uri) node.dataset.entity = item.uri;
   else delete node.dataset.entity;
 
   const isPoint = state.pointKey === item.key;
+  if (item.kind === "section") {
+    node.setAttribute("role", "button");
+    node.setAttribute("aria-expanded", String(!item.folded));
+    node.removeAttribute("aria-selected");
+  } else if (item.kind !== "bar") {
+    node.setAttribute("role", "option");
+    node.setAttribute("aria-selected", String(isPoint));
+    node.removeAttribute("aria-expanded");
+  } else {
+    node.removeAttribute("role");
+    node.removeAttribute("aria-selected");
+    node.removeAttribute("aria-expanded");
+  }
 
   if (item.kind === "bar") {
     node.className = "rail-actions-bar";
@@ -4261,6 +4288,7 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
         onkeydown: (e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
+            e.stopPropagation();
             pivot();
           }
         },
@@ -6275,6 +6303,62 @@ function hideHoverCard(force = false) {
   $("hover-card").hidden = true;
 }
 
+function cancelHoverCard() {
+  clearTimeout(hoverTimer);
+  hoverTimer = null;
+  hideHoverCard(true);
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function canFocusElement(node) {
+  if (!node || typeof node.focus !== "function" || !node.isConnected || node.disabled) return false;
+  let cur = node;
+  while (cur) {
+    if (cur.hidden) return false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function focusableIn(root) {
+  if (!root) return [];
+  return [...root.querySelectorAll(FOCUSABLE_SELECTOR)].filter((node) => {
+    if (node.hidden) return false;
+    let cur = node;
+    while (cur && cur !== root) {
+      if (cur.hidden) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  });
+}
+
+function trapModalTab(dialog, e) {
+  if (e.key !== "Tab") return false;
+  const focusables = focusableIn(dialog);
+  e.preventDefault();
+  if (focusables.length === 0) {
+    dialog.setAttribute("tabindex", "-1");
+    dialog.focus();
+    return true;
+  }
+  const active = document.activeElement;
+  const idx = focusables.indexOf(active);
+  if (e.shiftKey) {
+    const next = idx <= 0 ? focusables[focusables.length - 1] : focusables[idx - 1];
+    next.focus();
+  } else {
+    const next = idx < 0 || idx === focusables.length - 1 ? focusables[0] : focusables[idx + 1];
+    next.focus();
+  }
+  return true;
+}
+
+let pickerReturnFocus = null;
+let sheetReturnFocus = null;
+
 // --- Orderless Jump Picker (SPC SPC) ---
 
 function openPicker(kind = "all") {
@@ -6371,12 +6455,18 @@ function openPicker(kind = "all") {
 }
 
 function showPickerItems(badgeText, placeholder, items) {
+  cancelHoverCard();
+  if ($("picker-backdrop").hidden) {
+    const prev = document.activeElement;
+    pickerReturnFocus = prev && prev !== document.body ? prev : null;
+  }
   state.pickerBadge = badgeText;
   const badgeNode = document.querySelector("#picker-modal .picker-badge");
   if (badgeNode) badgeNode.textContent = badgeText;
   state.pickerAll = items;
   state.pickerIndex = 0;
   $("picker-backdrop").hidden = false;
+  pickerBox.input.setAttribute("aria-controls", "picker-results");
   pickerBox.placeholder(placeholder);
   pickerBox.set("");
   setMode("picker");
@@ -6413,6 +6503,9 @@ function renderPickerResults() {
       el(
         "li",
         {
+          id: `picker-opt-${idx}`,
+          role: "option",
+          "aria-selected": String(idx === state.pickerIndex),
           class: idx === state.pickerIndex ? "is-selected" : "",
           onclick: () => {
             closePicker();
@@ -6430,21 +6523,34 @@ function renderPickerResults() {
       ),
     ),
   );
+  if (visible.length > 0) {
+    const activeId = `picker-opt-${state.pickerIndex}`;
+    list.setAttribute("aria-activedescendant", activeId);
+    pickerBox.input.setAttribute("aria-activedescendant", activeId);
+  } else {
+    list.removeAttribute("aria-activedescendant");
+    pickerBox.input.removeAttribute("aria-activedescendant");
+  }
   list.children[state.pickerIndex]?.scrollIntoView({ block: "nearest" });
 }
 
-/** Takes the caret out of `dialog` as it closes: left in a box that is no
- * longer shown, it would keep the page's keys from the page. */
-function leaveDialog(dialog) {
+/** Takes the caret out of `dialog` as it closes, hides its backdrop, and
+ * restores focus to the trigger element that opened it. */
+function leaveDialog(dialog, backdrop = null, returnFocus = null) {
   const held = document.activeElement;
   if (held && dialog.contains(held)) held.blur();
+  if (backdrop) backdrop.hidden = true;
+  if (canFocusElement(returnFocus) && !dialog.contains(returnFocus)) {
+    returnFocus.focus();
+  }
 }
 
 function closePicker() {
-  leaveDialog($("picker-modal"));
-  $("picker-backdrop").hidden = true;
+  const returnFocus = pickerReturnFocus;
+  pickerReturnFocus = null;
   state.pickerBadge = "JUMP";
   if (state.mode === "picker") setMode("normal");
+  leaveDialog($("picker-modal"), $("picker-backdrop"), returnFocus);
 }
 
 // --- Triage Inbox Disposition, @-Mentions & Embark Act-at-Point (`.` / `SPC .`) ---
@@ -6756,22 +6862,38 @@ function openActOnUri(uri) {
 let sheetClosed = null;
 
 function openSheet(nodes, closed = null, tag = null) {
+  cancelHoverCard();
+  if ($("sheet-backdrop").hidden) {
+    const prev = document.activeElement;
+    sheetReturnFocus = prev && prev !== document.body ? prev : null;
+  }
   sheetClosed?.();
   sheetClosed = closed;
   state.sheetTag = tag;
   const modal = $("sheet-modal");
   fill(modal, nodes);
+  const heading = modal.querySelector("h1, h2, h3, h4");
+  if (heading && !heading.id) heading.id = "sheet-title";
   $("sheet-backdrop").hidden = false;
   setMode("sheet");
+  if (!modal.contains(document.activeElement)) {
+    const first = focusableIn(modal)[0];
+    if (first) first.focus();
+    else {
+      modal.setAttribute("tabindex", "-1");
+      modal.focus();
+    }
+  }
 }
 
 function closeSheet() {
   const closed = sheetClosed;
+  const returnFocus = sheetReturnFocus;
   sheetClosed = null;
+  sheetReturnFocus = null;
   state.sheetTag = null;
-  leaveDialog($("sheet-modal"));
-  $("sheet-backdrop").hidden = true;
   if (state.mode === "sheet") setMode("normal");
+  leaveDialog($("sheet-modal"), $("sheet-backdrop"), returnFocus);
   closed?.();
 }
 
@@ -7792,12 +7914,17 @@ function activateRailItem(item) {
   }
 }
 
+function stageScroller() {
+  if (state.view === "topology") return $("topology-view");
+  return $("slot-0")?.querySelector(":scope > .slot-body") ?? null;
+}
+
 function executeCommand(cmd) {
   const item = pointItem();
   switch (cmd) {
     case "nav.down":
       if (state.focusPane === "stage") {
-        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        const scroller = stageScroller();
         if (scroller) scroller.scrollBy({ top: 96, behavior: "smooth" });
       } else {
         movePoint(1);
@@ -7805,7 +7932,7 @@ function executeCommand(cmd) {
       break;
     case "nav.up":
       if (state.focusPane === "stage") {
-        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        const scroller = stageScroller();
         if (scroller) scroller.scrollBy({ top: -96, behavior: "smooth" });
       } else {
         movePoint(-1);
@@ -7813,7 +7940,7 @@ function executeCommand(cmd) {
       break;
     case "nav.top":
       if (state.focusPane === "stage") {
-        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        const scroller = stageScroller();
         if (scroller) scroller.scrollTo({ top: 0, behavior: "smooth" });
       } else if (state.railItems.length > 0) {
         state.pointKey = state.railItems[0].key;
@@ -7823,7 +7950,7 @@ function executeCommand(cmd) {
       break;
     case "nav.bottom":
       if (state.focusPane === "stage") {
-        const scroller = $("slot-0")?.querySelector(":scope > .slot-body");
+        const scroller = stageScroller();
         if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
       } else if (state.railItems.length > 0) {
         state.pointKey = state.railItems[state.railItems.length - 1].key;
@@ -7842,7 +7969,7 @@ function executeCommand(cmd) {
       }
       break;
     case "nav.right":
-      if (item?.kind === "section") {
+      if (state.focusPane === "rail" && item?.kind === "section") {
         if (item.folded) toggleSectionFold(item.key);
       } else if (state.focusPane === "rail" && item) {
         activateRailItem(item);
@@ -8216,6 +8343,14 @@ function keyToken(e) {
 const NAMED_KEY =
   /^(Enter|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|Arrow(Up|Down|Left|Right)|F\d{1,2})$/;
 
+function isInteractiveControl(node) {
+  if (!node || node === document.body || node === $("rail-list")) return false;
+  const tag = node.tagName;
+  if (tag === "BUTTON" || tag === "A" || tag === "SUMMARY") return true;
+  const role = node.getAttribute?.("role");
+  return role === "button" || role === "link" || role === "tab";
+}
+
 document.addEventListener("keydown", (e) => {
   // Escape ALWAYS prevents default so browsers never abort EventSource SSE!
   if (e.key === "Escape") {
@@ -8241,6 +8376,7 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.mode === "picker") {
+    if (trapModalTab($("picker-modal"), e)) return;
     const isIjkl = state.keymap.preset === "ijkl";
     const downCtrl = isIjkl ? e.key === "n" || e.key === "k" : e.key === "n" || e.key === "j";
     const upCtrl = isIjkl ? e.key === "p" || e.key === "i" : e.key === "p" || e.key === "k";
@@ -8262,6 +8398,7 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.mode === "sheet") {
+    if (trapModalTab($("sheet-modal"), e)) return;
     if (
       state.sheetTag === "help" &&
       e.key === "?" &&
@@ -8274,7 +8411,8 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  const tag = document.activeElement?.tagName;
+  const activeEl = document.activeElement;
+  const tag = activeEl?.tagName;
   if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
 
@@ -8302,6 +8440,11 @@ document.addEventListener("keydown", (e) => {
     // it is an ordinary key, handled below.
   }
 
+  // Let native interactive controls keep Enter and Space activation.
+  if (!state.chord && (key === "Enter" || key === " ") && isInteractiveControl(activeEl)) {
+    return;
+  }
+
   // Single-key permission option disposition (`1`..`3`) in Inbox NORMAL mode
   if (!state.chord && state.railMode === "inbox" && (key === "1" || key === "2" || key === "3")) {
     const item = pointItem();
@@ -8315,8 +8458,15 @@ document.addEventListener("keydown", (e) => {
 
   // NORMAL mode single-key and multi-key (gg, gx) dispatch
   const candidate = state.chord ? `${state.chord}${key}` : key;
-  const direct = state.keymap.normal[candidate];
+  const direct = Object.hasOwn(state.keymap.normal, candidate)
+    ? state.keymap.normal[candidate]
+    : undefined;
   if (direct) {
+    // Keep Shift+Tab and general Tab focus traversal free; only use Tab to
+    // fold/unfold when focus is on #rail-list pointing at a section row.
+    if (key === "Tab" && (e.shiftKey || (direct === "section.toggle" && (activeEl !== $("rail-list") || pointItem()?.kind !== "section")))) {
+      return;
+    }
     e.preventDefault();
     if (state.chord) {
       state.chord = "";
@@ -8347,7 +8497,8 @@ document.addEventListener("click", (e) => {
 
 // Mouse hover detail popover (with 240ms intent delay)
 document.addEventListener("mouseover", (e) => {
-  if (state.hoverPinned) return;
+  if (state.hoverPinned || state.mode === "picker" || state.mode === "sheet") return;
+  if (e.target.closest?.("#hover-card")) return;
   const target = e.target.closest?.("[data-entity]");
   if (!target) return;
   clearTimeout(hoverTimer);
@@ -8612,6 +8763,7 @@ $("graph").addEventListener("keydown", (e) => {
   const node = e.target.closest?.(".node");
   if (!node) return;
   e.preventDefault();
+  e.stopPropagation();
   openSvgNode(node);
 });
 addEventListener("hashchange", () => {
