@@ -174,3 +174,154 @@ test("a paste of several lines is one line in a one-line box", () => {
   assert.equal(textBoxOneLine("a\n  b\r\n\r\nc"), "a b c");
   assert.equal(textBoxOneLine("as it is"), "as it is");
 });
+
+test("scroll only syncs mirror offsets and unchanged caret events skip list/hint DOM rebuilds", () => {
+  type Listener = (event?: Record<string, unknown>) => void;
+  class FakeNode {
+    tag: string;
+    className = "";
+    value = "";
+    placeholder = "";
+    textContent = "";
+    hidden = false;
+    disabled = false;
+    selectionStart = 0;
+    selectionEnd = 0;
+    scrollTop = 0;
+    scrollLeft = 0;
+    children: (FakeNode | string)[] = [];
+    listeners = new Map<string, Listener[]>();
+    replaceCalls = 0;
+    scrollIntoViewCalls = 0;
+
+    constructor(tag: string) {
+      this.tag = tag;
+    }
+    get childElementCount() {
+      return this.children.filter((c) => c instanceof FakeNode).length;
+    }
+    setAttribute() {}
+    append(...nodes: (FakeNode | string)[]) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes: (FakeNode | string)[]) {
+      this.replaceCalls += 1;
+      this.children = [...nodes];
+    }
+    addEventListener(type: string, fn: Listener) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    dispatch(type: string, event: Record<string, unknown> = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn({ preventDefault() {}, stopPropagation() {}, ...event });
+    }
+    setSelectionRange(start: number, end: number) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+    focus() {
+      fakeDoc.activeElement = this;
+      this.dispatch("focus");
+    }
+    scrollIntoView() {
+      this.scrollIntoViewCalls += 1;
+    }
+    findByClass(cls: string): FakeNode | null {
+      if (this.className.split(" ").includes(cls)) return this;
+      for (const c of this.children) {
+        if (c instanceof FakeNode) {
+          const hit = c.findByClass(cls);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+    querySelector(sel: string): FakeNode | null {
+      return sel.startsWith(".") ? this.findByClass(sel.slice(1)) : null;
+    }
+  }
+
+  const fakeDoc: { activeElement: FakeNode | null; createElement: (tag: string) => FakeNode } = {
+    activeElement: null,
+    createElement: (tag: string) => new FakeNode(tag),
+  };
+  const domRealm = vm.createContext({ document: fakeDoc });
+  vm.runInContext(
+    readFileSync(new URL("../web/textbox.js", import.meta.url), "utf8"),
+    domRealm,
+    { filename: "textbox.js" },
+  );
+
+  let completeCalls = 0;
+  const box = domRealm.createTextBox({
+    lines: "many",
+    submit: "send",
+    complete: (text: string, caret: number) => {
+      completeCalls += 1;
+      if (!text.startsWith("@")) return null;
+      return {
+        items: [
+          { token: "@pr#1", label: "First PR", badge: "PR" },
+          { token: "@pr#2", label: "Second PR", badge: "PR" },
+        ],
+        take: (item: { token: string }) => ({ text: `${item.token} `, caret: item.token.length + 1 }),
+      };
+    },
+  });
+
+  const root = box.node as FakeNode;
+  const input = box.input as FakeNode;
+  const mirror = root.findByClass("textbox-mirror")!;
+  const listed = root.findByClass("textbox-menu")!;
+  const offered = root.findByClass("textbox-suggestions")!;
+  const hints = root.findByClass("textbox-hints")!;
+
+  input.focus();
+  box.suggest(["Only the parser", "Only the tests"]);
+  input.value = "Only";
+  input.setSelectionRange(4, 4);
+  input.dispatch("input");
+
+  const snap = () => ({
+    listed: listed.replaceCalls,
+    offered: offered.replaceCalls,
+    hints: hints.replaceCalls,
+    complete: completeCalls,
+  });
+
+  // 20 scroll events sync mirror offsets without rebuilding any list/hint DOM or re-querying completions.
+  const beforeScroll = snap();
+  for (let i = 1; i <= 20; i += 1) {
+    input.scrollTop = i * 12;
+    input.scrollLeft = i * 4;
+    input.dispatch("scroll");
+  }
+  assert.equal(mirror.scrollTop, 240);
+  assert.equal(mirror.scrollLeft, 80);
+  assert.deepEqual(snap(), beforeScroll);
+
+  // Unchanged keyup/mouseup/select events skip list and hint DOM replacement.
+  for (const ev of ["keyup", "mouseup", "select"]) input.dispatch(ev);
+  assert.deepEqual(snap(), beforeScroll);
+
+  // Opening completions updates menu + hints once; subsequent keyup after ArrowDown does not rebuild.
+  input.value = "@p";
+  input.setSelectionRange(2, 2);
+  input.dispatch("input");
+  assert.equal(listed.hidden, false);
+  const afterOpen = snap();
+  input.dispatch("keydown", { key: "ArrowDown", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false });
+  assert.equal(listed.replaceCalls, afterOpen.listed + 1);
+  assert.equal(hints.replaceCalls, afterOpen.hints);
+  const afterDown = snap();
+  input.dispatch("keyup");
+  assert.equal(listed.replaceCalls, afterDown.listed);
+  assert.equal(hints.replaceCalls, afterDown.hints);
+
+  // Clicking the picked row applies the completion via the latest menu closure.
+  const secondRow = listed.children[1] as FakeNode;
+  secondRow.dispatch("mousedown");
+  assert.equal(input.value, "@pr#2 ");
+  assert.equal(listed.hidden, true);
+});

@@ -132,20 +132,28 @@ function mdRun(text, at, ch) {
 }
 
 /** Start of the first run of exactly `length` backticks at or after `from`, or -1. */
-function mdBacktickRun(text, from, length) {
+function mdBacktickRun(text, from, length, deadBacktick) {
+  if (deadBacktick) {
+    const deadFrom = deadBacktick.get(length);
+    if (deadFrom !== undefined && from >= deadFrom) return -1;
+  }
   let at = text.indexOf("`", from);
   while (at >= 0) {
     const run = mdRun(text, at, "`");
     if (run === length) return at;
     at = text.indexOf("`", at + run);
   }
+  if (deadBacktick) {
+    const prev = deadBacktick.get(length);
+    if (prev === undefined || from < prev) deadBacktick.set(length, from);
+  }
   return -1;
 }
 
 /** Index just past the code span opening at `at`, or past its backticks when it never closes. */
-function mdSkipCodeSpan(text, at) {
+function mdSkipCodeSpan(text, at, deadBacktick) {
   const run = mdRun(text, at, "`");
-  const close = mdBacktickRun(text, at + run, run);
+  const close = mdBacktickRun(text, at + run, run, deadBacktick);
   return close < 0 ? at + run : close + run;
 }
 
@@ -331,11 +339,12 @@ function mdRowCells(line) {
   if (row.startsWith("|")) row = row.slice(1);
   if (row.endsWith("|") && !row.endsWith("\\|")) row = row.slice(0, -1);
   const cells = [];
+  const deadBacktick = new Map();
   let cellStart = 0;
   let i = 0;
   while (i < row.length) {
     if (row[i] === "\\") i += 2;
-    else if (row[i] === "`") i = mdSkipCodeSpan(row, i);
+    else if (row[i] === "`") i = mdSkipCodeSpan(row, i, deadBacktick);
     else {
       if (row[i] === "|") {
         cells.push(row.slice(cellStart, i));
@@ -419,6 +428,13 @@ function parseInline(text) {
     plain = "";
     out.push(node);
   };
+  // Memoized lookahead bounds keep unmatched delimiters linear in `text.length`.
+  const memo = {
+    deadBacktick: new Map(),
+    deadEmphasis: new Map(),
+    brackets: undefined,
+    lastCloseParen: undefined,
+  };
 
   let i = 0;
   while (i < text.length) {
@@ -442,7 +458,7 @@ function parseInline(text) {
       }
     } else if (ch === "`") {
       const run = mdRun(text, i, "`");
-      const close = mdBacktickRun(text, i + run, run);
+      const close = mdBacktickRun(text, i + run, run, memo.deadBacktick);
       if (close < 0) plain += "`".repeat(run);
       else push({ type: "code", text: mdCodeSpanText(text.slice(i + run, close)) });
       i = close < 0 ? i + run : close + run;
@@ -458,7 +474,7 @@ function parseInline(text) {
       }
     } else if (ch === "[" || (ch === "!" && text[i + 1] === "[")) {
       const image = ch === "!";
-      const link = mdLinkAt(text, image ? i + 1 : i);
+      const link = mdLinkAt(text, image ? i + 1 : i, memo);
       if (link) {
         // Images are not fetched; their alt text links to them.
         const children = image
@@ -471,7 +487,7 @@ function parseInline(text) {
         i += 1;
       }
     } else if (ch === "*" || ch === "_" || ch === "~") {
-      const span = mdEmphasisAt(text, i);
+      const span = mdEmphasisAt(text, i, memo);
       if (span) {
         push({ type: span.tag, children: parseInline(text.slice(span.from, span.to)) });
         i = span.end;
@@ -500,27 +516,62 @@ function mdCodeSpanText(raw) {
   return padded ? code.slice(1, -1) : code;
 }
 
-/** The inline link whose `[` is at `at`: its label, destination and end, or null. */
-function mdLinkAt(text, at) {
-  let depth = 0;
-  let i = at;
+/** Pairs every `[` in `text` with its matching `]` in one pass, skipping escapes and code spans. */
+function mdBracketMatches(text, deadBacktick) {
+  const matches = new Map();
+  const stack = [];
+  let i = 0;
   while (i < text.length) {
     const ch = text[i];
     if (ch === "\\") i += 2;
-    else if (ch === "`") i = mdSkipCodeSpan(text, i);
+    else if (ch === "`") i = mdSkipCodeSpan(text, i, deadBacktick);
     else {
-      if (ch === "[") depth += 1;
-      else if (ch === "]") depth -= 1;
-      if (depth === 0) break;
+      if (ch === "[") stack.push(i);
+      else if (ch === "]" && stack.length > 0) matches.set(stack.pop(), i);
       i += 1;
     }
   }
-  if (text[i] !== "]" || text[i + 1] !== "(") return null;
-  MD_LINK_TAIL.lastIndex = i + 2;
+  return matches;
+}
+
+/** The inline link whose `[` is at `at`: its label, destination and end, or null. */
+function mdLinkAt(text, at, memo) {
+  let close;
+  if (memo) {
+    if (memo.brackets === undefined) {
+      memo.lastCloseParen = text.lastIndexOf(")");
+      memo.brackets =
+        memo.lastCloseParen > at && text.indexOf("](", at) >= 0
+          ? mdBracketMatches(text, memo.deadBacktick)
+          : null;
+    }
+    if (!memo.brackets) return null;
+    close = memo.brackets.get(at);
+    if (close === undefined || text[close + 1] !== "(" || close + 2 > memo.lastCloseParen) {
+      return null;
+    }
+  } else {
+    let depth = 0;
+    let i = at;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "\\") i += 2;
+      else if (ch === "`") i = mdSkipCodeSpan(text, i);
+      else {
+        if (ch === "[") depth += 1;
+        else if (ch === "]") depth -= 1;
+        if (depth === 0) break;
+        i += 1;
+      }
+    }
+    if (text[i] !== "]" || text[i + 1] !== "(") return null;
+    close = i;
+  }
+  MD_LINK_TAIL.lastIndex = close + 2;
   const m = MD_LINK_TAIL.exec(text);
   if (!m) return null;
   const url = (m[1] ?? m[2]).replace(/\\([!-/:-@[-`{-~])/g, "$1");
-  return { label: text.slice(at + 1, i), url, end: MD_LINK_TAIL.lastIndex };
+  return { label: text.slice(at + 1, close), url, end: MD_LINK_TAIL.lastIndex };
 }
 
 /**
@@ -529,7 +580,7 @@ function mdLinkAt(text, at) {
  * short: an opener is followed by a non-space, a closer preceded by one, and
  * `_` does not open or close inside a word, so `snake_case_name` is plain.
  */
-function mdEmphasisAt(text, at) {
+function mdEmphasisAt(text, at, memo) {
   const ch = text[at];
   const run = mdRun(text, at, ch);
   if (ch === "~" && run !== 2) return null;
@@ -538,7 +589,16 @@ function mdEmphasisAt(text, at) {
   if (after === undefined || MD_SPACE.test(after)) return null;
   if (ch === "_" && MD_WORD.test(text[at - 1] ?? "")) return null;
 
+  const deadKey = `${ch}${width}`;
+  if (memo) {
+    const deadFrom = memo.deadEmphasis.get(deadKey);
+    if (deadFrom !== undefined && at + run >= deadFrom) return null;
+  }
+
   let j = at + run;
+  // Past the last closed code span skipped here, no closer exists for `deadKey`
+  // anywhere to the end of `text` (safe even if an autolink earlier held `` ` ``).
+  let safeFrom = j;
   while (j < text.length) {
     const c = text[j];
     if (c === "\\") {
@@ -546,7 +606,9 @@ function mdEmphasisAt(text, at) {
       continue;
     }
     if (c === "`") {
-      j = mdSkipCodeSpan(text, j);
+      const next = mdSkipCodeSpan(text, j, memo?.deadBacktick);
+      if (next > j + mdRun(text, j, "`")) safeFrom = next;
+      j = next;
       continue;
     }
     if (c !== ch) {
@@ -566,6 +628,10 @@ function mdEmphasisAt(text, at) {
       return { tag, from: at + width, to, end: to + width };
     }
     j += close;
+  }
+  if (memo) {
+    const prev = memo.deadEmphasis.get(deadKey);
+    if (prev === undefined || safeFrom < prev) memo.deadEmphasis.set(deadKey, safeFrom);
   }
   return null;
 }

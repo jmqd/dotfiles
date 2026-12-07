@@ -208,3 +208,46 @@ test("plain text links URLs, absolute paths and repo refs, not fragments after a
     assert.deepEqual(linkTokens(text), [{ type: "text", text }], text);
   }
 });
+
+test("unmatched delimiters and brackets do not hide later valid constructs", () => {
+  assert.equal(show("[[a](https://x.dev)"), "<p>[<a https://x.dev>a</a></p>");
+  assert.equal(show("*a ``b`` c ``d"), "<p>*a <c>b</c> c ``d</p>");
+  assert.equal(show("*a <https://x.dev/`> *b* `"), "<p>*a <a https://x.dev/`>https://x.dev/`</a> <em>b</em> `</p>");
+});
+
+test("pathological 8 KB unclosed inline delimiters stay linear and preserve semantics", () => {
+  const cases: Array<[string, string, (blocks: Block[]) => void]> = [
+    ["unclosed *", "*a ".repeat(2800), (b) => assert.equal(b[0].content!.length, 1)],
+    ["unclosed **", "**a ".repeat(2200), (b) => assert.equal(b[0].content!.length, 1)],
+    ["unclosed _", "_a ".repeat(2800), (b) => assert.equal(b[0].content!.length, 1)],
+    ["unclosed ~~", "~~a ".repeat(2200), (b) => assert.equal(b[0].content!.length, 1)],
+    [
+      "unclosed distinct backticks",
+      Array.from({ length: 120 }, (_, n) => `${"`".repeat(n + 1)}x `).join(""),
+      (b) => assert.equal(b[0].content!.length, 1),
+    ],
+    [
+      "unclosed * with unclosed backticks",
+      `${"*a ".repeat(1400)}\`\`\` ${"*a ".repeat(1400)}`,
+      (b) => assert.equal(b[0].content!.length, 1),
+    ],
+    ["unclosed [", "[".repeat(8200), (b) => assert.equal(b[0].content!.length, 1)],
+    [
+      "unclosed [ before link",
+      `${"[".repeat(4000)}a](https://x.dev)`,
+      (b) => {
+        const last = b[0].content![b[0].content!.length - 1];
+        assert.equal(last.type, "link");
+        assert.equal(last.url, "https://x.dev");
+      },
+    ],
+    ["unclosed ](", "[a](".repeat(2200), (b) => assert.equal(b[0].content!.length, 1)],
+  ];
+  for (const [label, input, verify] of cases) {
+    const start = performance.now();
+    const blocks = parseMarkdown(input);
+    const elapsed = performance.now() - start;
+    verify(blocks);
+    assert.ok(elapsed < 100, `${label} took ${elapsed.toFixed(1)}ms`);
+  }
+});

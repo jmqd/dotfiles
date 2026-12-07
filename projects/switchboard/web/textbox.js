@@ -218,6 +218,10 @@ function createTextBox(options) {
   let menu = null;
   // Esc closed the list: it stays closed until something more is typed.
   let menuShut = false;
+  // Signatures of the last rendered lists so unchanged caret moves skip DOM rebuilds.
+  let lastMenuSig = null;
+  let lastOfferedSig = null;
+  let lastHintsSig = null;
 
   /** The suggestion that fits what the box holds, while the caret stands at the end of it. */
   const shown = () => {
@@ -251,47 +255,60 @@ function createTextBox(options) {
   const draw = () => {
     const text = input.value;
     ghost = shown();
-    typed.textContent = text;
-    rest.textContent = ghost ? ghost.rest : "";
+    const nextRest = ghost ? ghost.rest : "";
+    const nextPlaceholder = ghost ? "" : placeholder;
+    if (typed.textContent !== text) typed.textContent = text;
+    if (rest.textContent !== nextRest) rest.textContent = nextRest;
     // The placeholder would lie over a suggestion shown in an empty box.
-    input.placeholder = ghost ? "" : placeholder;
+    if (input.placeholder !== nextPlaceholder) input.placeholder = nextPlaceholder;
     mirror.scrollTop = input.scrollTop;
     mirror.scrollLeft = input.scrollLeft;
 
-    listed.replaceChildren(
-      ...(menu ? menu.items : []).map((item, index) => {
-        const row = make("li", index === menu.at ? "is-picked" : "");
-        const token = make("span", "textbox-menu-token");
-        token.textContent = item.token;
-        const label = make("strong", "textbox-menu-label");
-        label.textContent = item.label;
-        row.append(token, label);
-        if (item.badge) {
-          const badge = make("span", "grey-pill");
-          badge.textContent = item.badge;
-          row.append(badge);
-        }
-        // Before the field loses the caret to the press.
-        row.addEventListener("mousedown", (e) => {
-          e.preventDefault();
-          takeFromMenu(item);
-        });
-        return row;
-      }),
-    );
-    listed.hidden = !menu;
-    listed.querySelector(".is-picked")?.scrollIntoView({ block: "nearest" });
+    const menuSig = menu
+      ? JSON.stringify([menu.at, menu.items.map((item) => [item.token, item.label, item.badge ?? ""])])
+      : "";
+    if (menuSig !== lastMenuSig) {
+      lastMenuSig = menuSig;
+      listed.replaceChildren(
+        ...(menu ? menu.items : []).map((item, index) => {
+          const row = make("li", index === menu.at ? "is-picked" : "");
+          const token = make("span", "textbox-menu-token");
+          token.textContent = item.token;
+          const label = make("strong", "textbox-menu-label");
+          label.textContent = item.label;
+          row.append(token, label);
+          if (item.badge) {
+            const badge = make("span", "grey-pill");
+            badge.textContent = item.badge;
+            row.append(badge);
+          }
+          // Before the field loses the caret to the press.
+          row.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            if (menu?.items[index]) takeFromMenu(menu.items[index]);
+          });
+          return row;
+        }),
+      );
+      listed.hidden = !menu;
+      if (menu) listed.querySelector(".is-picked")?.scrollIntoView({ block: "nearest" });
+    }
 
-    offered.replaceChildren(
-      ...(ghost && ghost.candidates.length > 1 ? textBoxReach(ghost) : []).map((row) => {
-        const item = make("li", row.picked ? "is-picked" : "");
-        const keys = make("kbd", "");
-        keys.textContent = row.keys;
-        item.append(keys, row.suggestion);
-        return item;
-      }),
-    );
-    offered.hidden = offered.childElementCount === 0;
+    const offeredRows = ghost && ghost.candidates.length > 1 ? textBoxReach(ghost) : [];
+    const offeredSig = offeredRows.length > 0 ? JSON.stringify(offeredRows) : "";
+    if (offeredSig !== lastOfferedSig) {
+      lastOfferedSig = offeredSig;
+      offered.replaceChildren(
+        ...offeredRows.map((row) => {
+          const item = make("li", row.picked ? "is-picked" : "");
+          const keys = make("kbd", "");
+          keys.textContent = row.keys;
+          item.append(keys, row.suggestion);
+          return item;
+        }),
+      );
+      offered.hidden = offeredRows.length === 0;
+    }
 
     const box = {
       lines,
@@ -302,16 +319,21 @@ function createTextBox(options) {
       ghost,
       menu: menu && { count: menu.items.length, at: menu.at },
     };
-    // Each key stays with what it does when the line breaks.
-    hints.replaceChildren(
-      ...textBoxHints(box).map(([key, does]) => {
-        const hint = make("span", "textbox-hint");
-        const cap = make("kbd", "");
-        cap.textContent = key;
-        hint.append(cap, ` ${does}`);
-        return hint;
-      }),
-    );
+    const nextHints = textBoxHints(box);
+    const hintsSig = JSON.stringify(nextHints);
+    if (hintsSig !== lastHintsSig) {
+      lastHintsSig = hintsSig;
+      // Each key stays with what it does when the line breaks.
+      hints.replaceChildren(
+        ...nextHints.map(([key, does]) => {
+          const hint = make("span", "textbox-hint");
+          const cap = make("kbd", "");
+          cap.textContent = key;
+          hint.append(cap, ` ${does}`);
+          return hint;
+        }),
+      );
+    }
   };
 
   const set = (text) => {
@@ -404,12 +426,16 @@ function createTextBox(options) {
   // The caret moves without the text changing. A suggestion shows only
   // while the caret stands at the end, and a list of completions only
   // while it stands in the word they complete.
-  for (const moved of ["keyup", "mouseup", "select", "scroll"]) {
+  for (const moved of ["keyup", "mouseup", "select"]) {
     input.addEventListener(moved, () => {
       if (menu) menu = completing();
       draw();
     });
   }
+  input.addEventListener("scroll", () => {
+    mirror.scrollTop = input.scrollTop;
+    mirror.scrollLeft = input.scrollLeft;
+  });
   input.addEventListener("focus", () => {
     draw();
     options.onFocus?.();
