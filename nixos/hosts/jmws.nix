@@ -47,6 +47,9 @@ in
 
   # Use the systemd-boot EFI boot loader.
   boot.loader.systemd-boot.enable = true;
+  # The 253 MiB ESP fits about five kernel+initrd pairs (~43 MiB each).
+  # Four entries plus the new one written during install stays under that.
+  boot.loader.systemd-boot.configurationLimit = 4;
   boot.loader.efi.canTouchEfiVariables = true;
 
   networking.hostName = "jmws";
