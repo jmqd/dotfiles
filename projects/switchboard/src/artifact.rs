@@ -56,7 +56,12 @@ pub fn artifact_id(path: &str) -> String {
 
 fn classify_artifact(path: &Path) -> Option<ArtifactKind> {
     let path_str = path.to_str()?;
-    for noisy_dir in ["/.system_generated/", "/node_modules/", "/.git/", "/target/"] {
+    for noisy_dir in [
+        "/.system_generated/",
+        "/node_modules/",
+        "/.git/",
+        "/target/",
+    ] {
         if path_str.contains(noisy_dir) {
             return None;
         }
@@ -82,9 +87,17 @@ fn classify_artifact(path: &Path) -> Option<ArtifactKind> {
             let lower_path = path_str.to_ascii_lowercase();
             let is_plan = lower_path.contains("/plans/")
                 || lower_path.contains("/brain/")
-                || ["plan", "blueprint", "spec", "design", "review", "walkthrough", "task"]
-                    .iter()
-                    .any(|kw| lower_name.contains(kw));
+                || [
+                    "plan",
+                    "blueprint",
+                    "spec",
+                    "design",
+                    "review",
+                    "walkthrough",
+                    "task",
+                ]
+                .iter()
+                .any(|kw| lower_name.contains(kw));
             Some(if is_plan {
                 ArtifactKind::Plan
             } else {
@@ -121,7 +134,12 @@ fn extract_title(path: &Path, kind: ArtifactKind) -> String {
     let Ok(read) = file.read(&mut buf) else {
         return fallback;
     };
-    let head = String::from_utf8_lossy(&buf[..read]);
+    let end = if read == HEADING_PROBE_BYTES {
+        utf8_boundary_len(&buf[..read])
+    } else {
+        read
+    };
+    let head = String::from_utf8_lossy(&buf[..end]);
     for line in head.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed
@@ -189,9 +207,9 @@ pub fn collect_artifacts(
             let Some(path_str) = candidate.to_str() else {
                 continue;
             };
-            let entry = by_path.entry(path_str.to_owned()).or_insert_with(|| {
-                (kind, BTreeSet::new(), view.workstream_id.clone())
-            });
+            let entry = by_path
+                .entry(path_str.to_owned())
+                .or_insert_with(|| (kind, BTreeSet::new(), view.workstream_id.clone()));
             entry.1.insert(view.id.clone());
             if entry.2.is_none() && view.workstream_id.is_some() {
                 entry.2.clone_from(&view.workstream_id);
@@ -231,6 +249,22 @@ pub fn collect_artifacts(
     out
 }
 
+/// Length of `bytes` excluding any trailing incomplete UTF-8 sequence created
+/// when slicing raw bytes at a fixed byte limit.
+fn utf8_boundary_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut start = bytes.len() - 1;
+    while start > 0 && bytes.len() - start < 4 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    match std::str::from_utf8(&bytes[start..]) {
+        Err(err) if err.valid_up_to() == 0 && err.error_len().is_none() => start,
+        _ => bytes.len(),
+    }
+}
+
 pub fn read_artifact_detail(artifact: &ArtifactView) -> Result<ArtifactDetailView, String> {
     let mut file = File::open(&artifact.path)
         .map_err(|err| format!("cannot read {}: {err}", artifact.display_path))?;
@@ -242,6 +276,7 @@ pub fn read_artifact_detail(artifact: &ArtifactView) -> Result<ArtifactDetailVie
     let truncated = buf.len() > MAX_ARTIFACT_BYTES;
     if truncated {
         buf.truncate(MAX_ARTIFACT_BYTES);
+        buf.truncate(utf8_boundary_len(&buf));
     }
     let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(ArtifactDetailView {
@@ -291,7 +326,11 @@ mod tests {
     fn extracts_markdown_h1_title_and_reads_bounded_detail() {
         let dir = tempfile::tempdir().unwrap();
         let plan = dir.path().join("implementation_plan.md");
-        fs::write(&plan, "\n# Distributed Lease Protocol\n\n## Goals\n- Fast\n").unwrap();
+        fs::write(
+            &plan,
+            "\n# Distributed Lease Protocol\n\n## Goals\n- Fast\n",
+        )
+        .unwrap();
         assert_eq!(
             extract_title(&plan, ArtifactKind::Plan),
             "Distributed Lease Protocol"
@@ -309,5 +348,45 @@ mod tests {
         let detail = read_artifact_detail(&view).unwrap();
         assert!(!detail.truncated);
         assert!(detail.content.contains("## Goals"));
+    }
+
+    #[test]
+    fn truncating_large_multibyte_artifact_preserves_utf8_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        // Place a 3-byte char ('漢') and a 4-byte char ('🚀') straddling MAX_ARTIFACT_BYTES.
+        for (name, prefix_len, ch) in [
+            ("split_3byte.md", MAX_ARTIFACT_BYTES - 1, '漢'),
+            ("split_3byte_two.md", MAX_ARTIFACT_BYTES - 2, '漢'),
+            ("split_4byte.md", MAX_ARTIFACT_BYTES - 3, '🚀'),
+            ("exact_4byte.md", MAX_ARTIFACT_BYTES - 4, '🚀'),
+        ] {
+            let path = dir.path().join(name);
+            let mut text = "a".repeat(prefix_len);
+            text.push(ch);
+            text.push_str("tail");
+            fs::write(&path, &text).unwrap();
+            let view = ArtifactView {
+                id: artifact_id(path.to_str().unwrap()),
+                path: path.to_str().unwrap().to_owned(),
+                display_path: format!("~/{name}"),
+                title: name.into(),
+                kind: ArtifactKind::Doc,
+                sessions: vec!["s1".into()],
+                workstream_id: None,
+                modified: 1,
+            };
+            let detail = read_artifact_detail(&view).unwrap();
+            assert!(detail.truncated, "{name} should be truncated");
+            assert!(
+                !detail.content.contains('\u{FFFD}'),
+                "{name} must not end with replacement char"
+            );
+            assert!(detail.content.len() <= MAX_ARTIFACT_BYTES);
+            if prefix_len + ch.len_utf8() == MAX_ARTIFACT_BYTES {
+                assert!(detail.content.ends_with(ch));
+            } else {
+                assert_eq!(detail.content.len(), prefix_len);
+            }
+        }
     }
 }

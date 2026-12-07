@@ -246,7 +246,7 @@ fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
-    let mut chars = command.chars().peekable();
+    let mut chars = command.chars();
     let flush = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>| {
         if *in_word {
             words.push(std::mem::take(word));
@@ -255,13 +255,34 @@ fn shell_words(command: &str) -> Vec<String> {
     };
     while let Some(c) = chars.next() {
         match c {
-            '\'' | '"' => {
+            '\'' => {
                 in_word = true;
                 for inner in chars.by_ref() {
-                    if inner == c {
+                    if inner == '\'' {
                         break;
                     }
                     word.push(inner);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some('\n') => {}
+                            Some(escaped @ ('"' | '\\' | '$' | '`')) => word.push(escaped),
+                            Some(other) => {
+                                word.push('\\');
+                                word.push(other);
+                            }
+                            None => {
+                                word.push('\\');
+                                break;
+                            }
+                        },
+                        other => word.push(other),
+                    }
                 }
             }
             '\\' => {
@@ -309,7 +330,7 @@ fn collect_gh_calls(
     depth: usize,
     calls: &mut Vec<GhCall>,
 ) {
-    if !command.contains("gh ") {
+    if !command.contains("gh") {
         return;
     }
     let words = shell_words(command);
@@ -333,7 +354,10 @@ fn collect_gh_calls(
                 }
             }
         }
-        let Some(at) = segment.iter().position(|w| w == "gh") else {
+        let Some(at) = segment
+            .iter()
+            .position(|w| w.rsplit('/').next() == Some("gh"))
+        else {
             continue;
         };
         let args = &segment[at + 1..];
@@ -680,6 +704,39 @@ mod tests {
         );
         assert_eq!(targets(r#"echo "then run gh pr merge 5""#), []);
         assert_eq!(targets(r#"git commit -m "gh pr merge 5 was wrong""#), []);
+    }
+
+    #[test]
+    fn full_path_gh_and_escaped_double_quotes_in_shell_scripts_are_recognized() {
+        let calls = gh_calls(
+            r#"/nix/store/abc123-gh-2.70/bin/gh pr create --title "a \"b\"" && "/opt/homebrew/bin/gh" pr merge 12"#,
+            Some("acme/widgets"),
+        );
+        let got: Vec<_> = calls.iter().map(|c| (c.intent, c.target.clone())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Intent::Create, None),
+                (Intent::Act, Some(gh("acme/widgets", 12))),
+            ]
+        );
+
+        let nested = gh_calls(
+            r#"sh -c "echo \"foo bar\" && /usr/local/bin/gh pr merge 19 --squash""#,
+            Some("acme/widgets"),
+        );
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].intent, Intent::Act);
+        assert_eq!(nested[0].target, Some(gh("acme/widgets", 19)));
+
+        // Escaped quotes inside a non-shell command must still stay quoted text.
+        assert_eq!(
+            gh_calls(
+                r#"echo "say \"hi\" && gh pr merge 99""#,
+                Some("acme/widgets")
+            ),
+            []
+        );
     }
 
     #[test]

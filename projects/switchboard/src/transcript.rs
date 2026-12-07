@@ -515,9 +515,19 @@ impl Facts {
                 }
                 self.take_text(path, EdgeKind::Viewed, at);
             }
-            "edit" | "write" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit_file"
-            | "write_file" | "write_to_file" | "replace_file_content"
-            | "multi_replace_file_content" | "replace" | "apply_patch" => {
+            "edit"
+            | "write"
+            | "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "NotebookEdit"
+            | "edit_file"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "replace"
+            | "apply_patch" => {
                 for path in written_paths(arguments) {
                     self.record_written_path(path, ctx.cwd);
                 }
@@ -629,7 +639,8 @@ fn shell_quote_arg(arg: &str) -> String {
         return "''".to_owned();
     }
     if arg.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b'+')
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b'+')
     }) {
         return arg.to_owned();
     }
@@ -674,15 +685,27 @@ fn written_paths(arguments: &serde_json::Value) -> Vec<&str> {
 }
 
 /// `raw` as an absolute path with `.` and `..` resolved by name. Internal
-/// URLs such as `local://notes.md` are not files.
+/// URLs such as `local://notes.md` are not files; relative paths without an
+/// absolute `cwd` and other-user `~user` paths are ignored.
 fn absolute(raw: &str, cwd: &str) -> Option<String> {
     if raw.is_empty() || raw.contains("://") {
         return None;
     }
-    let joined = if raw.starts_with('/') || raw.starts_with('~') {
+    let joined = if raw.starts_with('/') {
         PathBuf::from(raw)
+    } else if raw == "~" {
+        std::env::home_dir().filter(|h| h.is_absolute())?
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::home_dir().filter(|h| h.is_absolute())?;
+        home.join(rest.trim_start_matches('/'))
+    } else if raw.starts_with('~') {
+        return None;
     } else {
-        Path::new(cwd).join(raw)
+        let base = Path::new(cwd);
+        if !base.is_absolute() {
+            return None;
+        }
+        base.join(raw)
     };
     let mut resolved = PathBuf::new();
     for part in joined.components() {
@@ -1056,5 +1079,72 @@ mod tests {
         let second = scan(&path, Some(first), &ctx).unwrap();
         let keys: Vec<String> = second.edges.iter().map(|e| e.key.canonical()).collect();
         assert_eq!(keys, ["a/b#2"]);
+    }
+
+    #[test]
+    fn written_paths_expand_tilde_and_skip_relative_without_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let write_call = |id: &str, file_path: &str| {
+            json!({
+                "type": "message",
+                "id": id,
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [{
+                        "type": "toolCall",
+                        "id": format!("c-{id}"),
+                        "name": "write",
+                        "arguments": {"path": file_path}
+                    }]
+                }
+            })
+            .to_string()
+                + "\n"
+        };
+        let content = write_call("1", "~/plans/../plans/design.md")
+            + &write_call("2", "~otheruser/secret.md")
+            + &write_call("3", "relative/notes.md")
+            + &write_call("4", "/abs/dir/../file.rs")
+            + &write_call("5", "local://notes.md");
+        std::fs::write(&path, content).unwrap();
+
+        let no_cwd = scan(
+            &path,
+            None,
+            &Context {
+                default_repo: None,
+                human: true,
+                cwd: "",
+            },
+        )
+        .unwrap();
+        let home = std::env::home_dir().expect("HOME must be set in test environment");
+        let expected_tilde = home.join("plans/design.md").to_str().unwrap().to_owned();
+        assert!(no_cwd.files_written.contains(&expected_tilde));
+        assert!(no_cwd.files_written.contains("/abs/file.rs"));
+        assert!(!no_cwd.files_written.contains("relative/notes.md"));
+        assert!(!no_cwd.files_written.contains("~otheruser/secret.md"));
+        assert_eq!(no_cwd.files_written.len(), 2);
+
+        let with_cwd = scan(
+            &path,
+            None,
+            &Context {
+                default_repo: None,
+                human: true,
+                cwd: "/work/repo",
+            },
+        )
+        .unwrap();
+        assert!(
+            with_cwd
+                .files_written
+                .contains("/work/repo/relative/notes.md")
+        );
+        assert!(with_cwd.files_written.contains(&expected_tilde));
+        assert!(with_cwd.files_written.contains("/abs/file.rs"));
+        assert_eq!(with_cwd.files_written.len(), 3);
     }
 }

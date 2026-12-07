@@ -312,17 +312,23 @@ pub async fn resolve_batch(
                         &repository["pullRequests"]
                     };
                     let nodes = conn["nodes"].as_array().map_or(&[][..], Vec::as_slice);
-                    // Prefer an open or draft PR over a newer closed/merged PR on a reused branch.
+                    // Nodes arrive newest-first (CREATED_AT DESC); prefer open/draft
+                    // over closed/merged, breaking ties toward the earlier (newest) node.
                     let chosen = nodes
                         .iter()
-                        .filter_map(|node| {
+                        .enumerate()
+                        .filter_map(|(idx, node)| {
                             let src = source(node)?;
                             let number = node["number"].as_u64()?;
-                            Some((number, src))
+                            Some((idx, number, src))
                         })
-                        .max_by_key(|(_, src)| {
-                            matches!(src.state, Some(State::Open | State::Draft))
-                        });
+                        .max_by_key(|(idx, _, src)| {
+                            (
+                                matches!(src.state, Some(State::Open | State::Draft)),
+                                std::cmp::Reverse(*idx),
+                            )
+                        })
+                        .map(|(_, number, src)| (number, src));
                     let found = chosen.map(|(number, src)| {
                         (
                             ObjectKey::GitHub {
@@ -707,6 +713,80 @@ mod tests {
         assert_eq!(
             parsed.anchors[1].label.as_deref(),
             Some("@alice · src/wal.rs:88 · Guard against double close here.")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_batch_prefers_open_then_newest_branch_pr_on_ties() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let pr_node = |number: u64, state: &str, is_draft: bool| {
+            json!({
+                "__typename": "PullRequest",
+                "number": number,
+                "title": format!("PR {number}"),
+                "prState": state,
+                "isDraft": is_draft,
+                "url": format!("https://github.com/acme/widgets/pull/{number}"),
+                "headRefName": "feat/reuse",
+                "baseRefName": "main"
+            })
+        };
+        let payload = json!({
+            "data": {
+                "r0": {
+                    "b0": {
+                        "nodes": [
+                            pr_node(20, "MERGED", false),
+                            pr_node(10, "MERGED", false)
+                        ]
+                    },
+                    "b1": {
+                        "nodes": [
+                            pr_node(30, "OPEN", false),
+                            pr_node(25, "OPEN", true)
+                        ]
+                    },
+                    "b2": {
+                        "nodes": [
+                            pr_node(40, "CLOSED", false),
+                            pr_node(35, "OPEN", true),
+                            pr_node(32, "OPEN", false)
+                        ]
+                    }
+                }
+            }
+        });
+        let script = format!("#!/bin/sh\ncat <<'EOF'\n{payload}\nEOF\n");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let branches = vec![
+            ("acme/widgets".into(), "feat/all-merged".into()),
+            ("acme/widgets".into(), "feat/two-open".into()),
+            ("acme/widgets".into(), "feat/closed-then-open".into()),
+        ];
+        let result = resolve_batch(&gh, &[], &branches, false).await.unwrap();
+        let picked: Vec<(String, Option<u64>)> = result
+            .branches
+            .into_iter()
+            .map(|((_, branch), found)| {
+                let num = found.map(|(key, _)| match key {
+                    ObjectKey::GitHub { number, .. } => number,
+                    other => panic!("unexpected key: {other:?}"),
+                });
+                (branch, num)
+            })
+            .collect();
+        assert_eq!(
+            picked,
+            vec![
+                ("feat/all-merged".into(), Some(20)),
+                ("feat/two-open".into(), Some(30)),
+                ("feat/closed-then-open".into(), Some(35)),
+            ]
         );
     }
 }
