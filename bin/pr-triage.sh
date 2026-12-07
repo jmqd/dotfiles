@@ -6,7 +6,10 @@
 set -u
 
 say() { printf '%s: %s\n' "${0##*/}" "$1" >&2; }
-err() { say "error: $1"; exit 1; }
+err() {
+	say "error: $1"
+	exit 1
+}
 check_cmd() { command -v "$1" >/dev/null 2>&1; }
 need_cmd() { check_cmd "$1" || err "need '$1' (command not found)"; }
 
@@ -112,14 +115,23 @@ main() {
 	author="@me"
 	while [ $# -gt 0 ]; do
 		case "$1" in
-		-h | --help) usage; return 0 ;;
+		-h | --help)
+			usage
+			return 0
+			;;
 		--author)
 			[ $# -ge 2 ] || err "--author needs a login"
 			author="$2"
 			shift 2
 			;;
-		--) shift; break ;;
-		-*) usage >&2; err "unknown option: $1" ;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			usage >&2
+			err "unknown option: $1"
+			;;
 		*) break ;;
 		esac
 	done

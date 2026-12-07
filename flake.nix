@@ -386,6 +386,7 @@
             "bin/link-private-data.sh"
             "bin/lint-secrets.sh"
             "bin/omp-fan-out.sh"
+            "bin/pr-triage.sh"
             "bin/remove-nix-cache.sh"
             "bin/setup-git-hooks.sh"
             "bin/setup-homelab-ca.sh"
