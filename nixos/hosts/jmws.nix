@@ -236,13 +236,11 @@ in
       "ydotool"
     ];
     shell = pkgs.zsh;
-    # The Mac workstation's key, for deploying and checking jmws over the
-    # tailnet (the homelab's glass also depends on jmws's NAS).
+    # The Mac workstation's hybrid ML-DSA-44 + Ed25519 (post-quantum) key,
+    # for deploying and checking jmws over the tailnet (the homelab's glass
+    # also depends on jmws's NAS).
     openssh.authorizedKeys.keys = [
-      # Hybrid ML-DSA-44 + Ed25519 (post-quantum), preferred by the Mac's
-      # ssh config. The Ed25519 key stays as a fallback.
       "ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAVAajEDZvhtRIPczqSNOn85D+e9vCLLjFczS9u7oCeG7P91D7aVQ/ielEtcbaVQPRdF4OLilycOC1LC9gaAPysDP6unmoJKDQOIwXO1NXZ25NT24wWEN43mF3nZJ1ROMtwFNVOtypYxElfrzb+bT/kwrFrgBXqDaK1Wu+Pd5eFjmtEQQKNPuPd+79vjtpj2d6vM4MQ+ZeyMVKSPyar+0SVeXvU/r3fxv9NoE5mya+t9soruumzYIFrQaLjSOLN2wejutlSPv49V3foBRy9qbXUYNddy7kZP7oEsc8u4acfrrt/zDBcbnff71JuA1PmUTVE5xkkOvcfTjKd26PwO0DMKkPfDqyEEG10dS0zMqESVGwmlbWsHJZL2gyrbmQg+INXA832JyOKgCUFStQCVbDeBoP5GucEEciM/3Xi6PHbSr9YFF9Ox1lhydhug4q+Vfa4z19FzMDE6NLH8dH47N8/gFhdwGI3tcsiLZ6FymP8p/ZYKv+HyeBxPWmWdWtD/WEwmOA9Ytn0C+iFNzjWLzfQPgYSlaqkn3IY+sKpQFmHXXuVEheOrjUaFEYq2QgO6Ot3I7rmCi0SCzG3Pfl3rfapL2UjEXzx79yATgpKHQiQzhjscY0z1iWHqufc0RYPj9jl+9lunrPM6dCUaEkTO8C5pG3Vl4zGzBazmNjsmHyb2fN3lT1bbFRTXL0YgfqVS+oHJekhAr6aNO9AYBPHIuOyMqlm3ixTkBesigtfAZ4nCeCK38QeuPSTH0W1MoBq5rSGHXnUKDtKzFOJrzs2RDlpi4cnNjBr9+GoFnCSZkw4TuHnLU4TFTWgKFYG5g04Fr45FxYWxgXprzjT6Q+W5EQ0wrBfV7clSzAgY3BauwBBh9GPnGvrvapAgmjA0P/gndWwgLebpVKYqTGhdNzavwzyEf6rG4f8710sZspqDTjF29KqVkJiztabtUfCxaqbz2ZTxdptkbzzSopEuMM3sbQnKpb2O21U1TbnjscdN+GCnQZWsx3ntnx3+AhhxpL4Hjc6EyddkAZMEGYS1RrCD3OafPuReuMcq11DaqXgjP9aftN6f8la1qnp0ODvfARWXp2SgpLWYy2otRGrL3GF4b9a46TRc4Dd/wFX6mKNUtAFGhkrsD/s8CwWpUS0ialg7OvqZG4hKNmwSBmKC4w/NLpMT3uWEfSDPAKDb2WZ3Z7wTLqaZva3WpCfUgzwOcJopZuOaEa/6ULpc+SS91yNu27J1GVqHGYDDa2itXBvfdlJ+19V/HZN6UNYWJDU1UrObRxzClBLPFPPZVMG+8TUPVQBYtPaYqf8Xjxp6ua+lHV091H9e9LqyOxi9lzR/SdDnl4HWqVd00jp4l8LnDZLZ2jcgtUK+u1GEfDk8+fs3Nk5kVeW5EsFGCVtrB9FLCfhUYiQVX6bqyU47z3T9HqN+MgDm2b6WfnnzQQGo2cSws5nwFTaqCbaYUW54kZm8pHis0TzgE9Oe0J2fFwSkObGK5w96K1WJcvnMW+tatRLNHN7bI/sEycfurW5FZAh4C09JF5PPmxcmkXDdAj8PsT8CtXIqbTWNX9tOX/43a2yC+00MuHMuI41UA6kxUFTXRitCbMqBSbQEFzztU4tLn7JBqKwGnc4BCDESfGoGXo16YqmVhjyXimeFTaW0xso67+RPeaFuYr7Rv+gHgP+8LhhDc4xAJlqOzy/YI8TkQRMdKk29eMHZf+gSc4TB7a3W09blJoJGRvSf1jmkqwRfy0hrHX/SrscpNolPTg5mYqVocR3hxJhAH0xepEH2LJ7NsDt6LLs7 j@jm.dev"
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbIEICd9sWrub0CxLzE3DJQfr+x+r8fO3ZlhCj5rVgp j@jm.dev"
     ];
   };
 
