@@ -979,8 +979,10 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             Ok(())
         }
         DaemonAction::TriageMark { items, disposition } => {
-            let pairs: Vec<(String, String)> =
-                items.into_iter().map(|it| (it.key, it.state_digest)).collect();
+            let pairs: Vec<(String, String)> = items
+                .into_iter()
+                .map(|it| (it.key, it.state_digest))
+                .collect();
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             engine.mark_triage(&pairs, disposition).await?;
             println!("{}", actions::ok_response(None, None));
@@ -1095,7 +1097,10 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
                 &snap,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         DaemonAction::LinkNodes { a, b, note } => {
@@ -1385,8 +1390,14 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
-                    Ok(false) => {}
-                    Err(err) => eprintln!("cannot record watch evaluation: {err}"),
+                    Ok(false) => {
+                        // A freed concurrency slot may let queued watches start immediately.
+                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                    }
+                    Err(err) => {
+                        eprintln!("cannot record watch evaluation: {err}");
+                        start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                    }
                 }
             }
             Some(done) = review_rx.recv() => {
@@ -1424,6 +1435,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 http::Job::Mutate { mutation, reply } => {
                     let outcome = apply_mutation(&mut engine, *mutation).await;
                     if outcome.is_ok() {
+                        shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
                         publish(&mut engine, &shared).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
@@ -1723,6 +1735,9 @@ fn start_reviews(
     true
 }
 
+/// Maximum concurrent in-flight watch evaluations.
+const WATCH_EVAL_CALLS: usize = 4;
+
 /// Starts due edge-triggered watch evaluations on background tasks.
 fn start_watch_evals(
     engine: &mut Engine,
@@ -1731,41 +1746,53 @@ fn start_watch_evals(
     watch_tx: &mpsc::Sender<watch::WatchEvalFinished>,
 ) {
     let snap = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));
-    for due in engine.due_watch_evaluations(&snap).into_iter().take(4) {
+    for due in engine.due_watch_evaluations(&snap, WATCH_EVAL_CALLS) {
         let runner = runner.cloned();
         let shared = Arc::clone(shared);
+        let snap = Arc::clone(&snap);
         let tx = watch_tx.clone();
         tokio::spawn(async move {
-            let outcome =
-                watch::evaluate_watch(runner.as_deref(), &due.watch, &due.state_text).await;
-            let still_active = shared
-                .snapshot
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .graph
-                .watches
-                .iter()
-                .any(|w| w.id == due.watch.id && w.status == watch::WatchStatus::Active);
-            let delivery = if outcome.triggered && still_active {
-                let prompt_id = format!("watch-{}-{}", due.watch.id, due.watch.fire_count + 1);
-                Some(
-                    http::deliver_watch_prompt(
-                        &shared,
-                        &due.watch.target_session,
-                        outcome.prompt.clone(),
-                        prompt_id,
+            let watch_id = due.watch.id.clone();
+            let fingerprint = due.fingerprint.clone();
+            // Run evaluation and delivery in an inner task so a panic still
+            // reports completion and clears `watches_in_flight`.
+            let eval = tokio::spawn(async move {
+                let outcome =
+                    watch::evaluate_watch(runner.as_deref(), &due.watch, &snap, &due.state_text)
+                        .await;
+                let still_active = shared
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .graph
+                    .watches
+                    .iter()
+                    .any(|w| w.id == due.watch.id && w.status == watch::WatchStatus::Active);
+                let delivery = if outcome.triggered && still_active {
+                    let prompt_id = format!("watch-{}-{}", due.watch.id, due.watch.fire_count + 1);
+                    Some(
+                        http::deliver_watch_prompt(
+                            &shared,
+                            &due.watch.target_session,
+                            outcome.prompt.clone(),
+                            prompt_id,
+                        )
+                        .await,
                     )
-                    .await,
-                )
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
+                watch::WatchEvalResult::Evaluated { outcome, delivery }
+            });
+            let result = eval.await.unwrap_or_else(|err| {
+                eprintln!("watch evaluation for {watch_id} stopped: {err}");
+                watch::WatchEvalResult::Aborted
+            });
             drop(
                 tx.send(watch::WatchEvalFinished {
-                    watch_id: due.watch.id,
-                    fingerprint: due.fingerprint,
-                    outcome,
-                    delivery,
+                    watch_id,
+                    fingerprint,
+                    result,
                 })
                 .await,
             );

@@ -165,11 +165,19 @@ pub enum Job {
     },
 }
 
+/// Cached history snapshot paired with the live graph version at which it was
+/// built. `version: None` marks the cache stale while keeping the snapshot
+/// available for in-flight `?scope=history` reads.
+pub struct CachedHistory {
+    pub version: Option<u64>,
+    pub snapshot: Arc<Snapshot>,
+}
+
 pub struct Shared {
     /// Open sessions.
     pub snapshot: RwLock<Arc<Snapshot>>,
     /// The history list as last built; object lookups in it refer to this.
-    pub history: RwLock<Option<Arc<Snapshot>>>,
+    pub history: RwLock<Option<CachedHistory>>,
     pub version: watch::Sender<u64>,
     pub jobs: mpsc::Sender<Job>,
     /// `Host` header values that name this server.
@@ -248,7 +256,21 @@ impl Shared {
                 .history
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+                .as_ref()
+                .map(|cached| Arc::clone(&cached.snapshot)),
+        }
+    }
+
+    /// Marks any cached history snapshot stale so the next lookup refreshes it
+    /// without breaking active `?scope=history` detail reads.
+    pub fn invalidate_history(&self) {
+        if let Some(cached) = self
+            .history
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            cached.version = None;
         }
     }
 }
@@ -551,6 +573,7 @@ async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQu
 
 /// Sessions that are not open and were written within the history window.
 async fn history(State(shared): State<Arc<Shared>>) -> Response {
+    let live_version = shared.live().graph.version;
     let (reply, answer) = oneshot::channel();
     if shared.jobs.send(Job::History { reply }).await.is_err() {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
@@ -558,7 +581,10 @@ async fn history(State(shared): State<Arc<Shared>>) -> Response {
     match answer.await {
         Ok(Ok(snapshot)) => {
             let body = Json(&snapshot.graph).into_response();
-            *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedHistory {
+                version: Some(live_version),
+                snapshot,
+            });
             body
         }
         Ok(Err(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
@@ -803,18 +829,13 @@ async fn create_watch_action(
         return failure(StatusCode::BAD_REQUEST, "watch description cannot be empty");
     }
     let snap = shared.live();
-    let (trigger, resolved_repeat) = match watch_mod::compile_watch(
-        &text,
-        &session,
-        repeat,
-        &snap,
-        shared.runner.as_deref(),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
-    };
+    let (trigger, resolved_repeat) =
+        match watch_mod::compile_watch(&text, &session, repeat, &snap, shared.runner.as_deref())
+            .await
+        {
+            Ok(res) => res,
+            Err(why) => return failure(StatusCode::BAD_REQUEST, &why),
+        };
     let probe = Watch {
         id: "probe".into(),
         target_session: session.clone(),
@@ -1042,15 +1063,34 @@ async fn command(shared: &Shared, id: &str, action: Action) -> Response {
     }
 }
 
-async fn ensure_history(shared: &Shared) -> Option<Arc<Snapshot>> {
-    if let Some(existing) = shared.scoped(Scope::History) {
-        return Some(existing);
-    }
+async fn refresh_history(shared: &Shared) -> Option<Arc<Snapshot>> {
+    let live_version = shared.live().graph.version;
     let (reply, answer) = oneshot::channel();
     shared.jobs.send(Job::History { reply }).await.ok()?;
     let built = answer.await.ok()?.ok()?;
-    *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&built));
+    *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedHistory {
+        version: Some(live_version),
+        snapshot: Arc::clone(&built),
+    });
     Some(built)
+}
+
+/// Returns the cached history snapshot when it matches the current live
+/// version, rebuilding it otherwise. The boolean reports whether this call
+/// rebuilt history from the engine.
+async fn ensure_history(shared: &Shared) -> Option<(Arc<Snapshot>, bool)> {
+    let live_version = shared.live().graph.version;
+    if let Some(existing) = shared
+        .history
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|cached| cached.version == Some(live_version))
+        .map(|cached| Arc::clone(&cached.snapshot))
+    {
+        return Some((existing, false));
+    }
+    refresh_history(shared).await.map(|snap| (snap, true))
 }
 
 fn infer_harness_from_id(id: &str) -> HarnessKind {
@@ -1072,8 +1112,15 @@ async fn with_session<T>(shared: &Shared, id: &str, read: impl Fn(&SessionView) 
     if let Some(view) = shared.live().graph.sessions.iter().find(|s| s.id == id) {
         return Some(read(view));
     }
-    let hist = ensure_history(shared).await?;
-    hist.graph.sessions.iter().find(|s| s.id == id).map(read)
+    let (hist, fresh) = ensure_history(shared).await?;
+    if let Some(view) = hist.graph.sessions.iter().find(|s| s.id == id) {
+        return Some(read(view));
+    }
+    if !fresh {
+        let hist = refresh_history(shared).await?;
+        return hist.graph.sessions.iter().find(|s| s.id == id).map(read);
+    }
+    None
 }
 
 async fn lookup_session_meta(
@@ -1674,12 +1721,20 @@ async fn snapshot_of(shared: &Shared, id: &str) -> Option<Arc<Snapshot>> {
     if live.graph.sessions.iter().any(|s| s.id == id) {
         return Some(live);
     }
-    let hist = ensure_history(shared).await?;
-    hist.graph
-        .sessions
-        .iter()
-        .any(|s| s.id == id)
-        .then_some(hist)
+    let (hist, fresh) = ensure_history(shared).await?;
+    if hist.graph.sessions.iter().any(|s| s.id == id) {
+        return Some(hist);
+    }
+    if !fresh {
+        let hist = refresh_history(shared).await?;
+        return hist
+            .graph
+            .sessions
+            .iter()
+            .any(|s| s.id == id)
+            .then_some(hist);
+    }
+    None
 }
 
 /// What became of the message a verdict sends the session that wrote the
@@ -2149,14 +2204,8 @@ async fn dispatch_action(
             if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
-            dispatch_session_prompt(
-                &shared,
-                session,
-                text,
-                id,
-                deliver_as.unwrap_or_default(),
-            )
-            .await
+            dispatch_session_prompt(&shared, session, text, id, deliver_as.unwrap_or_default())
+                .await
         }
         DaemonAction::SessionAbort { session } => {
             match command_checked(&shared, &session, Action::Abort).await {
@@ -2170,7 +2219,9 @@ async fn dispatch_action(
             prompt,
             workstream,
         } => {
-            let ws_id = workstream.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
+            let ws_id = workstream
+                .map(|w| w.trim().to_owned())
+                .filter(|w| !w.is_empty());
             let (ws_brief, ws_cwd) = match &ws_id {
                 Some(wid) => {
                     let Some((brief, fallback_cwd)) = shared.live().workstream_spawn_context(wid)
@@ -2221,7 +2272,9 @@ async fn dispatch_action(
             prompt,
             workstream,
         } => {
-            let ws_id = workstream.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
+            let ws_id = workstream
+                .map(|w| w.trim().to_owned())
+                .filter(|w| !w.is_empty());
             let (ws_brief, ws_cwd) = match &ws_id {
                 Some(wid) => {
                     let Some((brief, fallback_cwd)) = shared.live().workstream_spawn_context(wid)

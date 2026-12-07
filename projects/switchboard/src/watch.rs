@@ -10,11 +10,14 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{Activity, ObjectDetail, ObjectKind, SessionView, Snapshot, StateView};
+use crate::engine::{
+    Activity, ObjectDetail, ObjectKind, OverlapView, SessionView, Snapshot, StateView,
+};
 use crate::github::{CiState, ReviewDecision};
 use crate::model::{self, Runner};
 use crate::object::{AnchorKind, EdgeKind, hex};
 use crate::transcript::clip;
+use crate::worktree::{WorktreeNodeView, WorktreeView};
 
 const WATCH_TEXT_MAX: usize = 4_000;
 const STATE_PROMPT_MAX: usize = 4_500;
@@ -130,11 +133,21 @@ pub struct WatchEvalOutcome {
     pub prompt: String,
 }
 
+pub enum WatchEvalResult {
+    /// Evaluation finished; `delivery` is `Some` when the watch was still
+    /// active and prompt delivery was attempted.
+    Evaluated {
+        outcome: WatchEvalOutcome,
+        delivery: Option<Result<String, String>>,
+    },
+    /// The evaluation task panicked or aborted before producing an outcome.
+    Aborted,
+}
+
 pub struct WatchEvalFinished {
     pub watch_id: String,
     pub fingerprint: String,
-    pub outcome: WatchEvalOutcome,
-    pub delivery: Option<Result<String, String>>,
+    pub result: WatchEvalResult,
 }
 
 fn parse_json_slice<'a, T: Deserialize<'a>>(reply: &'a str) -> Option<T> {
@@ -205,7 +218,10 @@ fn entity_directory(target_session: &str, snapshot: &Snapshot) -> String {
             out.push_str(&format!("Target branch: {br}\n"));
         }
         if let Some(ref wt) = sess.worktree {
-            out.push_str(&format!("Target worktree: worktree:{} ({})\n", wt.id, wt.folder));
+            out.push_str(&format!(
+                "Target worktree: worktree:{} ({})\n",
+                wt.id, wt.folder
+            ));
         }
         let mut linked = Vec::new();
         for edge in sess.objects.iter().filter(|e| e.kind >= EdgeKind::Pasted) {
@@ -252,7 +268,10 @@ fn entity_directory(target_session: &str, snapshot: &Snapshot) -> String {
         .filter(|s| s.id != target_session)
         .take(15)
     {
-        sessions.push(format!("- session:{} | {} | {:?}", s.id, s.title, s.activity));
+        sessions.push(format!(
+            "- session:{} | {} | {:?}",
+            s.id, s.title, s.activity
+        ));
     }
     if !sessions.is_empty() {
         out.push_str("Other open sessions:\n");
@@ -269,7 +288,9 @@ fn parse_event_kind(raw: &str) -> Option<WatchEventKind> {
             Some(WatchEventKind::SessionActivityChanged)
         }
         "overlapDetected" | "overlap_detected" | "overlap" => Some(WatchEventKind::OverlapDetected),
-        "worktreeChanged" | "worktree_changed" | "worktree" => Some(WatchEventKind::WorktreeChanged),
+        "worktreeChanged" | "worktree_changed" | "worktree" => {
+            Some(WatchEventKind::WorktreeChanged)
+        }
         "anyGraphChange" | "any_graph_change" | "any" => Some(WatchEventKind::AnyGraphChange),
         _ => None,
     }
@@ -333,10 +354,7 @@ pub fn parse_compiled_watch(
         .and_then(|s| resolve_subject_reference(s, target_session, snapshot))
         .or_else(|| infer_subject_from_text(raw_text, target_session, snapshot))
         .map_or((None, None), |(u, l)| (Some(u), Some(l)));
-    let predicate = parsed
-        .predicate
-        .as_deref()
-        .and_then(parse_predicate);
+    let predicate = parsed.predicate.as_deref().and_then(parse_predicate);
     let repeat = match parsed.repeat.as_deref().map(str::trim) {
         Some("standing" | "Standing" | "recurring") => WatchRepeat::Standing,
         _ => WatchRepeat::Once,
@@ -433,7 +451,9 @@ fn infer_subject_from_text(
     // 1. Explicit `@object:<id>`, `@session:<id>`, `@worktree:<id>` or `#<number>`
     for token in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '(')) {
         let clean = token.trim_matches(|c: char| matches!(c, '.' | ':' | '\'' | '"'));
-        if let Some(oid) = clean.strip_prefix("@object:").or_else(|| clean.strip_prefix("object:"))
+        if let Some(oid) = clean
+            .strip_prefix("@object:")
+            .or_else(|| clean.strip_prefix("object:"))
             && let Some(d) = snapshot.details.get(oid)
         {
             return Some((format!("object:{oid}"), d.view.label.clone()));
@@ -465,11 +485,7 @@ fn infer_subject_from_text(
             && let Ok(num) = num_str.parse::<u64>()
         {
             let suffix = format!("#{num}");
-            if let Some(d) = snapshot
-                .details
-                .values()
-                .find(|d| d.key.ends_with(&suffix))
-            {
+            if let Some(d) = snapshot.details.values().find(|d| d.key.ends_with(&suffix)) {
                 return Some((format!("object:{}", d.view.id), d.view.label.clone()));
             }
         }
@@ -565,10 +581,10 @@ fn describe_object(detail: &ObjectDetail) -> String {
 
 fn describe_session(sess: &SessionView) -> String {
     // Keep session watch fingerprints deterministic on actual state changes
-    // (activity, liveness, worktree) rather than volatile LLM summary rewrites.
+    // (activity, liveness, worktree) rather than volatile LLM title rewrites.
     let mut lines = vec![format!(
-        "session:{} | title: {} | liveness: {:?} | activity: {:?}",
-        sess.id, sess.title, sess.liveness, sess.activity
+        "session:{} | liveness: {:?} | activity: {:?}",
+        sess.id, sess.liveness, sess.activity
     )];
     if let Some(ref wt) = sess.worktree {
         lines.push(format!(
@@ -579,85 +595,152 @@ fn describe_session(sess: &SessionView) -> String {
     lines.join("\n")
 }
 
-/// Builds a deterministic textual snapshot and SHA-256 fingerprint of the
-/// graph scope watched by `watch` (containing zero wall-clock timestamps).
-pub fn scope_snapshot_and_fingerprint(watch: &Watch, snapshot: &Snapshot) -> (String, String) {
-    let mut sections = Vec::new();
-    if let Some(ref uri) = watch.trigger.subject_uri {
-        if let Some(oid) = uri.strip_prefix("object:") {
-            if let Some(detail) = snapshot.details.get(oid) {
-                sections.push(describe_object(detail));
-            } else {
-                sections.push(format!("object:{oid} (not currently in graph)"));
-            }
-        } else if let Some(sid) = uri.strip_prefix("session:") {
-            if let Some(sess) = snapshot.graph.sessions.iter().find(|s| s.id == sid) {
-                sections.push(describe_session(sess));
-            } else {
-                sections.push(format!("session:{sid} (closed or absent)"));
-            }
-        } else if let Some(wtid) = uri.strip_prefix("worktree:") {
-            if let Some(wt) = snapshot.worktrees.get(wtid) {
-                sections.push(format!(
-                    "worktree:{} | branch: {:?} | head: {:?} | ahead: {} | behind: {} | dirty: {} | files: {:?}",
-                    wt.id, wt.branch, wt.head_oid, wt.ahead, wt.behind, wt.dirty_count, wt.modified_files
-                ));
-            } else {
-                sections.push(format!("worktree:{wtid} (absent)"));
-            }
-        }
-    }
+struct WatchScope<'a> {
+    objects: Vec<&'a ObjectDetail>,
+    sessions: Vec<&'a SessionView>,
+    worktree_nodes: Vec<&'a WorktreeNodeView>,
+    session_worktrees: Vec<&'a WorktreeView>,
+    overlaps: Vec<&'a OverlapView>,
+    absent_notes: Vec<String>,
+}
 
-    if sections.is_empty() {
-        let wants = |k: WatchEventKind| {
-            watch.trigger.on.contains(&k) || watch.trigger.on.contains(&WatchEventKind::AnyGraphChange)
+impl<'a> WatchScope<'a> {
+    fn resolve(watch: &Watch, snapshot: &'a Snapshot) -> Self {
+        let mut scope = Self {
+            objects: Vec::new(),
+            sessions: Vec::new(),
+            worktree_nodes: Vec::new(),
+            session_worktrees: Vec::new(),
+            overlaps: Vec::new(),
+            absent_notes: Vec::new(),
         };
-        if let Some(target) = snapshot
-            .graph
-            .sessions
-            .iter()
-            .find(|s| s.id == watch.target_session)
-        {
-            if wants(WatchEventKind::PrStateChanged) {
-                for edge in &target.objects {
-                    if let Some(detail) = snapshot.details.get(&edge.object) {
-                        sections.push(describe_object(detail));
-                    }
+        if let Some(ref uri) = watch.trigger.subject_uri {
+            if let Some(oid) = uri.strip_prefix("object:") {
+                if let Some(detail) = snapshot.details.get(oid) {
+                    scope.objects.push(detail);
+                } else {
+                    scope
+                        .absent_notes
+                        .push(format!("object:{oid} (not currently in graph)"));
                 }
-            }
-            if wants(WatchEventKind::WorktreeChanged)
-                && let Some(ref wt) = target.worktree
-            {
-                sections.push(format!(
-                    "worktree:{} | dirty: {} | files: {:?}",
-                    wt.id, wt.dirty_count, wt.modified_files
-                ));
-            }
-        }
-        if wants(WatchEventKind::OverlapDetected) {
-            for ov in &snapshot.graph.overlaps {
-                if ov.sessions.contains(&watch.target_session) {
-                    sections.push(format!(
-                        "overlap {:?} ({:?}): {:?}",
-                        ov.sessions, ov.severity, ov.details
-                    ));
+            } else if let Some(sid) = uri.strip_prefix("session:") {
+                if let Some(sess) = snapshot.graph.sessions.iter().find(|s| s.id == sid) {
+                    scope.sessions.push(sess);
+                } else {
+                    scope
+                        .absent_notes
+                        .push(format!("session:{sid} (closed or absent)"));
+                }
+            } else if let Some(wtid) = uri.strip_prefix("worktree:") {
+                if let Some(wt) = snapshot.worktrees.get(wtid) {
+                    scope.worktree_nodes.push(wt);
+                } else {
+                    scope.absent_notes.push(format!("worktree:{wtid} (absent)"));
                 }
             }
         }
-        if wants(WatchEventKind::SessionActivityChanged) {
-            for s in snapshot
+
+        if scope.is_empty() {
+            let wants = |k: WatchEventKind| {
+                watch.trigger.on.contains(&k)
+                    || watch.trigger.on.contains(&WatchEventKind::AnyGraphChange)
+            };
+            if let Some(target) = snapshot
                 .graph
                 .sessions
                 .iter()
-                .filter(|s| s.id != watch.target_session)
-                .take(10)
+                .find(|s| s.id == watch.target_session)
             {
-                sections.push(describe_session(s));
+                if wants(WatchEventKind::PrStateChanged) {
+                    for edge in &target.objects {
+                        if let Some(detail) = snapshot.details.get(&edge.object) {
+                            scope.objects.push(detail);
+                        }
+                    }
+                }
+                if wants(WatchEventKind::WorktreeChanged)
+                    && let Some(ref wt) = target.worktree
+                {
+                    scope.session_worktrees.push(wt);
+                }
+            }
+            if wants(WatchEventKind::OverlapDetected) {
+                for ov in &snapshot.graph.overlaps {
+                    if ov.sessions.contains(&watch.target_session) {
+                        scope.overlaps.push(ov);
+                    }
+                }
+            }
+            if wants(WatchEventKind::SessionActivityChanged) {
+                for s in snapshot
+                    .graph
+                    .sessions
+                    .iter()
+                    .filter(|s| s.id != watch.target_session)
+                    .take(10)
+                {
+                    scope.sessions.push(s);
+                }
             }
         }
+        scope
     }
 
-    let state_text = clip(&sections.join("\n---\n"), STATE_PROMPT_MAX);
+    fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+            && self.sessions.is_empty()
+            && self.worktree_nodes.is_empty()
+            && self.session_worktrees.is_empty()
+            && self.overlaps.is_empty()
+            && self.absent_notes.is_empty()
+    }
+
+    fn has_dirty_worktree(&self) -> bool {
+        self.worktree_nodes.iter().any(|wt| wt.dirty_count > 0)
+            || self.session_worktrees.iter().any(|wt| wt.dirty_count > 0)
+            || self
+                .sessions
+                .iter()
+                .filter_map(|s| s.worktree.as_ref())
+                .any(|wt| wt.dirty_count > 0)
+    }
+
+    fn render(&self) -> String {
+        let mut sections = Vec::new();
+        for detail in &self.objects {
+            sections.push(describe_object(detail));
+        }
+        for wt in &self.worktree_nodes {
+            sections.push(format!(
+                "worktree:{} | branch: {:?} | head: {:?} | ahead: {} | behind: {} | dirty: {} | files: {:?}",
+                wt.id, wt.branch, wt.head_oid, wt.ahead, wt.behind, wt.dirty_count, wt.modified_files
+            ));
+        }
+        for wt in &self.session_worktrees {
+            sections.push(format!(
+                "worktree:{} | dirty: {} | files: {:?}",
+                wt.id, wt.dirty_count, wt.modified_files
+            ));
+        }
+        for ov in &self.overlaps {
+            sections.push(format!(
+                "overlap {:?} ({:?}): {:?}",
+                ov.sessions, ov.severity, ov.details
+            ));
+        }
+        for sess in &self.sessions {
+            sections.push(describe_session(sess));
+        }
+        sections.extend(self.absent_notes.iter().cloned());
+        clip(&sections.join("\n---\n"), STATE_PROMPT_MAX)
+    }
+}
+
+/// Builds a deterministic textual snapshot and SHA-256 fingerprint of the
+/// graph scope watched by `watch` (containing zero wall-clock timestamps).
+pub fn scope_snapshot_and_fingerprint(watch: &Watch, snapshot: &Snapshot) -> (String, String) {
+    let scope = WatchScope::resolve(watch, snapshot);
+    let state_text = scope.render();
     let fp = hex(&Sha256::digest(state_text.as_bytes())[..16]);
     (state_text, fp)
 }
@@ -665,12 +748,14 @@ pub fn scope_snapshot_and_fingerprint(watch: &Watch, snapshot: &Snapshot) -> (St
 pub async fn evaluate_watch(
     runner: Option<&Runner>,
     watch: &Watch,
+    snapshot: &Snapshot,
     state_text: &str,
 ) -> WatchEvalOutcome {
+    let scope = WatchScope::resolve(watch, snapshot);
     // Fast deterministic path when the watch compiled to a concrete typed predicate:
     // zero LLM calls on every poll/state change, instant and reliable.
     if let Some(predicate) = watch.trigger.predicate {
-        return evaluate_predicate(predicate, watch, state_text);
+        return evaluate_predicate(predicate, watch, &scope, state_text);
     }
     if let Some(runner) = runner {
         let prompt = format!(
@@ -694,61 +779,57 @@ pub async fn evaluate_watch(
             return parsed;
         }
     }
-    fallback_evaluate(watch, state_text)
+    fallback_evaluate(watch, &scope, state_text)
 }
 
 fn evaluate_predicate(
     predicate: WatchPredicate,
     watch: &Watch,
+    scope: &WatchScope<'_>,
     state_text: &str,
 ) -> WatchEvalOutcome {
     let reason = match predicate {
-        WatchPredicate::CiFailed
-            if state_text.contains(&format!("ciState: {:?}", Some(CiState::Failure))) =>
-        {
-            Some("CI checks transitioned to failure.")
+        WatchPredicate::CiFailed => scope
+            .objects
+            .iter()
+            .any(|d| d.view.ci_state == Some(CiState::Failure))
+            .then_some("CI checks transitioned to failure."),
+        WatchPredicate::CiPassed => scope
+            .objects
+            .iter()
+            .any(|d| d.view.ci_state == Some(CiState::Success))
+            .then_some("CI checks passed."),
+        WatchPredicate::ChangesRequested => scope
+            .objects
+            .iter()
+            .any(|d| d.view.review_decision == Some(ReviewDecision::ChangesRequested))
+            .then_some("Reviewer requested changes on the pull request."),
+        WatchPredicate::Approved => scope
+            .objects
+            .iter()
+            .any(|d| d.view.review_decision == Some(ReviewDecision::Approved))
+            .then_some("Pull request was approved."),
+        WatchPredicate::NewReviewThread => scope
+            .objects
+            .iter()
+            .any(|d| d.view.unresolved_threads > 0)
+            .then_some("Unresolved review comments are present on the pull request."),
+        WatchPredicate::Merged => scope
+            .objects
+            .iter()
+            .any(|d| d.view.state == StateView::Merged)
+            .then_some("Pull request was merged."),
+        WatchPredicate::SessionIdle => scope
+            .sessions
+            .iter()
+            .any(|s| s.activity == Activity::Idle)
+            .then_some("Watched session finished its turn and is now idle."),
+        WatchPredicate::OverlapDetected => {
+            (!scope.overlaps.is_empty()).then_some("Session overlap detected.")
         }
-        WatchPredicate::CiPassed
-            if state_text.contains(&format!("ciState: {:?}", Some(CiState::Success))) =>
-        {
-            Some("CI checks passed.")
-        }
-        WatchPredicate::ChangesRequested
-            if state_text.contains(&format!(
-                "reviewDecision: {:?}",
-                Some(ReviewDecision::ChangesRequested)
-            )) =>
-        {
-            Some("Reviewer requested changes on the pull request.")
-        }
-        WatchPredicate::Approved
-            if state_text.contains(&format!(
-                "reviewDecision: {:?}",
-                Some(ReviewDecision::Approved)
-            )) =>
-        {
-            Some("Pull request was approved.")
-        }
-        WatchPredicate::NewReviewThread if has_unresolved_threads(state_text) => {
-            Some("Unresolved review comments are present on the pull request.")
-        }
-        WatchPredicate::Merged
-            if state_text.contains(&format!("state: {:?}", StateView::Merged)) =>
-        {
-            Some("Pull request was merged.")
-        }
-        WatchPredicate::SessionIdle
-            if state_text.contains(&format!("activity: {:?}", Activity::Idle)) =>
-        {
-            Some("Watched session finished its turn and is now idle.")
-        }
-        WatchPredicate::OverlapDetected if state_text.contains("overlap ") => {
-            Some("Session overlap detected.")
-        }
-        WatchPredicate::WorktreeDirty if has_dirty_worktree(state_text) => {
-            Some("Watched worktree has uncommitted changes.")
-        }
-        _ => None,
+        WatchPredicate::WorktreeDirty => scope
+            .has_dirty_worktree()
+            .then_some("Watched worktree has uncommitted changes."),
     };
     match reason {
         Some(reason) => WatchEvalOutcome {
@@ -762,33 +843,6 @@ fn evaluate_predicate(
             prompt: String::new(),
         },
     }
-}
-
-fn has_unresolved_threads(state_text: &str) -> bool {
-    state_text.lines().any(|line| {
-        line.split("unresolvedThreads: ")
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n > 0)
-    })
-}
-
-fn has_dirty_worktree(state_text: &str) -> bool {
-    state_text.lines().any(|line| {
-        for needle in ["dirtyCount: ", "dirty: "] {
-            if let Some(rest) = line.split(needle).nth(1)
-                && rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .is_some_and(|n| n > 0)
-            {
-                return true;
-            }
-        }
-        false
-    })
 }
 
 pub fn parse_eval_reply(reply: &str, watch: &Watch, state_text: &str) -> Option<WatchEvalOutcome> {
@@ -828,65 +882,82 @@ pub fn parse_eval_reply(reply: &str, watch: &Watch, state_text: &str) -> Option<
     })
 }
 
-fn fallback_evaluate(watch: &Watch, state_text: &str) -> WatchEvalOutcome {
+fn fallback_evaluate(watch: &Watch, scope: &WatchScope<'_>, state_text: &str) -> WatchEvalOutcome {
     let cond = watch.trigger.condition.to_ascii_lowercase();
     let checks: [(bool, &str); 9] = [
         (
             (cond.contains("fail") || cond.contains("red") || cond.contains("break"))
-                && state_text.contains(&format!("ciState: {:?}", Some(CiState::Failure))),
+                && scope
+                    .objects
+                    .iter()
+                    .any(|d| d.view.ci_state == Some(CiState::Failure)),
             "CI checks transitioned to failure.",
         ),
         (
             (cond.contains("green") || cond.contains("pass") || cond.contains("succeed"))
-                && state_text.contains(&format!("ciState: {:?}", Some(CiState::Success))),
+                && scope
+                    .objects
+                    .iter()
+                    .any(|d| d.view.ci_state == Some(CiState::Success)),
             "CI checks passed.",
         ),
         (
             cond.contains("changes requested")
-                && state_text.contains(&format!(
-                    "reviewDecision: {:?}",
-                    Some(ReviewDecision::ChangesRequested)
-                )),
+                && scope
+                    .objects
+                    .iter()
+                    .any(|d| d.view.review_decision == Some(ReviewDecision::ChangesRequested)),
             "Reviewer requested changes on the pull request.",
         ),
         (
             cond.contains("approv")
                 && !cond.contains("unapprov")
-                && state_text.contains(&format!(
-                    "reviewDecision: {:?}",
-                    Some(ReviewDecision::Approved)
-                )),
+                && scope
+                    .objects
+                    .iter()
+                    .any(|d| d.view.review_decision == Some(ReviewDecision::Approved)),
             "Pull request was approved.",
         ),
         (
             (cond.contains("thread") || cond.contains("comment"))
-                && has_unresolved_threads(state_text)
-                && state_text.contains(&format!("anchor {:?}:", AnchorKind::ReviewComment)),
+                && scope.objects.iter().any(|d| {
+                    d.view.unresolved_threads > 0
+                        && d.view
+                            .anchors
+                            .iter()
+                            .any(|a| a.kind == AnchorKind::ReviewComment)
+                }),
             "Unresolved review comments are present on the pull request.",
         ),
         (
             cond.contains("merge")
-                && state_text.contains(&format!("state: {:?}", StateView::Merged)),
+                && scope
+                    .objects
+                    .iter()
+                    .any(|d| d.view.state == StateView::Merged),
             "Pull request was merged.",
         ),
         (
             (cond.contains("idle") || cond.contains("finish") || cond.contains("done"))
-                && state_text.contains(&format!("activity: {:?}", Activity::Idle)),
+                && scope.sessions.iter().any(|s| s.activity == Activity::Idle),
             "Watched session finished its turn and is now idle.",
         ),
         (
             (cond.contains("overlap") || cond.contains("collid") || cond.contains("conflict"))
-                && state_text.contains("overlap "),
+                && !scope.overlaps.is_empty(),
             "Session overlap detected.",
         ),
         (
             (cond.contains("dirty") || cond.contains("uncommitted") || cond.contains("worktree"))
-                && has_dirty_worktree(state_text),
+                && scope.has_dirty_worktree(),
             "Watched worktree has uncommitted changes.",
         ),
     ];
 
-    match checks.into_iter().find_map(|(ok, reason)| ok.then_some(reason)) {
+    match checks
+        .into_iter()
+        .find_map(|(ok, reason)| ok.then_some(reason))
+    {
         Some(reason) => WatchEvalOutcome {
             triggered: true,
             reason: reason.to_owned(),
@@ -952,5 +1023,232 @@ mod tests {
         assert!(eval.triggered);
         assert_eq!(eval.reason, "lint check failed");
         assert_eq!(eval.prompt, "Fix clippy lint on #42");
+    }
+
+    fn test_session(id: &str, title: &str, activity: Activity) -> SessionView {
+        SessionView {
+            id: id.into(),
+            harness: crate::harness::HarnessKind::Omp,
+            root: "omp".into(),
+            control_mode: crate::harness::ControlMode::BridgeAttached,
+            resume_command: None,
+            cwd: "/tmp/repo".into(),
+            folder: "/tmp/repo".into(),
+            repository: Some("acme/widgets".into()),
+            branch: Some("main".into()),
+            worktree: None,
+            title: title.into(),
+            title_origin: crate::engine::TitleOrigin::Prompt,
+            topic: None,
+            short_summary: None,
+            summary: None,
+            initiative: None,
+            workstream_id: None,
+            unread: false,
+            liveness: crate::engine::Liveness::Live,
+            activity,
+            tty: None,
+            subagents: 0,
+            created: None,
+            modified: 1,
+            unsupported: false,
+            superseded_by: None,
+            objects: Vec::new(),
+            related: Vec::new(),
+        }
+    }
+
+    fn test_snapshot(sessions: Vec<SessionView>) -> Snapshot {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        Snapshot {
+            graph: crate::engine::Graph {
+                version: 1,
+                generated_at: 1,
+                lease_error: None,
+                history_count: 0,
+                history_days: 7,
+                projects: Vec::new(),
+                initiatives: Vec::new(),
+                workstreams: Vec::new(),
+                overlaps: Vec::new(),
+                muted_overlaps: Vec::new(),
+                pending_permissions: Vec::new(),
+                inbox: Vec::new(),
+                worktrees: Vec::new(),
+                artifacts: Vec::new(),
+                watches: Vec::new(),
+                watch_events: Vec::new(),
+                review_queue: Vec::new(),
+                review_seq: 0,
+                sessions,
+                objects: Vec::new(),
+                edges: Vec::new(),
+            },
+            details: BTreeMap::new(),
+            sightings: BTreeMap::new(),
+            worktrees: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
+            written: BTreeMap::new(),
+            reviews: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn title_rewrite_does_not_change_watch_fingerprint() {
+        let watch = Watch {
+            id: "w1".into(),
+            target_session: "s1".into(),
+            raw_text: "when s2 goes idle, continue".into(),
+            trigger: EventTrigger {
+                on: vec![WatchEventKind::SessionActivityChanged],
+                subject_uri: Some("session:s2".into()),
+                subject_label: Some("s2".into()),
+                predicate: Some(WatchPredicate::SessionIdle),
+                condition: "session idle".into(),
+                prompt_template: "continue".into(),
+                compiled_by_model: true,
+            },
+            repeat: WatchRepeat::Standing,
+            status: WatchStatus::Active,
+            created_at: 1,
+            updated_at: 1,
+            baseline_fingerprint: None,
+            last_evaluated_fingerprint: None,
+            last_fired_fingerprint: None,
+            last_reason: None,
+            fire_count: 0,
+        };
+        let snap1 = test_snapshot(vec![
+            test_session("s1", "Owner", Activity::Idle),
+            test_session("s2", "Initial title", Activity::Working),
+        ]);
+        let snap2 = test_snapshot(vec![
+            test_session("s1", "Owner", Activity::Idle),
+            test_session("s2", "LLM rewritten title", Activity::Working),
+        ]);
+        let (_, fp1) = scope_snapshot_and_fingerprint(&watch, &snap1);
+        let (_, fp2) = scope_snapshot_and_fingerprint(&watch, &snap2);
+        assert_eq!(fp1, fp2);
+    }
+
+    #[tokio::test]
+    async fn typed_predicate_and_fallback_ignore_untrusted_titles() {
+        let overlap_watch = Watch {
+            id: "w-ov".into(),
+            target_session: "s1".into(),
+            raw_text: "when overlap detected, notify".into(),
+            trigger: EventTrigger {
+                on: vec![
+                    WatchEventKind::OverlapDetected,
+                    WatchEventKind::SessionActivityChanged,
+                ],
+                subject_uri: None,
+                subject_label: None,
+                predicate: Some(WatchPredicate::OverlapDetected),
+                condition: "overlap detected".into(),
+                prompt_template: "resolve overlap".into(),
+                compiled_by_model: true,
+            },
+            repeat: WatchRepeat::Once,
+            status: WatchStatus::Active,
+            created_at: 1,
+            updated_at: 1,
+            baseline_fingerprint: None,
+            last_evaluated_fingerprint: None,
+            last_fired_fingerprint: None,
+            last_reason: None,
+            fire_count: 0,
+        };
+
+        // Session title contains "overlap ", and PR title contains "ciState: Some(Failure)".
+        let mut snap = test_snapshot(vec![
+            test_session("s1", "Owner", Activity::Working),
+            test_session("s2", "Fix overlap detection bug", Activity::Working),
+        ]);
+        let (state_text, _) = scope_snapshot_and_fingerprint(&overlap_watch, &snap);
+        let out = evaluate_watch(None, &overlap_watch, &snap, &state_text).await;
+        assert!(!out.triggered, "untrusted title must not trigger overlap");
+
+        let mut fallback_overlap = overlap_watch.clone();
+        fallback_overlap.trigger.predicate = None;
+        let out = evaluate_watch(None, &fallback_overlap, &snap, &state_text).await;
+        assert!(
+            !out.triggered,
+            "fallback evaluator must not substring-match titles"
+        );
+
+        // A real OverlapView involving the target session DOES trigger.
+        snap.graph.overlaps.push(OverlapView {
+            sessions: ["s1".into(), "s2".into()],
+            severity: crate::relate::OverlapSeverity::High,
+            details: Vec::new(),
+        });
+        let (state_text, _) = scope_snapshot_and_fingerprint(&overlap_watch, &snap);
+        let out = evaluate_watch(None, &overlap_watch, &snap, &state_text).await;
+        assert!(out.triggered);
+
+        // PR title containing debug-formatted `ciState: Some(Failure)` must not trigger CiFailed.
+        let pr_view = crate::engine::ObjectView {
+            id: "pr1".into(),
+            kind: ObjectKind::PullRequest,
+            label: "#1".into(),
+            url: Some("https://github.com/acme/widgets/pull/1".into()),
+            repository: Some("acme/widgets".into()),
+            author: None,
+            updated_at: None,
+            state: StateView::Open,
+            ci_state: Some(CiState::Pending),
+            review_decision: None,
+            merge_state: None,
+            unresolved_threads: 0,
+            head_branch: None,
+            base_branch: None,
+            anchors: Vec::new(),
+            authored: false,
+            review_requested: false,
+            inferred: false,
+        };
+        snap.details.insert(
+            "pr1".into(),
+            ObjectDetail {
+                view: pr_view,
+                key: "gh:acme/widgets#1".into(),
+                title: "Handle ciState: Some(Failure) gracefully".into(),
+                title_source: crate::engine::TitleSource::Source,
+                inference: None,
+                fetched_at: None,
+                resolution: None,
+                sessions: Vec::new(),
+            },
+        );
+        let ci_watch = Watch {
+            id: "w-ci".into(),
+            target_session: "s1".into(),
+            raw_text: "when CI fails on #1, fix it".into(),
+            trigger: EventTrigger {
+                on: vec![WatchEventKind::PrStateChanged],
+                subject_uri: Some("object:pr1".into()),
+                subject_label: Some("#1".into()),
+                predicate: Some(WatchPredicate::CiFailed),
+                condition: "CI fails".into(),
+                prompt_template: "fix CI".into(),
+                compiled_by_model: true,
+            },
+            repeat: WatchRepeat::Once,
+            status: WatchStatus::Active,
+            created_at: 1,
+            updated_at: 1,
+            baseline_fingerprint: None,
+            last_evaluated_fingerprint: None,
+            last_fired_fingerprint: None,
+            last_reason: None,
+            fire_count: 0,
+        };
+        let (state_text, _) = scope_snapshot_and_fingerprint(&ci_watch, &snap);
+        assert!(state_text.contains("ciState: Some(Failure)"));
+        let out = evaluate_watch(None, &ci_watch, &snap, &state_text).await;
+        assert!(!out.triggered, "PR title text must not trigger CiFailed");
     }
 }

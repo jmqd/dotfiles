@@ -30,8 +30,8 @@ use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
 use crate::watch::{
-    self, DueWatchEval, EventTrigger, Watch, WatchEvalFinished, WatchEvent, WatchEventKind,
-    WatchRepeat, WatchStatus,
+    self, DueWatchEval, EventTrigger, Watch, WatchEvalFinished, WatchEvalResult, WatchEvent,
+    WatchEventKind, WatchRepeat, WatchStatus,
 };
 use crate::worktree::{self, Worktree, WorktreeNodeView, WorktreeView};
 
@@ -1002,7 +1002,12 @@ impl Engine {
                 .keys()
                 .find(|k| k.id() == oid)
                 .cloned()
-                .or_else(|| self.pinned.iter().find(|p| p.key.id() == oid).map(|p| p.key.clone()))
+                .or_else(|| {
+                    self.pinned
+                        .iter()
+                        .find(|p| p.key.id() == oid)
+                        .map(|p| p.key.clone())
+                })
                 .or_else(|| self.authored_prs.iter().find(|k| k.id() == oid).cloned())
                 .or_else(|| {
                     self.review_requested_prs
@@ -1135,9 +1140,7 @@ impl Engine {
         let record = ProjectRecord {
             id: pid.clone(),
             name: clip(trimmed, 80),
-            hue: hue
-                .map(|h| h.trim().to_owned())
-                .filter(|h| !h.is_empty()),
+            hue: hue.map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()),
             created_at,
             updated_at: now,
         };
@@ -1184,12 +1187,9 @@ impl Engine {
         let existing = requested_id
             .as_deref()
             .and_then(|wid| self.durable_workstreams.get(wid).cloned());
-        let inferred = requested_id.as_deref().and_then(|wid| {
-            self.last_workstreams
-                .iter()
-                .find(|w| w.id == wid)
-                .cloned()
-        });
+        let inferred = requested_id
+            .as_deref()
+            .and_then(|wid| self.last_workstreams.iter().find(|w| w.id == wid).cloned());
 
         let wid = requested_id.unwrap_or_else(|| {
             let seed = name.as_deref().unwrap_or("workstream");
@@ -1344,7 +1344,10 @@ impl Engine {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "watch creation carries compiled trigger and baseline state")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "watch creation carries compiled trigger and baseline state"
+    )]
     pub async fn create_watch(
         &mut self,
         id: Option<String>,
@@ -1478,9 +1481,20 @@ impl Engine {
         }
     }
 
-    pub fn due_watch_evaluations(&mut self, snapshot: &Snapshot) -> Vec<DueWatchEval> {
+    pub fn due_watch_evaluations(
+        &mut self,
+        snapshot: &Snapshot,
+        max_in_flight: usize,
+    ) -> Vec<DueWatchEval> {
+        let limit = max_in_flight.saturating_sub(self.watches_in_flight.len());
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut due = Vec::new();
         for watch in self.watches.values() {
+            if due.len() >= limit {
+                break;
+            }
             if watch.status != WatchStatus::Active || self.watches_in_flight.contains(&watch.id) {
                 continue;
             }
@@ -1508,6 +1522,9 @@ impl Engine {
         finished: WatchEvalFinished,
     ) -> Result<bool, String> {
         self.watches_in_flight.remove(&finished.watch_id);
+        let WatchEvalResult::Evaluated { outcome, delivery } = finished.result else {
+            return Ok(false);
+        };
         let Some(mut watch) = self.watches.get(&finished.watch_id).cloned() else {
             return Ok(false);
         };
@@ -1515,20 +1532,28 @@ impl Engine {
         if watch.status != WatchStatus::Active {
             return Ok(false);
         }
+        // If the watch triggered while paused/inactive, delivery was skipped (`None`).
+        // Discard the stale undelivered result so a paused-then-resumed `Once` watch
+        // is neither disarmed nor falsely marked evaluated/fired.
+        if outcome.triggered && delivery.is_none() {
+            return Ok(false);
+        }
         let now = unix_seconds();
         watch.last_evaluated_fingerprint = Some(finished.fingerprint.clone());
-        watch.last_reason = Some(finished.outcome.reason.clone());
+        watch.last_reason = Some(outcome.reason.clone());
         watch.updated_at = now;
 
-        if finished.outcome.triggered {
-            let delivered_ok = !matches!(finished.delivery, Some(Err(_)));
+        if outcome.triggered
+            && let Some(delivery_result) = delivery
+        {
+            let delivered_ok = delivery_result.is_ok();
             watch.fire_count += 1;
             watch.last_fired_fingerprint = Some(finished.fingerprint);
-            // Only disarm a one-shot watch when delivery succeeded (or was recorded without error).
+            // Only disarm a one-shot watch when delivery succeeded.
             if watch.repeat == WatchRepeat::Once && delivered_ok {
                 watch.status = WatchStatus::Triggered;
             }
-            if let Some(Ok(ref delivered_sid)) = finished.delivery
+            if let Ok(ref delivered_sid) = delivery_result
                 && delivered_sid != &watch.target_session
             {
                 watch.target_session.clone_from(delivered_sid);
@@ -1539,21 +1564,17 @@ impl Engine {
                     format!("{}:{}:{}", watch.id, watch.fire_count, now).as_bytes()
                 )[..4])
             );
-            let delivery_status = match &finished.delivery {
-                Some(Ok(_)) => "delivered".to_owned(),
-                Some(Err(why)) => format!("failed: {why}"),
-                None => "recorded".to_owned(),
+            let delivery_status = match &delivery_result {
+                Ok(_) => "delivered".to_owned(),
+                Err(why) => format!("failed: {why}"),
             };
             let event = WatchEvent {
                 id: ev_id.clone(),
                 watch_id: watch.id.clone(),
                 target_session: watch.target_session.clone(),
-                delivered_session: finished
-                    .delivery
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok().cloned()),
-                reason: finished.outcome.reason,
-                prompt_sent: finished.outcome.prompt,
+                delivered_session: delivery_result.ok(),
+                reason: outcome.reason,
+                prompt_sent: outcome.prompt,
                 delivery_status,
                 fired_at: now,
             };
@@ -1877,12 +1898,7 @@ impl Engine {
         drop(subjects);
 
         let initiatives = match thinking {
-            Thinking::Ask => self.group(
-                participants,
-                &assembled,
-                &narrations,
-                &inferences,
-            ),
+            Thinking::Ask => self.group(participants, &assembled, &narrations, &inferences),
             Thinking::StoredOnly => Vec::new(),
         };
         let mut initiative_of: Vec<Option<&str>> = vec![None; participants.len()];
@@ -2085,7 +2101,11 @@ impl Engine {
         // Populate `workstream_id` and `unread` on each session view.
         let ws_of_session: HashMap<String, String> = workstreams
             .iter()
-            .flat_map(|ws| ws.sessions.iter().map(move |sid| (sid.clone(), ws.id.clone())))
+            .flat_map(|ws| {
+                ws.sessions
+                    .iter()
+                    .map(move |sid| (sid.clone(), ws.id.clone()))
+            })
             .collect();
         for v in &mut views {
             v.workstream_id = ws_of_session
@@ -2204,7 +2224,8 @@ impl Engine {
                 }
             }
         }
-        let worktree_nodes = build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home);
+        let worktree_nodes =
+            build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home);
         let mut worktree_list: Vec<WorktreeNodeView> = worktree_nodes.values().cloned().collect();
         worktree_list.sort_by(|a, b| {
             (std::cmp::Reverse(a.dirty_count), &a.folder, &a.id).cmp(&(
@@ -2331,12 +2352,13 @@ impl Engine {
         for file in files {
             let harness = self.cfg.roots[file.root].harness;
             let cached = self.heads.get(&file.path);
-            let missing_sidecar_cwd = matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
-                && cached.is_some_and(|c| {
-                    c.head
-                        .as_ref()
-                        .is_some_and(|h| h.header.cwd.trim().is_empty())
-                });
+            let missing_sidecar_cwd =
+                matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
+                    && cached.is_some_and(|c| {
+                        c.head
+                            .as_ref()
+                            .is_some_and(|h| h.header.cwd.trim().is_empty())
+                    });
             if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size)
                 || missing_sidecar_cwd
             {
@@ -2999,7 +3021,11 @@ impl Engine {
         });
         let root = &self.cfg.roots[session.file.root];
         let id = session.head.header.id.clone();
-        let hosted_entry = self.hosted.sessions.iter().find(|hosted| hosted.session == id);
+        let hosted_entry = self
+            .hosted
+            .sessions
+            .iter()
+            .find(|hosted| hosted.session == id);
         let harness = hosted_entry.map_or(root.harness, |h| h.harness);
         let acp_state = hosted_entry.map(|hosted| {
             let waits = self.hosted.permissions.iter().any(|p| p.session == id);
@@ -3554,7 +3580,10 @@ fn build_inbox(
             reasons.push("changes requested".to_owned());
         }
         if obj.unresolved_threads > 0 {
-            reasons.push(format!("{} unresolved review threads", obj.unresolved_threads));
+            reasons.push(format!(
+                "{} unresolved review threads",
+                obj.unresolved_threads
+            ));
         }
         if reasons.is_empty() {
             continue;
@@ -3673,7 +3702,9 @@ fn build_inbox(
         });
     }
 
-    items.sort_by(|a, b| (a.kind, std::cmp::Reverse(a.at), &a.key).cmp(&(b.kind, std::cmp::Reverse(b.at), &b.key)));
+    items.sort_by(|a, b| {
+        (a.kind, std::cmp::Reverse(a.at), &a.key).cmp(&(b.kind, std::cmp::Reverse(b.at), &b.key))
+    });
     items
 }
 
@@ -3688,20 +3719,22 @@ fn build_worktree_nodes(
         let Some(ref wt) = v.worktree else {
             continue;
         };
-        let node = nodes.entry(wt.id.clone()).or_insert_with(|| WorktreeNodeView {
-            id: wt.id.clone(),
-            path: wt.path.clone(),
-            folder: wt.folder.clone(),
-            repository: v.repository.clone(),
-            branch: v.branch.clone(),
-            head_oid: wt.head_oid.clone(),
-            ahead: wt.ahead,
-            behind: wt.behind,
-            dirty_count: wt.dirty_count,
-            modified_files: wt.modified_files.clone(),
-            sessions: Vec::new(),
-            file_writers: BTreeMap::new(),
-        });
+        let node = nodes
+            .entry(wt.id.clone())
+            .or_insert_with(|| WorktreeNodeView {
+                id: wt.id.clone(),
+                path: wt.path.clone(),
+                folder: wt.folder.clone(),
+                repository: v.repository.clone(),
+                branch: v.branch.clone(),
+                head_oid: wt.head_oid.clone(),
+                ahead: wt.ahead,
+                behind: wt.behind,
+                dirty_count: wt.dirty_count,
+                modified_files: wt.modified_files.clone(),
+                sessions: Vec::new(),
+                file_writers: BTreeMap::new(),
+            });
         if node.repository.is_none() {
             node.repository.clone_from(&v.repository);
         }
@@ -3714,20 +3747,22 @@ fn build_worktree_nodes(
     }
     for wt in extra_worktrees {
         let wv = wt.view(home);
-        nodes.entry(wv.id.clone()).or_insert_with(|| WorktreeNodeView {
-            id: wv.id,
-            path: wv.path,
-            folder: wv.folder,
-            repository: wt.repository.clone(),
-            branch: wt.sample.branch.clone(),
-            head_oid: wv.head_oid,
-            ahead: wv.ahead,
-            behind: wv.behind,
-            dirty_count: wv.dirty_count,
-            modified_files: wv.modified_files,
-            sessions: Vec::new(),
-            file_writers: BTreeMap::new(),
-        });
+        nodes
+            .entry(wv.id.clone())
+            .or_insert_with(|| WorktreeNodeView {
+                id: wv.id,
+                path: wv.path,
+                folder: wv.folder,
+                repository: wt.repository.clone(),
+                branch: wt.sample.branch.clone(),
+                head_oid: wv.head_oid,
+                ahead: wv.ahead,
+                behind: wv.behind,
+                dirty_count: wv.dirty_count,
+                modified_files: wv.modified_files,
+                sessions: Vec::new(),
+                file_writers: BTreeMap::new(),
+            });
     }
 
     for node in nodes.values_mut() {
@@ -3928,8 +3963,7 @@ fn build_graph_edges(
                 (obj.repository.as_deref(), obj.head_branch.as_deref())
             {
                 for wt in worktrees {
-                    if wt.repository.as_deref() == Some(repo)
-                        && wt.branch.as_deref() == Some(head)
+                    if wt.repository.as_deref() == Some(repo) && wt.branch.as_deref() == Some(head)
                     {
                         push(GraphEdge {
                             from: obj_uri.clone(),
@@ -4084,4 +4118,249 @@ fn build_graph_edges(
     }
 
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch::{WatchEvalOutcome, WatchPredicate};
+
+    async fn test_engine() -> (tempfile::TempDir, Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            roots: Vec::new(),
+            state_dir: dir.path().to_path_buf(),
+            omp: PathBuf::from("omp"),
+            agy: PathBuf::from("agy"),
+            gemini: PathBuf::from("gemini"),
+            claude: PathBuf::from("claude"),
+            claude_acp: PathBuf::from("claude-agent-acp"),
+            lsof: PathBuf::from("lsof"),
+            gh: PathBuf::from("gh"),
+            git: PathBuf::from("git"),
+            trueflow: PathBuf::from("trueflow"),
+            open: PathBuf::from("open"),
+            editor: PathBuf::from("code"),
+            keymap: KeymapConfig::from_preset(crate::keymap::KeymapPreset::default()),
+            transforms: TransformConfig::default(),
+            network: false,
+            history: Duration::from_secs(7 * 86_400),
+            model: None,
+            suggest_model: None,
+            reviews: review_queue::Settings {
+                scan: false,
+                readers: None,
+                auto: false,
+            },
+            home: dir.path().to_path_buf(),
+        };
+        let engine = Engine::open(cfg).await.unwrap();
+        (dir, engine)
+    }
+
+    fn empty_snapshot() -> Snapshot {
+        Snapshot {
+            graph: Graph {
+                version: 1,
+                generated_at: 1,
+                lease_error: None,
+                history_count: 0,
+                history_days: 7,
+                projects: Vec::new(),
+                initiatives: Vec::new(),
+                workstreams: Vec::new(),
+                overlaps: Vec::new(),
+                muted_overlaps: Vec::new(),
+                pending_permissions: Vec::new(),
+                inbox: Vec::new(),
+                worktrees: Vec::new(),
+                artifacts: Vec::new(),
+                watches: Vec::new(),
+                watch_events: Vec::new(),
+                review_queue: Vec::new(),
+                review_seq: 0,
+                sessions: Vec::new(),
+                objects: Vec::new(),
+                edges: Vec::new(),
+            },
+            details: BTreeMap::new(),
+            sightings: BTreeMap::new(),
+            worktrees: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
+            written: BTreeMap::new(),
+            reviews: Arc::default(),
+        }
+    }
+
+    fn sample_trigger(label: &str) -> EventTrigger {
+        EventTrigger {
+            on: vec![WatchEventKind::PrStateChanged],
+            subject_uri: Some(format!("object:{label}")),
+            subject_label: Some(label.into()),
+            predicate: Some(WatchPredicate::CiFailed),
+            condition: "CI fails".into(),
+            prompt_template: "fix CI".into(),
+            compiled_by_model: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn due_watch_evaluations_bounds_in_flight_without_stranding_overflow() {
+        let (_dir, mut engine) = test_engine().await;
+        let snap = empty_snapshot();
+
+        for i in 0..6 {
+            let w = engine
+                .create_watch(
+                    None,
+                    "s1".into(),
+                    format!("watch #{i}"),
+                    sample_trigger(&format!("obj-{i}")),
+                    WatchRepeat::Once,
+                    Some("stale-baseline".into()),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(w.status, WatchStatus::Active);
+        }
+
+        // First batch respects concurrency cap of 4 without stranding watches 5..6.
+        let batch1 = engine.due_watch_evaluations(&snap, 4);
+        assert_eq!(batch1.len(), 4);
+        assert!(engine.due_watch_evaluations(&snap, 4).is_empty());
+
+        // Completing 2 frees 2 slots so the remaining 2 watches are returned.
+        for due in batch1.iter().take(2) {
+            let recorded = engine
+                .complete_watch_eval(WatchEvalFinished {
+                    watch_id: due.watch.id.clone(),
+                    fingerprint: due.fingerprint.clone(),
+                    result: WatchEvalResult::Evaluated {
+                        outcome: WatchEvalOutcome {
+                            triggered: false,
+                            reason: "not yet".into(),
+                            prompt: String::new(),
+                        },
+                        delivery: None,
+                    },
+                })
+                .await
+                .unwrap();
+            assert!(recorded);
+        }
+
+        let batch2 = engine.due_watch_evaluations(&snap, 4);
+        assert_eq!(batch2.len(), 2);
+        let ids1: HashSet<_> = batch1.iter().map(|d| d.watch.id.as_str()).collect();
+        let ids2: HashSet<_> = batch2.iter().map(|d| d.watch.id.as_str()).collect();
+        assert!(ids1.is_disjoint(&ids2));
+        assert_eq!(ids1.len() + ids2.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn aborted_and_undelivered_watch_evals_preserve_once_watch_and_clear_in_flight() {
+        let (_dir, mut engine) = test_engine().await;
+        let snap = empty_snapshot();
+
+        let created = engine
+            .create_watch(
+                None,
+                "s1".into(),
+                "when CI fails, fix it".into(),
+                sample_trigger("obj-1"),
+                WatchRepeat::Once,
+                Some("stale-baseline".into()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. Aborted/panicked eval clears in-flight without marking evaluated.
+        let due = engine.due_watch_evaluations(&snap, 4);
+        assert_eq!(due.len(), 1);
+        let changed = engine
+            .complete_watch_eval(WatchEvalFinished {
+                watch_id: created.id.clone(),
+                fingerprint: due[0].fingerprint.clone(),
+                result: WatchEvalResult::Aborted,
+            })
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(engine.watches[&created.id].status, WatchStatus::Active);
+        assert_eq!(
+            engine.watches[&created.id]
+                .last_evaluated_fingerprint
+                .as_deref(),
+            Some("stale-baseline")
+        );
+
+        // 2. `(triggered: true, delivery: None)` (e.g. paused then resumed mid-flight)
+        // must NOT disarm a `Once` watch or record a spurious fired event.
+        let due = engine.due_watch_evaluations(&snap, 4);
+        assert_eq!(due.len(), 1);
+        let changed = engine
+            .complete_watch_eval(WatchEvalFinished {
+                watch_id: created.id.clone(),
+                fingerprint: due[0].fingerprint.clone(),
+                result: WatchEvalResult::Evaluated {
+                    outcome: WatchEvalOutcome {
+                        triggered: true,
+                        reason: "CI failed".into(),
+                        prompt: "fix CI".into(),
+                    },
+                    delivery: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(engine.watches[&created.id].status, WatchStatus::Active);
+        assert_eq!(engine.watches[&created.id].fire_count, 0);
+        assert!(engine.watch_events.is_empty());
+
+        // 3. Failed delivery keeps `Once` watch armed.
+        let due = engine.due_watch_evaluations(&snap, 4);
+        assert_eq!(due.len(), 1);
+        let changed = engine
+            .complete_watch_eval(WatchEvalFinished {
+                watch_id: created.id.clone(),
+                fingerprint: due[0].fingerprint.clone(),
+                result: WatchEvalResult::Evaluated {
+                    outcome: WatchEvalOutcome {
+                        triggered: true,
+                        reason: "CI failed".into(),
+                        prompt: "fix CI".into(),
+                    },
+                    delivery: Some(Err("bridge offline".into())),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(engine.watches[&created.id].status, WatchStatus::Active);
+        assert_eq!(engine.watches[&created.id].fire_count, 1);
+
+        // 4. Successful delivery disarms `Once` watch to `Triggered`.
+        let changed = engine
+            .complete_watch_eval(WatchEvalFinished {
+                watch_id: created.id.clone(),
+                fingerprint: "next-fp".into(),
+                result: WatchEvalResult::Evaluated {
+                    outcome: WatchEvalOutcome {
+                        triggered: true,
+                        reason: "CI failed".into(),
+                        prompt: "fix CI".into(),
+                    },
+                    delivery: Some(Ok("s1".into())),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(engine.watches[&created.id].status, WatchStatus::Triggered);
+        assert_eq!(engine.watches[&created.id].fire_count, 2);
+    }
 }

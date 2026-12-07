@@ -5617,18 +5617,14 @@ fn durable_projects_workstreams_and_triage_inbox_persist_and_seed_acp_spawns() {
     let new_sid = spawned["sessionId"].as_str().unwrap().to_owned();
 
     let g3 = server.wait_for(|g| {
-        g["workstreams"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| {
-                w["id"] == "ws-wal"
-                    && w["sessions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|s| s == &new_sid)
-            })
+        g["workstreams"].as_array().unwrap().iter().any(|w| {
+            w["id"] == "ws-wal"
+                && w["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == &new_sid)
+        })
     });
     assert_eq!(session(&g3, &new_sid)["workstreamId"], "ws-wal");
     let log = logged(&agent.log, "Write benchmark suite");
@@ -5766,7 +5762,10 @@ fn worktrees_and_artifacts_surface_as_first_class_entities_and_spawn_sibling_wor
     let body: Value = serde_json::from_str(&spawn_reply.body).unwrap();
     let new_sid = body["sessionId"].as_str().unwrap().to_owned();
     let new_wt_path = body["detail"].as_str().unwrap().to_owned();
-    assert!(new_wt_path.ends_with("proj-feat-wal-bench"), "{new_wt_path}");
+    assert!(
+        new_wt_path.ends_with("proj-feat-wal-bench"),
+        "{new_wt_path}"
+    );
     assert!(Path::new(&new_wt_path).is_dir());
 
     let updated = server.wait_for(|g| {
@@ -5820,8 +5819,18 @@ fn agent_native_freeflow_watches_compile_via_llm_evaluate_state_transitions_and_
         "WAL Lock PR",
         &[
             user("u1", "Open PR"),
-            calls("a1", "c1", "bash", json!({"command": "gh pr create --fill"})),
-            result("r1", "c1", "bash", "https://github.com/acme/widgets/pull/88\n"),
+            calls(
+                "a1",
+                "c1",
+                "bash",
+                json!({"command": "gh pr create --fill"}),
+            ),
+            result(
+                "r1",
+                "c1",
+                "bash",
+                "https://github.com/acme/widgets/pull/88\n",
+            ),
         ],
     );
     world.hold(&["s1"]);
@@ -5947,7 +5956,11 @@ fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_
     let proj = world.path("proj");
     fs::create_dir_all(proj.join("plans")).unwrap();
     let spec_md = proj.join("plans/spec.md");
-    fs::write(&spec_md, "# WAL Spec\n\nInvariant: hold lock across checkpoint.\n").unwrap();
+    fs::write(
+        &spec_md,
+        "# WAL Spec\n\nInvariant: hold lock across checkpoint.\n",
+    )
+    .unwrap();
 
     world.github(json!({"data": {"r0": {"t42": {
         "__typename": "PullRequest",
@@ -6055,7 +6068,10 @@ fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_
         let cmd2 = ext2.answer(json!({"ok": true}));
         for cmd in [&cmd1, &cmd2] {
             let sent_text = cmd["text"].as_str().unwrap();
-            assert!(sent_text.contains("Referenced Switchboard Context:"), "{sent_text}");
+            assert!(
+                sent_text.contains("Referenced Switchboard Context:"),
+                "{sent_text}"
+            );
             assert!(sent_text.contains("#42 Fix WAL race"), "{sent_text}");
             assert!(
                 sent_text.contains("Invariant: hold lock across checkpoint."),
@@ -6728,13 +6744,25 @@ fn direct_pr_discovery_and_bidirectional_graph_edges_work_end_to_end() {
     let server = world.serve();
     let g = server.wait_for(|g| {
         let objs = g["objects"].as_array().unwrap();
-        objs.iter().any(|o| o["url"] == "https://github.com/acme/core/pull/101")
-            && objs.iter().any(|o| o["url"] == "https://github.com/acme/core/pull/202")
+        objs.iter()
+            .any(|o| o["url"] == "https://github.com/acme/core/pull/101")
+            && objs
+                .iter()
+                .any(|o| o["url"] == "https://github.com/acme/core/pull/202")
     });
     let objs = g["objects"].as_array().unwrap();
-    let pr100 = objs.iter().find(|o| o["url"] == "https://github.com/acme/core/pull/100").unwrap();
-    let pr101 = objs.iter().find(|o| o["url"] == "https://github.com/acme/core/pull/101").unwrap();
-    let pr202 = objs.iter().find(|o| o["url"] == "https://github.com/acme/core/pull/202").unwrap();
+    let pr100 = objs
+        .iter()
+        .find(|o| o["url"] == "https://github.com/acme/core/pull/100")
+        .unwrap();
+    let pr101 = objs
+        .iter()
+        .find(|o| o["url"] == "https://github.com/acme/core/pull/101")
+        .unwrap();
+    let pr202 = objs
+        .iter()
+        .find(|o| o["url"] == "https://github.com/acme/core/pull/202")
+        .unwrap();
     let slack = objs.iter().find(|o| o["kind"] == "slackThread").unwrap();
 
     // Authored vs review-requested discovery flags + outdated thread filtering + anchor path/line
@@ -7658,4 +7686,209 @@ fn a_narrowed_review_is_read_as_it_is_narrowed() {
     git_says(&world, "merge-base", Some(HEAD));
     git_says(&world, "before", Some(HEAD));
     assert_eq!(of(&json!({})), json!({"state": "noChanges"}));
+}
+
+#[test]
+fn more_than_four_simultaneous_watches_all_fire_without_stranding() {
+    let world = World::new();
+    let pr_json = |ci_state: &str| {
+        json!({"data": {"r0": {"t91": {
+            "__typename": "PullRequest",
+            "number": 91,
+            "prState": "OPEN",
+            "isDraft": false,
+            "title": "Batch watch test",
+            "url": "https://github.com/acme/widgets/pull/91",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "author": {"login": "jmq"},
+            "commits": {"nodes": [{"commit": {
+                "statusCheckRollup": {
+                    "state": ci_state,
+                    "contexts": { "nodes": [] }
+                }
+            }}]}
+        }}}})
+    };
+
+    world.github(pr_json("PENDING"));
+    world.session(
+        "s1",
+        "Watch batch session",
+        &[
+            user("u1", "Open PR"),
+            calls(
+                "a1",
+                "c1",
+                "bash",
+                json!({"command": "gh pr create --fill"}),
+            ),
+            result(
+                "r1",
+                "c1",
+                "bash",
+                "https://github.com/acme/widgets/pull/91\n",
+            ),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.model(
+        "watch-compile",
+        r##"{
+            "on": ["prStateChanged"],
+            "subjectUri": "#91",
+            "predicate": "ciFailed",
+            "condition": "CI fails on #91",
+            "promptTemplate": "Fix CI on #91",
+            "repeat": "once"
+        }"##,
+    );
+
+    let server = world.serve();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s1", "working": false}])
+    });
+    extension.say(json!({"type": "changed"}));
+    let _ = server.wait_for(|g| session(g, "s1")["controlMode"] == "bridgeAttached");
+
+    let bearer = format!("Bearer {}", server.token);
+    let mut watch_ids = Vec::new();
+    for i in 0..6 {
+        let reply = server.send(
+            "POST",
+            "/api/watches",
+            &[("Authorization", bearer.as_str())],
+            &json!({
+                "session": "s1",
+                "text": format!("When CI fails on #91, run fix #{i}")
+            })
+            .to_string(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        watch_ids.push(body["watch"]["id"].as_str().unwrap().to_owned());
+    }
+
+    // Transition PR #91 to FAILURE; invalidate cached PR via one watch check so
+    // the refresh updates the object for all 6 watches simultaneously.
+    world.github(pr_json("FAILURE"));
+    std::thread::scope(|scope| {
+        let trigger_refresh = scope.spawn(|| {
+            server.send(
+                "POST",
+                &format!("/api/watches/{}", watch_ids[0]),
+                &[("Authorization", bearer.as_str())],
+                &json!({ "evaluateNow": true }).to_string(),
+            )
+        });
+        for _ in 0..6 {
+            let cmd = extension.answer(json!({"ok": true}));
+            assert_eq!(cmd["session"], "s1");
+            assert_eq!(cmd["action"], "prompt");
+        }
+        let reply = trigger_refresh.join().unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    });
+
+    let after = server.wait_for(|g| {
+        g["watches"].as_array().is_some_and(|ws| {
+            ws.len() == 6
+                && ws
+                    .iter()
+                    .all(|w| w["status"] == "triggered" && w["fireCount"] == 1)
+        })
+    });
+    assert_eq!(after["watchEvents"].as_array().unwrap().len(), 6);
+}
+
+#[test]
+fn newly_closed_session_is_resumable_and_superseded_redirects_after_history_was_cached() {
+    let world = World::new();
+    world.session("s-live", "Will close soon", &[user("u1", "start")]);
+    world.session("s-old", "Already closed", &[user("u1", "old work")]);
+    world.session("s-target", "Survivor session", &[user("u1", "continue")]);
+    world.hold(&["s-live", "s-target"]);
+    let _agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s-target", "working": false}));
+    server.events().next("links", |links| {
+        *links == json!([{"session": "s-target", "working": false}])
+    });
+    extension.say(json!({"type": "changed"}));
+    let _ = server.wait_for(|g| {
+        session(g, "s-target")["controlMode"] == "bridgeAttached"
+            && g["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "s-live")
+    });
+
+    // Populate `shared.history` while `s-live` is still open and `s-old` is not superseded.
+    let hist = server.get("/api/history");
+    assert!(
+        hist["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-old")
+    );
+    assert!(
+        !hist["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-live")
+    );
+
+    // 1. Close `s-live`; wait until the daemon removes it from the live graph.
+    world.hold(&["s-target"]);
+    extension.say(json!({"type": "changed"}));
+    let _ = server.wait_for(|g| {
+        !g["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-live")
+    });
+
+    // Without calling `/api/history` again, `acpResume` without explicit `cwd`
+    // must refresh history and resolve `s-live`'s cwd instead of returning 400.
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({"type": "acpResume", "session": "s-live"}),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // 2. Mark already-closed `s-old` as superseded by `s-target` (even though
+    // `shared.history` previously cached `s-old` with `supersededBy: null`).
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({"type": "markSuperseded", "donor": "s-old", "survivor": "s-target"}),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Sending a prompt to `s-old` must redirect to `s-target` instead of using
+    // the stale cached history entry.
+    let bearer = format!("Bearer {}", server.token);
+    std::thread::scope(|scope| {
+        let prompt_call = scope.spawn(|| {
+            server.send(
+                "POST",
+                "/api/actions",
+                &[("Authorization", bearer.as_str())],
+                &json!({"type": "sessionPrompt", "session": "s-old", "text": "follow up"})
+                    .to_string(),
+            )
+        });
+        let delivered = extension.answer(json!({"ok": true}));
+        assert_eq!(delivered["session"], "s-target");
+        assert_eq!(delivered["action"], "prompt");
+        let reply = prompt_call.join().unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    });
 }
