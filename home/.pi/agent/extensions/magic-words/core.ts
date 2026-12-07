@@ -134,6 +134,24 @@ const TOKENBURN_NOTICE = [
 	"- Verify every fix with the relevant tests and checks, and make one clean, focused commit per verified improvement as you go.",
 ].join("\n");
 
+const PRTRIAGE_NOTICE = [
+	"The user invoked the `prtriage` keyword for a read-only triage of their open and draft pull requests, ranked by how close each is to merging.",
+	"",
+	"Scope: map the words around the keyword to GitHub search qualifiers. `<name> org` -> `org:<name>`; `<owner>/<repo>` -> `repo:<owner>/<repo>`; `<name> repo` without an owner -> run unfiltered and keep PRs whose repo name is `<name>` (list the matching owners if more than one repo has that name); `drafts` -> `draft:true`; `ready` -> `draft:false`; another person's login -> `--author <login>`. No clause means every open PR you authored.",
+	"",
+	"1. Fetch: run `~/src/dotfiles/bin/pr-triage.sh [--author LOGIN] [QUALIFIER...]` (see `--help`). It prints one JSON object per PR with draft, merge state, review decision, unresolved threads, and failing or pending check names. Use `gh` only for detail the digest lacks; if the script is missing, collect the same fields with `gh api graphql`.",
+	"2. Dig only where the next action is unclear: read unresolved threads with `threads.awaitingAuthor > 0` and any `CHANGES_REQUESTED` review to summarize what is asked in a few words, and skim failing check logs to label each failure as caused by the PR, likely flaky, or broken on the base branch. Say `unknown` instead of guessing. A `mergeable` of `UNKNOWN` means GitHub has not computed it yet; refetch that PR once, then report it as unknown.",
+	"3. Rank by distance to merge, then by fewest remaining actions, then smallest diff, then repo and number:",
+	"   1. Ready to merge: not a draft, `mergeState` `CLEAN`, CI green, approved or no review required, no unresolved threads.",
+	"   2. Waiting on reviewers: green and conflict-free, nothing owed by the author.",
+	"   3. Small follow-ups: `BEHIND`, unresolved threads, changes requested, or a flaky or unrelated CI failure.",
+	"   4. Blocked: merge conflicts (`DIRTY`) or a CI failure caused by the PR.",
+	"   5. Drafts: rank them among themselves by the same rules.",
+	"4. Output one Markdown table: `#` (rank), `PR` (`[repo#number](url)` plus short title), `State` (draft or ready, merge state), `CI` (pass, fail with failing check names, pending, or none), `Reviews` (decision and reviewers), `Threads` (unresolved, owed by author), `Age` (days since update), and `Next action` (the one concrete step that moves it toward merge). Put mergeable PRs first. Follow the table with a short list of the highest-leverage actions across all PRs, pointing to `flakenosis <job-url>` for flaky failures and `prvet <pr-url>` for PRs worth a review pass.",
+	"",
+	"Stay read-only: never comment, review, resolve, rerun, push, merge, or change labels or draft state unless the user explicitly asks in this message.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -229,6 +247,16 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		summary: "Autonomous sweep for high-confidence bugs, perf, cleanups",
 		example: "tokenburn workflowz",
 		notice: TOKENBURN_NOTICE,
+	},
+	{
+		id: "prtriage",
+		word: "prtriage",
+		// Traffic light: red -> amber -> green, like the ranking it produces.
+		hue: [0, 120],
+		lightness: [56, 44],
+		summary: "Rank open/draft PRs by mergeability: CI, reviews, next steps",
+		example: "prtriage tursodatabase org",
+		notice: PRTRIAGE_NOTICE,
 	},
 ];
 

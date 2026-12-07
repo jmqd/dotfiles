@@ -244,6 +244,7 @@ test("every custom magic word triggers cleanly in prose, skips inline code, and 
 		"grugship",
 		"testrigor",
 		"tokenburn",
+		"prtriage",
 	];
 	assert.deepEqual(
 		CUSTOM_MAGIC_WORDS.map((entry) => entry.word),

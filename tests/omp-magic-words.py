@@ -39,6 +39,7 @@ CUSTOM_WORDS = [
     "grugship",
     "testrigor",
     "tokenburn",
+    "prtriage",
 ]
 
 
