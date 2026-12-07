@@ -11,7 +11,17 @@ in
 
   programs.ssh = {
     enable = true;
+    # The pinned OpenSSH speaks the same ML-DSA algorithm names as jmws;
+    # macOS's /usr/bin/ssh (10.5) only knows the pre-standard draft names.
+    # This build has no Keychain support, so UseKeychain no longer applies.
+    package = pkgs.openssh;
     enableDefaultConfig = false;
+    # Rendered before the first Host block. ssh rejects an unknown keyword
+    # where it appears, so this must precede github.com's UseKeychain, which
+    # stays for Apple tools that still read this file.
+    extraOptionOverrides = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+      IgnoreUnknown = "UseKeychain";
+    };
     settings = {
       "*" = {
         KexAlgorithms = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com";
@@ -52,6 +62,13 @@ in
         ControlMaster = "auto";
         ControlPath = "~/.ssh/cm-%C";
         ControlPersist = "10m";
+        # The hybrid post-quantum key goes first; ssh skips a missing file,
+        # so Ed25519 keeps working until the new key is authorized on jmws.
+        IdentitiesOnly = "yes";
+        IdentityFile = [
+          "~/.ssh/id_mldsa44_ed25519"
+          "~/.ssh/id_ed25519"
+        ];
       };
     };
   };

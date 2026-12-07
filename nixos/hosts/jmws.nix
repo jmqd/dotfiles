@@ -132,7 +132,7 @@ in
       ];
     };
     # No RSA host key. Clients pin ed25519; the hybrid ML-DSA key serves
-    # clients that enable ssh-mldsa44-ed25519@openssh.com.
+    # clients that enable ssh-mldsa44-ed25519 (OpenSSH 10.6 or newer).
     hostKeys = [
       {
         path = "/etc/ssh/ssh_host_ed25519_key";
