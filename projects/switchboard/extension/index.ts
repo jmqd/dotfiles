@@ -10,8 +10,32 @@ import { join } from "node:path";
 
 /** UTF-16 units of unfinished text sent; the page shows the end of a long message. */
 const MAX_PARTIAL = 8000;
-/** The daemon accepts the same length (`PROMPT_CHARS` in src/http.rs). */
-const MAX_PROMPT = 32_000;
+/**
+ * Maximum UTF-16 units accepted in a prompt command from the daemon.
+ * The daemon checks 32,000 Unicode scalar values (up to 64,000 UTF-16 units)
+ * before `@`-mention expansion appends graph context blocks, so the bridge
+ * permits expanded payloads up to the framing budget.
+ */
+const MAX_PROMPT = 192_000;
+/** Maximum length of one incoming newline-delimited frame (`LINE_BYTES` in src/links.rs). */
+const MAX_LINE = 256_000;
+/** Maximum UTF-8 bytes of a `/link` pin target (`MAX_URL_LEN` in src/actions.rs). */
+const MAX_PIN_TARGET = 4096;
+const GITHUB_SHORTHAND = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#0*[1-9]\d*$/;
+
+function isValidPinTarget(target: string): boolean {
+  if (!target || Buffer.byteLength(target, "utf8") > MAX_PIN_TARGET) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(target)) return false;
+  if (GITHUB_SHORTHAND.test(target)) return true;
+  const rest = target.startsWith("https://")
+    ? target.slice("https://".length)
+    : target.startsWith("slack://")
+      ? target.slice("slack://".length)
+      : undefined;
+  if (rest === undefined) return false;
+  const authority = rest.split(/[/?#]/, 1)[0] ?? "";
+  return authority.length > 0 && !authority.startsWith("-");
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -73,31 +97,47 @@ export default function switchboard(pi: ExtensionAPI): void {
   // again under the same id when it could not learn whether it arrived.
   const taken: string[] = [];
 
+  function safeWrite(target: Socket, payload: string): boolean {
+    if (target.readyState !== "open") return false;
+    try {
+      target.write(payload);
+      return true;
+    } catch (error) {
+      report(error);
+      target.destroy();
+      return false;
+    }
+  }
+
   function flush(): void {
-    if (!ctx || socket?.readyState !== "open") return;
-    if (socket.writableLength > 1_000_000) {
-      socket.destroy();
-      return;
-    }
-    const helloPayload: Record<string, unknown> = {
-      type: "hello",
-      session: ctx.sessionManager.getSessionId(),
-      working,
-    };
-    if (activeTool) helloPayload.activeTool = activeTool;
-    if (queued.length > 0) helloPayload.queued = queued;
-    const hello = JSON.stringify(helloPayload);
-    if (hello !== toldHello) {
-      socket.write(hello + "\n");
-      toldHello = hello;
-    }
-    if (partial !== toldPartial) {
-      socket.write(JSON.stringify({ type: "partial", text: partial }) + "\n");
-      toldPartial = partial;
-    }
-    if (changed) {
-      socket.write('{"type":"changed"}\n');
-      changed = false;
+    try {
+      if (!ctx || socket?.readyState !== "open") return;
+      if (socket.writableLength > 1_000_000) {
+        socket.destroy();
+        return;
+      }
+      const helloPayload: Record<string, unknown> = {
+        type: "hello",
+        session: ctx.sessionManager.getSessionId(),
+        working,
+      };
+      if (activeTool) helloPayload.activeTool = activeTool;
+      if (queued.length > 0) helloPayload.queued = queued;
+      const hello = JSON.stringify(helloPayload);
+      if (hello !== toldHello) {
+        if (!safeWrite(socket, hello + "\n")) return;
+        toldHello = hello;
+      }
+      if (partial !== toldPartial) {
+        if (!safeWrite(socket, JSON.stringify({ type: "partial", text: partial }) + "\n")) return;
+        toldPartial = partial;
+      }
+      if (changed) {
+        if (!safeWrite(socket, '{"type":"changed"}\n')) return;
+        changed = false;
+      }
+    } catch (error) {
+      report(error);
     }
   }
 
@@ -111,9 +151,7 @@ export default function switchboard(pi: ExtensionAPI): void {
     const message = record(raw);
     if (!message || message.type !== "command" || typeof message.requestId !== "string") return;
     const answer = (result: { ok: true } | { ok: false; error: string }): void => {
-      if (source.readyState === "open") {
-        source.write(JSON.stringify({ type: "result", requestId: message.requestId, ...result }) + "\n");
-      }
+      safeWrite(source, JSON.stringify({ type: "result", requestId: message.requestId, ...result }) + "\n");
     };
     try {
       // The terminal may have switched to another session since the page asked.
@@ -122,7 +160,7 @@ export default function switchboard(pi: ExtensionAPI): void {
       }
       if (message.action === "prompt") {
         if (typeof message.text !== "string" || !message.text.trim() || message.text.length > MAX_PROMPT) {
-          throw new Error("A message holds 1 to 32000 characters");
+          throw new Error(`A message holds 1 to ${MAX_PROMPT} characters`);
         }
         if (typeof message.promptId !== "string" || !taken.includes(message.promptId)) {
           const mode = message.deliverAs === "steer" || message.deliverAs === "aside"
@@ -175,16 +213,27 @@ export default function switchboard(pi: ExtensionAPI): void {
         try {
           if (stopped || socket !== client) return;
           incoming += chunk;
-          if (incoming.length > 256_000) { client.destroy(); return; }
+          let start = 0;
           let end: number;
-          while ((end = incoming.indexOf("\n")) !== -1) {
-            const message = JSON.parse(incoming.slice(0, end));
-            incoming = incoming.slice(end + 1);
+          while ((end = incoming.indexOf("\n", start)) !== -1) {
+            if (end - start > MAX_LINE) {
+              report(new Error("incoming frame exceeded maximum line length"));
+              client.destroy();
+              return;
+            }
+            const message = JSON.parse(incoming.slice(start, end));
+            start = end + 1;
             if (record(message)?.type === "ping") {
-              client.write('{"type":"pong"}\n');
+              if (!safeWrite(client, '{"type":"pong"}\n')) return;
             } else {
               void command(message, client).catch(report);
             }
+          }
+          incoming = start > 0 ? incoming.slice(start) : incoming;
+          if (incoming.length > MAX_LINE) {
+            report(new Error("incoming frame exceeded maximum line length"));
+            client.destroy();
+            return;
           }
         } catch (error) { report(error); client.destroy(); }
       });
@@ -210,10 +259,14 @@ export default function switchboard(pi: ExtensionAPI): void {
     if (!timerStarted) {
       timerStarted = true;
       context.setInterval(() => {
-        if (stopped) return;
-        if (socket?.connecting && Date.now() - connectStarted > 10_000) socket.destroy();
-        connect();
-        flush();
+        try {
+          if (stopped) return;
+          if (socket?.connecting && Date.now() - connectStarted > 10_000) socket.destroy();
+          connect();
+          flush();
+        } catch (error) {
+          report(error);
+        }
       }, 250);
     }
     connect();
@@ -312,16 +365,26 @@ export default function switchboard(pi: ExtensionAPI): void {
   pi.registerCommand("link", {
     description: "Pin a GitHub PR, issue, Slack thread, or URL to this session in Switchboard",
     handler: async (args, context) => {
-      const target = typeof args === "string" ? args.trim() : "";
+      const target = typeof args === "string" ? args.trim().toWellFormed() : "";
       if (!target) {
         context.ui.notify("Usage: /link <url-or-owner/repo#number>", "warning");
+        return;
+      }
+      if (!isValidPinTarget(target)) {
+        context.ui.notify(
+          "Invalid target: expected an https:// URL, slack:// URL, or owner/repo#number (max 4096 bytes)",
+          "warning",
+        );
         return;
       }
       if (socket?.readyState !== "open") {
         context.ui.notify(`Not connected to switchboard: ${lastError}`, "warning");
         return;
       }
-      socket.write(JSON.stringify({ type: "pin", target: target.toWellFormed() }) + "\n");
+      if (!safeWrite(socket, JSON.stringify({ type: "pin", target }) + "\n")) {
+        context.ui.notify(`Could not pin ${target}: ${lastError}`, "warning");
+        return;
+      }
       context.ui.notify(`Pinned ${target} in Switchboard`, "info");
     },
   });

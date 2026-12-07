@@ -27,10 +27,13 @@ async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
   const frames: Record<string, unknown>[] = [];
   let wake = (): void => {};
   let client: Socket | undefined;
+  let clientClosed = Promise.withResolvers<void>();
   let connections = 0;
   const daemon = createServer(socket => {
     connections++;
     client = socket;
+    clientClosed = Promise.withResolvers<void>();
+    socket.on("close", () => clientClosed.resolve());
     socket.setEncoding("utf8");
     let buffered = "";
     socket.on("data", (chunk: string) => {
@@ -80,18 +83,29 @@ async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
   const ticks: (() => void)[] = [];
   const host = {
     sessionId: "session-1",
+    sessionIdError: null as Error | null,
     idle: true,
     sent: [] as { text: string; options: unknown }[],
     aborts: 0,
+    notices: [] as { message: string; level: string }[],
   };
   const context = {
     hasUI,
-    sessionManager: { getSessionId: () => host.sessionId },
+    sessionManager: {
+      getSessionId: () => {
+        if (host.sessionIdError) throw host.sessionIdError;
+        return host.sessionId;
+      },
+    },
     isIdle: () => host.idle,
     hasPendingMessages: () => false,
     setInterval: (tick: () => void) => { ticks.push(tick); },
     abort: async () => { host.aborts++; },
-    ui: { notify: () => {} },
+    ui: {
+      notify: (message: string, level: string) => {
+        host.notices.push({ message, level });
+      },
+    },
   };
   const commands = new Map<string, (args: string, context: unknown) => Promise<void>>();
   const pi = {
@@ -111,7 +125,19 @@ async function setup(t: { after(fn: () => unknown): void }, hasUI = true) {
     client!.write(JSON.stringify({ type: "command", requestId: "r1", ...fields }) + "\n");
     return next("result");
   }
-  return { emit, slash, next, command, host, stateDir, tick: () => { for (const tick of ticks) tick(); }, connections: () => connections };
+  return {
+    emit,
+    slash,
+    next,
+    command,
+    sendRaw: (raw: string) => client!.write(raw),
+    waitClosed: () => clientClosed.promise,
+    frames,
+    host,
+    stateDir,
+    tick: () => { for (const tick of ticks) tick(); },
+    connections: () => connections,
+  };
 }
 
 test("a session says who it is, when it works, and what it is writing", { timeout: 10_000 }, async t => {
@@ -251,4 +277,91 @@ test("a run without a terminal user interface is not shared", { timeout: 10_000 
   await next("probe");
   probe.destroy();
   assert.equal(connections(), 1);
+});
+
+test("pipelined large commands and expanded or emoji prompts succeed without dropping the socket", { timeout: 10_000 }, async t => {
+  const { emit, next, command, sendRaw, host } = await setup(t);
+  emit("session_start");
+  await next("hello");
+
+  // Two 140 KB commands written together exceed 256 KB combined, but each frame fits MAX_LINE.
+  const firstText = "a".repeat(140_000);
+  const secondText = "b".repeat(140_000);
+  sendRaw(
+    JSON.stringify({ type: "command", requestId: "pipe-1", session: "session-1", action: "prompt", text: firstText }) +
+      "\n" +
+      JSON.stringify({ type: "command", requestId: "pipe-2", session: "session-1", action: "prompt", text: secondText }) +
+      "\n",
+  );
+  const res1 = await next("result");
+  const res2 = await next("result");
+  assert.deepEqual(
+    [res1, res2].sort((a, b) => String(a.requestId).localeCompare(String(b.requestId))),
+    [
+      { type: "result", requestId: "pipe-1", ok: true },
+      { type: "result", requestId: "pipe-2", ok: true },
+    ],
+  );
+  assert.equal(host.sent.length, 2);
+  assert.equal(host.sent[0]!.text, firstText);
+  assert.equal(host.sent[1]!.text, secondText);
+
+  // 20,000 astral-plane emoji (40,000 UTF-16 units) and expanded prompts pass; oversized prompts are refused.
+  const emojis = "😀".repeat(20_000);
+  assert.equal((await command({ session: "session-1", action: "prompt", text: emojis })).ok, true);
+  assert.equal(host.sent[2]!.text, emojis);
+
+  const tooLong = "x".repeat(200_000);
+  assert.equal((await command({ session: "session-1", action: "prompt", text: tooLong })).ok, false);
+  assert.equal(host.sent.length, 3);
+});
+
+test("an oversized single frame closes the socket and flush errors stay isolated from the host", { timeout: 10_000 }, async t => {
+  const { emit, next, tick, sendRaw, waitClosed, host } = await setup(t);
+  emit("session_start");
+  await next("hello");
+
+  // Throwing from getSessionId inside the interval tick must not throw into omp.
+  host.sessionIdError = new Error("session manager unavailable");
+  assert.doesNotThrow(() => tick());
+  host.sessionIdError = null;
+
+  // A single frame past the 256,000-char line limit closes the connection cleanly.
+  sendRaw("x".repeat(260_000));
+  await waitClosed();
+});
+
+test("/link validates targets before notifying and sending a pin frame", { timeout: 10_000 }, async t => {
+  const { emit, slash, next, frames, host } = await setup(t);
+  emit("session_start");
+  await next("hello");
+
+  const invalid = [
+    "",
+    "not-a-url",
+    "http://github.com/acme/widgets/pull/1",
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "https://-bad-host/x",
+    "https://github.com/acme/widgets pull/1",
+    "acme/widgets#0",
+    `https://example.com/${"a".repeat(4100)}`,
+  ];
+  for (const target of invalid) {
+    host.notices.length = 0;
+    await slash("link", target);
+    assert.equal(host.notices.at(-1)?.level, "warning", `expected warning for ${target}`);
+  }
+  assert.equal(frames.filter(f => f.type === "pin").length, 0);
+
+  for (const valid of [
+    "acme/widgets#42",
+    "slack://channel?team=T1&id=C1",
+    "https://github.com/acme/widgets/pull/99",
+  ]) {
+    host.notices.length = 0;
+    await slash("link", valid);
+    assert.equal(host.notices.at(-1)?.level, "info", `expected info for ${valid}`);
+    assert.deepEqual(await next("pin"), { type: "pin", target: valid });
+  }
 });
