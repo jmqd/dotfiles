@@ -245,6 +245,7 @@ class FakeElement extends FakeNode {
   scrolledBy: Array<{ top: number }> = [];
   scrolledTo: Array<{ top: number }> = [];
   scrolledIntoView = 0;
+  lastFocusOptions: { preventScroll?: boolean } | undefined = undefined;
   onclick: Handler | null = null;
   onsubmit: Handler | null = null;
   dataset: Record<string, string>;
@@ -514,8 +515,18 @@ class FakeElement extends FakeNode {
     return this.querySelectorAll(selector)[0] ?? null;
   }
 
-  focus(): void {
+  focus(options?: { preventScroll?: boolean }): void {
     if (this.disabled) return;
+    this.lastFocusOptions = options;
+    if (!options?.preventScroll) {
+      let ancestor = this.parentElement;
+      while (ancestor) {
+        if (ancestor.scrollHeight > ancestor.clientHeight) {
+          ancestor.scrollTop = ancestor.scrollHeight - ancestor.clientHeight;
+        }
+        ancestor = ancestor.parentElement;
+      }
+    }
     const prev = this.ownerDocument.activeElement;
     if (prev === this) return;
     this.ownerDocument.activeElement = this;
@@ -1941,4 +1952,38 @@ test("UI contracts, shared badge counts, PR formatting, empty messages, and over
   const wtCard = app.doc.querySelector('#slot-0 .entity-card[data-entity="worktree:wt-1"]')!;
   const branchPills = wtCard.querySelectorAll(".grey-pill").filter((p) => p.textContent === "feat/wal");
   assert.equal(branchPills.length, 1, "worktree card must not duplicate branch pill when edge label equals branch");
+});
+
+test("openSheet resets #sheet-modal scrollTop and focuses with preventScroll so long sheets open at the top", async () => {
+  const { doc, page } = await bootApp();
+  const sheetModal = doc.getElementById("sheet-modal")!;
+  const sheetBackdrop = doc.getElementById("sheet-backdrop")!;
+
+  // Simulate a tall Help sheet where the only focusable Done button is below the fold,
+  // and a stale scroll offset from a previously scrolled sheet.
+  sheetModal.scrollHeight = 900;
+  sheetModal.clientHeight = 400;
+  sheetModal.scrollTop = 240;
+  sheetBackdrop.scrollTop = 0;
+
+  vm.runInContext("openHelpSheet()", page);
+
+  assert.equal(sheetModal.scrollTop, 0, "opening Help sheet must keep #sheet-modal scrolled to the top");
+  assert.equal(doc.getElementById("sheet-title")?.textContent?.startsWith("Keyboard Shortcuts"), true);
+  assert.ok(sheetModal.contains(doc.activeElement), "Help sheet must move focus inside #sheet-modal");
+  assert.equal(
+    doc.activeElement.lastFocusOptions?.preventScroll,
+    true,
+    "initial focus inside #sheet-modal must pass { preventScroll: true }",
+  );
+
+  // A sheet with no focusable controls focuses #sheet-modal itself with preventScroll and resets scrollTop.
+  sheetModal.scrollTop = 180;
+  sheetBackdrop.scrollTop = 0;
+  vm.runInContext('openSheet([el("h3", {}, "Read-only notice"), el("p", {}, "Details")])', page);
+  assert.equal(doc.activeElement, sheetModal);
+  assert.equal(sheetModal.getAttribute("tabindex"), "-1");
+  assert.equal(sheetModal.scrollTop, 0);
+  assert.equal(sheetBackdrop.scrollTop, 0);
+  assert.equal(sheetModal.lastFocusOptions?.preventScroll, true);
 });

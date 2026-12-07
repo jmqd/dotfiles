@@ -576,6 +576,7 @@
                     "projects/switchboard/web/graph.js"
                     "projects/switchboard/web/textbox.js"
                     "projects/switchboard/web/keys.js"
+                    "projects/switchboard/web/app.js"
                     "projects/switchboard/tests/markdown.test.ts"
                     "projects/switchboard/tests/review.test.ts"
                     "projects/switchboard/tests/leverage.test.ts"
@@ -583,6 +584,7 @@
                     "projects/switchboard/tests/graph.test.ts"
                     "projects/switchboard/tests/textbox.test.ts"
                     "projects/switchboard/tests/keys.test.ts"
+                    "projects/switchboard/tests/app.test.ts"
                   ]
                 }
                 node --test projects/switchboard/tests/markdown.test.ts \
@@ -591,7 +593,8 @@
                   projects/switchboard/tests/entities.test.ts \
                   projects/switchboard/tests/graph.test.ts \
                   projects/switchboard/tests/textbox.test.ts \
-                  projects/switchboard/tests/keys.test.ts
+                  projects/switchboard/tests/keys.test.ts \
+                  projects/switchboard/tests/app.test.ts
                 touch $out
               '';
 

@@ -7231,13 +7231,14 @@ function openSheet(nodes, closed = null, tag = null) {
   const heading = modal.querySelector("h1, h2, h3, h4");
   if (heading && !heading.id) heading.id = "sheet-title";
   $("sheet-backdrop").hidden = false;
+  modal.scrollTop = 0;
   setMode("sheet");
   if (!modal.contains(document.activeElement)) {
     const first = focusableIn(modal)[0];
-    if (first) first.focus();
+    if (first) first.focus({ preventScroll: true });
     else {
       modal.setAttribute("tabindex", "-1");
-      modal.focus();
+      modal.focus({ preventScroll: true });
     }
   }
 }
