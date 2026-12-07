@@ -6086,6 +6086,127 @@ fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_
     assert_eq!(session(&g1, "s2")["objects"][0]["kind"], "pinned");
 }
 
+#[test]
+fn batch_prompt_shared_repository_check_is_exact_and_order_independent() {
+    let world = World::new();
+    // Two repositories both have PR #42. Without a shared session repository,
+    // numbered `@pr#42` tie-breaks lexicographically to `acme/alpha#42`;
+    // with shared repository `acme/widgets`, it disambiguates to `acme/widgets#42`.
+    world.github(json!({
+        "data": {
+            "r0": {
+                "t42": {
+                    "__typename": "PullRequest",
+                    "number": 42,
+                    "prState": "OPEN",
+                    "isDraft": false,
+                    "title": "Alpha PR",
+                    "url": "https://github.com/acme/alpha/pull/42",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-02T00:00:00Z",
+                    "author": {"login": "jmq"}
+                }
+            },
+            "r1": {
+                "t42": {
+                    "__typename": "PullRequest",
+                    "number": 42,
+                    "prState": "OPEN",
+                    "isDraft": false,
+                    "title": "Widgets PR",
+                    "url": "https://github.com/acme/widgets/pull/42",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-02T00:00:00Z",
+                    "author": {"login": "jmq"}
+                }
+            }
+        }
+    }));
+
+    world.session(
+        "s1",
+        "Widgets One",
+        &[user(
+            "u1",
+            "Compare https://github.com/acme/alpha/pull/42 and https://github.com/acme/widgets/pull/42",
+        )],
+    );
+    world.session_with_header(
+        "s2",
+        "No Repo Session",
+        json!({"cwd": world.path("scratch")}),
+        &[user("u1", "Working outside a git repository")],
+    );
+    world.session("s3", "Widgets Two", &[user("u1", "Ready in widgets")]);
+    world.hold(&["s1", "s2", "s3"]);
+
+    let server = world.serve();
+    let mut ext1 = world.extension();
+    ext1.say(json!({"type": "hello", "session": "s1", "working": false}));
+    let mut ext2 = world.extension();
+    ext2.say(json!({"type": "hello", "session": "s2", "working": false}));
+    let mut ext3 = world.extension();
+    ext3.say(json!({"type": "hello", "session": "s3", "working": false}));
+    server.events().next("links", |links| {
+        links.as_array().is_some_and(|arr| arr.len() == 3)
+    });
+    ext1.say(json!({"type": "changed"}));
+    let g0 = server.wait_for(|g| {
+        session(g, "s1")["controlMode"] == "bridgeAttached"
+            && session(g, "s2")["controlMode"] == "bridgeAttached"
+            && session(g, "s3")["controlMode"] == "bridgeAttached"
+    });
+    assert_eq!(session(&g0, "s1")["repository"], "acme/widgets");
+    assert_eq!(session(&g0, "s2")["repository"], Value::Null);
+    assert_eq!(session(&g0, "s3")["repository"], "acme/widgets");
+
+    let send_batch =
+        |ids: &[&str], first: &mut Extension, second: &mut Extension| -> (String, String) {
+            std::thread::scope(|scope| {
+                let batch_call = scope.spawn(|| {
+                    server.send(
+                        "POST",
+                        "/api/actions",
+                        &[("Authorization", &format!("Bearer {}", server.token))],
+                        &json!({
+                            "type": "batchPrompt",
+                            "sessions": ids,
+                            "text": "Review @pr#42"
+                        })
+                        .to_string(),
+                    )
+                });
+                let cmd1 = first.answer(json!({"ok": true}));
+                let cmd2 = second.answer(json!({"ok": true}));
+                let reply = batch_call.join().unwrap();
+                assert_eq!(reply.status, 200, "{}", reply.body);
+                (
+                    cmd1["text"].as_str().unwrap().to_owned(),
+                    cmd2["text"].as_str().unwrap().to_owned(),
+                )
+            })
+        };
+
+    // 1. All target sessions share `acme/widgets` -> prefers `acme/widgets#42`.
+    let (same_a, same_b) = send_batch(&["s1", "s3"], &mut ext1, &mut ext3);
+    assert_eq!(same_a, same_b);
+    assert!(same_a.contains("Widgets PR"), "{same_a}");
+    assert!(!same_a.contains("Alpha PR"), "{same_a}");
+
+    // 2. Mixed `[repo_a, None]` does NOT assume a shared repo -> falls back symmetrically.
+    let (mixed_a, mixed_b) = send_batch(&["s1", "s2"], &mut ext1, &mut ext2);
+    assert_eq!(mixed_a, mixed_b);
+    assert!(mixed_a.contains("Alpha PR"), "{mixed_a}");
+    assert!(!mixed_a.contains("Widgets PR"), "{mixed_a}");
+
+    // 3. Reversed `[None, repo_a]` resolves identically to `[repo_a, None]`.
+    let (rev_a, rev_b) = send_batch(&["s2", "s1"], &mut ext2, &mut ext1);
+    assert_eq!(rev_a, rev_b);
+    assert_eq!(rev_a, mixed_a);
+    assert!(rev_a.contains("Alpha PR"), "{rev_a}");
+    assert!(!rev_a.contains("Widgets PR"), "{rev_a}");
+}
+
 /// A session `s1` that has run on `master` since before the commit `BASE`,
 /// so that its work is what was committed there since it started.
 fn reviewed_on_master(world: &World, entries: &[Value]) {

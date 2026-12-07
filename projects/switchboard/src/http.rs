@@ -2648,17 +2648,19 @@ async fn dispatch_action(
             }
             let live = shared.live();
             let batch_session = {
-                let mut repos = sessions.iter().filter_map(|sid| {
+                let mut repos = sessions.iter().map(|sid| {
                     live.graph
                         .sessions
                         .iter()
                         .find(|s| &s.id == sid)
                         .and_then(|s| s.repository.as_deref())
                 });
-                let first = repos.next();
-                (first.is_some() && repos.all(|r| Some(r) == first))
-                    .then(|| sessions.first().map(String::as_str))
-                    .flatten()
+                match repos.next().flatten() {
+                    Some(shared_repo) if repos.all(|repo| repo == Some(shared_repo)) => {
+                        sessions.first().map(String::as_str)
+                    }
+                    _ => None,
+                }
             };
             let expanded = transform::expand_mentions(&text, &live, batch_session).await;
             let mode = deliver_as.unwrap_or_default();
