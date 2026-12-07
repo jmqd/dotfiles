@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +29,9 @@ use crate::transcript::{
 
 const HEAD_LIMIT: u64 = 2 << 20;
 const HEAD_LINES: usize = 64;
+/// Bytes read from the end of a non-omp JSONL transcript at first, doubled
+/// until enough complete turns are gathered.
+const CONV_TAIL_CHUNK: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -729,10 +733,19 @@ pub async fn open_files_in_dir(
     if !output.success && !output.stderr.trim().is_empty() {
         return Err(format!("lsof failed: {}", output.stderr.trim()));
     }
+    let canon = fs::canonicalize(dir).ok().filter(|c| c != dir);
     let mut paths = HashSet::new();
     for line in output.stdout.lines() {
         if let Some(rest) = line.strip_prefix('n') {
-            paths.insert(PathBuf::from(rest));
+            let path = PathBuf::from(rest);
+            if let Some(canon) = &canon {
+                if let Ok(rel) = path.strip_prefix(canon) {
+                    paths.insert(dir.join(rel));
+                } else if let Ok(rel) = path.strip_prefix(dir) {
+                    paths.insert(canon.join(rel));
+                }
+            }
+            paths.insert(path);
         }
     }
     Ok(paths)
@@ -955,53 +968,74 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
             facts.tail.last = Last::Assistant { stop_reason };
             facts.tail.exit = None;
         }
+        // Only treat GENERIC entries as tool responses when they carry an explicit
+        // tool_call_id or output/result payload; lifecycle events must not pop pending tools.
         "TOOL_RESPONSE" => {
-            let call_id = val
-                .get("id")
-                .or_else(|| val.get("tool_call_id"))
-                .and_then(Value::as_str)
+            let (call_id, is_error, texts) = agy_tool_response_parts(
+                val.get("tool_call_id").and_then(Value::as_str),
+                val.get("id").and_then(Value::as_str),
+                val.get("error"),
+                val.get("content"),
+                val.get("output"),
+                val.get("result"),
+            );
+            let call_id = call_id
                 .map(str::to_owned)
                 .or_else(|| facts.tail.pending_tools.keys().next().cloned())
                 .unwrap_or_default();
-            let is_error = val
-                .get("error")
-                .is_some_and(|e| !e.is_null() && e != &Value::Bool(false));
-            let texts = collect_value_texts(
-                val.get("content")
-                    .or_else(|| val.get("output"))
-                    .or_else(|| val.get("result")),
-            );
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             facts.ingest_tool_result(&call_id, &refs, is_error, &place);
         }
-        "GENERIC" => {
-            // Only treat GENERIC entries as tool responses when they carry an explicit
-            // tool_call_id or output/result payload; lifecycle events must not pop pending tools.
-            let has_tool_payload = val.get("tool_call_id").is_some()
-                || val.get("output").is_some()
-                || val.get("result").is_some();
-            if has_tool_payload {
-                let call_id = val
-                    .get("tool_call_id")
-                    .or_else(|| val.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| facts.tail.pending_tools.keys().next().cloned())
-                    .unwrap_or_default();
-                let is_error = val
-                    .get("error")
-                    .is_some_and(|e| !e.is_null() && e != &Value::Bool(false));
-                let texts = collect_value_texts(
-                    val.get("content")
-                        .or_else(|| val.get("output"))
-                        .or_else(|| val.get("result")),
-                );
-                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                facts.ingest_tool_result(&call_id, &refs, is_error, &place);
-            }
+        "GENERIC"
+            if agy_has_tool_payload(
+                val.get("tool_call_id").and_then(Value::as_str),
+                val.get("output"),
+                val.get("result"),
+            ) =>
+        {
+            let (call_id, is_error, texts) = agy_tool_response_parts(
+                val.get("tool_call_id").and_then(Value::as_str),
+                val.get("id").and_then(Value::as_str),
+                val.get("error"),
+                val.get("content"),
+                val.get("output"),
+                val.get("result"),
+            );
+            let call_id = call_id
+                .map(str::to_owned)
+                .or_else(|| facts.tail.pending_tools.keys().next().cloned())
+                .unwrap_or_default();
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            facts.ingest_tool_result(&call_id, &refs, is_error, &place);
         }
         _ => {}
     }
+}
+
+/// Whether an Antigravity `GENERIC` entry carries an actual tool result rather
+/// than a lifecycle/status event.
+fn agy_has_tool_payload(
+    tool_call_id: Option<&str>,
+    output: Option<&Value>,
+    result: Option<&Value>,
+) -> bool {
+    tool_call_id.is_some()
+        || output.is_some_and(|v| !v.is_null())
+        || result.is_some_and(|v| !v.is_null())
+}
+
+fn agy_tool_response_parts<'a>(
+    tool_call_id: Option<&'a str>,
+    id: Option<&'a str>,
+    error: Option<&Value>,
+    content: Option<&Value>,
+    output: Option<&Value>,
+    result: Option<&Value>,
+) -> (Option<&'a str>, bool, Vec<String>) {
+    let call_id = tool_call_id.or(id);
+    let is_error = error.is_some_and(|e| !e.is_null() && e != &Value::Bool(false));
+    let texts = collect_value_texts(content.or(output).or(result));
+    (call_id, is_error, texts)
 }
 
 /// Antigravity wraps what the person typed in `<USER_REQUEST>` and appends
@@ -1174,12 +1208,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let texts = collect_value_texts(payload.get("output"));
-                    let is_error = texts.iter().any(|t| {
-                        t.lines().any(|line| {
-                            line.trim().starts_with("Process exited with code ")
-                                && !line.trim().starts_with("Process exited with code 0")
-                        }) || t.contains("\"exit_code\":") && !t.contains("\"exit_code\":0")
-                    });
+                    let is_error = codex_output_failed(&texts);
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
                     facts.ingest_tool_result(call_id, &refs, is_error, &place);
                 }
@@ -1212,6 +1241,24 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
         }
         _ => {}
     }
+}
+
+fn codex_output_failed(texts: &[String]) -> bool {
+    let non_zero_code = |rest: &str| {
+        let code = rest
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .next()
+            .unwrap_or_default();
+        !code.is_empty() && code != "0"
+    };
+    texts.iter().any(|t| {
+        t.lines().any(|line| {
+            line.trim()
+                .strip_prefix("Process exited with code ")
+                .is_some_and(non_zero_code)
+        }) || t.split("\"exit_code\":").skip(1).any(non_zero_code)
+    })
 }
 
 fn collect_codex_message_texts(content: Option<&Value>) -> Vec<String> {
@@ -1412,110 +1459,244 @@ fn push_user_turn(
     });
 }
 
+fn read_tail_jsonl_conversation(
+    path: &Path,
+    limit: usize,
+    before: Option<&str>,
+    mut parse_chunk: impl FnMut(&[u8], u64) -> Vec<Turn>,
+) -> io::Result<Conversation> {
+    let file = File::open(path)?;
+    let mut len = file.metadata()?.len();
+    let mut start = len.saturating_sub(CONV_TAIL_CHUNK);
+    loop {
+        let mut bytes = vec![0_u8; (len - start) as usize];
+        match file.read_exact_at(&mut bytes, start) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                // File shrank between metadata() and read_exact_at(); re-measure once.
+                let fresh_len = file.metadata()?.len();
+                if fresh_len == len {
+                    return Err(err);
+                }
+                len = fresh_len;
+                start = start.min(len);
+                bytes.resize((len - start) as usize, 0);
+                file.read_exact_at(&mut bytes, start)?;
+            }
+            Err(err) => return Err(err),
+        }
+        let (slice, base_offset) = if start > 0 {
+            match bytes.iter().position(|&b| b == b'\n') {
+                Some(nl) => (&bytes[nl + 1..], start + nl as u64 + 1),
+                None => (&[][..], len),
+            }
+        } else {
+            (bytes.as_slice(), 0)
+        };
+        let turns = parse_chunk(slice, base_offset);
+        if start == 0 {
+            return Ok(paginate_turns(turns, limit, before));
+        }
+        if let Some(conv) = try_paginate_tail(turns, limit, before) {
+            return Ok(conv);
+        }
+        start = start.saturating_sub((len - start).max(CONV_TAIL_CHUNK));
+    }
+}
+
+/// Returns a complete page from a non-zero tail window once enough
+/// self-contained turns (starting at or after the window's first `Turn::User`)
+/// are available to match a full-file parse.
+fn try_paginate_tail(
+    mut turns: Vec<Turn>,
+    limit: usize,
+    before: Option<&str>,
+) -> Option<Conversation> {
+    if limit == 0 {
+        if let Some(before) = before {
+            let first_user = turns.iter().position(|t| matches!(t, Turn::User { .. }))?;
+            turns[first_user..]
+                .iter()
+                .position(|t| turn_id(t) == before)?;
+        }
+        return Some(Conversation {
+            turns: Vec::new(),
+            earlier: None,
+        });
+    }
+    let first_user = turns.iter().position(|t| matches!(t, Turn::User { .. }))?;
+    let end = match before {
+        Some(before) => {
+            let rel = turns[first_user..]
+                .iter()
+                .position(|t| turn_id(t) == before)?;
+            first_user + rel
+        }
+        None => turns.len(),
+    };
+    let complete_count = end - first_user;
+    if complete_count > limit || (complete_count == limit && first_user > 0) {
+        let start = end - limit;
+        let page: Vec<Turn> = turns.drain(start..end).collect();
+        let earlier = page.first().map(turn_id);
+        return Some(Conversation {
+            turns: page,
+            earlier,
+        });
+    }
+    None
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeConvLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    uuid: Option<String>,
+    timestamp: Option<String>,
+    is_meta: Option<bool>,
+    message: Option<Value>,
+}
+
+fn maybe_claude_conv_line(line: &str) -> bool {
+    line.contains("\"user\"") || line.contains("\"assistant\"") || line.contains("\\u")
+}
+
 fn read_claude_conversation(
     path: &Path,
     limit: usize,
     before: Option<&str>,
 ) -> io::Result<Conversation> {
-    let reader = BufReader::new(File::open(path)?);
-    let mut turns = Vec::new();
-    let mut run: Option<PendingAssistant> = None;
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line?;
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let id = val
-            .get("uuid")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("line-{idx}"));
-        let at = val
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match val.get("type").and_then(Value::as_str) {
-            Some("user") => {
-                let Some(content) = val.get("message").and_then(|m| m.get("content")) else {
-                    continue;
-                };
-                let typed = !is_claude_meta(&val);
-                match content {
-                    Value::String(s) if typed && !is_system_reminder(s) => {
-                        push_user_turn(&mut turns, &mut run, id, at, s);
+    read_tail_jsonl_conversation(path, limit, before, |slice, base_offset| {
+        let mut turns = Vec::new();
+        let mut run: Option<PendingAssistant> = None;
+        let mut offset = base_offset;
+        for raw in slice.split_inclusive(|&b| b == b'\n') {
+            let line_offset = offset;
+            offset += raw.len() as u64;
+            let Ok(text) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if !maybe_claude_conv_line(text) {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<ClaudeConvLine>(text) else {
+                continue;
+            };
+            let id = entry.uuid.unwrap_or_else(|| format!("off-{line_offset}"));
+            let at = entry.timestamp;
+            match entry.kind.as_deref() {
+                Some("user") => {
+                    let Some(content) = entry.message.as_ref().and_then(|m| m.get("content"))
+                    else {
+                        continue;
+                    };
+                    let typed = entry.is_meta != Some(true);
+                    match content {
+                        Value::String(s) if typed && !is_system_reminder(s) => {
+                            push_user_turn(&mut turns, &mut run, id, at, s);
+                        }
+                        Value::Array(blocks) => {
+                            let mut texts = Vec::new();
+                            for block in blocks {
+                                match block.get("type").and_then(Value::as_str) {
+                                    Some("text") => {
+                                        if typed
+                                            && let Some(t) =
+                                                block.get("text").and_then(Value::as_str)
+                                            && !is_system_reminder(t)
+                                        {
+                                            texts.push(t);
+                                        }
+                                    }
+                                    Some("tool_result") => {
+                                        let cid = block
+                                            .get("tool_use_id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let is_err = block
+                                            .get("is_error")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let out =
+                                            collect_value_texts(block.get("content")).join("\n");
+                                        if let Some(cur) = run.as_mut() {
+                                            cur.attach_result(cid, &out, is_err);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !texts.is_empty() {
+                                push_user_turn(&mut turns, &mut run, id, at, &texts.join("\n"));
+                            }
+                        }
+                        _ => {}
                     }
-                    Value::Array(blocks) => {
-                        let mut texts = Vec::new();
+                }
+                Some("assistant") => {
+                    let Some(msg) = entry.message.as_ref() else {
+                        continue;
+                    };
+                    let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                         for block in blocks {
                             match block.get("type").and_then(Value::as_str) {
                                 Some("text") => {
-                                    if typed
-                                        && let Some(t) = block.get("text").and_then(Value::as_str)
-                                        && !is_system_reminder(t)
-                                    {
-                                        texts.push(t);
+                                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                        cur.push_text(t);
                                     }
                                 }
-                                Some("tool_result") => {
-                                    let cid = block
-                                        .get("tool_use_id")
+                                Some("tool_use") => {
+                                    let cid =
+                                        block.get("id").and_then(Value::as_str).unwrap_or_default();
+                                    let name = block
+                                        .get("name")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
-                                    let is_err = block
-                                        .get("is_error")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    let out = collect_value_texts(block.get("content")).join("\n");
-                                    if let Some(cur) = run.as_mut() {
-                                        cur.attach_result(cid, &out, is_err);
-                                    }
+                                    cur.push_tool(cid, name, block.get("input"), None);
                                 }
                                 _ => {}
                             }
                         }
-                        if !texts.is_empty() {
-                            push_user_turn(&mut turns, &mut run, id, at, &texts.join("\n"));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Some("assistant") => {
-                let Some(msg) = val.get("message") else {
-                    continue;
-                };
-                let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
-                if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                    for block in blocks {
-                        match block.get("type").and_then(Value::as_str) {
-                            Some("text") => {
-                                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                                    cur.push_text(t);
-                                }
-                            }
-                            Some("tool_use") => {
-                                let cid =
-                                    block.get("id").and_then(Value::as_str).unwrap_or_default();
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                cur.push_tool(cid, name, block.get("input"), None);
-                            }
-                            _ => {}
-                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    if let Some(prev) = run
-        && !prev.steps.is_empty()
-    {
-        turns.push(prev.finish());
-    }
-    Ok(paginate_turns(turns, limit, before))
+        if let Some(prev) = run
+            && !prev.steps.is_empty()
+        {
+            turns.push(prev.finish());
+        }
+        turns
+    })
+}
+
+#[derive(Deserialize)]
+struct AgyConvLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    step_index: Option<u64>,
+    created_at: Option<String>,
+    id: Option<String>,
+    tool_call_id: Option<String>,
+    content: Option<Value>,
+    output: Option<Value>,
+    result: Option<Value>,
+    error: Option<Value>,
+    tool_calls: Option<Vec<Value>>,
+}
+
+fn maybe_agy_conv_line(line: &str) -> bool {
+    line.contains("USER_INPUT")
+        || line.contains("PLANNER_RESPONSE")
+        || line.contains("TOOL_RESPONSE")
+        || (line.contains("GENERIC")
+            && (line.contains("tool_call_id")
+                || line.contains("output")
+                || line.contains("result")))
+        || line.contains("\\u")
 }
 
 fn read_agy_conversation(
@@ -1523,74 +1704,92 @@ fn read_agy_conversation(
     limit: usize,
     before: Option<&str>,
 ) -> io::Result<Conversation> {
-    let reader = BufReader::new(File::open(path)?);
-    let mut turns = Vec::new();
-    let mut run: Option<PendingAssistant> = None;
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line?;
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let step = val
-            .get("step_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(idx as u64);
-        let id = format!("step-{step}-{idx}");
-        let at = val
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match val.get("type").and_then(Value::as_str) {
-            Some("USER_INPUT") => {
-                if let Some(text) = val.get("content").and_then(Value::as_str) {
-                    push_user_turn(&mut turns, &mut run, id, at, agy_user_text(text));
-                }
+    read_tail_jsonl_conversation(path, limit, before, |slice, base_offset| {
+        let mut turns = Vec::new();
+        let mut run: Option<PendingAssistant> = None;
+        let mut offset = base_offset;
+        for raw in slice.split_inclusive(|&b| b == b'\n') {
+            let line_offset = offset;
+            offset += raw.len() as u64;
+            let Ok(text) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if !maybe_agy_conv_line(text) {
+                continue;
             }
-            Some("PLANNER_RESPONSE") => {
-                let cur = run.get_or_insert_with(|| PendingAssistant::new(id.clone(), at));
-                if let Some(text) = val.get("content").and_then(Value::as_str) {
-                    cur.push_text(text);
-                }
-                if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
-                    for (cidx, call) in calls.iter().enumerate() {
-                        let cid = call
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("{id}:{cidx}"));
-                        let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-                        cur.push_tool(&cid, name, call.get("args"), None);
+            let Ok(entry) = serde_json::from_str::<AgyConvLine>(text) else {
+                continue;
+            };
+            let step = entry.step_index.unwrap_or(0);
+            let id = format!("step-{step}-off-{line_offset}");
+            let at = entry.created_at;
+            match entry.kind.as_deref() {
+                Some("USER_INPUT") => {
+                    if let Some(text) = entry.content.as_ref().and_then(Value::as_str) {
+                        push_user_turn(&mut turns, &mut run, id, at, agy_user_text(text));
                     }
                 }
-            }
-            Some("TOOL_RESPONSE" | "GENERIC") => {
-                let cid = val
-                    .get("id")
-                    .or_else(|| val.get("tool_call_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let is_err = val
-                    .get("error")
-                    .is_some_and(|e| !e.is_null() && e != &Value::Bool(false));
-                let out = collect_value_texts(
-                    val.get("content")
-                        .or_else(|| val.get("output"))
-                        .or_else(|| val.get("result")),
-                )
-                .join("\n");
-                if let Some(cur) = run.as_mut() {
-                    cur.attach_result(cid, &out, is_err);
+                Some("PLANNER_RESPONSE") => {
+                    let cur = run.get_or_insert_with(|| PendingAssistant::new(id.clone(), at));
+                    if let Some(text) = entry.content.as_ref().and_then(Value::as_str) {
+                        cur.push_text(text);
+                    }
+                    if let Some(calls) = entry.tool_calls.as_deref() {
+                        for (cidx, call) in calls.iter().enumerate() {
+                            let cid = call
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{id}:{cidx}"));
+                            let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+                            cur.push_tool(&cid, name, call.get("args"), None);
+                        }
+                    }
                 }
+                Some("TOOL_RESPONSE") => {
+                    let (cid, is_err, texts) = agy_tool_response_parts(
+                        entry.tool_call_id.as_deref(),
+                        entry.id.as_deref(),
+                        entry.error.as_ref(),
+                        entry.content.as_ref(),
+                        entry.output.as_ref(),
+                        entry.result.as_ref(),
+                    );
+                    let out = texts.join("\n");
+                    if let Some(cur) = run.as_mut() {
+                        cur.attach_result(cid.unwrap_or_default(), &out, is_err);
+                    }
+                }
+                Some("GENERIC")
+                    if agy_has_tool_payload(
+                        entry.tool_call_id.as_deref(),
+                        entry.output.as_ref(),
+                        entry.result.as_ref(),
+                    ) =>
+                {
+                    let (cid, is_err, texts) = agy_tool_response_parts(
+                        entry.tool_call_id.as_deref(),
+                        entry.id.as_deref(),
+                        entry.error.as_ref(),
+                        entry.content.as_ref(),
+                        entry.output.as_ref(),
+                        entry.result.as_ref(),
+                    );
+                    let out = texts.join("\n");
+                    if let Some(cur) = run.as_mut() {
+                        cur.attach_result(cid.unwrap_or_default(), &out, is_err);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    if let Some(prev) = run
-        && !prev.steps.is_empty()
-    {
-        turns.push(prev.finish());
-    }
-    Ok(paginate_turns(turns, limit, before))
+        if let Some(prev) = run
+            && !prev.steps.is_empty()
+        {
+            turns.push(prev.finish());
+        }
+        turns
+    })
 }
 
 fn read_gemini_conversation(
@@ -1651,106 +1850,132 @@ fn read_gemini_conversation(
     Ok(paginate_turns(turns, limit, before))
 }
 
+#[derive(Deserialize)]
+struct CodexConvLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    timestamp: Option<String>,
+    payload: Option<Value>,
+}
+
+fn maybe_codex_conv_line(line: &str) -> bool {
+    (line.contains("response_item")
+        && (line.contains("\"message\"")
+            || line.contains("function_call")
+            || line.contains("custom_tool_call")))
+        || line.contains("turn_aborted")
+        || line.contains("\\u")
+}
+
 fn read_codex_conversation(
     path: &Path,
     limit: usize,
     before: Option<&str>,
 ) -> io::Result<Conversation> {
-    let reader = BufReader::new(File::open(path)?);
-    let mut turns = Vec::new();
-    let mut run: Option<PendingAssistant> = None;
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line?;
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let id = format!("line-{idx}");
-        let at = val
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match val.get("type").and_then(Value::as_str) {
-            Some("response_item") => {
-                let Some(payload) = val.get("payload") else {
-                    continue;
-                };
-                match payload.get("type").and_then(Value::as_str) {
-                    Some("message") => match payload.get("role").and_then(Value::as_str) {
-                        Some("user") => {
-                            let texts = collect_codex_message_texts(payload.get("content"));
-                            push_user_turn(&mut turns, &mut run, id, at, &texts.join("\n"));
-                        }
-                        Some("assistant") => {
+    read_tail_jsonl_conversation(path, limit, before, |slice, base_offset| {
+        let mut turns = Vec::new();
+        let mut run: Option<PendingAssistant> = None;
+        let mut offset = base_offset;
+        for raw in slice.split_inclusive(|&b| b == b'\n') {
+            let line_offset = offset;
+            offset += raw.len() as u64;
+            let Ok(text) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if !maybe_codex_conv_line(text) {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<CodexConvLine>(text) else {
+                continue;
+            };
+            let id = format!("off-{line_offset}");
+            let at = entry.timestamp;
+            match entry.kind.as_deref() {
+                Some("response_item") => {
+                    let Some(payload) = entry.payload.as_ref() else {
+                        continue;
+                    };
+                    match payload.get("type").and_then(Value::as_str) {
+                        Some("message") => match payload.get("role").and_then(Value::as_str) {
+                            Some("user") => {
+                                let texts = collect_codex_message_texts(payload.get("content"));
+                                push_user_turn(&mut turns, &mut run, id, at, &texts.join("\n"));
+                            }
+                            Some("assistant") => {
+                                let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
+                                for text in collect_codex_message_texts(payload.get("content")) {
+                                    cur.push_text(&text);
+                                }
+                            }
+                            _ => {}
+                        },
+                        Some("function_call") => {
                             let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
-                            for text in collect_codex_message_texts(payload.get("content")) {
-                                cur.push_text(&text);
+                            let cid = payload
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let name = payload
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let args = parse_json_or_string(payload.get("arguments"));
+                            cur.push_tool(cid, name, Some(&args), None);
+                        }
+                        Some("custom_tool_call") => {
+                            let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
+                            let cid = payload
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let name = payload
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let input = payload
+                                .get("input")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let args = json!({ "input": input });
+                            cur.push_tool(cid, name, Some(&args), None);
+                        }
+                        Some("function_call_output" | "custom_tool_call_output") => {
+                            let cid = payload
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let texts = collect_value_texts(payload.get("output"));
+                            let failed = codex_output_failed(&texts);
+                            let out = texts.join("\n");
+                            if let Some(cur) = run.as_mut() {
+                                cur.attach_result(cid, &out, failed);
                             }
                         }
                         _ => {}
-                    },
-                    Some("function_call") => {
-                        let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
-                        let cid = payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let name = payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let args = parse_json_or_string(payload.get("arguments"));
-                        cur.push_tool(cid, name, Some(&args), None);
                     }
-                    Some("custom_tool_call") => {
-                        let cur = run.get_or_insert_with(|| PendingAssistant::new(id, at));
-                        let cid = payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let name = payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let input = payload
-                            .get("input")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let args = json!({ "input": input });
-                        cur.push_tool(cid, name, Some(&args), None);
-                    }
-                    Some("function_call_output" | "custom_tool_call_output") => {
-                        let cid = payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let out = collect_value_texts(payload.get("output")).join("\n");
-                        if let Some(cur) = run.as_mut() {
-                            cur.attach_result(cid, &out, false);
-                        }
-                    }
-                    _ => {}
                 }
-            }
-            Some("event_msg") => {
-                if val
-                    .get("payload")
-                    .and_then(|p| p.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("turn_aborted")
-                    && let Some(cur) = run.as_mut()
-                {
-                    cur.stop_reason = Some("aborted".to_owned());
+                Some("event_msg") => {
+                    if entry
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("turn_aborted")
+                        && let Some(cur) = run.as_mut()
+                    {
+                        cur.stop_reason = Some("aborted".to_owned());
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    if let Some(prev) = run
-        && !prev.steps.is_empty()
-    {
-        turns.push(prev.finish());
-    }
-    Ok(paginate_turns(turns, limit, before))
+        if let Some(prev) = run
+            && !prev.steps.is_empty()
+        {
+            turns.push(prev.finish());
+        }
+        turns
+    })
 }
 
 /// Reads the transcript entry backing a [`Sighting`] for any harness.
@@ -1792,25 +2017,96 @@ pub fn read_entry_by_id(
                 }
                 Err(err) => return Err(EvidenceError::Io(err)),
             };
-            let reader = BufReader::new(file);
-            for (idx, line) in reader.lines().enumerate() {
-                let line = line.map_err(EvidenceError::Io)?;
-                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            match harness {
+                HarnessKind::Claude | HarnessKind::Codex => {
+                    if let Some(off) = entry_id
+                        .strip_prefix("off-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        && let Some(val) = read_line_at(&file, off)?
+                    {
+                        return Ok(render_generic_value(harness, &val));
+                    }
+                }
+                HarnessKind::Antigravity => {
+                    if let Some((step_str, off_str)) = entry_id
+                        .strip_prefix("step-")
+                        .and_then(|rest| rest.split_once("-off-"))
+                        .or_else(|| entry_id.split_once(':'))
+                        && let (Ok(step), Ok(off)) =
+                            (step_str.parse::<u64>(), off_str.parse::<u64>())
+                    {
+                        if let Some(val) = read_line_at(&file, off)?
+                            && val.get("step_index").and_then(Value::as_u64).unwrap_or(0) == step
+                        {
+                            return Ok(render_generic_value(harness, &val));
+                        }
+                        let agy_sighting = Sighting {
+                            entry_id: entry_id.to_owned(),
+                            offset: off,
+                            at: None,
+                            needle: String::new(),
+                        };
+                        return read_jsonl_entry(harness, path, &agy_sighting);
+                    }
+                }
+                _ => {}
+            }
+            let target_line = match harness {
+                HarnessKind::Claude | HarnessKind::Codex => entry_id
+                    .strip_prefix("line-")
+                    .and_then(|s| s.parse::<usize>().ok()),
+                HarnessKind::Antigravity => entry_id
+                    .strip_prefix("step-")
+                    .and_then(|rest| rest.split_once('-'))
+                    .and_then(|(_, idx)| idx.parse::<usize>().ok()),
+                _ => None,
+            };
+            let mut reader = BufReader::with_capacity(1 << 16, &file);
+            let mut line = Vec::new();
+            let mut idx = 0usize;
+            loop {
+                line.clear();
+                let read = reader
+                    .read_until(b'\n', &mut line)
+                    .map_err(EvidenceError::Io)?;
+                if read == 0 {
+                    break;
+                }
+                let current = idx;
+                idx += 1;
+                if let Some(wanted) = target_line {
+                    if current < wanted {
+                        continue;
+                    }
+                    if current > wanted {
+                        break;
+                    }
+                } else if harness == HarnessKind::Claude {
+                    let Ok(text) = std::str::from_utf8(&line) else {
+                        continue;
+                    };
+                    if !text.contains(entry_id) && !text.contains("\\u") {
+                        continue;
+                    }
+                } else {
+                    break;
+                }
+                let Ok(val) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
                 let matches = match harness {
                     HarnessKind::Claude => {
                         val.get("uuid").and_then(Value::as_str) == Some(entry_id)
-                            || format!("line-{idx}") == entry_id
+                            || target_line == Some(current)
                     }
                     HarnessKind::Antigravity => {
                         let step = val
                             .get("step_index")
                             .and_then(Value::as_u64)
-                            .unwrap_or(idx as u64);
-                        format!("step-{step}-{idx}") == entry_id
+                            .unwrap_or(current as u64);
+                        format!("step-{step}-{current}") == entry_id
                     }
-                    HarnessKind::Codex => format!("line-{idx}") == entry_id,
+                    HarnessKind::Codex => target_line == Some(current),
                     _ => false,
                 };
                 if matches {
@@ -1851,6 +2147,101 @@ fn read_gemini_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evid
     Ok(render_generic_value(HarnessKind::Gemini, found))
 }
 
+fn read_line_at(file: &File, offset: u64) -> Result<Option<Value>, EvidenceError> {
+    let mut reader = BufReader::with_capacity(1 << 16, file);
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(EvidenceError::Io)?;
+    let mut line = Vec::new();
+    let read = reader
+        .read_until(b'\n', &mut line)
+        .map_err(EvidenceError::Io)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<Value>(&line).ok())
+}
+
+fn jsonl_entry_matches_at(
+    harness: HarnessKind,
+    val: &Value,
+    line_offset: u64,
+    sighting: &Sighting,
+) -> bool {
+    let id = sighting.entry_id.as_str();
+    if id.is_empty() {
+        return true;
+    }
+    match harness {
+        HarnessKind::Claude => match val.get("uuid").and_then(Value::as_str) {
+            Some(uuid) => uuid == id,
+            None => {
+                id == format!("off-{line_offset}")
+                    && sighting
+                        .at
+                        .as_deref()
+                        .is_none_or(|ts| val.get("timestamp").and_then(Value::as_str) == Some(ts))
+            }
+        },
+        HarnessKind::Antigravity => {
+            let step = val.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+            let ts_ok = sighting
+                .at
+                .as_deref()
+                .is_none_or(|ts| val.get("created_at").and_then(Value::as_str) == Some(ts));
+            ts_ok
+                && (id == format!("{step}:{line_offset}")
+                    || id == format!("step-{step}-off-{line_offset}"))
+        }
+        HarnessKind::Codex => {
+            let ts_ok = sighting
+                .at
+                .as_deref()
+                .is_none_or(|ts| val.get("timestamp").and_then(Value::as_str) == Some(ts));
+            ts_ok && id == format!("off-{line_offset}")
+        }
+        HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Gemini => false,
+    }
+}
+
+fn jsonl_entry_matches_fallback(harness: HarnessKind, val: &Value, sighting: &Sighting) -> bool {
+    let id = sighting.entry_id.as_str();
+    match harness {
+        HarnessKind::Claude => {
+            if !id.is_empty() && val.get("uuid").and_then(Value::as_str) == Some(id) {
+                return true;
+            }
+            id.starts_with("off-")
+                && (sighting.at.is_some() || !sighting.needle.is_empty())
+                && sighting
+                    .at
+                    .as_deref()
+                    .is_none_or(|ts| val.get("timestamp").and_then(Value::as_str) == Some(ts))
+        }
+        HarnessKind::Antigravity => {
+            let step = val.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+            let wanted_step = id
+                .strip_prefix("step-")
+                .and_then(|rest| rest.split_once("-off-"))
+                .or_else(|| id.split_once(':'))
+                .and_then(|(step_str, _)| step_str.parse::<u64>().ok());
+            wanted_step == Some(step)
+                && sighting
+                    .at
+                    .as_deref()
+                    .is_none_or(|ts| val.get("created_at").and_then(Value::as_str) == Some(ts))
+        }
+        HarnessKind::Codex => {
+            (sighting.at.is_some() || !sighting.needle.is_empty())
+                && sighting
+                    .at
+                    .as_deref()
+                    .is_none_or(|ts| val.get("timestamp").and_then(Value::as_str) == Some(ts))
+        }
+        HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Gemini => false,
+    }
+}
+
 fn read_jsonl_entry(
     harness: HarnessKind,
     path: &Path,
@@ -1863,18 +2254,54 @@ fn read_jsonl_entry(
         }
         Err(err) => return Err(EvidenceError::Io(err)),
     };
-    let mut reader = BufReader::with_capacity(1 << 16, &file);
-    reader
-        .seek(SeekFrom::Start(sighting.offset))
-        .map_err(EvidenceError::Io)?;
-    let mut line = String::new();
-    let read = reader.read_line(&mut line).map_err(EvidenceError::Io)?;
-    if read > 0
-        && let Ok(val) = serde_json::from_str::<Value>(&line)
+    if let Some(val) = read_line_at(&file, sighting.offset)?
+        && jsonl_entry_matches_at(harness, &val, sighting.offset, sighting)
     {
-        return Ok(render_generic_value(harness, &val));
+        let rendered = render_generic_value(harness, &val);
+        let codex_same_offset_ok = harness != HarnessKind::Codex
+            || sighting.at.is_some()
+            || sighting.needle.is_empty()
+            || rendered.text.contains(&sighting.needle);
+        if codex_same_offset_ok {
+            return Ok(rendered);
+        }
     }
-    Err(EvidenceError::Unavailable)
+    if sighting.entry_id.is_empty() && sighting.at.is_none() && sighting.needle.is_empty() {
+        return Err(EvidenceError::Unavailable);
+    }
+    let mut reader = BufReader::with_capacity(1 << 16, &file);
+    reader.seek(SeekFrom::Start(0)).map_err(EvidenceError::Io)?;
+    let mut line = Vec::new();
+    let mut first_candidate: Option<EntryText> = None;
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(EvidenceError::Io)?;
+        if read == 0 {
+            break;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if !jsonl_entry_matches_fallback(harness, &val, sighting) {
+            continue;
+        }
+        let rendered = render_generic_value(harness, &val);
+        if sighting.needle.is_empty() || rendered.text.contains(&sighting.needle) {
+            return Ok(rendered);
+        }
+        let has_identity = match harness {
+            HarnessKind::Claude => val.get("uuid").and_then(Value::as_str).is_some(),
+            HarnessKind::Antigravity => true,
+            HarnessKind::Codex => sighting.at.is_some(),
+            _ => false,
+        };
+        if has_identity && first_candidate.is_none() {
+            first_candidate = Some(rendered);
+        }
+    }
+    first_candidate.ok_or(EvidenceError::Unavailable)
 }
 
 fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
@@ -2591,5 +3018,344 @@ mod tests {
         assert_eq!(text(4), "a.rs\nb.rs");
         let other: Value = serde_json::from_str(&text(5)).unwrap();
         assert_eq!(other, json!({ "type": "reasoning", "summary": [] }));
+    }
+
+    #[tokio::test]
+    async fn open_files_in_dir_maps_canonical_lsof_paths_back_to_symlinked_root() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-codex");
+        let sub = real.join("2026/12/05");
+        fs::create_dir_all(&sub).unwrap();
+        let real_file = sub.join("rollout-1.jsonl");
+        fs::write(&real_file, "{}\n").unwrap();
+
+        let link = dir.path().join("codex-link");
+        symlink(&real, &link).unwrap();
+
+        let canon_file = fs::canonicalize(&real_file).unwrap();
+        let lsof = dir.path().join("fake-lsof");
+        let script = format!("#!/bin/sh\nprintf 'p42\\nn{}\\n'\n", canon_file.display());
+        fs::write(&lsof, script).unwrap();
+        fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let open = open_files_in_dir(&lsof, &link, true).await.unwrap();
+        let uncanon = link.join("2026/12/05/rollout-1.jsonl");
+        assert!(
+            open.contains(&uncanon),
+            "expected symlink path {} in {open:?}",
+            uncanon.display()
+        );
+        assert!(
+            open.contains(&canon_file),
+            "expected canonical path {} in {open:?}",
+            canon_file.display()
+        );
+    }
+
+    #[test]
+    fn agy_generic_lifecycle_before_tool_response_does_not_clobber_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("brain/a2/.system_generated/logs/transcript.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "created_at": "2026-12-05T02:01:00Z",
+                    "content": "Run tests"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "created_at": "2026-12-05T02:01:01Z",
+                    "content": "Running.",
+                    "tool_calls": [
+                        { "id": "call-1", "name": "run_command", "args": { "CommandLine": "cargo test" } },
+                        { "id": "call-2", "name": "read_file", "args": { "Path": "src/lib.rs" } }
+                    ]
+                }),
+                // Lifecycle GENERIC event without tool_call_id/output/result must be ignored.
+                json!({
+                    "type": "GENERIC",
+                    "step_index": 2,
+                    "created_at": "2026-12-05T02:01:02Z",
+                    "content": "status: running"
+                }),
+                // TOOL_RESPONSE has both an entry `id` and `tool_call_id`; `tool_call_id` wins.
+                json!({
+                    "type": "TOOL_RESPONSE",
+                    "step_index": 3,
+                    "created_at": "2026-12-05T02:01:03Z",
+                    "id": "entry-3",
+                    "tool_call_id": "call-1",
+                    "output": "12 passed"
+                }),
+                // GENERIC with explicit tool_call_id and result is still accepted.
+                json!({
+                    "type": "GENERIC",
+                    "step_index": 4,
+                    "created_at": "2026-12-05T02:01:04Z",
+                    "id": "entry-4",
+                    "tool_call_id": "call-2",
+                    "result": "pub fn ok() {}"
+                }),
+            ],
+        );
+
+        let conv = read_conversation(HarnessKind::Antigravity, &path, 10, None).unwrap();
+        assert_eq!(
+            tool_results(&conv),
+            [Some("12 passed"), Some("pub fn ok() {}")]
+        );
+    }
+
+    #[test]
+    fn codex_conversation_marks_nonzero_exit_codes_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026/12/05/rollout-fail.jsonl");
+        let item = |payload: Value| {
+            json!({
+                "timestamp": "2026-12-05T02:02:01Z",
+                "type": "response_item",
+                "payload": payload
+            })
+        };
+        write_jsonl(
+            &path,
+            &[
+                item(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Run checks" }]
+                })),
+                item(json!({
+                    "type": "function_call",
+                    "call_id": "c-ok",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"true\"}"
+                })),
+                item(json!({
+                    "type": "function_call_output",
+                    "call_id": "c-ok",
+                    "output": "Process exited with code 0\nOutput:\nok"
+                })),
+                item(json!({
+                    "type": "function_call",
+                    "call_id": "c-fail-text",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"false\"}"
+                })),
+                item(json!({
+                    "type": "function_call_output",
+                    "call_id": "c-fail-text",
+                    "output": "Process exited with code 2\nOutput:\nboom"
+                })),
+                item(json!({
+                    "type": "function_call",
+                    "call_id": "c-fail-json",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cargo check\"}"
+                })),
+                item(json!({
+                    "type": "function_call_output",
+                    "call_id": "c-fail-json",
+                    "output": "{\"output\":\"err\",\"metadata\":{\"exit_code\": 1}}"
+                })),
+                item(json!({
+                    "type": "function_call",
+                    "call_id": "c-ok-json",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"echo hi\"}"
+                })),
+                item(json!({
+                    "type": "function_call_output",
+                    "call_id": "c-ok-json",
+                    "output": "{\"output\":\"hi\",\"metadata\":{\"exit_code\": 0}}"
+                })),
+            ],
+        );
+
+        let conv = read_conversation(HarnessKind::Codex, &path, 10, None).unwrap();
+        let failed_flags: Vec<bool> = conv
+            .turns
+            .iter()
+            .filter_map(|t| match t {
+                Turn::Assistant { steps, .. } => Some(steps),
+                Turn::User { .. } => None,
+            })
+            .flatten()
+            .filter_map(|s| match s {
+                Step::Tool(tool) => Some(tool.failed),
+                Step::Text { .. } => None,
+            })
+            .collect();
+        assert_eq!(failed_flags, [false, true, true, false]);
+    }
+
+    #[test]
+    fn read_jsonl_entry_validates_id_and_falls_back_after_file_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Claude: stale offset points to wrong uuid after rewrite, fallback finds uuid;
+        //    removing the uuid returns Unavailable instead of returning the wrong line.
+        let claude_path = dir.path().join("-work-proj/c-rewrite.jsonl");
+        let claude_entry = |uuid: &str, text: &str| {
+            json!({
+                "type": "user",
+                "sessionId": "c-rewrite",
+                "uuid": uuid,
+                "cwd": "/work/proj",
+                "timestamp": "2026-12-05T01:00:00Z",
+                "message": { "role": "user", "content": text }
+            })
+        };
+        let orig_offsets = write_jsonl(
+            &claude_path,
+            &[
+                claude_entry("u1", "first"),
+                claude_entry("u2", "https://github.com/acme/widgets/pull/77"),
+            ],
+        );
+        let sighting = Sighting {
+            entry_id: "u2".into(),
+            offset: orig_offsets[1],
+            at: Some("2026-12-05T01:00:00Z".into()),
+            needle: "https://github.com/acme/widgets/pull/77".into(),
+        };
+        // Rewrite with an extra prefix entry so orig_offsets[1] no longer points to u2.
+        write_jsonl(
+            &claude_path,
+            &[
+                claude_entry("u0", "prepended padding entry to shift byte offsets"),
+                claude_entry("u1", "first"),
+                claude_entry("u2", "https://github.com/acme/widgets/pull/77"),
+            ],
+        );
+        let recovered = read_entry(HarnessKind::Claude, &claude_path, &sighting).unwrap();
+        assert_eq!(recovered.text, "https://github.com/acme/widgets/pull/77");
+
+        // Remove u2 completely; must report Unavailable rather than returning u1.
+        write_jsonl(
+            &claude_path,
+            &[claude_entry("u0", "only"), claude_entry("u1", "other")],
+        );
+        assert!(matches!(
+            read_entry(HarnessKind::Claude, &claude_path, &sighting),
+            Err(EvidenceError::Unavailable)
+        ));
+
+        // 2. Antigravity: shifted offset recovers by step_index.
+        let agy_path = dir
+            .path()
+            .join("brain/a-rewrite/.system_generated/logs/transcript.jsonl");
+        let agy_offsets = write_jsonl(
+            &agy_path,
+            &[
+                json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-05T01:00:00Z", "content": "one"}),
+                json!({"type": "USER_INPUT", "step_index": 1, "created_at": "2026-12-05T01:00:05Z", "content": "target step"}),
+            ],
+        );
+        let agy_sighting = Sighting {
+            entry_id: format!("1:{}", agy_offsets[1]),
+            offset: agy_offsets[1],
+            at: Some("2026-12-05T01:00:05Z".into()),
+            needle: "target step".into(),
+        };
+        write_jsonl(
+            &agy_path,
+            &[
+                json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-05T01:00:00Z", "content": "one with extra text shifting offsets"}),
+                json!({"type": "USER_INPUT", "step_index": 1, "created_at": "2026-12-05T01:00:05Z", "content": "target step"}),
+            ],
+        );
+        let agy_recovered = read_entry(HarnessKind::Antigravity, &agy_path, &agy_sighting).unwrap();
+        assert_eq!(agy_recovered.text, "target step");
+    }
+
+    #[test]
+    fn large_non_omp_transcript_paginates_across_tail_chunk_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026/12/05/rollout-large.jsonl");
+        let mut lines = Vec::new();
+        // Put >1 MiB of irrelevant reasoning/metadata lines and early turns before the tail chunk.
+        let pad = "x".repeat(4096);
+        for i in 0..8 {
+            lines.push(json!({
+                "timestamp": format!("2026-12-05T02:00:{i:02}Z"),
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": format!("prompt-{i}") }]
+                }
+            }));
+            lines.push(json!({
+                "timestamp": format!("2026-12-05T02:00:{i:02}Z"),
+                "type": "response_item",
+                "payload": {
+                    "type": "reasoning",
+                    "encrypted_content": pad
+                }
+            }));
+            lines.push(json!({
+                "timestamp": format!("2026-12-05T02:00:{i:02}Z"),
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": format!("reply-{i}") }]
+                }
+            }));
+            // Add bulk non-conversation lines between turn pairs so the file exceeds CONV_TAIL_CHUNK.
+            for _ in 0..45 {
+                lines.push(json!({
+                    "timestamp": "2026-12-05T02:00:00Z",
+                    "type": "event_msg",
+                    "payload": { "type": "token_count", "blob": pad }
+                }));
+            }
+        }
+        write_jsonl(&path, &lines);
+        assert!(fs::metadata(&path).unwrap().len() > CONV_TAIL_CHUNK);
+
+        // Page backwards 3 turns at a time across the 1 MiB tail chunk boundary.
+        let mut collected = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let page = read_conversation(HarnessKind::Codex, &path, 3, before.as_deref()).unwrap();
+            assert!(!page.turns.is_empty());
+            collected.splice(0..0, page.turns);
+            before = page.earlier;
+            if before.is_none() {
+                break;
+            }
+        }
+        assert_eq!(collected.len(), 16);
+        let prompts: Vec<&str> = collected
+            .iter()
+            .filter_map(|t| match t {
+                Turn::User { text, .. } => Some(text.as_str()),
+                Turn::Assistant { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            prompts,
+            [
+                "prompt-0", "prompt-1", "prompt-2", "prompt-3", "prompt-4", "prompt-5", "prompt-6",
+                "prompt-7"
+            ]
+        );
+        // Offset-based turn IDs also resolve directly via read_entry_by_id.
+        let last_user_id = match &collected[14] {
+            Turn::User { id, .. } => id.as_str(),
+            _ => panic!("expected user turn"),
+        };
+        let entry = read_entry_by_id(HarnessKind::Codex, &path, last_user_id).unwrap();
+        assert_eq!(entry.text, "prompt-7");
     }
 }
