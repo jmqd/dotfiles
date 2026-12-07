@@ -251,4 +251,96 @@ test("respects includeMentioned toggle and produces collision-free node geometry
       assert.ok(!(overlapX && overlapY), `boxes overlap: ${a.uri} and ${b.uri}`);
     }
   }
+
+  // Adjacent columns keep enough horizontal room for edge labels without clipping node borders.
+  for (const link of full.links as Array<{ x1: number; x2: number }>) {
+    assert.ok(link.x2 - link.x1 >= 100, `expected horizontal gap >= 100, got ${link.x2 - link.x1}`);
+  }
+});
+
+test("places superseded donors and lineage parents upstream regardless of edge order", () => {
+  const baseSessions = [
+    { id: "donor", harness: "omp", title: "Donor", folder: "~/r", activity: "idle", liveness: "live", objects: [] },
+    { id: "survivor", harness: "omp", title: "Survivor", folder: "~/r", activity: "working", liveness: "live", objects: [] },
+    { id: "parent", harness: "omp", title: "Parent", folder: "~/r", activity: "idle", liveness: "live", objects: [] },
+    { id: "child", harness: "omp", title: "Child", folder: "~/r", activity: "working", liveness: "live", objects: [] },
+  ];
+
+  const supersedesEdge = {
+    from: "session:donor",
+    to: "session:survivor",
+    kind: "supersedes",
+    weight: 4,
+    label: "superseded by",
+    manual: true,
+  };
+  const lineageOrders = [
+    [
+      { from: "session:parent", to: "session:child", kind: "lineage", weight: 5, label: "child", main: true },
+      { from: "session:child", to: "session:parent", kind: "lineage", weight: 5, label: "parent", main: true },
+    ],
+    [
+      { from: "session:child", to: "session:parent", kind: "lineage", weight: 5, label: "parent", main: true },
+      { from: "session:parent", to: "session:child", kind: "lineage", weight: 5, label: "child", main: true },
+    ],
+  ];
+
+  const colOf = (layout: { placed: Array<{ uri: string; col: string }> }, uri: string) =>
+    layout.placed.find((p) => p.uri === uri)?.col;
+
+  for (const lineage of lineageOrders) {
+    const graph = {
+      sessions: baseSessions,
+      objects: [],
+      worktrees: [],
+      artifacts: [],
+      workstreams: [],
+      edges: [supersedesEdge, ...lineage],
+    };
+
+    const onSurvivor = retopologizeAround(graph, "session:survivor", { maxDepth: 1 });
+    assert.equal(colOf(onSurvivor, "session:donor"), "left");
+
+    const onDonor = retopologizeAround(graph, "session:donor", { maxDepth: 1 });
+    assert.equal(colOf(onDonor, "session:survivor"), "right");
+
+    const onChild = retopologizeAround(graph, "session:child", { maxDepth: 1 });
+    assert.equal(colOf(onChild, "session:parent"), "left");
+    assert.equal(onChild.links[0].label, "parent");
+
+    const onParent = retopologizeAround(graph, "session:parent", { maxDepth: 1 });
+    assert.equal(colOf(onParent, "session:child"), "right");
+    assert.equal(onParent.links[0].label, "child");
+  }
+});
+
+test("prefers manual edges over heavier automatic edges independent of input order", () => {
+  const makeGraph = (edges: object[]) => ({
+    sessions: [
+      { id: "s1", harness: "omp", title: "Session", folder: "~/r", activity: "working", liveness: "live", objects: [] },
+    ],
+    objects: [
+      { id: "pr1", kind: "pullRequest", label: "#1 PR", state: "open" },
+    ],
+    worktrees: [],
+    artifacts: [],
+    workstreams: [],
+    edges,
+  });
+
+  // Across distinct edge kinds (hop-1 collapse)
+  const manualPinned = { from: "session:s1", to: "object:pr1", kind: "pinned", weight: 4, manual: true, label: "pinned" };
+  const autoBranch = { from: "session:s1", to: "object:pr1", kind: "branch", weight: 8, manual: false, label: "branch PR" };
+  const orderA = retopologizeAround(makeGraph([manualPinned, autoBranch]), "session:s1", { maxDepth: 1 });
+  const orderB = retopologizeAround(makeGraph([autoBranch, manualPinned]), "session:s1", { maxDepth: 1 });
+  assert.equal(orderA.links[0].kind, "pinned");
+  assert.equal(orderB.links[0].kind, "pinned");
+
+  // Across same-kind parallel edges (adjacency deduplication)
+  const manualLinked = { from: "session:s1", to: "object:pr1", kind: "linked", weight: 3, manual: true, label: "manual-note" };
+  const autoLinked = { from: "session:s1", to: "object:pr1", kind: "linked", weight: 9, manual: false, label: "auto-note" };
+  const sameA = retopologizeAround(makeGraph([manualLinked, autoLinked]), "session:s1", { maxDepth: 1 });
+  const sameB = retopologizeAround(makeGraph([autoLinked, manualLinked]), "session:s1", { maxDepth: 1 });
+  assert.equal(sameA.links[0].label, "manual-note");
+  assert.equal(sameB.links[0].label, "manual-note");
 });

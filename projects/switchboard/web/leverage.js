@@ -215,8 +215,8 @@ function leverageStart(cards) {
  * is the only card.
  */
 function leverageAfter(cards, key) {
-  const at = Math.max(0, cards.findIndex((card) => card.key === key));
-  const others = [...cards.slice(at + 1), ...cards.slice(0, at)];
+  const at = cards.findIndex((card) => card.key === key);
+  const others = [...cards.slice(at + 1), ...cards.slice(0, Math.max(0, at))];
   return (others.find(leverageOpen) ?? others[0])?.key ?? null;
 }
 

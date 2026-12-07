@@ -223,6 +223,15 @@ function indexGraphNodes(graph) {
   return nodes;
 }
 
+/** Strict total preference for parallel edges: manual edges beat automatic ones, then higher weight wins. */
+function isStrongerEdge(candidate, prev) {
+  if (!prev) return true;
+  const candManual = candidate.manual ? 1 : 0;
+  const prevManual = prev.manual ? 1 : 0;
+  if (candManual !== prevManual) return candManual > prevManual;
+  return (candidate.weight ?? 0) > (prev.weight ?? 0);
+}
+
 /**
  * Builds symmetric adjacency lists from `graph.edges`. Falls back to deriving
  * edges from `sessions[].objects` / `worktrees` / `artifacts` if `graph.edges`
@@ -278,19 +287,29 @@ function buildGraphAdjacency(graph, opts = {}) {
     if (!includeMentioned && e.kind === "mentioned" && !e.main) continue;
     const pairKey = e.from < e.to ? `${e.from}|${e.to}|${e.kind}` : `${e.to}|${e.from}|${e.kind}`;
     const prev = bestByPair.get(pairKey);
-    if (!prev || (e.weight ?? 0) > (prev.weight ?? 0) || (e.manual && !prev.manual)) {
+    if (isStrongerEdge(e, prev)) {
       bestByPair.set(pairKey, e);
     }
   }
 
   for (const e of bestByPair.values()) {
+    const outLabel = e.label ?? null;
+    // Lineage labels name the neighbor relative to the source; flip them on the reverse entry.
+    const inLabel =
+      e.kind === "lineage"
+        ? outLabel === "parent"
+          ? "child"
+          : outLabel === "child"
+            ? "parent"
+            : outLabel
+        : outLabel;
     adj.get(e.from).push({
       neighbor: e.to,
       direction: "out",
       kind: e.kind,
       weight: e.weight ?? 3,
       main: Boolean(e.main),
-      label: e.label ?? null,
+      label: outLabel,
       manual: Boolean(e.manual),
     });
     adj.get(e.to).push({
@@ -299,7 +318,7 @@ function buildGraphAdjacency(graph, opts = {}) {
       kind: e.kind,
       weight: e.weight ?? 3,
       main: Boolean(e.main),
-      label: e.label ?? null,
+      label: inLabel,
       manual: Boolean(e.manual),
     });
   }
@@ -321,9 +340,15 @@ function classifySide(focusNode, neighborNode, edge) {
   if (edge.kind === "closes") {
     return edge.direction === "out" ? "left" : "right";
   }
-  // Lineage & supersession: parent/donor on Left, child/survivor on Right.
-  if (edge.kind === "lineage" || edge.kind === "supersedes") {
-    return edge.label === "parent" ? "left" : "right";
+  // Supersession (`donor -> survivor`): donor goes Left (upstream), survivor goes Right.
+  if (edge.kind === "supersedes") {
+    return edge.direction === "in" ? "left" : "right";
+  }
+  // Lineage: parent goes Left (upstream), child goes Right (downstream).
+  if (edge.kind === "lineage") {
+    if (edge.label === "parent") return "left";
+    if (edge.label === "child") return "right";
+    return edge.direction === "in" ? "left" : "right";
   }
   // Workstream is always context grouping on Left (unless focused ON the workstream itself).
   if (neighborNode.type === "workstream" && focusNode.type !== "workstream") {
@@ -431,7 +456,7 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   const hop1Map = new Map();
   for (const e of hop1Edges) {
     const prev = hop1Map.get(e.neighbor);
-    if (!prev || e.weight > prev.weight || (e.manual && !prev.manual)) {
+    if (isStrongerEdge(e, prev)) {
       hop1Map.set(e.neighbor, e);
     }
   }
@@ -478,7 +503,7 @@ function retopologizeAround(graph, focusUri, opts = {}) {
           });
         } else {
           existing.parents.push({ uri: parent.node.uri, row: parentRow, edge: e2 });
-          if (e2.weight > existing.edge.weight) existing.edge = e2;
+          if (isStrongerEdge(e2, existing.edge)) existing.edge = e2;
         }
       }
     }
@@ -501,7 +526,7 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   const NODE_H = 44;
   const FOCUS_H = 58;
   const GAP_Y = 12;
-  const GAP_X = 68;
+  const GAP_X = 108;
   const PAD_X = 20;
   const PAD_TOP = 34;
   const PAD_BOT = 18;

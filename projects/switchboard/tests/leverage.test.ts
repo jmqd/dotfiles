@@ -255,6 +255,11 @@ test("reading starts at the first flag nothing was said of, and goes on to the b
   const done = [...flags({ 0: said, 1: said }), blockCard("b2", said)];
   assert.equal(leverageAfter(done, "flag:1"), "b2");
   assert.equal(leverageAfter([blockCard("b1")], "b1"), null);
+  // A key not in the list starts from the first card rather than skipping index 0.
+  assert.equal(leverageAfter([blockCard("b1"), blockCard("b2")], "gone"), "b1");
+  assert.equal(leverageAfter([blockCard("b1", said), blockCard("b2")], "gone"), "b2");
+  assert.equal(leverageAfter([blockCard("b1", said), blockCard("b2", said)], "gone"), "b1");
+  assert.equal(leverageAfter([], "gone"), null);
 });
 
 test("an answer is laid over the reading it was given on", () => {
