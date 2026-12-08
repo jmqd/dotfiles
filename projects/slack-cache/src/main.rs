@@ -124,19 +124,25 @@ fn main() -> Result<()> {
 }
 
 /// Returns the first Slack cache directory that exists: the direct-download
-/// and App Store apps on macOS, the native and Flatpak apps on Linux.
+/// and App Store apps on macOS; the native, Flatpak, and Snap apps on Linux.
 fn default_cache_dir() -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    // Electron puts app data under $XDG_CONFIG_HOME, which the XDG spec
+    // says to ignore unless it is an absolute path.
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
     let app_dirs = [
-        "Library/Application Support/Slack",
-        "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack",
-        ".config/Slack",
-        ".var/app/com.slack.Slack/config/Slack",
+        home.join("Library/Application Support/Slack"),
+        home.join(
+            "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack",
+        ),
+        config.join("Slack"),
+        home.join(".var/app/com.slack.Slack/config/Slack"),
+        home.join("snap/slack/current/.config/Slack"),
     ];
-    let candidates: Vec<PathBuf> = app_dirs
-        .iter()
-        .map(|app| home.join(app).join(CACHE_DIR))
-        .collect();
+    let candidates: Vec<PathBuf> = app_dirs.iter().map(|app| app.join(CACHE_DIR)).collect();
     if let Some(dir) = candidates.iter().find(|dir| dir.is_dir()) {
         return Ok(dir.clone());
     }
