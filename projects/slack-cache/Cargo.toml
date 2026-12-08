@@ -1,0 +1,21 @@
+[package]
+name = "slack-cache"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Read channels and messages from the Slack desktop app's local IndexedDB cache"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+crc32c = "0.6.9"
+jiff = { version = "1.1.0", default-features = false, features = ["std"] }
+serde = "1.0.229"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+snap = "1.1.2"
+
+[lints.clippy]
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
