@@ -376,21 +376,28 @@ impl Decoder<'_> {
 /// object form so nothing is lost.
 fn sparse_array(len: usize, props: Vec<(String, Value)>) -> Value {
     const MAX_FILLED_LEN: usize = 1 << 20;
-    let is_index = |key: &str| {
-        key.bytes().all(|b| b.is_ascii_digit())
-            && (key == "0" || !key.starts_with('0'))
-            && key.parse::<usize>().is_ok_and(|i| i < len)
+    let index = |key: &str| {
+        let canonical =
+            key.bytes().all(|b| b.is_ascii_digit()) && (key == "0" || !key.starts_with('0'));
+        canonical
+            .then(|| key.parse::<usize>().ok())
+            .flatten()
+            .filter(|&i| i < len)
     };
-    let indexed = len <= MAX_FILLED_LEN && props.iter().all(|(key, _)| is_index(key));
-    if !indexed {
+    let indices = (len <= MAX_FILLED_LEN)
+        .then(|| {
+            props
+                .iter()
+                .map(|(key, _)| index(key))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    let Some(indices) = indices else {
         return Value::Object(Rc::new(props));
-    }
+    };
     let mut items = vec![Value::Undefined; len];
-    for (key, value) in props {
-        let index: usize = key
-            .parse()
-            .expect("checked above that every key is an index");
-        items[index] = value;
+    for (i, (_, value)) in indices.into_iter().zip(props) {
+        items[i] = value;
     }
     Value::Array(Rc::new(items))
 }
