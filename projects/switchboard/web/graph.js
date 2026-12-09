@@ -539,15 +539,18 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   const PAD_TOP = 34;
   const PAD_BOT = 18;
 
-  // Widths shrink together to fit `opts.fitWidth`, down to floors where
-  // titles and edge labels stay readable; past those the card scrolls
-  // sideways rather than scaling text down.
+  // To fit `opts.fitWidth`, the gaps give way first (edge labels clip),
+  // then the nodes, each down to a floor where titles stay readable; past
+  // the floors the card scrolls sideways rather than scaling text down.
   const sideColumns = [hasLeft, hasRight, hasOuter].filter(Boolean).length;
   const natural = 2 * PAD_X + 312 + sideColumns * (264 + 108);
-  const fit = opts.fitWidth > 0 && natural > opts.fitWidth ? (opts.fitWidth - 2 * PAD_X) / (natural - 2 * PAD_X) : 1;
-  const NODE_W = Math.max(160, Math.floor(264 * fit));
-  const FOCUS_W = Math.max(184, Math.floor(312 * fit));
-  const GAP_X = Math.max(64, Math.floor(108 * fit));
+  let excess = opts.fitWidth > 0 ? Math.max(0, natural - opts.fitWidth) : 0;
+  const gapCut = sideColumns > 0 ? Math.min(108 - 64, Math.ceil(excess / sideColumns)) : 0;
+  const GAP_X = 108 - gapCut;
+  excess = Math.max(0, excess - gapCut * sideColumns);
+  const nodeCut = Math.ceil(excess / (sideColumns + 1));
+  const NODE_W = Math.max(200, 264 - nodeCut);
+  const FOCUS_W = Math.max(232, 312 - nodeCut);
 
   let curX = PAD_X;
   const leftX = hasLeft ? curX : null;

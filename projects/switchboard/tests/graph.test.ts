@@ -202,9 +202,9 @@ test("re-topologizes around a PR with context on left, execution on right, and 2
 
 test("a focus layout given a pane width fits every column inside it without overlaps", () => {
   const natural = retopologizeAround(sampleGraph(), "object:pr-child", { maxDepth: 2 });
-  const fitted = retopologizeAround(sampleGraph(), "object:pr-child", { maxDepth: 2, fitWidth: 930 });
-  assert.ok(natural.width > 930, `sample must be wider than the pane to prove anything, got ${natural.width}`);
-  assert.ok(fitted.width <= 930, `fitted width ${fitted.width}`);
+  const fitted = retopologizeAround(sampleGraph(), "object:pr-child", { maxDepth: 2, fitWidth: 1100 });
+  assert.ok(natural.width > 1100, `sample must be wider than the pane to prove anything, got ${natural.width}`);
+  assert.ok(fitted.width <= 1100, `fitted width ${fitted.width}`);
   assert.deepEqual(
     fitted.placed.map((p: { uri: string }) => p.uri).sort(),
     natural.placed.map((p: { uri: string }) => p.uri).sort(),
@@ -219,7 +219,7 @@ test("a focus layout given a pane width fits every column inside it without over
   }
   // Too narrow to fit at readable sizes: the floors hold and the card scrolls.
   const cramped = retopologizeAround(sampleGraph(), "object:pr-child", { maxDepth: 2, fitWidth: 300 });
-  assert.ok(cramped.placed.every((p: { col: string; w: number }) => p.w >= 160));
+  assert.ok(cramped.placed.every((p: { col: string; w: number }) => p.w >= 200));
 });
 
 test("re-topologizes around a Slack thread to surface both local sessions and PRs", () => {
