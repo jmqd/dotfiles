@@ -201,6 +201,8 @@
 
           omp-phone = pkgs.callPackage ./projects/omp-phone { inherit rustPlatform; };
 
+          slack-cache = pkgs.callPackage ./projects/slack-cache { inherit rustPlatform; };
+
           spotify-export = pkgs.callPackage ./projects/spotify-export { inherit rustPlatform; };
 
           switchboard = pkgs.callPackage ./projects/switchboard { inherit rustPlatform; };
@@ -307,6 +309,7 @@
                 local.notion-cli
                 local.oracle
                 local.omp
+                local.slack-cache
                 local.trueflow
               ]
               ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ local.codex-desktop ];
@@ -808,6 +811,7 @@
             oracle = oraclePkg;
             pi = piPkg;
             secrets-lint = secretsLint;
+            slack-cache = local.slack-cache;
             spotify-export = local.spotify-export;
             switchboard = local.switchboard;
             switchboard-desktop = local.switchboard.desktop;
@@ -847,6 +851,7 @@
             secrets-lint = secretsLintCheck;
             shellcheck-bin-scripts = shellcheckCheck;
             shfmt-bin-scripts = shfmtCheck;
+            slack-cache = local.slack-cache;
             switchboard = local.switchboard;
             switchboard-desktop = local.switchboard.desktop;
             switchboard-extension-tests = switchboardExtensionTests;
