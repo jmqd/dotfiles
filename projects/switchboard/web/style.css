@@ -181,16 +181,18 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .btn.bad { border-color: var(--bad); color: var(--bad-text); background: transparent; }
 .btn:disabled { opacity: 0.45; cursor: default; }
 
-/* Notices hang over the page just under the topbar: the zero height keeps
-   them out of the layout, so one showing up never pushes the page down. */
+/* Notices float over the top of the rail, just under the topbar: out of the
+   layout, so one showing up never pushes the page down, and clear of the
+   stage's header buttons, the topology toolbar and the composer. */
 #notice {
-  position: relative;
-  top: 8px;
+  position: fixed;
+  top: 46px;
+  left: 12px;
+  width: 346px;
   z-index: 50;
-  height: 0;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   gap: 6px;
   pointer-events: none;
 }
@@ -198,7 +200,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: min(720px, calc(100vw - 24px));
+  overflow-wrap: anywhere;
   padding: 5px 6px 5px 12px;
   border-radius: 8px;
   box-shadow: var(--shadow-lg);
@@ -1971,4 +1973,5 @@ button.grey-pill:focus-visible,
     grid-template-rows: minmax(0, 4fr) minmax(0, 5fr);
   }
   #rail { border-right: 0; border-bottom: 1px solid var(--border); }
+  #notice { width: min(720px, calc(100vw - 24px)); }
 }
