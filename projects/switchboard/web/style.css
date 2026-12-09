@@ -28,7 +28,7 @@
   --acted: #2563eb;
   --pasted: #7c3aed;
   --viewed: #686873;
-  --mentioned: #a1a1aa;
+  --mentioned: #85858e;
   --rel: #db2777;
   --shadow-lg: 0 18px 44px rgba(15, 18, 28, 0.22), 0 2px 8px rgba(15, 18, 28, 0.08);
   font: 13px/1.44 ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
@@ -64,7 +64,7 @@
     --acted: #7aa2ff;
     --pasted: #c4b5fd;
     --viewed: #9898a3;
-    --mentioned: #5f5f68;
+    --mentioned: #75757f;
     --rel: #f472b6;
     --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.3);
   }
@@ -364,7 +364,10 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .rail-item.is-point,
 .rail-section-head.is-point { outline: 2px solid var(--accent); outline-offset: -2px; }
 .rail-section-head.is-point { color: var(--fg); }
-.rail-item.is-superseded { opacity: 0.55; }
+/* Superseded rows step down to muted text rather than fading: opacity took
+   the already-muted meta text under 3:1. */
+.rail-item.is-superseded .rail-title,
+.rail-item.is-superseded .rail-headline { color: var(--muted); font-weight: 500; }
 
 .rail-row {
   display: flex;
@@ -1439,7 +1442,7 @@ ul.plain li:first-child { border-top: 0; }
 }
 .crumb-btn:hover { background: var(--surface-alt); color: var(--fg); border-color: var(--border); }
 .crumb-btn.is-current { color: var(--fg); font-weight: 600; cursor: default; }
-.crumb-sep { opacity: 0.5; user-select: none; }
+.crumb-sep { user-select: none; }
 
 .session-headline-row {
   display: flex;
