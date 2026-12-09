@@ -152,7 +152,7 @@ function indexGraphNodes(graph) {
       o.repository,
       o.state !== "unknown" && o.state,
       o.ciState && `CI ${o.ciState}`,
-      o.unresolvedThreads > 0 && `${o.unresolvedThreads} threads`,
+      o.unresolvedThreads > 0 && `${o.unresolvedThreads} unresolved thread${o.unresolvedThreads === 1 ? "" : "s"}`,
       o.authored && "mine",
       o.reviewRequested && "review",
     ];
@@ -221,7 +221,7 @@ function indexGraphNodes(graph) {
       id: ws.id,
       kind: "workstream",
       label: ws.name,
-      sub: `${ws.sessions?.length ?? 0} sessions · ${ws.status}`,
+      sub: `${ws.sessions?.length ?? 0} session${ws.sessions?.length === 1 ? "" : "s"} · ${ws.status}`,
       badge: "Stream",
       dotClass: ws.overlaps > 0 ? "ci-pending" : "open",
       live: ws.status === "active",

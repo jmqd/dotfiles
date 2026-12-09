@@ -43,6 +43,11 @@ function formatReviewDecision(decision) {
   return REVIEW_DECISION_LABELS[decision] ?? { text: decision, tone: "" };
 }
 
+function formatCi(ciState) {
+  if (!ciState) return null;
+  return { text: `CI ${ciState}`, tone: ciState === "failure" ? "bad" : ciState === "success" ? "ok" : "warn" };
+}
+
 /** What each kind of inbox item is called in a word, and its tone. */
 const INBOX_BADGES = {
   permission: ["perm", "warn"],
@@ -2032,16 +2037,11 @@ function patchRailNode(node, item, active) {
           o.repository && el("span", { class: "rail-sub mono" }, o.repository.split("/").pop()),
           o.author && o.reviewRequested && el("span", { class: "rail-sub" }, `@${o.author}`),
           o.state !== "open" && o.state !== "unknown" && el("span", { class: "rail-sub" }, o.state),
-          o.ciState &&
-            el(
-              "span",
-              { class: `badge ${o.ciState === "failure" ? "bad" : o.ciState === "success" ? "ok" : "warn"}` },
-              `CI ${o.ciState}`,
-            ),
-          o.reviewDecision === "changesRequested" && el("span", { class: "badge bad" }, "changes"),
-          o.reviewDecision === "approved" && el("span", { class: "badge ok" }, "approved"),
+          o.ciState && el("span", { class: `badge ${formatCi(o.ciState).tone}` }, formatCi(o.ciState).text),
+          (o.reviewDecision === "changesRequested" || o.reviewDecision === "approved") &&
+            el("span", { class: `badge ${formatReviewDecision(o.reviewDecision).tone}` }, formatReviewDecision(o.reviewDecision).text),
           o.unresolvedThreads > 0 &&
-            el("span", { class: "badge warn" }, `${o.unresolvedThreads} threads`),
+            el("span", { class: "badge warn" }, plural(o.unresolvedThreads, "unresolved thread")),
           item.sessionCount > 0 &&
             el("span", { class: "grey-pill" }, plural(item.sessionCount, "session")),
           item.hasWorktree && item.sessionCount === 0 && el("span", { class: "grey-pill" }, "worktree"),
@@ -2183,11 +2183,9 @@ function objectChip(object, edge, scope) {
           ? "ci-success"
           : object.state;
   const reviewBadge =
-    object.reviewDecision === "changesRequested"
-      ? "changes"
-      : object.reviewDecision === "approved"
-        ? "approved"
-        : null;
+    object.reviewDecision === "changesRequested" || object.reviewDecision === "approved"
+      ? formatReviewDecision(object.reviewDecision).text
+      : null;
   return el(
     "button",
     {
@@ -2210,7 +2208,7 @@ function objectChip(object, edge, scope) {
     edge && el("span", { class: `tag ${edge.kind}` }, LINKS[edge.kind]?.tag ?? edge.kind),
     reviewBadge && el("span", { class: "badge" }, reviewBadge),
     object.unresolvedThreads > 0 &&
-      el("span", { class: "badge warn" }, `${object.unresolvedThreads} threads`),
+      el("span", { class: "badge warn" }, plural(object.unresolvedThreads, "unresolved thread")),
   );
 }
 
@@ -6694,10 +6692,10 @@ function showHoverCard(uri, pinned) {
           KIND[o.kind] ?? o.kind,
           o.repository,
           o.state,
-          o.ciState && `CI: ${o.ciState}`,
+          formatCi(o.ciState)?.text,
           formatReviewDecision(o.reviewDecision)?.text,
           o.headBranch && `${o.headBranch} → ${o.baseBranch ?? "main"}`,
-          o.unresolvedThreads > 0 && `${o.unresolvedThreads} unresolved threads`,
+          o.unresolvedThreads > 0 && plural(o.unresolvedThreads, "unresolved thread"),
         ]
           .filter(Boolean)
           .join(" · "),
@@ -9734,10 +9732,11 @@ function homeMeta(node) {
       break;
     case "object": {
       if (d.state && d.state !== "unknown") push(d.state, null, d.state);
-      if (d.ciState) push(`CI ${d.ciState}`, d.ciState === "failure" ? "bad" : d.ciState === "success" ? "ok" : "warn");
+      const ci = formatCi(d.ciState);
+      if (ci) push(ci.text, ci.tone);
       const decision = formatReviewDecision(d.reviewDecision);
       if (decision) push(decision.text, decision.tone);
-      if (d.unresolvedThreads > 0) push(plural(d.unresolvedThreads, "open thread"), "warn");
+      if (d.unresolvedThreads > 0) push(plural(d.unresolvedThreads, "unresolved thread"), "warn");
       if (d.reviewRequested) push("review requested", "warn");
       push(d.author && `by ${d.author}`);
       const updated = Date.parse(d.updatedAt ?? "");

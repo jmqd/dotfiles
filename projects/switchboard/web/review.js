@@ -162,7 +162,8 @@ function reviewSummaryText(review, cards) {
 /** What a review that lists nothing says. */
 function reviewNothingText(review) {
   if (review.focus?.leftOut > 0) {
-    return `This pass picked nothing. ${review.focus.leftOut} blocks outside it are not approved.`;
+    const n = review.focus.leftOut;
+    return `This pass picked nothing. ${n} ${n === 1 ? "block outside it is" : "blocks outside it are"} not approved.`;
   }
   return reviewPlain(review.plan)
     ? "Every block in these commits is approved."

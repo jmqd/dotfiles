@@ -91,7 +91,7 @@ function buildMentionCandidates(graph) {
       token,
       badge: "stream",
       label: ws.name,
-      sub: ws.summary ?? `${ws.sessions.length} sessions`,
+      sub: ws.summary ?? `${ws.sessions.length} session${ws.sessions.length === 1 ? "" : "s"}`,
       hay: `${token} workstream stream ${ws.name} ${ws.summary ?? ""}`.toLowerCase(),
     });
   }
