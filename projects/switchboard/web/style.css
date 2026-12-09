@@ -572,9 +572,13 @@ button.grey-pill:hover {
   font-size: 15px;
   font-weight: 650;
   margin: 0;
-  /* The title keeps its whole width; the controls after it wrap below first. */
+  /* The title keeps its whole width; the controls after it wrap below first.
+     The cap leaves room for a leading status dot (8px + 8px gap): a title
+     wider than the row then shortens beside the dot instead of wrapping and
+     leaving the dot alone on a line. */
   flex: 1 1 auto;
   min-width: 0;
+  max-width: calc(100% - 16px);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
