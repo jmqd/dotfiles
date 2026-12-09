@@ -84,7 +84,7 @@ kbd {
   display: inline-block;
   min-width: 18px;
   font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 15px;
   padding: 0 5px;
   border-radius: 4px;
@@ -111,7 +111,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .brand-btn { all: unset; cursor: pointer; }
 .brand-btn:hover, .brand-btn:focus-visible { color: var(--accent); }
 .mode-pill, .mark-pill {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.05em;
   padding: 2px 6px;
@@ -149,7 +149,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   cursor: pointer;
 }
 .tool-btn kbd {
-  font-size: 10px;
+  font-size: 11px;
   line-height: 13px;
   padding: 0 4px;
   border-bottom-width: 1px;
@@ -246,7 +246,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 }
 .mode-count {
   flex: none;
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
@@ -324,7 +324,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   padding: 6px 12px 4px;
   margin-top: 4px;
   font-family: inherit;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -421,7 +421,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   display: inline-block;
   vertical-align: middle;
   font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.35;
   padding: 1px 7px;
   border-radius: 999px;
@@ -447,7 +447,7 @@ button.grey-pill:hover {
 }
 
 .badge, .tag {
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.35;
   padding: 1px 6px;
   border-radius: 999px;
@@ -703,7 +703,7 @@ button.grey-pill:hover {
   align-items: center;
   gap: 8px;
   padding: 3px 6px 0 10px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted);
 }
 .md-code-lang { flex: 1; font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; }
@@ -1189,7 +1189,7 @@ button.grey-pill:hover {
   min-width: 0;
 }
 .wk-col-title {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -1229,7 +1229,7 @@ button.grey-pill:hover {
   font-weight: 600;
 }
 .wk-row .wk-meta {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -1276,7 +1276,7 @@ button.grey-pill:hover {
   background: var(--surface-alt);
 }
 .picker-badge {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.06em;
   padding: 2px 6px;
