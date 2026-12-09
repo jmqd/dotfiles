@@ -3813,6 +3813,19 @@ fn build_workstreams(
     workstreams
 }
 
+/// Why two sessions overlap, in the words the page uses for it.
+fn overlap_reason(detail: &OverlapDetail) -> String {
+    match detail {
+        OverlapDetail::SameWorktree { dirty_count: 0, .. } => "same worktree (clean)".into(),
+        OverlapDetail::SameWorktree { dirty_count, .. } => {
+            format!("same worktree ({dirty_count} uncommitted)")
+        }
+        OverlapDetail::SharedPullRequest { .. } => "same active PR".into(),
+        OverlapDetail::SameBranch { branch } => format!("branch {branch}"),
+        OverlapDetail::CrossBranchFiles { shared, .. } => format!("{shared} shared edited files"),
+    }
+}
+
 /// Synthesizes the unified triage / inbox queue sorted by urgency and filtered
 /// against seen/snoozed `triage_states`.
 fn build_inbox(
@@ -3886,44 +3899,51 @@ fn build_inbox(
         }
     }
 
-    // 3. High-severity worktree overlaps
+    // 3. High-severity worktree overlaps, once per pair of open, current sessions
+    let mut overlap_keys = HashSet::new();
     for ov in overlaps {
         if ov.severity != OverlapSeverity::High {
             continue;
         }
-        let (sa, sb) = if ov.sessions[0] <= ov.sessions[1] {
-            (&ov.sessions[0], &ov.sessions[1])
-        } else {
-            (&ov.sessions[1], &ov.sessions[0])
+        let (Some(a), Some(b)) = (
+            by_id.get(ov.sessions[0].as_str()),
+            by_id.get(ov.sessions[1].as_str()),
+        ) else {
+            continue;
         };
-        let key = format!("overlap:{sa}:{sb}");
-        let digest = serde_json::to_string(&ov.details).unwrap_or_default();
-        if is_dismissed(&key, &digest) {
+        if a.superseded_by.is_some() || b.superseded_by.is_some() {
             continue;
         }
-        let a_title = by_id
-            .get(ov.sessions[0].as_str())
-            .map_or(ov.sessions[0].as_str(), |s| s.title.as_str());
-        let b_title = by_id
-            .get(ov.sessions[1].as_str())
-            .map_or(ov.sessions[1].as_str(), |s| s.title.as_str());
-        let at = [ov.sessions[0].as_str(), ov.sessions[1].as_str()]
-            .iter()
-            .filter_map(|id| by_id.get(id).map(|s| s.modified))
-            .max()
-            .unwrap_or(0);
+        let (sa, sb) = if a.id <= b.id { (a, b) } else { (b, a) };
+        let key = format!("overlap:{}:{}", sa.id, sb.id);
+        let digest = serde_json::to_string(&ov.details).unwrap_or_default();
+        if is_dismissed(&key, &digest) || !overlap_keys.insert(key.clone()) {
+            continue;
+        }
+        // Titles in a fixed order, so one pair reads the same however it was found.
+        let (first, second) = if (&a.title, &a.id) <= (&b.title, &b.id) {
+            (a, b)
+        } else {
+            (b, a)
+        };
         items.push(InboxItemView {
             key,
             kind: InboxKind::CriticalOverlap,
             state_digest: digest,
-            title: format!("{a_title} ↔ {b_title}"),
-            detail: Some("High-severity worktree or active PR collision".into()),
+            title: format!("{} ↔ {}", first.title, second.title),
+            detail: Some(
+                ov.details
+                    .iter()
+                    .map(overlap_reason)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            ),
             target_uri: format!("overlap:{}:{}", ov.sessions[0], ov.sessions[1]),
             session_id: Some(ov.sessions[0].clone()),
             object_id: None,
             request_id: None,
             options: Vec::new(),
-            at,
+            at: a.modified.max(b.modified),
         });
     }
 
@@ -4732,5 +4752,71 @@ mod tests {
         assert!(changed);
         assert_eq!(engine.watches[&created.id].status, WatchStatus::Triggered);
         assert_eq!(engine.watches[&created.id].fire_count, 2);
+    }
+
+    fn live_view(id: &str, title: &str) -> SessionView {
+        SessionView {
+            id: id.to_owned(),
+            harness: HarnessKind::Omp,
+            root: "/tmp/sessions".into(),
+            control_mode: ControlMode::BridgeAttached,
+            resume_command: None,
+            cwd: "/work/repo".into(),
+            folder: "~/work/repo".into(),
+            repository: Some("acme/widgets".into()),
+            branch: Some("feat/x".into()),
+            worktree: None,
+            title: title.to_owned(),
+            title_origin: TitleOrigin::Prompt,
+            topic: None,
+            short_summary: None,
+            summary: None,
+            initiative: None,
+            workstream_id: None,
+            unread: false,
+            liveness: Liveness::Live,
+            activity: Activity::Working,
+            tty: None,
+            subagents: 0,
+            created: None,
+            modified: 1,
+            unsupported: false,
+            superseded_by: None,
+            objects: Vec::new(),
+            related: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inbox_lists_an_overlapping_pair_once_with_its_reason() {
+        let mut old_b = live_view("s0", "Bravo");
+        old_b.superseded_by = Some("s2".into());
+        let views = vec![live_view("s1", "Alpha"), live_view("s2", "Bravo"), old_b];
+        let overlap = |a: &str, b: &str| OverlapView {
+            sessions: [a.to_owned(), b.to_owned()],
+            severity: OverlapSeverity::High,
+            details: vec![OverlapDetail::SameWorktree {
+                worktree: "/work/repo".into(),
+                dirty_count: 2,
+            }],
+        };
+        let overlaps = [overlap("s2", "s1"), overlap("s1", "s2"), overlap("s1", "s0")];
+        let inbox = build_inbox(
+            &views,
+            &BTreeMap::new(),
+            &overlaps,
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+        );
+        let rows: Vec<(&str, Option<&str>)> = inbox
+            .iter()
+            .map(|item| (item.title.as_str(), item.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("Alpha ↔ Bravo", Some("same worktree (2 uncommitted)"))]
+        );
     }
 }
