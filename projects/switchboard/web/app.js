@@ -2424,53 +2424,52 @@ function patchSessionHead(head, session, scope, data) {
       { class: "slot-head-top" },
       el("span", { class: `dot is-${session.activity}`, title: ACTIVITY[session.activity] }),
       el("h2", { "data-entity": `${scope === "history" ? "history" : "session"}:${session.id}` }, session.title),
-      ...sessionGreyPills(session, null, false),
-      session.supersededBy &&
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn warn",
-            onclick: () => openTarget({ type: "session", id: session.supersededBy, scope: "live" }),
-          },
-          "Superseded → active",
-        ),
-      sessionOverlaps.length > 0 &&
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn warn",
-            onclick: () =>
-              openTarget({
-                type: "overlap",
-                id: overlapId(sessionOverlaps[0]),
-                scope: "live",
-              }),
-          },
-          `${plural(sessionOverlaps.length, "overlap")}`,
-        ),
       el(
-        "button",
-        {
-          type: "button",
-          class: "btn",
-          title: "Actions: link, watch, fork, mark seen (SPC .)",
-          onclick: () => openActOnUri(`session:${session.id}`),
-        },
-        "⋯",
-      ),
-      SLOT_TABS.map(([tab, label, title]) =>
+        "div",
+        { class: "slot-head-controls" },
+        ...sessionGreyPills(session, null, false),
+        session.supersededBy &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn warn",
+              onclick: () => openTarget({ type: "session", id: session.supersededBy, scope: "live" }),
+            },
+            "Superseded → active",
+          ),
+        sessionOverlaps.length > 0 &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn warn",
+              onclick: () => chooseOverlap(sessionOverlaps),
+            },
+            `${plural(sessionOverlaps.length, "overlap")}`,
+          ),
         el(
           "button",
           {
             type: "button",
             class: "btn",
-            title,
-            "aria-pressed": String(state.slot.tab === tab),
-            onclick: () => showSlotTab(tab),
+            title: "Actions: link, watch, fork, mark seen (SPC .)",
+            onclick: () => openActOnUri(`session:${session.id}`),
           },
-          label,
+          "⋯",
+        ),
+        SLOT_TABS.map(([tab, label, title]) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title,
+              "aria-pressed": String(state.slot.tab === tab),
+              onclick: () => showSlotTab(tab),
+            },
+            label,
+          ),
         ),
       ),
     ),
