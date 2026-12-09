@@ -4439,6 +4439,15 @@ function svgEl(tag, attrs = {}, ...children) {
   return node;
 }
 
+/**
+ * How many characters of `fontPx` text fit in `px`. SVG text has no
+ * ellipsis of its own; the font sizes passed are those of the .fg-* rules
+ * in style.css.
+ */
+function svgTextFit(px, fontPx) {
+  return Math.max(4, Math.floor(px / (fontPx * 0.58)));
+}
+
 function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
   if (!focusUri || !graph || typeof retopologizeAround !== "function") return null;
   const layout = retopologizeAround(graph, focusUri, {
@@ -4586,6 +4595,8 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
     const edgeDesc = p.edge
       ? ` — ${p.edge.label || RELATION_LABEL[p.edge.kind] || p.edge.kind}`
       : "";
+    const badge = p.node.badge && clipText(p.node.badge, 10);
+    const subY = p.y + (isFocus ? 41 : 33);
     return svgEl(
       "g",
       {
@@ -4611,17 +4622,6 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
         cy: p.y + (isFocus ? 20 : 16),
         r: 4,
       }),
-      p.node.badge &&
-        svgEl(
-          "text",
-          {
-            class: "fg-node-badge",
-            x: p.x + p.w - 8,
-            y: p.y + (isFocus ? 21 : 17),
-            "text-anchor": "end",
-          },
-          clipText(p.node.badge, 10),
-        ),
       svgEl(
         "text",
         {
@@ -4629,17 +4629,29 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
           x: p.x + 22,
           y: p.y + (isFocus ? 22 : 18),
         },
-        clipText(p.node.label, isFocus ? 22 : 18),
+        clipText(p.node.label, svgTextFit(p.w - 30, 12.5)),
       ),
+      // The badge ends the second line so the title has the node's width.
+      badge &&
+        svgEl(
+          "text",
+          {
+            class: "fg-node-badge",
+            x: p.x + p.w - 8,
+            y: subY,
+            "text-anchor": "end",
+          },
+          badge,
+        ),
       p.node.sub &&
         svgEl(
           "text",
           {
             class: "fg-node-sub",
             x: p.x + 22,
-            y: p.y + (isFocus ? 41 : 33),
+            y: subY,
           },
-          clipText(p.node.sub, isFocus ? 30 : 26),
+          clipText(p.node.sub, svgTextFit(p.w - 38 - (badge ? badge.length * 7 : 0), 11)),
         ),
     );
   });

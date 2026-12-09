@@ -1116,8 +1116,9 @@ button.grey-pill:hover {
 .swatch.inferred { width: 14px; height: 9px; border: 1px dashed var(--fg); border-radius: 4px; }
 
 #graph { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
-#graph svg { display: block; width: 100%; height: auto; }
-#graph text { fill: var(--fg); font-size: 12px; }
+/* The global map only: the focus graph drawn here in its place keeps its own size and type. */
+#graph > svg { display: block; width: 100%; height: auto; }
+#graph > svg text { fill: var(--fg); font-size: 12px; }
 #graph text.heading { fill: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 #graph text.empty { fill: var(--muted); font-size: 13px; }
 #graph .folder { fill: var(--bg); stroke: var(--border); }
@@ -1532,11 +1533,10 @@ ul.plain li:first-child { border-top: 0; }
 }
 .focus-graph-svg {
   display: block;
-  max-width: 100%;
   height: auto;
 }
 .fg-col-head {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -1557,7 +1557,7 @@ ul.plain li:first-child { border-top: 0; }
 .fg-edge.color-rel { stroke: var(--rel); }
 .fg-edge.color-overlap { stroke: var(--warn); stroke-dasharray: 4 3; }
 .fg-edge-label {
-  font-size: 9.5px;
+  font-size: 11px;
   fill: var(--muted);
   paint-order: stroke;
   stroke: var(--surface);
@@ -1582,16 +1582,16 @@ ul.plain li:first-child { border-top: 0; }
   stroke-width: 2;
 }
 .fg-node-title {
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 600;
   fill: var(--fg);
 }
 .fg-node-sub {
-  font-size: 10px;
+  font-size: 11px;
   fill: var(--muted);
 }
 .fg-node-badge {
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   fill: var(--accent);
 }

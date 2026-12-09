@@ -521,8 +521,8 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   const hasRight = visRight.length > 0;
   const hasOuter = visOuter.length > 0;
 
-  const NODE_W = 216;
-  const FOCUS_W = 248;
+  const NODE_W = 264;
+  const FOCUS_W = 312;
   const NODE_H = 44;
   const FOCUS_H = 58;
   const GAP_Y = 12;
