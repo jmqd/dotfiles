@@ -649,6 +649,11 @@ button.grey-pill:hover {
 .tool-run > .tool { margin-left: 14px; }
 .tool-run > summary > .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-name { font-weight: 600; color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* A call's name takes at most a third of its line and its argument breaks
+   anywhere within its own share, so what the call was for keeps the
+   rest instead of being squeezed to a word a line. */
+.tool > summary > .tool-name { flex: none; max-width: 33%; overflow-wrap: anywhere; }
+.tool:not(.tool-run) > summary > .mono { flex: 1 1 0; min-width: min(16ch, 30%); overflow-wrap: anywhere; }
 .tool pre, .slot-body pre {
   font-size: 11.5px;
   line-height: 1.42;
