@@ -15,15 +15,6 @@ const LINKS = {
 };
 const ORDER = Object.keys(LINKS);
 
-const ACTIVITY = {
-  waitingOnUser: "waiting on you",
-  working: "working",
-  idle: "idle",
-  unknown: "state unknown",
-  interrupted: "interrupted",
-  closed: "closed",
-};
-
 const KIND = {
   pullRequest: "PR",
   issue: "issue",

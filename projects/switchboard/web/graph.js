@@ -3,6 +3,16 @@
 // Pure bidirectional graph indexing and focus-rooted re-topological layout
 // shared by `app.js` and `tests/graph.test.ts`.
 
+/** What each session activity is called on screen. */
+const ACTIVITY = {
+  waitingOnUser: "waiting on you",
+  working: "working",
+  idle: "idle",
+  unknown: "state unknown",
+  interrupted: "interrupted",
+  closed: "closed",
+};
+
 const RELATION_LABEL = {
   pinned: "pinned",
   created: "created",
@@ -106,7 +116,8 @@ function indexGraphNodes(graph) {
 
   for (const s of graph.sessions ?? []) {
     const uri = `session:${s.id}`;
-    const subParts = [s.harness, s.branch || s.folder, s.activity];
+    // The harness is the node's badge already.
+    const subParts = [s.branch || s.folder, ACTIVITY[s.activity] ?? s.activity];
     nodes.set(uri, {
       uri,
       type: "session",
