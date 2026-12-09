@@ -352,7 +352,11 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 }
 .rail-item:hover { background: var(--surface-alt); }
 .rail-item.is-active { background: var(--active-bg); border-left-color: var(--accent); }
-.rail-item.is-point { background: var(--point-bg); outline: 1px solid var(--accent); outline-offset: -1px; }
+/* The keyboard cursor is a ring and the open item a tinted row with a bar,
+   so a row can show both and neither is mistaken for the other. */
+.rail-item.is-point,
+.rail-section-head.is-point { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rail-section-head.is-point { color: var(--fg); }
 .rail-item.is-superseded { opacity: 0.55; }
 
 .rail-row {
