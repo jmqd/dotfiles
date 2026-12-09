@@ -29,6 +29,87 @@ const textBoxHints = fromPage("textBoxHints");
 const textBoxReach = fromPage("textBoxReach");
 const textBoxOneLine = fromPage("textBoxOneLine");
 const textBoxMenuStep = fromPage("textBoxMenuStep");
+const textBoxHistory = fromPage("textBoxHistory");
+
+type Listener = (event?: Record<string, unknown>) => void;
+type FakeDoc = { activeElement: FakeNode | null; createElement: (tag: string) => FakeNode };
+
+class FakeNode {
+  tag: string;
+  doc: FakeDoc;
+  className = "";
+  value = "";
+  placeholder = "";
+  textContent = "";
+  hidden = false;
+  disabled = false;
+  selectionStart = 0;
+  selectionEnd = 0;
+  scrollTop = 0;
+  scrollLeft = 0;
+  children: (FakeNode | string)[] = [];
+  listeners = new Map<string, Listener[]>();
+  replaceCalls = 0;
+  scrollIntoViewCalls = 0;
+
+  constructor(tag: string, doc: FakeDoc) {
+    this.tag = tag;
+    this.doc = doc;
+  }
+  get childElementCount() {
+    return this.children.filter((c) => c instanceof FakeNode).length;
+  }
+  setAttribute() {}
+  append(...nodes: (FakeNode | string)[]) {
+    this.children.push(...nodes);
+  }
+  replaceChildren(...nodes: (FakeNode | string)[]) {
+    this.replaceCalls += 1;
+    this.children = [...nodes];
+  }
+  addEventListener(type: string, fn: Listener) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatch(type: string, event: Record<string, unknown> = {}) {
+    for (const fn of this.listeners.get(type) ?? []) fn({ preventDefault() {}, stopPropagation() {}, ...event });
+  }
+  setSelectionRange(start: number, end: number) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+  focus() {
+    this.doc.activeElement = this;
+    this.dispatch("focus");
+  }
+  scrollIntoView() {
+    this.scrollIntoViewCalls += 1;
+  }
+  findByClass(cls: string): FakeNode | null {
+    if (this.className.split(" ").includes(cls)) return this;
+    for (const c of this.children) {
+      if (c instanceof FakeNode) {
+        const hit = c.findByClass(cls);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+  querySelector(sel: string): FakeNode | null {
+    return sel.startsWith(".") ? this.findByClass(sel.slice(1)) : null;
+  }
+}
+
+/** The script loaded into a page of its own, whose document makes fake elements. */
+function fakeDom() {
+  const fakeDoc: FakeDoc = { activeElement: null, createElement: (tag) => new FakeNode(tag, fakeDoc) };
+  const realm = vm.createContext({ document: fakeDoc });
+  vm.runInContext(readFileSync(new URL("../web/textbox.js", import.meta.url), "utf8"), realm, {
+    filename: "textbox.js",
+  });
+  return { realm, fakeDoc };
+}
 
 const offered = ["Everything this session changed", "Only the parser", "A five-minute pass"];
 
@@ -160,6 +241,10 @@ test("the hints name the keys that do something now", () => {
   assert.deepEqual(keys({ ...plain, lines: "many", submit: undefined, also: "save" }), ["Ctrl+Enter", "Esc"]);
   // While completions are listed, only their keys are named.
   assert.deepEqual(keys({ ...reply, menu: { count: 3, at: 0 } }), ["↓ ↑", "Enter", "Esc"]);
+  // The history names only the arrows that step somewhere from the caret.
+  assert.deepEqual(textBoxHints({ ...plain, history: { earlier: true, later: false } })[0], ["↑", "history"]);
+  assert.deepEqual(keys({ ...plain, history: { earlier: true, later: true } }), ["↑ ↓", "Enter", "Esc"]);
+  assert.deepEqual(keys({ ...plain, history: { earlier: false, later: false } }), ["Enter", "Esc"]);
 });
 
 test("each suggestion says how to reach it from the one on show", () => {
@@ -175,83 +260,82 @@ test("a paste of several lines is one line in a one-line box", () => {
   assert.equal(textBoxOneLine("as it is"), "as it is");
 });
 
+test("up on the first line steps back through the history, and down on the last line steps forward", () => {
+  const history = (text: string, caret: number, at: number | null) => textBoxHistory(text, caret, caret, 3, at);
+  // Typed text: ↑ reaches the newest entry; there is nothing below what was typed.
+  assert.deepEqual(history("", 0, null), { earlier: true, later: false });
+  assert.deepEqual(history("draft", 2, null), { earlier: true, later: false });
+  // On show is the oldest: ↑ has nowhere to go, ↓ steps toward what was typed.
+  assert.deepEqual(history("first", 5, 0), { earlier: false, later: true });
+  // Between the lines of what is shown, the arrows move the caret.
+  assert.deepEqual(history("one\ntwo", 5, 1), { earlier: false, later: true });
+  assert.deepEqual(history("one\ntwo", 2, 1), { earlier: true, later: false });
+  assert.deepEqual(history("one\ntwo\nthree", 5, 1), { earlier: false, later: false });
+  // A selection is the browser's to change.
+  assert.deepEqual(textBoxHistory("draft", 0, 5, 3, null), { earlier: false, later: false });
+  // A box with nothing sent from it keeps no history.
+  assert.equal(textBoxHistory("", 0, 0, 0, null), null);
+});
+
+test("the history takes the arrows only after completions and suggestions", () => {
+  const both = { earlier: true, later: true };
+  const act = (box: Record<string, unknown>, key: Key) =>
+    textBoxAction({ submits: true, also: false, ghost: null, menu: null, history: both, ...box }, { ...plainKey, ...key });
+  assert.equal(act({}, { key: "ArrowUp" }), "earlier");
+  assert.equal(act({}, { key: "ArrowDown" }), "later");
+  assert.equal(act({ history: { earlier: false, later: false } }, { key: "ArrowUp" }), null);
+  assert.equal(act({ menu: { count: 3, at: 1 } }, { key: "ArrowUp" }), "menuPrevious");
+  assert.equal(act({ ghost: textBoxGhost(offered, "", offered[1]) }, { key: "ArrowUp" }), "previous");
+  // A suggestion with none above it leaves ↑ to the history.
+  assert.equal(act({ ghost: textBoxGhost(offered, "", null) }, { key: "ArrowUp" }), "earlier");
+  // Shift+↑ selects.
+  assert.equal(act({}, { key: "ArrowUp", shift: true }), null);
+});
+
+test("stepping through the history and back down restores what was typed", () => {
+  const { realm, fakeDoc } = fakeDom();
+  let sent = ["fix the parser", "now the tests\nand the docs"];
+  const box = realm.createTextBox({ lines: "many", submit: "send", history: () => sent });
+  const input = box.input as FakeNode;
+  const press = (key: string) =>
+    input.dispatch("keydown", { key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false });
+
+  input.focus();
+  input.value = "half a thought";
+  input.setSelectionRange(4, 4);
+  input.dispatch("input");
+
+  press("ArrowUp");
+  assert.equal(input.value, "now the tests\nand the docs");
+  // The caret stands on the last line of a recalled entry, so ↑ is the browser's until it reaches the first.
+  press("ArrowUp");
+  assert.equal(input.value, "now the tests\nand the docs");
+  input.setSelectionRange(3, 3);
+  // A prompt sent meanwhile does not shift the entries being stepped through.
+  sent = [...sent, "sent from the terminal"];
+  press("ArrowUp");
+  assert.equal(input.value, "fix the parser");
+  press("ArrowUp");
+  assert.equal(input.value, "fix the parser");
+  press("ArrowDown");
+  assert.equal(input.value, "now the tests\nand the docs");
+  press("ArrowDown");
+  assert.equal(input.value, "half a thought");
+  assert.equal(input.selectionStart, "half a thought".length);
+
+  // Typing into a recalled entry makes it the text of the box: ↓ then has nowhere to go.
+  press("ArrowUp");
+  assert.equal(input.value, "sent from the terminal");
+  input.value = "sent from the page";
+  input.setSelectionRange(input.value.length, input.value.length);
+  input.dispatch("input");
+  press("ArrowDown");
+  assert.equal(input.value, "sent from the page");
+  assert.equal(fakeDoc.activeElement, input);
+});
+
 test("scroll only syncs mirror offsets and unchanged caret events skip list/hint DOM rebuilds", () => {
-  type Listener = (event?: Record<string, unknown>) => void;
-  class FakeNode {
-    tag: string;
-    className = "";
-    value = "";
-    placeholder = "";
-    textContent = "";
-    hidden = false;
-    disabled = false;
-    selectionStart = 0;
-    selectionEnd = 0;
-    scrollTop = 0;
-    scrollLeft = 0;
-    children: (FakeNode | string)[] = [];
-    listeners = new Map<string, Listener[]>();
-    replaceCalls = 0;
-    scrollIntoViewCalls = 0;
-
-    constructor(tag: string) {
-      this.tag = tag;
-    }
-    get childElementCount() {
-      return this.children.filter((c) => c instanceof FakeNode).length;
-    }
-    setAttribute() {}
-    append(...nodes: (FakeNode | string)[]) {
-      this.children.push(...nodes);
-    }
-    replaceChildren(...nodes: (FakeNode | string)[]) {
-      this.replaceCalls += 1;
-      this.children = [...nodes];
-    }
-    addEventListener(type: string, fn: Listener) {
-      const list = this.listeners.get(type) ?? [];
-      list.push(fn);
-      this.listeners.set(type, list);
-    }
-    dispatch(type: string, event: Record<string, unknown> = {}) {
-      for (const fn of this.listeners.get(type) ?? []) fn({ preventDefault() {}, stopPropagation() {}, ...event });
-    }
-    setSelectionRange(start: number, end: number) {
-      this.selectionStart = start;
-      this.selectionEnd = end;
-    }
-    focus() {
-      fakeDoc.activeElement = this;
-      this.dispatch("focus");
-    }
-    scrollIntoView() {
-      this.scrollIntoViewCalls += 1;
-    }
-    findByClass(cls: string): FakeNode | null {
-      if (this.className.split(" ").includes(cls)) return this;
-      for (const c of this.children) {
-        if (c instanceof FakeNode) {
-          const hit = c.findByClass(cls);
-          if (hit) return hit;
-        }
-      }
-      return null;
-    }
-    querySelector(sel: string): FakeNode | null {
-      return sel.startsWith(".") ? this.findByClass(sel.slice(1)) : null;
-    }
-  }
-
-  const fakeDoc: { activeElement: FakeNode | null; createElement: (tag: string) => FakeNode } = {
-    activeElement: null,
-    createElement: (tag: string) => new FakeNode(tag),
-  };
-  const domRealm = vm.createContext({ document: fakeDoc });
-  vm.runInContext(
-    readFileSync(new URL("../web/textbox.js", import.meta.url), "utf8"),
-    domRealm,
-    { filename: "textbox.js" },
-  );
+  const { realm: domRealm } = fakeDom();
 
   let completeCalls = 0;
   const box = domRealm.createTextBox({

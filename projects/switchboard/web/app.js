@@ -2960,6 +2960,24 @@ function mentionsAt(text, caret) {
   };
 }
 
+/**
+ * What was sent to session `sid`, oldest first, as far back as its
+ * conversation is loaded, without a prompt repeated right after itself. A
+ * prompt the transcript holds only cut short is left out unless its full
+ * text was loaded: sending it again would send the cut.
+ */
+function sentPrompts(sid) {
+  const chat = paneChat;
+  if (!sid || !chat?.turns || chat.key.slice(chat.key.indexOf(":") + 1) !== sid) return [];
+  const sent = [];
+  for (const turn of chat.turns) {
+    if (turn.role !== "user") continue;
+    const text = fullEntries.get(`${chat.key}:${turn.id}`) ?? (turn.truncated ? null : turn.text);
+    if (text?.trim() && text !== sent[sent.length - 1]) sent.push(text);
+  }
+  return sent;
+}
+
 function buildComposerNode() {
   const transformBox = el("div", { class: "transform-preview", hidden: true });
   const modeSelect = el(
@@ -3065,6 +3083,7 @@ function buildComposerNode() {
     mode: () => (!modeSelect.hidden && modeSelect.value === "steer" ? "steer" : "insert"),
     onSubmit: () => form.requestSubmit(),
     onInput: keepDraft,
+    history: () => sentPrompts(textarea.dataset.sessionId),
     onBlur: keepDraft,
     onFocus: () => {
       const sess = activeSession();

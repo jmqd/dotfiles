@@ -7,6 +7,8 @@
 //   Esc            leaves the box
 //   →              takes the suggestion shown in grey after what is typed
 //   ↓ ↑            show another suggestion, when there are several
+//   ↑ ↓            on the first or last line, step through what was sent
+//                  before, in a box that keeps a history
 //
 // A box may also complete the word at the caret, such as an @-mention. The
 // completions are listed while that word is typed: ↓ and ↑ choose among
@@ -45,14 +47,17 @@ function textBoxGhost(suggestions, text, picked) {
  * What a key does in a box, or null when the box leaves it to the browser
  * and to the page.
  *
- * `box` is `{submits, also, keeps, ghost, menu}`: whether Enter and
- * Ctrl+Enter are for something, whether what was typed is to be kept from
- * an Esc, the suggestion on show, which is there only while the caret
- * stands at the end of the text, and the list of completions on show as
- * `{count, at}`. `key` is `{key, shift, ctrl, alt, meta, composing}`.
+ * `box` is `{submits, also, keeps, ghost, menu, history}`: whether Enter
+ * and Ctrl+Enter are for something, whether what was typed is to be kept
+ * from an Esc, the suggestion on show, which is there only while the caret
+ * stands at the end of the text, the list of completions on show as
+ * `{count, at}`, and as `{earlier, later}` whether the history has an
+ * entry to step to above the caret and below it. `key` is `{key, shift,
+ * ctrl, alt, meta, composing}`.
  *
  * A list of completions takes the keys that choose from it before anything
- * else does: Esc closes the list and leaves the box as it is.
+ * else does: Esc closes the list and leaves the box as it is. A suggestion
+ * takes the arrows before the history does.
  */
 function textBoxAction(box, key) {
   // An input method is still putting a character together.
@@ -71,17 +76,34 @@ function textBoxAction(box, key) {
   if (key.alt) return null;
   if (chord) return key.key === "Enter" && !key.shift && box.also ? "also" : null;
   if (key.key === "Enter") return !key.shift && box.submits ? "submit" : null;
-  if (key.shift || !box.ghost) return null;
-  switch (key.key) {
-    case "ArrowRight":
-      return "take";
-    case "ArrowDown":
-      return box.ghost.at < box.ghost.candidates.length - 1 ? "next" : null;
-    case "ArrowUp":
-      return box.ghost.at > 0 ? "previous" : null;
-    default:
-      return null;
+  if (key.shift) return null;
+  if (box.ghost) {
+    if (key.key === "ArrowRight") return "take";
+    if (key.key === "ArrowDown" && box.ghost.at < box.ghost.candidates.length - 1) return "next";
+    if (key.key === "ArrowUp" && box.ghost.at > 0) return "previous";
   }
+  if (key.key === "ArrowUp" && box.history?.earlier) return "earlier";
+  if (key.key === "ArrowDown" && box.history?.later) return "later";
+  return null;
+}
+
+/**
+ * Where the history stands for a box holding `text` with the selection
+ * from `start` to `end`, as `{earlier, later}` for the arrows to step to,
+ * or null when the box keeps none. `count` entries are kept, and `at` is
+ * the one on show, or null while what was typed is. An arrow steps only
+ * from the line it would otherwise leave the box from, so it still moves
+ * the caret between the lines of what is shown.
+ */
+function textBoxHistory(text, start, end, count, at) {
+  if (count === 0) return null;
+  const collapsed = start === end;
+  const firstLine = collapsed && !text.slice(0, start).includes("\n");
+  const lastLine = collapsed && !text.slice(end).includes("\n");
+  return {
+    earlier: firstLine && (at === null || at > 0),
+    later: lastLine && at !== null,
+  };
 }
 
 /** The completion `step` places from the one chosen, stopping at the first and the last. */
@@ -92,9 +114,9 @@ function textBoxMenuStep(menu, step) {
 /**
  * The keys a box answers to now, as `[key, what it does]`, for the line of
  * hints under it. `box` is `{lines, submit, also, cancel, extra, ghost,
- * menu}`, where `submit`, `also` and `cancel` say in a word what Enter,
- * Ctrl+Enter and Esc are for, and `extra` holds hints of the box's own.
- * While completions are listed, only their keys are named.
+ * menu, history}`, where `submit`, `also` and `cancel` say in a word what
+ * Enter, Ctrl+Enter and Esc are for, and `extra` holds hints of the box's
+ * own. While completions are listed, only their keys are named.
  */
 function textBoxHints(box) {
   if (box.menu) {
@@ -108,6 +130,11 @@ function textBoxHints(box) {
   if (box.ghost) {
     hints.push(["→", "take the suggestion"]);
     if (box.ghost.candidates.length > 1) hints.push(["↓ ↑", "other suggestions"]);
+  }
+  const history = !box.ghost && box.history;
+  if (history && (history.earlier || history.later)) {
+    const keys = [history.earlier && "↑", history.later && "↓"].filter(Boolean).join(" ");
+    hints.push([keys, "history"]);
   }
   hints.push(...(box.extra ?? []));
   if (box.submit) hints.push(["Enter", box.submit]);
@@ -163,6 +190,9 @@ function textBoxOneLine(text) {
  *   keeps()      whether what is typed is worth keeping now; while the box
  *                holds other than what it held at first, Esc then only
  *                leaves the box
+ *   history()    what was sent from the box before, oldest first, for ↑
+ *                and ↓ to step through; held as it was at the first ↑
+ *                until the box is typed in or set
  *   onSubmit(text), onCancel(), onInput(text), onFocus(), onBlur()
  *
  * The box stops a key it acts on from reaching the page, except Esc that
@@ -228,6 +258,9 @@ function createTextBox(options) {
   let lastMenuSig = null;
   let lastOfferedSig = null;
   let lastHintsSig = null;
+  // Stepping through the history, as `{list, at, draft}`: the history as it
+  // was at the first ↑, the entry on show, and what was typed before it.
+  let recalled = null;
 
   /** The suggestion that fits what the box holds, while the caret stands at the end of it. */
   const shown = () => {
@@ -241,6 +274,13 @@ function createTextBox(options) {
   /** Whether an Esc now would only leave the box, to keep what was typed in it. */
   const keeping = () =>
     document.activeElement === input && input.value !== first && Boolean(options.keeps?.());
+
+  /** Where the history stands for the caret now, or null when the box keeps none. */
+  const historyNow = () => {
+    if (!options.history || document.activeElement !== input || input.disabled) return null;
+    const count = recalled ? recalled.list.length : options.history().length;
+    return textBoxHistory(input.value, input.selectionStart, input.selectionEnd, count, recalled?.at ?? null);
+  };
 
   /** What completes the word at the caret now, keeping the choice made among it. */
   const completing = () => {
@@ -329,6 +369,7 @@ function createTextBox(options) {
       extra: options.hints,
       ghost,
       menu: menu && { count: menu.items.length, at: menu.at },
+      history: historyNow(),
     };
     const nextHints = textBoxHints(box);
     const hintsSig = JSON.stringify(nextHints);
@@ -347,12 +388,18 @@ function createTextBox(options) {
     }
   };
 
-  const set = (text) => {
+  /** Shows `text` with the caret at its end, keeping the place in the history. */
+  const put = (text) => {
     input.value = text;
     input.setSelectionRange(text.length, text.length);
     picked = null;
     menu = null;
     draw();
+  };
+
+  const set = (text) => {
+    recalled = null;
+    put(text);
   };
 
   input.addEventListener("input", () => {
@@ -362,6 +409,8 @@ function createTextBox(options) {
       input.value = before + textBoxOneLine(input.value.slice(caret));
       input.setSelectionRange(before.length, before.length);
     }
+    // What is typed now is the text of the box, wherever it came from.
+    recalled = null;
     // Completions are listed for a word as it is typed.
     menuShut = false;
     menu = completing();
@@ -385,6 +434,7 @@ function createTextBox(options) {
       keeps: keeping(),
       ghost,
       menu: menu && { count: menu.items.length, at: menu.at },
+      history: historyNow(),
     };
     const action = textBoxAction(box, key);
     // A one-line box never takes a line break, whatever Enter is for.
@@ -434,6 +484,24 @@ function createTextBox(options) {
         menuShut = true;
         draw();
         break;
+      case "earlier":
+        if (!recalled) {
+          const list = options.history();
+          recalled = { list, at: list.length, draft: input.value };
+        }
+        recalled.at -= 1;
+        put(recalled.list[recalled.at]);
+        options.onInput?.(input.value);
+        break;
+      case "later": {
+        recalled.at += 1;
+        const { list, at, draft } = recalled;
+        // Past the newest entry stands what was typed before the first ↑.
+        if (at === list.length) recalled = null;
+        put(at === list.length ? draft : list[at]);
+        options.onInput?.(input.value);
+        break;
+      }
       default:
         throw new Error(`unknown text box action ${action}`);
     }

@@ -807,7 +807,12 @@ offers three unforced choices:
     a suggestion in grey after what is typed (`→` takes it, `↓`/`↑` show the
     others) and list completions for the word at the caret, such as an
     `@`-mention (`↓`/`↑` choose, `Enter` or `Tab` takes one, `Esc` closes the
-    list). The line under a box names the keys that do something now.
+    list). The reply box keeps a history: `↑` on its first line steps back
+    through the session's earlier prompts as far as its conversation is
+    loaded, `↓` on the last line steps forward and then back to what was
+    typed, and typing ends the stepping. Prompts the transcript holds only
+    cut short are left out, so a recalled prompt is never sent cut. The line
+    under a box names the keys that do something now.
   - **Built-in default keymap (`hjkl`)**: `h` left/fold, `j` down, `k` up, `l`
     right/unfold, `i` enter `INSERT`, `I` steer/insert at start, `K` hover card,
     `o` / `gx` `OpenUrl` daemon action, `m` mark, `Tab` fold, `/` filter, and
