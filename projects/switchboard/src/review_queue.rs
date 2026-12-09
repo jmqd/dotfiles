@@ -137,7 +137,9 @@ impl Entry {
             Blocks::Counted { pending, seconds } if *pending > 0 => {
                 let time = match *seconds {
                     seconds if seconds < 90 => format!("{seconds} s"),
-                    seconds => format!("{} min", (seconds + 30) / 60),
+                    seconds if seconds < 90 * 60 => format!("{} min", (seconds + 30) / 60),
+                    seconds if seconds < 48 * 3600 => format!("{} h", (seconds + 1800) / 3600),
+                    seconds => format!("{} days", (seconds + 43_200) / 86_400),
                 };
                 parts.push(format!("{}, about {time}", count(*pending as u64, "block")));
             }
