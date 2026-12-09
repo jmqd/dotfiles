@@ -2680,7 +2680,8 @@ function renderTurnNode(session, scope, turn, running, rerender) {
     { class: "turn assistant" },
     turn.earlierSteps > 0 &&
       el("p", { class: "muted" }, `${plural(turn.earlierSteps, "earlier step")} omitted.`),
-    turn.steps.map((step, index) => {
+    stepRuns(turn.steps).map(({ index, steps }) => {
+      const step = steps[0];
       if (step.kind === "text") {
         const alone = turn.steps.length === 1 && turn.earlierSteps === 0;
         const full = alone ? loadedFull : undefined;
@@ -2693,34 +2694,26 @@ function renderTurnNode(session, scope, turn, running, rerender) {
               : el("p", { class: "muted" }, "Cut short here. The session holds the rest.")),
         ];
       }
-      const key = `${session.id}:${turn.id}:${turn.earlierSteps + index}`;
-      const failed = Boolean(step.failed ?? step.isError);
-      const detail = step.detail ?? step.argument ?? "";
-      const output = step.result ?? step.output ?? null;
-      const pending = output === null || output === undefined;
-      const toolNode = el(
-        "details",
-        {
-          class: `tool${failed ? " failed" : ""}`,
-          open: unfoldedTools.has(key),
-        },
+      const nodes = steps.map((call, offset) => renderToolStep(session, turn, call, index + offset, running));
+      if (nodes.length === 1) return nodes[0];
+      const details = [...new Set(steps.map((call) => toolDetail(session, call).shown))].filter(Boolean);
+      const failed = steps.some(toolFailed);
+      return rememberFold(
+        `${session.id}:${turn.id}:${turn.earlierSteps + index}:run`,
         el(
-          "summary",
-          {},
-          el("span", { class: "tool-name" }, step.name),
-          step.intent && el("span", { class: "muted" }, step.intent),
-          detail && el("span", { class: "mono" }, detail),
-          failed && el("span", { class: "badge bad" }, "error"),
+          "details",
+          { class: `tool tool-run${failed ? " failed" : ""}` },
+          el(
+            "summary",
+            {},
+            el("span", { class: "tool-name" }, step.name),
+            el("span", {}, `×${steps.length}`),
+            details.length > 0 && el("span", { class: "mono", title: details.join("\n") }, details.join(", ")),
+            failed && el("span", { class: "badge bad" }, "error"),
+          ),
+          nodes,
         ),
-        !pending
-          ? el("pre", {}, ...linkifyText(String(output)))
-          : el("p", { class: "muted" }, running ? "Running…" : "No result recorded."),
       );
-      toolNode.addEventListener("toggle", () => {
-        if (toolNode.open) unfoldedTools.add(key);
-        else unfoldedTools.delete(key);
-      });
-      return toolNode;
     }),
     turn.stopReason &&
       turn.stopReason !== "stop" &&
@@ -2730,6 +2723,79 @@ function renderTurnNode(session, scope, turn, running, rerender) {
         { class: "muted" },
         turn.stopReason === "aborted" ? "Stopped." : `Ended: ${turn.stopReason}`,
       ),
+  );
+}
+
+/**
+ * A turn's steps, with each run of consecutive calls to one tool gathered
+ * into one group so a loop of reads or edits takes one row. `index` is the
+ * position of the group's first step in `steps`.
+ */
+function stepRuns(steps) {
+  const runs = [];
+  steps.forEach((step, index) => {
+    const last = runs.at(-1)?.steps[0];
+    if (step.kind !== "text" && last && last.kind !== "text" && last.name === step.name) {
+      runs.at(-1).steps.push(step);
+    } else {
+      runs.push({ index, steps: [step] });
+    }
+  });
+  return runs;
+}
+
+/** Paths in `text` under the session's worktree or folder, made relative to it. */
+function relativeToSession(session, text) {
+  return [session.worktree?.path, session.cwd]
+    .map((root) => root?.replace(/\/+$/, ""))
+    .filter(Boolean)
+    // The deeper root first, so a folder inside the worktree strips whole.
+    .sort((a, b) => b.length - a.length)
+    .reduce((out, root) => out.replaceAll(`${root}/`, ""), text);
+}
+
+function toolDetail(session, step) {
+  const full = step.detail ?? step.argument ?? "";
+  return { full, shown: relativeToSession(session, full) };
+}
+
+function toolFailed(step) {
+  return Boolean(step.failed ?? step.isError);
+}
+
+/** Keeps `node`'s open state across redraws under `key`. */
+function rememberFold(key, node) {
+  node.open = unfoldedTools.has(key);
+  node.addEventListener("toggle", () => {
+    if (node.open) unfoldedTools.add(key);
+    else unfoldedTools.delete(key);
+  });
+  return node;
+}
+
+function renderToolStep(session, turn, step, index, running) {
+  const failed = toolFailed(step);
+  const detail = toolDetail(session, step);
+  const output = step.result ?? step.output ?? null;
+  const pending = output === null || output === undefined;
+  return rememberFold(
+    `${session.id}:${turn.id}:${turn.earlierSteps + index}`,
+    el(
+      "details",
+      { class: `tool${failed ? " failed" : ""}` },
+      el(
+        "summary",
+        {},
+        el("span", { class: "tool-name" }, step.name),
+        step.intent && el("span", { class: "muted" }, step.intent),
+        detail.shown &&
+          el("span", { class: "mono", title: detail.shown !== detail.full ? detail.full : null }, detail.shown),
+        failed && el("span", { class: "badge bad" }, "error"),
+      ),
+      !pending
+        ? el("pre", {}, ...linkifyText(String(output)))
+        : el("p", { class: "muted" }, running ? "Running…" : "No result recorded."),
+    ),
   );
 }
 

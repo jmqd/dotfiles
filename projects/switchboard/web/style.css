@@ -641,6 +641,8 @@ button.grey-pill:hover {
   align-items: baseline;
 }
 .tool.failed > summary { color: var(--bad-text); }
+.tool-run > .tool { margin-left: 14px; }
+.tool-run > summary > .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-name { font-weight: 600; color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .tool pre, .slot-body pre {
   font-size: 11.5px;

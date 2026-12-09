@@ -1441,6 +1441,32 @@ test("chat and review fetches recover from failure, follow up mid-flight updates
   assert.ok(app.doc.querySelector("#slot-0 > .slot-body")!.textContent.includes("made no commit"));
 });
 
+test("a run of calls to one tool folds into one row, with paths relative to the session", async () => {
+  const { page } = await bootApp();
+  const call = (detail: string) => ({ kind: "tool", name: "read_file", detail, result: "ok", failed: false });
+  const turn = {
+    id: "t9",
+    role: "assistant",
+    earlierSteps: 0,
+    steps: [
+      call("/work/repo/src/a.rs"),
+      call("/work/repo/src/a.rs"),
+      call("/elsewhere/b.rs"),
+      { kind: "text", text: "done" },
+      { kind: "tool", name: "bash", detail: "cargo test", result: "ok", failed: false },
+    ],
+  };
+  const node = vm.runInContext(
+    `renderTurnNode({ id: "s9", cwd: "/work/repo/", worktree: { path: "/work/repo" } }, "live", ${JSON.stringify(turn)}, false, () => {})`,
+    page,
+  );
+  const rows = node.children.filter((child: { tagName: string }) => child.tagName === "DETAILS");
+  assert.equal(rows.length, 2, "three read_file calls fold into one row beside the lone bash call");
+  const run = rows[0].children[0].textContent;
+  assert.match(run, /^read_file×3src\/a\.rs, \/elsewhere\/b\.rs$/);
+  assert.equal(rows[0].children.length, 4, "the run keeps each call inside it");
+});
+
 test("entity panes avoid refetches on unrelated graph ticks, preserve mid-fetch scroll, cache sightings, memoize topology, cap LRU, and update watch rows", async () => {
   let diffCalls = 0;
   let objCalls = 0;
