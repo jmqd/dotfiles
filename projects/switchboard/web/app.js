@@ -1925,14 +1925,16 @@ function patchRailNode(node, item, active) {
           "div",
           { class: "rail-row" },
           el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
-          el("span", { class: "rail-title mono" }, wt.folder),
+          el("span", { class: "rail-title mono", title: wt.path }, wt.folder.split("/").pop()),
           wt.branch && el("span", { class: "grey-pill" }, wt.branch),
         ),
         el(
           "div",
           { class: "rail-foot" },
+          wt.folder.includes("/") &&
+            el("span", { class: "rail-sub mono" }, wt.folder.slice(0, wt.folder.lastIndexOf("/"))),
           wt.dirtyCount > 0 && el("span", { class: "badge warn" }, `${wt.dirtyCount} uncommitted`),
-          el("span", { class: "grey-pill" }, plural(wt.sessions.length, "session")),
+          wt.sessions.length > 0 && el("span", { class: "grey-pill" }, plural(wt.sessions.length, "session")),
         ),
       );
       node.onclick = () => {
@@ -2057,7 +2059,7 @@ function patchRailNode(node, item, active) {
           "div",
           { class: "rail-row" },
           el("span", { class: `dot ${dotClass}` }),
-          el("span", { class: "rail-title" }, o.label),
+          el("span", { class: "rail-title", title: o.label }, objectRailTitle(o)),
           o.kind !== "pullRequest" && el("span", { class: "grey-pill" }, KIND[o.kind] ?? o.kind),
           o.reviewRequested && el("span", { class: "badge warn" }, "review"),
         ),
@@ -2171,6 +2173,14 @@ function patchRailNode(node, item, active) {
       };
     }
   }
+}
+
+/** An object's rail title: a commit nothing has described yet is labeled
+ * `owner/repo@sha`, which reads the same for every commit of the repository,
+ * so it leads with the hash (the row's foot names the repository). */
+function objectRailTitle(o) {
+  if (o.kind !== "commit") return o.label;
+  return /^[^\s@]+@([0-9a-f]{7,40})$/.exec(o.label)?.[1] ?? o.label;
 }
 
 function overlapLabel(d) {
