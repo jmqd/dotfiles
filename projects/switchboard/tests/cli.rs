@@ -3638,6 +3638,11 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
             "slack://channel?team=T1&id=C1",
         ]
     );
+    // A failed opener is named, not given by its full path, and one that
+    // printed nothing leaves no dangling colon.
+    world.program("opener", "#!/bin/sh\nexit 1\n");
+    let (status, err) = server.post("/api/actions", json!({"type": "openUrl", "url": pr_url}));
+    assert_eq!((status, err.as_str()), (502, "opener failed"));
 
     // OpenEditor passes `-n +42 -- /abs/path`.
     let target_file = world.path("proj/wal.rs");

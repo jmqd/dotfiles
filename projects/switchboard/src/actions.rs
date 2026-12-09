@@ -724,16 +724,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_program_is_named_without_its_path_or_an_empty_reason() {
-        let bin = Path::new("/nix/store/abc-emacs/bin/emacsclient");
-        assert_eq!(program_failed(bin, "  \n"), "emacsclient failed");
-        assert_eq!(
-            program_failed(bin, "no server running\n"),
-            "emacsclient failed: no server running"
-        );
-    }
-
-    #[test]
     fn url_allowlist_permits_only_https_and_slack_schemes() {
         assert!(is_allowed_external_url(
             "https://github.com/acme/widgets/pull/42"
