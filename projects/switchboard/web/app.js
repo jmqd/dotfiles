@@ -4515,20 +4515,6 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
       "button",
       {
         type: "button",
-        class: `sub-pill${state.graphIncludeMentioned ? " is-active" : ""}`,
-        "aria-pressed": String(state.graphIncludeMentioned),
-        title: "Include low-signal text mentions",
-        onclick: () => {
-          state.graphIncludeMentioned = !state.graphIncludeMentioned;
-          render();
-        },
-      },
-      state.graphIncludeMentioned ? "✓ mentions" : "+ mentions",
-    ),
-    el(
-      "button",
-      {
-        type: "button",
         class: "btn",
         title: "Link this node to any session, PR, Slack thread, issue, or URL (SPC g l)",
         onclick: () => openLinkNodesSheet(focusUri),
