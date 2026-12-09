@@ -165,7 +165,7 @@ function indexGraphNodes(graph) {
     const uri = `worktree:${wt.id}`;
     const subParts = [
       wt.branch,
-      wt.dirtyCount > 0 ? `${wt.dirtyCount} dirty` : "clean",
+      wt.dirtyCount > 0 ? `${wt.dirtyCount} uncommitted` : "clean",
       wt.sessions?.length > 0 && `${wt.sessions.length} sess`,
     ];
     nodes.set(uri, {

@@ -369,6 +369,8 @@ function textBox(options) {
 }
 
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+/** "`shown` of `total`" when a list holds only part of what it counts. */
+const countShown = (shown, total) => (shown < total ? `${shown} of ${total}` : String(shown));
 
 function ago(millis) {
   const minutes = Math.max(0, Math.round((Date.now() - millis) / 60000));
@@ -1892,7 +1894,7 @@ function patchRailNode(node, item, active) {
         el(
           "div",
           { class: "rail-foot" },
-          wt.dirtyCount > 0 && el("span", { class: "badge warn" }, `${wt.dirtyCount} dirty`),
+          wt.dirtyCount > 0 && el("span", { class: "badge warn" }, `${wt.dirtyCount} uncommitted`),
           el("span", { class: "grey-pill" }, plural(wt.sessions.length, "session")),
         ),
       );
@@ -2097,7 +2099,7 @@ function patchRailNode(node, item, active) {
       node.dataset.sig = sig;
       const metaBits = [
         s.branch ?? s.folder,
-        dirtyCount > 0 && `${dirtyCount} dirty`,
+        dirtyCount > 0 && `${dirtyCount} uncommitted`,
         linkInfo?.activeTool && `running ${linkInfo.activeTool}`,
         ago(s.modified),
       ].filter(Boolean);
@@ -2142,7 +2144,7 @@ function patchRailNode(node, item, active) {
 function overlapLabel(d) {
   switch (d.kind) {
     case "sameWorktree":
-      return `same worktree (${d.dirtyCount > 0 ? `${d.dirtyCount} dirty` : "clean"})`;
+      return `same worktree (${d.dirtyCount > 0 ? `${d.dirtyCount} uncommitted` : "clean"})`;
     case "sharedPullRequest":
       return "same active PR";
     case "sameBranch":
@@ -2405,7 +2407,7 @@ function patchSessionHead(head, session, scope, data) {
         session.branch && `on ${session.branch}`,
         wt.ahead > 0 && `↑${wt.ahead}`,
         wt.behind > 0 && `↓${wt.behind}`,
-        wt.dirtyCount > 0 && `${wt.dirtyCount} dirty`,
+        wt.dirtyCount > 0 && `${wt.dirtyCount} uncommitted`,
       ]
         .filter(Boolean)
         .join(" · ")
@@ -4991,7 +4993,7 @@ function renderSessionDetailsTab(session, scope, data) {
       el(
         "div",
         { class: "detail-section" },
-        el("h3", {}, `Uncommitted Worktree Paths (${wt.dirtyCount})`),
+        el("h3", {}, `Uncommitted Files (${countShown(wt.modifiedFiles.length, wt.dirtyCount)})`),
         el(
           "ul",
           { class: "plain" },
@@ -5360,7 +5362,8 @@ async function renderWorktreeInPane(container, target) {
       el(
         "div",
         { class: "detail-section" },
-        el("h3", {}, `Uncommitted Changes (${diff?.files?.length ?? wt.dirtyCount})`),
+        el("h3", {}, `Uncommitted Files (${diff ? countShown(diff.files.length, wt.dirtyCount) : wt.dirtyCount})`),
+        diff?.truncated && el("p", { class: "muted" }, "The diff is too long to show whole; the rest is cut."),
         !diff
           ? el("p", { class: "muted" }, "Could not read git diff for this worktree.")
           : diff.files.length === 0
@@ -6585,7 +6588,7 @@ function showHoverCard(uri, pinned) {
         el(
           "div",
           { class: "mt6" },
-          el("strong", {}, `Dirty files (${s.worktree.dirtyCount}): `),
+          el("strong", {}, `Uncommitted files (${countShown(Math.min(8, s.worktree.modifiedFiles.length), s.worktree.dirtyCount)}): `),
           el("span", { class: "mono muted" }, s.worktree.modifiedFiles.slice(0, 8).join(", ")),
         ),
       s.objects.length > 0 &&
@@ -6886,7 +6889,7 @@ function openPicker(kind = "all") {
       items.push({
         badge: "worktree",
         label: wt.folder,
-        sub: `${wt.branch ?? "HEAD"} · ${wt.dirtyCount} dirty`,
+        sub: `${wt.branch ?? "HEAD"} · ${wt.dirtyCount} uncommitted`,
         hay: `worktree ${wt.folder} ${wt.path} ${wt.branch ?? ""}`.toLowerCase(),
         run: () => openTarget({ type: "worktree", id: wt.id, scope: "live" }),
       });

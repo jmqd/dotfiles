@@ -64,7 +64,7 @@ function buildMentionCandidates(graph) {
 
   for (const wt of graph.worktrees ?? []) {
     const token = `@worktree:${wt.id}`;
-    const sub = [wt.branch, wt.dirtyCount > 0 && `${wt.dirtyCount} dirty`].filter(Boolean).join(" · ");
+    const sub = [wt.branch, wt.dirtyCount > 0 && `${wt.dirtyCount} uncommitted`].filter(Boolean).join(" · ");
     out.push({
       token,
       badge: "worktree",
