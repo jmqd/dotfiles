@@ -996,7 +996,10 @@ function setMode(next, chord = "", ran = false) {
   state.chord = chord;
   state.chordRan = ran;
   $("which-key").hidden = next !== "leader";
-  if (next === "leader") renderWhichKey(chord);
+  if (next === "leader") {
+    cancelHoverCard();
+    renderWhichKey(chord);
+  }
   updateModeBar();
 }
 
@@ -9134,7 +9137,7 @@ document.addEventListener("click", (e) => {
 
 // Mouse hover detail popover (with 240ms intent delay)
 document.addEventListener("mouseover", (e) => {
-  if (state.hoverPinned || state.mode === "picker" || state.mode === "sheet") return;
+  if (state.hoverPinned || state.mode === "picker" || state.mode === "sheet" || state.mode === "leader") return;
   if (e.target.closest?.("#hover-card")) return;
   const target = e.target.closest?.("[data-entity]");
   if (!target) return;

@@ -1267,6 +1267,16 @@ test("rail exposes listbox ARIA attributes and ignores mouseover inside #hover-c
   assert.equal(vm.runInContext("state.hoverUri", page), "session:s1");
 });
 
+test("opening the leader menu closes the hover card", async () => {
+  const { doc, page, getState, fireKey } = await bootApp();
+  vm.runInContext('showHoverCard("session:s1", true)', page);
+  const hoverCard = doc.getElementById("hover-card")!;
+  assert.equal(hoverCard.hidden, false);
+  fireKey(doc.getElementById("rail-list")!, " ");
+  assert.equal(getState().mode, "leader");
+  assert.equal(hoverCard.hidden, true, "the which-key menu must not draw over a card left open");
+});
+
 test("topology view scrolls #topology-view on stage nav and gates nav.right section unfold on rail focus", async () => {
   const { doc, page, getState } = await bootApp();
   const topo = doc.getElementById("topology-view")!;
