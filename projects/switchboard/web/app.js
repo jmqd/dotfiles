@@ -4454,42 +4454,64 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
       : transitiveCount > 0
         ? `${directCount} direct · ${transitiveCount} 2-hop`
         : `${directCount} direct`;
+  const hasLinks = layout.links.length > 0;
+  // Nothing to filter: no edge shows, nor would one with mentions turned on.
+  const empty =
+    !hasLinks &&
+    (state.graphIncludeMentioned ||
+      !retopologizeAround(graph, focusUri, { maxDepth: state.graphDepth, includeMentioned: true })?.links.length);
 
   const head = el(
     "div",
     { class: "focus-graph-head" },
     el("h3", {}, opts.title ?? "Relationship Graph"),
-    el("span", { class: "grey-pill" }, countLabel),
-    el(
-      "div",
-      { class: "seg-group", role: "group", "aria-label": "Graph depth" },
+    !empty && el("span", { class: "grey-pill" }, countLabel),
+    hasLinks &&
+      el(
+        "div",
+        { class: "seg-group", role: "group", "aria-label": "Graph depth" },
+        el(
+          "button",
+          {
+            type: "button",
+            class: `sub-pill${state.graphDepth === 1 ? " is-active" : ""}`,
+            "aria-pressed": String(state.graphDepth === 1),
+            onclick: () => {
+              state.graphDepth = 1;
+              render();
+            },
+          },
+          "1-hop",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: `sub-pill${state.graphDepth === 2 ? " is-active" : ""}`,
+            "aria-pressed": String(state.graphDepth === 2),
+            onclick: () => {
+              state.graphDepth = 2;
+              render();
+            },
+          },
+          "2-hop",
+        ),
+      ),
+    !empty &&
       el(
         "button",
         {
           type: "button",
-          class: `sub-pill${state.graphDepth === 1 ? " is-active" : ""}`,
-          "aria-pressed": String(state.graphDepth === 1),
+          class: `sub-pill${state.graphIncludeMentioned ? " is-active" : ""}`,
+          "aria-pressed": String(state.graphIncludeMentioned),
+          title: "Include low-signal text mentions",
           onclick: () => {
-            state.graphDepth = 1;
+            state.graphIncludeMentioned = !state.graphIncludeMentioned;
             render();
           },
         },
-        "1-hop",
+        state.graphIncludeMentioned ? "✓ mentions" : "+ mentions",
       ),
-      el(
-        "button",
-        {
-          type: "button",
-          class: `sub-pill${state.graphDepth === 2 ? " is-active" : ""}`,
-          "aria-pressed": String(state.graphDepth === 2),
-          onclick: () => {
-            state.graphDepth = 2;
-            render();
-          },
-        },
-        "2-hop",
-      ),
-    ),
     el(
       "button",
       {
