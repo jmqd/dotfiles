@@ -15,13 +15,16 @@
   --on-accent: #ffffff;
   --accent-soft: rgba(37, 99, 235, 0.11);
   --ok: #16a34a;
+  --ok-text: #15733a;
   --warn: #d97706;
   --warn-text: #a14d00;
   --bad: #dc2626;
+  --bad-text: #b91c1c;
   --done: #7c3aed;
   --on-done: #ffffff;
   --created: #16a34a;
   --branch: #0d9488;
+  --branch-text: #0f766e;
   --acted: #2563eb;
   --pasted: #7c3aed;
   --viewed: #686873;
@@ -48,13 +51,16 @@
     --on-accent: #0b1020;
     --accent-soft: rgba(122, 162, 255, 0.15);
     --ok: #4ade80;
+    --ok-text: #4ade80;
     --warn: #fbbf24;
     --warn-text: #fbbf24;
     --bad: #f87171;
+    --bad-text: #f87171;
     --done: #c4b5fd;
     --on-done: #181028;
     --created: #4ade80;
     --branch: #2dd4bf;
+    --branch-text: #2dd4bf;
     --acted: #7aa2ff;
     --pasted: #c4b5fd;
     --viewed: #9898a3;
@@ -168,8 +174,8 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   background: var(--accent-soft);
 }
 .btn.warn { border-color: var(--warn); color: var(--warn-text); background: transparent; }
-.btn.ok { border-color: var(--ok); color: var(--ok); background: transparent; }
-.btn.bad { border-color: var(--bad); color: var(--bad); background: transparent; }
+.btn.ok { border-color: var(--ok); color: var(--ok-text); background: transparent; }
+.btn.bad { border-color: var(--bad); color: var(--bad-text); background: transparent; }
 .btn:disabled { opacity: 0.45; cursor: default; }
 
 #notice {
@@ -464,9 +470,9 @@ button.grey-pill:hover {
   flex: none;
 }
 .badge.warn, .tag.warn { border-color: var(--warn); color: var(--warn-text); background: transparent; }
-.badge.bad, .tag.bad { border-color: var(--bad); color: var(--bad); background: transparent; }
-.badge.ok, .tag.ok, .tag.pinned, .tag.created { border-color: var(--created); color: var(--created); background: transparent; }
-.tag.branch { border-color: var(--branch); color: var(--branch); background: transparent; }
+.badge.bad, .tag.bad { border-color: var(--bad); color: var(--bad-text); background: transparent; }
+.badge.ok, .tag.ok, .tag.pinned, .tag.created { border-color: var(--created); color: var(--ok-text); background: transparent; }
+.tag.branch { border-color: var(--branch); color: var(--branch-text); background: transparent; }
 .tag.acted { border-color: var(--acted); color: var(--acted); background: transparent; }
 .tag.pasted { border-color: var(--pasted); color: var(--pasted); background: transparent; }
 .badge.mark { background: var(--done); border-color: var(--done); color: var(--on-done); font-weight: 700; }
@@ -583,7 +589,7 @@ button.grey-pill:hover {
 }
 .chip:hover { border-color: var(--accent); color: var(--accent); }
 .chip.inferred { border-style: dashed; }
-.chip.bad { border-color: var(--bad); color: var(--bad); }
+.chip.bad { border-color: var(--bad); color: var(--bad-text); }
 .chip .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }
 
 /* Inline Permission Banner */
@@ -634,7 +640,7 @@ button.grey-pill:hover {
   gap: 6px;
   align-items: baseline;
 }
-.tool.failed > summary { color: var(--bad); }
+.tool.failed > summary { color: var(--bad-text); }
 .tool-name { font-weight: 600; color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .tool pre, .slot-body pre {
   font-size: 11.5px;
@@ -738,8 +744,8 @@ button.grey-pill:hover {
 }
 .md-code.bare pre { padding-top: 8px; }
 .md .md-code code { font-size: inherit; padding: 0; background: none; border-radius: 0; }
-.diff-add { color: var(--ok); }
-.diff-del { color: var(--bad); }
+.diff-add { color: var(--ok-text); }
+.diff-del { color: var(--bad-text); }
 .diff-hunk { color: var(--accent); }
 .diff-meta { color: var(--muted); font-weight: 600; }
 
@@ -914,7 +920,7 @@ button.grey-pill:hover {
    own before it is squeezed into a column. */
 .textbox-status, .textbox-foot .composer-status { flex: 1; min-width: min(30ch, 100%); }
 .textbox-status:empty { display: none; }
-.textbox-status.is-bad { color: var(--bad); }
+.textbox-status.is-bad { color: var(--bad-text); }
 .textbox-hints {
   display: flex;
   flex-wrap: wrap;
@@ -989,7 +995,7 @@ button.grey-pill:hover {
   overflow-wrap: normal;
   max-height: none;
 }
-.review-card.is-deleted .review-code { color: var(--bad); }
+.review-card.is-deleted .review-code { color: var(--bad-text); }
 .review-said {
   margin-top: 7px;
   padding: 5px 10px;
@@ -1001,7 +1007,7 @@ button.grey-pill:hover {
 .review-said.is-approved { border-left-color: var(--created); }
 .review-said .who { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
 .review-outcome { display: flex; align-items: center; gap: 8px; margin: 7px 0 0; font-size: 11.5px; color: var(--muted); }
-.review-outcome.is-bad { color: var(--bad); }
+.review-outcome.is-bad { color: var(--bad-text); }
 .review-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .review-note { margin-top: 8px; }
 .review-onward { margin: 10px 0 0; font-size: 12px; }
@@ -1266,7 +1272,7 @@ button.grey-pill:hover {
 }
 .sheet-status:empty { display: none; }
 .sheet-status.is-error {
-  color: var(--bad);
+  color: var(--bad-text);
   font-weight: 500;
 }
 .picker-head {
@@ -1705,12 +1711,12 @@ button.grey-pill:focus-visible,
   color: var(--muted);
 }
 .home-meta > span { display: inline-flex; align-items: center; gap: 6px; }
-.home-meta .is-bad { color: var(--bad); }
+.home-meta .is-bad { color: var(--bad-text); }
 .home-meta .is-warn { color: var(--warn-text); }
-.home-meta .is-ok { color: var(--ok); }
+.home-meta .is-ok { color: var(--ok-text); }
 .home-why { color: var(--accent); text-transform: none; letter-spacing: 0; font-weight: 500; }
 .home-why.is-warn { color: var(--warn-text); }
-.home-why.is-bad { color: var(--bad); }
+.home-why.is-bad { color: var(--bad-text); }
 .home-linked {
   display: flex;
   flex-wrap: wrap;
