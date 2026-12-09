@@ -960,9 +960,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                     .tail
                     .pending_tools
                     .insert(id.clone(), tracked.to_owned());
-                let empty = json!({});
-                let args = call.get("args").unwrap_or(&empty);
-                facts.take_tool_call(&id, name, args, &place, ctx);
+                facts.take_tool_call(&id, name, &agy_args(call), &place, ctx);
             }
             let stop_reason = if calls.is_empty() { "stop" } else { "toolUse" }.to_owned();
             facts.tail.last = Last::Assistant { stop_reason };
@@ -1047,6 +1045,20 @@ fn agy_user_text(content: &str) -> &str {
     rest.split_once("</USER_REQUEST>")
         .map_or(rest, |(request, _)| request)
         .trim()
+}
+
+/// The arguments of an Antigravity tool call. Antigravity stores each value
+/// JSON-encoded inside a string (`"Action": "\"list\""`, `"Wait": "5000"`).
+fn agy_args(call: &Value) -> Value {
+    match call.get("args") {
+        Some(Value::Object(args)) => Value::Object(
+            args.iter()
+                .map(|(key, value)| (key.clone(), parse_json_or_string(Some(value))))
+                .collect(),
+        ),
+        Some(other) => other.clone(),
+        None => json!({}),
+    }
 }
 
 fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::Result<Facts> {
@@ -1742,7 +1754,7 @@ fn read_agy_conversation(
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| format!("{id}:{cidx}"));
                             let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-                            cur.push_tool(&cid, name, call.get("args"), None);
+                            cur.push_tool(&cid, name, Some(&agy_args(call)), None);
                         }
                     }
                 }
@@ -2341,7 +2353,8 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
             };
             if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
-                    parts.push(call.to_string());
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+                    parts.push(format!("[{name} call]\n{}", agy_args(call)));
                 }
             }
             (role, at, parts.join("\n"))
@@ -3111,6 +3124,54 @@ mod tests {
         assert_eq!(
             tool_results(&conv),
             [Some("12 passed"), Some("pub fn ok() {}")]
+        );
+    }
+
+    #[test]
+    fn agy_tool_arguments_are_decoded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("brain/a3/.system_generated/logs/transcript.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({ "type": "USER_INPUT", "step_index": 0, "content": "Check" }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "tool_calls": [
+                        { "name": "manage_task", "args": { "Action": "\"list\"" } },
+                        { "name": "run_command", "args": {
+                            "CommandLine": "\"git status\"",
+                            "WaitMsBeforeAsync": "5000",
+                            "toolSummary": "\"Check status\""
+                        } }
+                    ]
+                }),
+            ],
+        );
+
+        let conv = read_conversation(HarnessKind::Antigravity, &path, 10, None).unwrap();
+        let tools: Vec<(&str, Option<&str>)> = conv
+            .turns
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Assistant { steps, .. } => Some(steps),
+                Turn::User { .. } => None,
+            })
+            .flatten()
+            .filter_map(|step| match step {
+                Step::Tool(tool) => Some((tool.detail.as_str(), tool.intent.as_deref())),
+                Step::Text { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                (r#"{"Action":"list"}"#, None),
+                ("git status", Some("Check status"))
+            ]
         );
     }
 
