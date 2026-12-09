@@ -2038,6 +2038,27 @@ test("UI contracts, shared badge counts, PR formatting, empty messages, and over
   assert.equal(branchPills.length, 1, "worktree card must not duplicate branch pill when edge label equals branch");
 });
 
+test("the topbar and the Sessions tile count the same sessions waiting on you, and the topbar leads with it", async () => {
+  const base = sampleGraph();
+  const g = sampleGraph({
+    sessions: [{ ...base.sessions[0], activity: "waitingOnUser" }, base.sessions[1]],
+    pendingPermissions: [
+      { requestId: "r1", session: "s1", options: [] },
+      { requestId: "r2", session: "s2", options: [] },
+    ],
+  });
+  const { doc } = await bootApp({
+    hash: "",
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  assert.match(doc.getElementById("status")!.textContent, /^2 sessions waiting on you · /);
+  const sessionsTile = doc.querySelectorAll("#home-categories .home-tile").find((t) => t.textContent.includes("Sessions"))!;
+  assert.equal(sessionsTile.querySelector(".home-tile-hint")!.textContent, "2 waiting on you");
+});
+
 test("openSheet resets #sheet-modal scrollTop and focuses with preventScroll so long sheets open at the top", async () => {
   const { doc, page } = await bootApp();
   const sheetModal = doc.getElementById("sheet-modal")!;

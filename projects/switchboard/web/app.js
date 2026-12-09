@@ -1029,6 +1029,14 @@ function countOtherObjects(graph) {
   );
 }
 
+/** How many live sessions wait on you: for a reply, or to grant a permission. */
+function countSessionsWaitingOnYou(graph) {
+  return new Set([
+    ...graph.sessions.filter((s) => !s.supersededBy && s.activity === "waitingOnUser").map((s) => s.id),
+    ...currentPermissions().map((p) => p.session),
+  ]).size;
+}
+
 function updateModeBar() {
   const pill = $("mode-pill");
   const labels = {
@@ -1058,9 +1066,7 @@ function updateModeBar() {
   const graph = state.graph;
   if (graph) {
     const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
-    const waiting =
-      activeSessions.filter((s) => s.activity === "waitingOnUser").length +
-      currentPermissions().length;
+    const waiting = countSessionsWaitingOnYou(graph);
     const inboxCount = (graph.inbox ?? []).length;
     const myPrs = filterMyPrs(graph);
     const prWarn = myPrs.some(
@@ -1074,27 +1080,35 @@ function updateModeBar() {
     const ci = $("count-inbox");
     if (ci) {
       ci.textContent = String(inboxCount);
+      ci.title = plural(inboxCount, "inbox item");
       ci.classList.toggle("has-warn", inboxCount > 0);
     }
     const cs = $("count-sessions");
     if (cs) {
       cs.textContent = String(activeSessions.length);
+      cs.title = `${plural(activeSessions.length, "live session")}${waiting > 0 ? `, ${waiting} waiting on you` : ""}`;
       cs.classList.toggle("has-warn", waiting > 0);
     }
     const cp = $("count-prs");
     if (cp) {
       cp.textContent = String(myPrs.length);
+      cp.title = `${plural(myPrs.length, "pull request")} under Mine`;
       cp.classList.toggle("has-warn", prWarn);
     }
     // Sessions' work to read counts with the PRs that await a review.
-    const toReview = (graph.reviewQueue?.length ?? 0) + reviewPrs.length;
+    const queued = graph.reviewQueue?.length ?? 0;
+    const toReview = queued + reviewPrs.length;
     const cr = $("count-reviews");
     if (cr) {
       cr.textContent = String(toReview);
+      cr.title = `${plural(queued, "session")} with work to read + ${plural(reviewPrs.length, "PR")} awaiting your review`;
       cr.classList.toggle("has-warn", toReview > 0);
     }
     const co = $("count-objects");
-    if (co) co.textContent = String(otherObjectsCount);
+    if (co) {
+      co.textContent = String(otherObjectsCount);
+      co.title = `${otherObjectsCount} Slack threads, issues, worktrees, docs and other non-PR objects`;
+    }
   }
 }
 
@@ -1179,13 +1193,17 @@ function renderRailSubbar() {
 
   if (state.railMode === "prs") {
     bar.hidden = false;
+    // The tab counts Mine; both counts show so it never reads as all PRs.
+    const objects = state.graph?.objects ?? [];
+    const mine = state.graph ? filterMyPrs(state.graph).length : 0;
+    const all = objects.filter((o) => o.kind === "pullRequest" || o.kind === "issueOrPullRequest").length;
     fill(
       bar,
-      pill("Mine", state.prsFilter === "mine", () => {
+      pill(`Mine (${mine})`, state.prsFilter === "mine", () => {
         state.prsFilter = "mine";
         renderRail();
       }),
-      pill("All PRs", state.prsFilter === "all", () => {
+      pill(`All PRs (${all})`, state.prsFilter === "all", () => {
         state.prsFilter = "all";
         renderRail();
       }),
@@ -9734,14 +9752,14 @@ function renderHomeCategories() {
     for (const category of node.categories) counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   const live = graph.sessions.filter((s) => !s.supersededBy);
-  const waiting = live.filter((s) => s.activity === "waitingOnUser").length;
+  const waiting = countSessionsWaitingOnYou(graph);
   const working = live.filter((s) => s.activity === "working").length;
   const prs = graph.objects.filter((o) => OBJECT_CATEGORY[o.kind] === "prs" && (o.state === "open" || o.state === "draft"));
   const failing = prs.filter((o) => o.ciState === "failure").length;
   const toReview = prs.filter((o) => o.reviewRequested).length;
   const hints = {
-    needs: (counts.get("needs") ?? 0) === 0 ? "all clear" : null,
-    sessions: waiting > 0 ? `${waiting} waiting` : working > 0 ? `${working} working` : graph.historyCount > 0 ? `${graph.historyCount} closed` : null,
+    needs: (counts.get("needs") ?? 0) === 0 ? "all clear" : plural((graph.inbox ?? []).length, "inbox item"),
+    sessions: waiting > 0 ? `${waiting} waiting on you` : working > 0 ? `${working} working` : graph.historyCount > 0 ? `${graph.historyCount} closed` : null,
     prs: failing > 0 ? `${failing} failing CI` : toReview > 0 ? `${toReview} to review` : prs.length > 0 ? `${prs.length} open` : null,
     projects: null,
   };
@@ -9874,21 +9892,20 @@ function render() {
   updateModeBar();
 
   const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
-  const waitingCount = new Set([
-    ...activeSessions.filter((s) => s.activity === "waitingOnUser").map((s) => s.id),
-    ...currentPermissions().map((p) => p.session),
-  ]).size;
+  const waitingCount = countSessionsWaitingOnYou(graph);
   const overlaps = (graph.overlaps ?? []).length;
-  $("status").textContent = [
-    state.offline && "Offline (reconnecting…)",
-    plural(activeSessions.length, "live session"),
-    (graph.workstreams?.length ?? 0) > 0 && plural(graph.workstreams.length, "workstream"),
-    plural(graph.objects.length, "object"),
-    waitingCount > 0 && `${waitingCount} waiting on you`,
-    overlaps > 0 && plural(overlaps, "overlap"),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  // What asks for action leads, so a narrow topbar cuts the rest first.
+  const facts = [
+    state.offline && ["Offline (reconnecting…)", true],
+    waitingCount > 0 && [`${plural(waitingCount, "session")} waiting on you`, true],
+    overlaps > 0 && [plural(overlaps, "overlap"), true],
+    [plural(activeSessions.length, "live session"), false],
+    (graph.workstreams?.length ?? 0) > 0 && [plural(graph.workstreams.length, "workstream"), false],
+  ].filter(Boolean);
+  fill(
+    $("status"),
+    facts.map(([text, urgent], i) => [i > 0 && " · ", el("span", { class: urgent && "status-urgent" }, text)]),
+  );
 
   const notice = $("notice");
   if (graph.leaseError) {
