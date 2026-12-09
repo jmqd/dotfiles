@@ -67,6 +67,19 @@ test("short tokens and thinly scattered letters do not match", () => {
   assert.deepEqual(uris(finderRank([node("a", "x", "Verify Warehouse API metrics")], finderAdjacency([]), "wasm")), []);
 });
 
+test("initials match, and a tight match is found past an early stray letter", () => {
+  const none = finderAdjacency([]);
+  assert.deepEqual(uris(finderRank([node("a", "x", "Physics bug hunt")], none, "pbh")), ["a"]);
+  assert.deepEqual(uris(finderRank([node("a", "x", "fix the swift wasm-build")], none, "wsm")), ["a"]);
+});
+
+test("prose matches only as written, not by scattered letters", () => {
+  const none = finderAdjacency([]);
+  const summarized = finderNode({ uri: "a", categories: ["x"], label: "Title", prose: [["pushed both heads", 0.5]] });
+  assert.deepEqual(uris(finderRank([summarized], none, "pbh")), []);
+  assert.deepEqual(uris(finderRank([summarized], none, "both heads")), ["a"]);
+});
+
 test("a match lifts what it links to, naming itself as the reason", () => {
   const hits = finderRank(nodes, adjacency, "fix wal race");
   const session = hits.find((hit) => hit.node.uri === "session:wal");

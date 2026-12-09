@@ -45,12 +45,13 @@ function finderTokens(query) {
  * with `score` in (0, 1], or null when it does not match.
  *
  * A contiguous match scores at least 0.7, more at a word start and more
- * again as a whole word; a scattered match scores at most 0.65, more the
- * tighter it is. Tokens shorter than three characters match only
- * contiguously, and a match spread over more than twice its length
- * is no match: scattered that thin, it would match almost anything.
+ * again as a whole word. Unless `scattered` is false, the token's letters
+ * may also match apart, scoring at most 0.65, more the tighter they are:
+ * as the initials of words ("pbh" in "physics bug hunt"), or within twice
+ * the token's length. Tokens shorter than three characters match only
+ * contiguously: scattered, they would match almost anything.
  */
-function finderMatch(token, text) {
+function finderMatch(token, text, scattered = true) {
   if (!token || !text) return null;
   let at = -1;
   let atStart = false;
@@ -72,10 +73,23 @@ function finderMatch(token, text) {
       positions,
     };
   }
-  if (token.length < 3) return null;
-  // The tightest of the greedy alignments that start at each place the
-  // token's first letter stands.
-  let best = null;
+  if (!scattered || token.length < 3) return null;
+  const candidates = [];
+  // Initials: each letter starts a word or follows the one before.
+  const initials = [];
+  for (let k = 0, from = 0; k < token.length; k += 1) {
+    let j = text.indexOf(token[k], from);
+    while (j !== -1 && !(finderAtWordStart(text, j) || (k > 0 && j === initials[k - 1] + 1))) {
+      j = text.indexOf(token[k], j + 1);
+    }
+    if (j === -1) break;
+    initials.push(j);
+    from = j + 1;
+  }
+  if (initials.length === token.length) candidates.push(initials);
+  // The tightest of the alignments that start at each place the token's
+  // first letter stands, when it is dense enough.
+  let tightest = null;
   for (let first = text.indexOf(token[0]); first !== -1; first = text.indexOf(token[0], first + 1)) {
     const positions = [first];
     for (let k = 1; k < token.length; k += 1) {
@@ -85,36 +99,44 @@ function finderMatch(token, text) {
     }
     // Later starts only find the rest later still.
     if (positions.length < token.length) break;
-    const span = positions[positions.length - 1] - first + 1;
-    if (!best || span < best.span) best = { positions, span };
+    if (!tightest || positions[positions.length - 1] - first < tightest[tightest.length - 1] - tightest[0]) {
+      tightest = positions;
+    }
   }
-  if (!best || token.length / best.span < 0.5) return null;
-  const { positions, span } = best;
-  let starts = 0;
-  let adjacent = 0;
-  for (let k = 0; k < positions.length; k += 1) {
-    if (finderAtWordStart(text, positions[k])) starts += 1;
-    if (k > 0 && positions[k] === positions[k - 1] + 1) adjacent += 1;
+  if (tightest && token.length / (tightest[tightest.length - 1] - tightest[0] + 1) >= 0.5) candidates.push(tightest);
+  let best = null;
+  for (const positions of candidates) {
+    const span = positions[positions.length - 1] - positions[0] + 1;
+    let starts = 0;
+    let adjacent = 0;
+    for (let k = 0; k < positions.length; k += 1) {
+      if (finderAtWordStart(text, positions[k])) starts += 1;
+      if (k > 0 && positions[k] === positions[k - 1] + 1) adjacent += 1;
+    }
+    const score =
+      0.25 + 0.15 * (token.length / span) + 0.15 * (starts / token.length) + 0.1 * (adjacent / (token.length - 1));
+    if (!best || score > best.score) best = { score, positions };
   }
-  return {
-    score:
-      0.25 + 0.2 * (token.length / span) + 0.1 * (starts / token.length) + 0.1 * (adjacent / (token.length - 1)),
-    positions,
-  };
+  return best;
 }
 
 /**
  * A node the finder ranks. `label` is what it is called and weighs
  * `labelWeight`, 1 unless the label only borrows other nodes' names;
- * `also` holds other text as `[text, weight]` pairs, weight in (0, 1].
+ * `also` holds names and identifiers, and `prose` longer text such as
+ * summaries, as `[text, weight]` pairs, weight in (0, 1]. Prose matches
+ * only contiguously: scattered letters are found in almost any sentence.
  * `categories` are the groups it is listed under, the first its own.
  * `prior` in [0, 1] is how much it matters before anything is typed.
  * Other properties pass through for the caller.
  */
-function finderNode({ uri, categories, label, labelWeight = 1, also = [], prior = 0, ...rest }) {
-  const fields = [{ text: String(label).toLowerCase(), weight: labelWeight }];
+function finderNode({ uri, categories, label, labelWeight = 1, also = [], prose = [], prior = 0, ...rest }) {
+  const fields = [{ text: String(label).toLowerCase(), weight: labelWeight, scattered: true }];
   for (const [text, weight] of also) {
-    if (text) fields.push({ text: String(text).toLowerCase(), weight });
+    if (text) fields.push({ text: String(text).toLowerCase(), weight, scattered: true });
+  }
+  for (const [text, weight] of prose) {
+    if (text) fields.push({ text: String(text).toLowerCase(), weight, scattered: false });
   }
   return { ...rest, uri, categories, category: categories[0], label: String(label), prior, fields };
 }
@@ -126,7 +148,7 @@ function finderDirect(node, tokens) {
     let best = 0;
     for (const field of node.fields) {
       if (field.weight <= best) continue;
-      const match = finderMatch(token, field.text);
+      const match = finderMatch(token, field.text, field.scattered);
       if (match) best = Math.max(best, match.score * field.weight);
     }
     if (best === 0) return 0;

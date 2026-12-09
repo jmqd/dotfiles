@@ -6821,10 +6821,31 @@ const PICKER_VISIBLE_CAP = 32;
 
 function filterPicker() {
   const q = pickerBox.value().trim().toLowerCase();
-  const tokens = q ? q.split(/\s+/) : [];
-  const filtered = (state.pickerAll ?? []).filter((it) =>
-    tokens.every((t) => it.hay.includes(t)),
-  );
+  const all = state.pickerAll ?? [];
+  // Ranked as the home finder ranks, without graph links; ties keep the
+  // order the items were listed in.
+  const filtered = q
+    ? Array.from(
+        finderRank(
+          all.map((item, i) =>
+            finderNode({
+              uri: String(i),
+              categories: ["picker"],
+              label: item.label,
+              prose: [[item.hay, 0.7]],
+              // Small enough to only order near-ties.
+              prior: 0.04 * (1 - i / all.length),
+              item,
+            }),
+          ),
+          new Map(),
+          q,
+          null,
+          all.length,
+        ),
+        (hit) => hit.node.item,
+      )
+    : all;
   if (state.pickerBadge === "ACT" && q) {
     const exact = [];
     const rest = [];
@@ -9111,11 +9132,16 @@ function buildHomeNodes(graph, history) {
     );
   };
   const repos = new Map();
-  const inRepo = (uri, repository, counted) => {
+  // Closed things link to their repository too, so it finds them, but only
+  // live ones count toward it.
+  const inRepo = (uri, repository, counted, live) => {
     if (!repository) return;
     let repo = repos.get(repository);
-    if (!repo) repos.set(repository, (repo = { sessions: 0, prs: 0, worktrees: 0 }));
-    if (counted) repo[counted] += 1;
+    if (!repo) repos.set(repository, (repo = { sessions: 0, prs: 0, worktrees: 0, live: false }));
+    if (live) {
+      repo.live = true;
+      if (counted) repo[counted] += 1;
+    }
     edges.push({ from: uri, to: `repo:${repository}`, weight: 3 });
   };
 
@@ -9139,8 +9165,10 @@ function buildHomeNodes(graph, history) {
         [s.branch, 0.7],
         [s.initiative, 0.6],
         [s.harness, 0.6],
-        [s.summary?.text, 0.5],
         [live ? "session" : "session closed", 0.5],
+      ],
+      prose: [
+        [s.summary?.text, 0.5],
         [s.id, 0.4],
       ],
       prior: live
@@ -9148,7 +9176,7 @@ function buildHomeNodes(graph, history) {
         : 0.2 * homeRecency(s.modified, now),
       target: { type: "session", id: s.id, scope },
     });
-    if (live) inRepo(uri, s.repository, "sessions");
+    inRepo(uri, s.repository, "sessions", live);
   };
   const addObject = (o, scope) => {
     const uri = `object:${o.id}`;
@@ -9173,8 +9201,8 @@ function buildHomeNodes(graph, history) {
         [o.headBranch, 0.7],
         [o.author, 0.5],
         [OBJECT_WORDS[o.kind], 0.5],
-        [o.url, 0.4],
       ],
+      prose: [[o.url, 0.4]],
       prior:
         (open ? 0.3 : 0.05) +
         (trouble ? 0.3 : 0) +
@@ -9182,7 +9210,7 @@ function buildHomeNodes(graph, history) {
         0.3 * homeRecency(Date.parse(o.updatedAt ?? "") || 0, now),
       target: { type: "object", id: o.id, scope },
     });
-    if (scope === "live") inRepo(uri, o.repository, OBJECT_CATEGORY[o.kind] === "prs" ? "prs" : null);
+    inRepo(uri, o.repository, OBJECT_CATEGORY[o.kind] === "prs" ? "prs" : null, scope === "live");
   };
 
   for (const s of graph.sessions) addSession(s, "live");
@@ -9200,10 +9228,8 @@ function buildHomeNodes(graph, history) {
       label: ws.name,
       kind: "stream",
       sub: ws.summary ?? null,
-      also: [
-        [ws.summary, 0.6],
-        ["workstream stream", 0.5],
-      ],
+      also: [["workstream stream", 0.5]],
+      prose: [[ws.summary, 0.6]],
       prior: (ws.status === "active" ? 0.4 : 0.1) + Math.min(0.3, 0.1 * ws.sessions.length),
       target: { type: "workstream", id: ws.id, scope: "live" },
     });
@@ -9243,7 +9269,7 @@ function buildHomeNodes(graph, history) {
       prior: (wt.sessions?.length ? 0.4 : 0.05) + (wt.dirtyCount > 0 ? 0.1 : 0),
       target: { type: "worktree", id: wt.id, scope: "live" },
     });
-    inRepo(uri, wt.repository, "worktrees");
+    inRepo(uri, wt.repository, "worktrees", true);
   }
   for (const art of graph.artifacts ?? []) {
     const uri = `artifact:${art.id}`;
@@ -9274,10 +9300,8 @@ function buildHomeNodes(graph, history) {
       label: w.trigger.condition,
       kind: "watch",
       sub: w.rawText,
-      also: [
-        [w.rawText, 0.6],
-        [`watch ${w.status}`, 0.5],
-      ],
+      also: [[`watch ${w.status}`, 0.5]],
+      prose: [[w.rawText, 0.6]],
       prior: w.status === "active" ? 0.4 : 0.1,
       target: { type: "watch", id: w.id, scope: "live" },
     });
@@ -9626,7 +9650,7 @@ function renderHomeCategories() {
   const counts = new Map();
   for (const node of homeIndex().nodes) {
     // Tiles count what is live; closed things are found by searching.
-    if (node.scope === "history") continue;
+    if (node.scope === "history" || (node.type === "repo" && !node.data.live)) continue;
     for (const category of node.categories) counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   const live = graph.sessions.filter((s) => !s.supersededBy);
