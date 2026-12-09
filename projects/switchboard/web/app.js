@@ -10142,7 +10142,10 @@ function renderFoldersMenu() {
 function render() {
   applyView();
   const graph = state.graph;
-  if (!graph) return;
+  if (!graph) {
+    if (state.view === "home") renderHomeWaiting();
+    return;
+  }
   rebuildEntityIndex();
   updateModeBar();
 
@@ -10219,6 +10222,19 @@ function clearTransientNotices() {
   }
 }
 
+/** Home before the first graph: says it is loading, or why it cannot. */
+function renderHomeWaiting() {
+  const nav = $("home-categories");
+  nav.hidden = false;
+  fill(nav, el("p", { class: "home-waiting", role: "status" }, $("status").textContent));
+}
+
+/** Says how loading the graph goes; on home too, while there is no graph to show instead. */
+function setGraphStatus(text) {
+  $("status").textContent = text;
+  if (!state.graph) render();
+}
+
 async function loadGraph() {
   const seq = ++state.graphLoadSeq;
   let response;
@@ -10227,7 +10243,7 @@ async function loadGraph() {
   } catch {
     if (seq === state.graphLoadSeq) {
       state.offline = true;
-      $("status").textContent = "Reconnecting to daemon…";
+      setGraphStatus("Reconnecting to daemon…");
       showOfflineNotice("Disconnected from Switchboard daemon — reconnecting…");
     }
     return "error";
@@ -10237,14 +10253,14 @@ async function loadGraph() {
     state.unauth = true;
     state.offline = false;
     closeEventStream();
-    $("status").textContent = "Not signed in.";
+    setGraphStatus("Not signed in.");
     $("notice").hidden = false;
     $("notice").textContent =
       "Not signed in. Run `switchboard open` or `switchboard login-url` in a terminal.";
     return "unauth";
   }
   if (!response.ok) {
-    $("status").textContent = `Could not load graph (${response.status}).`;
+    setGraphStatus(`Could not load graph (${response.status}).`);
     return "error";
   }
   let nextGraph;
@@ -10622,7 +10638,7 @@ function connectEvents() {
 async function bootstrap() {
   await signInFromHash();
   adoptLocationHash();
-  applyView();
+  render();
   if (state.view === "home") homeBox.focus();
   const [, graphStatus] = await Promise.all([loadConfig(), loadGraph()]);
   // Closed sessions are searched from home too.

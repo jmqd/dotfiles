@@ -2333,3 +2333,15 @@ test("a session's overlaps button lets the user choose among several overlaps", 
   doc.getElementById("picker-opt-1")!.click();
   assert.deepEqual({ ...getState().slot.target }, { type: "overlap", id: "s1:s3", scope: "live" });
 });
+
+test("home says why it has nothing to show while the graph cannot load", async () => {
+  const { doc } = await bootApp({
+    hash: "",
+    fetchImpl: async (url) =>
+      url === "/api/graph"
+        ? { ok: false, status: 500, json: async () => ({}) }
+        : { ok: true, status: 200, json: async () => ({}) },
+  });
+  assert.equal(doc.getElementById("home")!.hidden, false);
+  assert.match(doc.getElementById("home-categories")!.textContent, /Could not load graph \(500\)/);
+});

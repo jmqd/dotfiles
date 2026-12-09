@@ -1872,6 +1872,7 @@ button.grey-pill:focus-visible,
 }
 
 .home-categories { display: flex; flex-direction: column; gap: 16px; }
+.home-waiting { margin: 0; text-align: center; color: var(--muted); font-size: 13px; }
 .home-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
