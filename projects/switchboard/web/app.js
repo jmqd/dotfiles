@@ -52,6 +52,17 @@ function formatReviewDecision(decision) {
   return REVIEW_DECISION_LABELS[decision] ?? { text: decision, tone: "" };
 }
 
+/** What each kind of inbox item is called in a word, and its tone. */
+const INBOX_BADGES = {
+  permission: ["perm", "warn"],
+  agentWaiting: ["waiting", "warn"],
+  criticalOverlap: ["overlap", "bad"],
+  prAttention: ["PR", "bad"],
+  watchFired: ["watch", "ok"],
+  turnUnread: ["unread", ""],
+  reviewDue: ["to read", "ok"],
+};
+
 const ACP_HARNESSES = new Set(["omp", "agy", "gemini", "claude"]);
 
 const COMMAND_TITLES = {
@@ -84,6 +95,7 @@ const COMMAND_TITLES = {
   "picker.sessions": "Jump to session",
   "picker.objects": "Jump to PR / issue / Slack",
   "slot.alternate": "Previous viewed item",
+  "view.home": "Home: find anything",
   "view.workspace": "Main workspace pane",
   "view.topology": "Interactive object graph",
   "group.consolidate": "Consolidate overlapping sessions",
@@ -117,7 +129,7 @@ const LEADER_GROUPS = {
   g: { title: "Graph & Streams", hint: "Link nodes, consolidate, streams" },
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
-  v: { title: "Views", hint: "Workspace, Graph" },
+  v: { title: "Views", hint: "Home, Workspace, Graph" },
   s: { title: "Sessions", hint: "List, new session, review, work to read" },
 };
 
@@ -178,6 +190,7 @@ const DEFAULT_KEYMAP = {
     "m p": "batch.prompt",
     "m w": "batch.moveWorkstream",
     "m x": "batch.closeAcp",
+    "v h": "view.home",
     "v m": "view.workspace",
     "v g": "view.topology",
     "?": "help.toggle",
@@ -204,7 +217,11 @@ const state = {
   // The harnesses a session can be started on, as the daemon reports them:
   // each with the command that starts it, and why that cannot run if so.
   harnesses: ["omp", "claude", "gemini", "agy"].map((harness) => ({ harness, program: null, missing: null })),
-  view: "workspace", // "workspace" | "topology"
+  view: "home", // "home" | "workspace" | "topology"
+  // The home finder: what is typed, the scopes it is narrowed to (a
+  // category or the neighborhood of a node, innermost last), the hits
+  // ranked for them, and which hit is selected.
+  home: { query: "", scopes: [], hits: [], index: 0 },
   graphMode: "focus", // "focus" | "global"
   graphDepth: 2,
   graphIncludeMentioned: false,
@@ -1656,15 +1673,7 @@ function patchRailNode(node, item, active) {
   if (item.kind === "inbox") {
     const entry = item.entry;
     node.className = ["rail-item", isPoint && "is-point"].filter(Boolean).join(" ");
-    const kindBadge = {
-      permission: ["perm", "warn"],
-      agentWaiting: ["waiting", "warn"],
-      criticalOverlap: ["overlap", "bad"],
-      prAttention: ["PR", "bad"],
-      watchFired: ["watch", "ok"],
-      turnUnread: ["unread", ""],
-      reviewDue: ["to read", "ok"],
-    }[entry.kind] ?? [entry.kind, ""];
+    const kindBadge = INBOX_BADGES[entry.kind] ?? [entry.kind, ""];
     const sig = JSON.stringify([entry.key, entry.stateDigest, entry.title, entry.detail]);
     if (node.dataset.sig !== sig) {
       node.dataset.sig = sig;
@@ -8381,6 +8390,11 @@ function stageScroller() {
 }
 
 function executeCommand(cmd) {
+  if (state.view === "home" && !HOME_COMMANDS.has(cmd)) {
+    homeBox.input.blur();
+    state.view = "workspace";
+    render();
+  }
   const item = pointItem();
   switch (cmd) {
     case "nav.down":
@@ -8618,6 +8632,9 @@ function executeCommand(cmd) {
       break;
     case "picker.objects":
       openPicker("objects");
+      break;
+    case "view.home":
+      showHome();
       break;
     case "slot.alternate":
       goBackTarget();
@@ -8918,6 +8935,20 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  // Home: whatever is typed is a search, wherever the caret was.
+  if (state.view === "home" && state.mode === "normal" && !state.chord && key !== " " && key !== "?") {
+    if (key === "/" || key === "ArrowDown") {
+      e.preventDefault();
+      homeBox.focus();
+      return;
+    }
+    if (key.length === 1) {
+      // The key's character goes on to the box the caret is now in.
+      homeBox.focus();
+      return;
+    }
+  }
+
   // Single-key permission option disposition (`1`..`3`) in Inbox NORMAL mode
   if (!state.chord && state.railMode === "inbox" && (key === "1" || key === "2" || key === "3")) {
     const item = pointItem();
@@ -8986,6 +9017,736 @@ document.addEventListener("mouseout", (e) => {
   hoverTimer = setTimeout(() => hideHoverCard(false), 180);
 });
 
+// --- Home: One Finder Over Everything ---
+//
+// web/finder.js ranks; this builds what it ranks from the graph and draws
+// the hits: the best in a card under the box, the rest in a list below
+// it. With nothing typed the page shows only the kinds of things there
+// are, each a way into a list of them.
+
+/** The categories of the home page, in order, as [key, name]: the first HOME_TILES are tiles, the rest a quiet line under them. */
+const HOME_CATEGORIES = [
+  ["needs", "Needs you"],
+  ["sessions", "Sessions"],
+  ["prs", "Pull requests"],
+  ["projects", "Projects"],
+  ["streams", "Workstreams"],
+  ["issues", "Issues"],
+  ["slack", "Slack threads"],
+  ["artifacts", "Docs & plans"],
+  ["worktrees", "Worktrees"],
+  ["commits", "Commits"],
+  ["links", "Links"],
+  ["watches", "Watches"],
+];
+const HOME_TILES = 4;
+const HOME_CATEGORY_NAMES = new Map(HOME_CATEGORIES);
+const HOME_HITS_MAX = 40;
+
+const OBJECT_CATEGORY = {
+  pullRequest: "prs",
+  issueOrPullRequest: "prs",
+  issue: "issues",
+  slackThread: "slack",
+  commit: "commits",
+  link: "links",
+};
+
+/** Words a kind of object is also found by. */
+const OBJECT_WORDS = {
+  pullRequest: "pr pull request",
+  issueOrPullRequest: "pr pull request issue",
+  issue: "issue",
+  slackThread: "slack thread",
+  commit: "commit",
+  link: "link url",
+};
+
+/** Commands that do their work over the home page; any other leaves it for the workspace first. */
+const HOME_COMMANDS = new Set([
+  "mode.leader",
+  "picker.all",
+  "picker.sessions",
+  "picker.objects",
+  "help.toggle",
+  "acp.spawn",
+  "watch.add",
+  "workstream.new",
+  "view.home",
+]);
+
+/** How recent `millis` is at `now`, in [0, 1]: 1 at once, half after three days. */
+function homeRecency(millis, now) {
+  if (!millis) return 0;
+  return 0.5 ** (Math.max(0, now - millis) / (3 * 86_400_000));
+}
+
+/**
+ * Every node the finder searches, and the edges between them: the
+ * graph's own, the closed sessions' when loaded, and the links the page
+ * knows besides (a repository to what is in it, a project to its
+ * streams, a watch to its session, an overlap to its two sessions).
+ * Live things come first, so a closed copy never hides a live one.
+ */
+function buildHomeNodes(graph, history) {
+  const now = graph.generatedAt ?? Date.now();
+  const needs = new Map();
+  for (const entry of graph.inbox ?? []) {
+    if (!needs.has(entry.targetUri)) needs.set(entry.targetUri, entry);
+  }
+  const nodes = [];
+  const edges = [...(graph.edges ?? []), ...(history?.edges ?? [])];
+  const seen = new Set();
+  const add = (spec) => {
+    if (seen.has(spec.uri)) return;
+    seen.add(spec.uri);
+    const inbox = needs.get(spec.uri) ?? null;
+    nodes.push(
+      finderNode({
+        ...spec,
+        categories: inbox ? [...spec.categories, "needs"] : spec.categories,
+        prior: inbox ? Math.max(spec.prior, 0.9) : spec.prior,
+        inbox,
+      }),
+    );
+  };
+  const repos = new Map();
+  const inRepo = (uri, repository, counted) => {
+    if (!repository) return;
+    let repo = repos.get(repository);
+    if (!repo) repos.set(repository, (repo = { sessions: 0, prs: 0, worktrees: 0 }));
+    if (counted) repo[counted] += 1;
+    edges.push({ from: uri, to: `repo:${repository}`, weight: 3 });
+  };
+
+  const addSession = (s, scope) => {
+    if (s.supersededBy) return;
+    const uri = `session:${s.id}`;
+    const live = scope === "live";
+    const urgency = s.activity === "waitingOnUser" || s.unread ? 1 : s.activity === "working" ? 0.5 : 0;
+    add({
+      uri,
+      type: "session",
+      data: s,
+      scope,
+      categories: ["sessions"],
+      label: s.title,
+      kind: live ? "session" : "closed",
+      sub: sessionHeadline(s),
+      also: [
+        [s.topic, 0.8],
+        [s.repository ?? s.folder, 0.7],
+        [s.branch, 0.7],
+        [s.initiative, 0.6],
+        [s.harness, 0.6],
+        [s.summary?.text, 0.5],
+        [live ? "session" : "session closed", 0.5],
+        [s.id, 0.4],
+      ],
+      prior: live
+        ? 0.25 + 0.35 * urgency + 0.4 * homeRecency(s.modified, now)
+        : 0.2 * homeRecency(s.modified, now),
+      target: { type: "session", id: s.id, scope },
+    });
+    if (live) inRepo(uri, s.repository, "sessions");
+  };
+  const addObject = (o, scope) => {
+    const uri = `object:${o.id}`;
+    const open = o.state === "open" || o.state === "draft";
+    const trouble =
+      open &&
+      (o.ciState === "failure" ||
+        o.reviewDecision === "changesRequested" ||
+        o.unresolvedThreads > 0 ||
+        o.reviewRequested);
+    add({
+      uri,
+      type: "object",
+      data: o,
+      scope,
+      categories: [OBJECT_CATEGORY[o.kind] ?? "links"],
+      label: o.label,
+      kind: KIND[o.kind] ?? o.kind,
+      sub: o.repository ?? o.url ?? null,
+      also: [
+        [o.repository, 0.7],
+        [o.headBranch, 0.7],
+        [o.author, 0.5],
+        [OBJECT_WORDS[o.kind], 0.5],
+        [o.url, 0.4],
+      ],
+      prior:
+        (open ? 0.3 : 0.05) +
+        (trouble ? 0.3 : 0) +
+        (o.authored ? 0.1 : 0) +
+        0.3 * homeRecency(Date.parse(o.updatedAt ?? "") || 0, now),
+      target: { type: "object", id: o.id, scope },
+    });
+    if (scope === "live") inRepo(uri, o.repository, OBJECT_CATEGORY[o.kind] === "prs" ? "prs" : null);
+  };
+
+  for (const s of graph.sessions) addSession(s, "live");
+  for (const o of graph.objects) addObject(o, "live");
+  for (const s of history?.sessions ?? []) addSession(s, "history");
+  for (const o of history?.objects ?? []) addObject(o, "history");
+
+  for (const ws of graph.workstreams ?? []) {
+    const uri = `workstream:${ws.id}`;
+    add({
+      uri,
+      type: "workstream",
+      data: ws,
+      categories: ["streams"],
+      label: ws.name,
+      kind: "stream",
+      sub: ws.summary ?? null,
+      also: [
+        [ws.summary, 0.6],
+        ["workstream stream", 0.5],
+      ],
+      prior: (ws.status === "active" ? 0.4 : 0.1) + Math.min(0.3, 0.1 * ws.sessions.length),
+      target: { type: "workstream", id: ws.id, scope: "live" },
+    });
+    if (ws.projectId) edges.push({ from: `project:${ws.projectId}`, to: uri, weight: 6 });
+  }
+  for (const p of graph.projects ?? []) {
+    add({
+      uri: `project:${p.id}`,
+      type: "project",
+      data: p,
+      categories: ["projects"],
+      label: p.name,
+      kind: "project",
+      sub: null,
+      also: [["project", 0.5]],
+      prior: 0.5,
+      target: null,
+    });
+  }
+  for (const wt of graph.worktrees ?? []) {
+    const uri = `worktree:${wt.id}`;
+    const name = wt.folder.split("/").filter(Boolean).pop() ?? wt.folder;
+    add({
+      uri,
+      type: "worktree",
+      data: wt,
+      categories: ["worktrees"],
+      label: !wt.branch || name.includes(wt.branch) ? name : `${name} · ${wt.branch}`,
+      kind: "worktree",
+      sub: wt.folder,
+      also: [
+        [wt.branch, 0.8],
+        [wt.repository, 0.7],
+        [wt.folder, 0.6],
+        ["worktree", 0.5],
+      ],
+      prior: (wt.sessions?.length ? 0.4 : 0.05) + (wt.dirtyCount > 0 ? 0.1 : 0),
+      target: { type: "worktree", id: wt.id, scope: "live" },
+    });
+    inRepo(uri, wt.repository, "worktrees");
+  }
+  for (const art of graph.artifacts ?? []) {
+    const uri = `artifact:${art.id}`;
+    add({
+      uri,
+      type: "artifact",
+      data: art,
+      categories: ["artifacts"],
+      label: art.title,
+      kind: art.kind,
+      sub: art.displayPath,
+      also: [
+        [art.displayPath, 0.6],
+        [`${art.kind} doc`, 0.5],
+      ],
+      prior: 0.2 + 0.4 * homeRecency(art.modified, now),
+      target: { type: "artifact", id: art.id, scope: "live" },
+    });
+    if (art.workstreamId) edges.push({ from: uri, to: `workstream:${art.workstreamId}`, weight: 3 });
+  }
+  for (const w of graph.watches ?? []) {
+    const uri = `watch:${w.id}`;
+    add({
+      uri,
+      type: "watch",
+      data: w,
+      categories: ["watches"],
+      label: w.trigger.condition,
+      kind: "watch",
+      sub: w.rawText,
+      also: [
+        [w.rawText, 0.6],
+        [`watch ${w.status}`, 0.5],
+      ],
+      prior: w.status === "active" ? 0.4 : 0.1,
+      target: { type: "watch", id: w.id, scope: "live" },
+    });
+    edges.push({ from: uri, to: `session:${w.targetSession}`, weight: 5 });
+  }
+  const titles = new Map(graph.sessions.map((s) => [s.id, s.title]));
+  for (const ov of graph.overlaps ?? []) {
+    const id = overlapId(ov);
+    const uri = `overlap:${id}`;
+    add({
+      uri,
+      type: "overlap",
+      data: ov,
+      categories: ["overlaps"],
+      label: `${titles.get(ov.sessions[0]) ?? ov.sessions[0]} ↔ ${titles.get(ov.sessions[1]) ?? ov.sessions[1]}`,
+      // Its name is its sessions' names: it should not outrank them for their own words.
+      labelWeight: 0.6,
+      kind: "overlap",
+      sub: ov.details.map(overlapLabel).join(" · "),
+      also: [["overlap", 0.5]],
+      prior: ov.severity === "high" ? 0.4 : 0.1,
+      target: { type: "overlap", id, scope: "live" },
+    });
+    for (const sid of ov.sessions) edges.push({ from: uri, to: `session:${sid}`, weight: 4 });
+  }
+  for (const [name, repo] of repos) {
+    add({
+      uri: `repo:${name}`,
+      type: "repo",
+      data: { name, ...repo },
+      categories: ["projects"],
+      label: name,
+      kind: "repository",
+      sub: null,
+      also: [
+        [name.split("/").pop(), 0.9],
+        ["repo repository project", 0.5],
+      ],
+      prior: 0.2 + Math.min(0.5, 0.15 * repo.sessions) + Math.min(0.3, 0.02 * repo.prs),
+      target: null,
+    });
+  }
+  return { nodes, edges };
+}
+
+/** The finder's nodes and adjacency for the graph and history on hand, built once for each. */
+let homeIndexCache = null;
+
+function homeIndex() {
+  const { graph, history } = state;
+  if (homeIndexCache?.graph !== graph || homeIndexCache.history !== history) {
+    const { nodes, edges } = buildHomeNodes(graph, history);
+    homeIndexCache = {
+      graph,
+      history,
+      nodes,
+      adjacency: finderAdjacency(edges),
+      byUri: new Map(nodes.map((node) => [node.uri, node])),
+    };
+  }
+  return homeIndexCache;
+}
+
+/** The index the hits on show were ranked from. */
+let homeRankedFrom = null;
+
+/**
+ * Ranks the hits for what is typed and the scope. `keep` holds the
+ * selection on the node it was on, as when the graph changes under it;
+ * otherwise the top hit is selected, as when what is typed changes.
+ */
+function rankHome(keep) {
+  const index = homeIndex();
+  const home = state.home;
+  const selected = keep ? home.hits[home.index]?.node.uri : null;
+  home.hits = finderRank(index.nodes, index.adjacency, home.query, home.scopes.at(-1) ?? null, HOME_HITS_MAX);
+  const kept = selected ? home.hits.findIndex((hit) => hit.node.uri === selected) : -1;
+  home.index = Math.max(0, kept);
+  homeRankedFrom = index;
+}
+
+function homeScopeName(scope) {
+  return scope.category ? HOME_CATEGORY_NAMES.get(scope.category) ?? scope.category : `Around ${scope.label}`;
+}
+
+function homePlaceholder() {
+  const scope = state.home.scopes.at(-1);
+  if (!scope) return "Find anything: sessions, PRs, projects, docs…";
+  if (scope.category) return `Search ${homeScopeName(scope).toLowerCase()}…`;
+  return "Search what is linked to it…";
+}
+
+/** `label` with what the query matched in it marked. */
+function homeHighlighted(label) {
+  const marked = finderHighlights(label, state.home.query);
+  if (marked.length === 0) return label;
+  const out = [];
+  let at = 0;
+  for (let i = 0; i < marked.length; ) {
+    let end = i;
+    while (end + 1 < marked.length && marked[end + 1] === marked[end] + 1) end += 1;
+    const from = marked[i];
+    const to = marked[end] + 1;
+    if (from > at) out.push(label.slice(at, from));
+    out.push(el("mark", {}, label.slice(from, to)));
+    at = to;
+    i = end + 1;
+  }
+  if (at < label.length) out.push(label.slice(at));
+  return out;
+}
+
+/** The facts a card shows of `node`, as `{text, tone, dot}`, most telling first. */
+function homeMeta(node) {
+  const d = node.data;
+  const facts = [];
+  const push = (text, tone = null, dot = null) => {
+    if (text) facts.push({ text: String(text), tone, dot });
+  };
+  switch (node.type) {
+    case "session":
+      if (node.scope === "history") push("closed");
+      else push(ACTIVITY[d.activity] ?? d.activity, d.activity === "waitingOnUser" ? "warn" : null, `is-${d.activity}`);
+      push(d.repository ?? d.folder);
+      push(d.branch);
+      push(d.modified && ago(d.modified));
+      break;
+    case "object": {
+      if (d.state && d.state !== "unknown") push(d.state, null, d.state);
+      if (d.ciState) push(`CI ${d.ciState}`, d.ciState === "failure" ? "bad" : d.ciState === "success" ? "ok" : "warn");
+      const decision = formatReviewDecision(d.reviewDecision);
+      if (decision) push(decision.text, decision.tone);
+      if (d.unresolvedThreads > 0) push(plural(d.unresolvedThreads, "open thread"), "warn");
+      if (d.reviewRequested) push("review requested", "warn");
+      push(d.author && `by ${d.author}`);
+      const updated = Date.parse(d.updatedAt ?? "");
+      if (updated) push(ago(updated));
+      break;
+    }
+    case "workstream":
+      push(d.status);
+      push(plural(d.sessions.length, "session"));
+      if (d.objects.length > 0) push(plural(d.objects.length, "object"));
+      break;
+    case "worktree":
+      push(d.repository);
+      push(d.branch);
+      push(d.dirtyCount > 0 ? `${d.dirtyCount} uncommitted` : "clean", d.dirtyCount > 0 ? "warn" : null);
+      if (d.ahead || d.behind) push(`↑${d.ahead} ↓${d.behind}`);
+      if (d.sessions?.length) push(plural(d.sessions.length, "session"));
+      break;
+    case "artifact":
+      push(d.kind);
+      push(d.modified && ago(d.modified));
+      break;
+    case "watch":
+      push(d.status);
+      if (d.fireCount > 0) push(`fired ${plural(d.fireCount, "time")}`);
+      break;
+    case "overlap":
+      push(`${d.severity} overlap`, d.severity === "high" ? "bad" : null);
+      break;
+    case "project":
+      push(plural((state.graph?.workstreams ?? []).filter((w) => w.projectId === d.id).length, "stream"));
+      break;
+    case "repo":
+      if (d.sessions > 0) push(plural(d.sessions, "live session"));
+      if (d.prs > 0) push(plural(d.prs, "PR"));
+      if (d.worktrees > 0) push(plural(d.worktrees, "worktree"));
+      break;
+  }
+  return facts;
+}
+
+/** Up to `max` nodes linked to `node`, strongest link first; repositories, which link to everything in them, aside. */
+function homeLinked(node, max) {
+  const index = homeIndex();
+  const linked = [];
+  for (const [uri, weight] of index.adjacency.get(node.uri) ?? []) {
+    const other = index.byUri.get(uri);
+    if (other && other.type !== "repo") linked.push({ other, weight });
+  }
+  linked.sort(
+    (a, b) => b.weight - a.weight || b.other.prior - a.other.prior || (a.other.uri < b.other.uri ? -1 : 1),
+  );
+  return { shown: linked.slice(0, max).map((l) => l.other), more: Math.max(0, linked.length - max) };
+}
+
+/** A button that opens `node`, for the card's line of what is linked. */
+function homeNodeButton(node) {
+  return el(
+    "button",
+    {
+      type: "button",
+      title: `${node.kind}: ${node.label}`,
+      onclick: (e) => {
+        e.stopPropagation();
+        runHomeNode(node, false);
+      },
+    },
+    node.label,
+  );
+}
+
+function homeCardNodes(hit) {
+  const node = hit.node;
+  const via = hit.via ? homeIndex().byUri.get(hit.via) : null;
+  const badge = node.inbox ? INBOX_BADGES[node.inbox.kind] ?? [node.inbox.kind, ""] : null;
+  const why = badge && (badge[0].toLowerCase() === node.kind.toLowerCase() ? "needs you" : badge[0]);
+  const { shown, more } = homeLinked(node, 3);
+  const linked = shown.filter((other) => other !== via);
+  return [
+    el(
+      "div",
+      { class: "home-card-kicker" },
+      el("span", {}, node.kind),
+      why && el("span", { class: ["home-why", badge[1] && `is-${badge[1]}`].filter(Boolean).join(" ") }, why),
+    ),
+    el("h2", { class: "home-card-title" }, homeHighlighted(node.label)),
+    node.sub && node.sub !== node.label && el("p", { class: "home-card-sub" }, node.sub),
+    el(
+      "div",
+      { class: "home-meta" },
+      homeMeta(node).map((fact) =>
+        el("span", { class: fact.tone ? `is-${fact.tone}` : null }, fact.dot && el("span", { class: `dot sm ${fact.dot}` }), fact.text),
+      ),
+    ),
+    (via || linked.length > 0) &&
+      el(
+        "div",
+        { class: "home-linked" },
+        via && el("span", {}, "found via"),
+        via && homeNodeButton(via),
+        linked.length > 0 && el("span", {}, via ? "· linked" : "linked"),
+        linked.map(homeNodeButton),
+        more > 0 && el("span", {}, `+${more}`),
+      ),
+  ];
+}
+
+function homeRowNode(hit, i) {
+  const node = hit.node;
+  const via = hit.via ? homeIndex().byUri.get(hit.via) : null;
+  const facts = homeMeta(node).slice(0, 2).map((fact) => fact.text);
+  return el(
+    "li",
+    {
+      id: `home-opt-${i}`,
+      role: "option",
+      "aria-selected": String(i === state.home.index),
+      class: i === state.home.index ? "is-selected" : null,
+      onclick: () => activateHome(i),
+      onmousemove: () => selectHome(i),
+    },
+    el("span", { class: "home-row-kind" }, node.kind),
+    el("span", { class: "home-row-label" }, homeHighlighted(node.label)),
+    el("span", { class: "home-row-meta" }, via ? `via ${via.label}` : facts.join(" · ")),
+  );
+}
+
+/** Whether the finder is in use: something is typed or a scope is chosen. */
+function homeActive() {
+  return state.home.query.trim() !== "" || state.home.scopes.length > 0;
+}
+
+function renderHomeHits() {
+  const { hits, query } = state.home;
+  const card = $("home-card");
+  const list = $("home-results");
+  const active = homeActive();
+  card.hidden = !active;
+  if (!active || hits.length === 0) {
+    list.hidden = true;
+    fill(list);
+    homeBox.input.removeAttribute("aria-activedescendant");
+    card.className = "home-card is-empty";
+    card.removeAttribute("aria-selected");
+    fill(card, active && el("p", { class: "home-card-sub" }, query.trim() ? `Nothing matches “${query.trim()}”.` : "Nothing here yet."));
+    return;
+  }
+  fill(card, homeCardNodes(hits[0]));
+  const rest = hits.slice(1);
+  list.hidden = rest.length === 0;
+  fill(list, rest.map((hit, i) => homeRowNode(hit, i + 1)));
+  markHomeSelection();
+}
+
+/** Shows which hit is selected, without drawing the hits again. */
+function markHomeSelection() {
+  const index = state.home.index;
+  const card = $("home-card");
+  card.className = ["home-card", index === 0 && "is-selected"].filter(Boolean).join(" ");
+  card.setAttribute("aria-selected", String(index === 0));
+  const rows = $("home-results").children;
+  for (let i = 0; i < rows.length; i += 1) {
+    const on = i + 1 === index;
+    rows[i].classList.toggle("is-selected", on);
+    rows[i].setAttribute("aria-selected", String(on));
+  }
+  const shown = index === 0 ? card : rows[index - 1];
+  if (shown) {
+    homeBox.input.setAttribute("aria-activedescendant", shown.id);
+    if (index > 0) shown.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function selectHome(i) {
+  const next = Math.max(0, Math.min(state.home.hits.length - 1, i));
+  if (next === state.home.index) return;
+  state.home.index = next;
+  markHomeSelection();
+}
+
+function renderHomeScopes() {
+  fill(
+    $("home-scopes"),
+    state.home.scopes.map((scope, i) =>
+      el(
+        "span",
+        { class: "home-scope" },
+        el("span", { class: "home-scope-label" }, homeScopeName(scope)),
+        el(
+          "button",
+          {
+            type: "button",
+            title: "Leave (Backspace)",
+            "aria-label": `Leave ${homeScopeName(scope)}`,
+            onclick: () => {
+              state.home.scopes.splice(i);
+              homeScopeChanged();
+            },
+          },
+          "×",
+        ),
+      ),
+    ),
+  );
+  homeBox.placeholder(homePlaceholder());
+}
+
+function renderHomeCategories() {
+  const nav = $("home-categories");
+  nav.hidden = homeActive();
+  if (nav.hidden) return;
+  const graph = state.graph;
+  const counts = new Map();
+  for (const node of homeIndex().nodes) {
+    // Tiles count what is live; closed things are found by searching.
+    if (node.scope === "history") continue;
+    for (const category of node.categories) counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  const live = graph.sessions.filter((s) => !s.supersededBy);
+  const waiting = live.filter((s) => s.activity === "waitingOnUser").length;
+  const working = live.filter((s) => s.activity === "working").length;
+  const prs = graph.objects.filter((o) => OBJECT_CATEGORY[o.kind] === "prs" && (o.state === "open" || o.state === "draft"));
+  const failing = prs.filter((o) => o.ciState === "failure").length;
+  const toReview = prs.filter((o) => o.reviewRequested).length;
+  const hints = {
+    needs: (counts.get("needs") ?? 0) === 0 ? "all clear" : null,
+    sessions: waiting > 0 ? `${waiting} waiting` : working > 0 ? `${working} working` : graph.historyCount > 0 ? `${graph.historyCount} closed` : null,
+    prs: failing > 0 ? `${failing} failing CI` : toReview > 0 ? `${toReview} to review` : prs.length > 0 ? `${prs.length} open` : null,
+    projects: null,
+  };
+  const scopeTo = (category) => () => pushHomeScope({ category });
+  fill(
+    nav,
+    el(
+      "div",
+      { class: "home-tiles" },
+      HOME_CATEGORIES.slice(0, HOME_TILES).map(([key, name]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            class: ["home-tile", key === "needs" && (counts.get(key) ?? 0) > 0 && "is-attention"].filter(Boolean).join(" "),
+            onclick: scopeTo(key),
+          },
+          el("span", { class: "home-tile-count" }, counts.get(key) ?? 0),
+          el("span", { class: "home-tile-label" }, name),
+          el("span", { class: "home-tile-hint" }, hints[key] ?? ""),
+        ),
+      ),
+    ),
+    el(
+      "div",
+      { class: "home-more" },
+      HOME_CATEGORIES.slice(HOME_TILES)
+        .filter(([key]) => (counts.get(key) ?? 0) > 0)
+        .map(([key, name]) =>
+          el("button", { type: "button", onclick: scopeTo(key) }, name, el("span", { class: "home-more-count" }, counts.get(key))),
+        ),
+    ),
+  );
+}
+
+function renderHome() {
+  $("home-status").textContent = $("status").textContent;
+  if (homeRankedFrom !== homeIndex()) rankHome(true);
+  renderHomeScopes();
+  renderHomeHits();
+  renderHomeCategories();
+}
+
+function homeScopeChanged() {
+  state.home.query = "";
+  homeBox.set("");
+  rankHome(false);
+  renderHome();
+  homeBox.focus();
+}
+
+function pushHomeScope(scope) {
+  const top = state.home.scopes.at(-1);
+  if (top && top.category === scope.category && top.around === scope.around) return;
+  state.home.scopes.push(scope);
+  homeScopeChanged();
+}
+
+/** Narrows the finder to what is linked to `node`. */
+function pivotHome(node) {
+  pushHomeScope({ around: node.uri, label: node.label });
+}
+
+/**
+ * Goes to `node`: opens it in the workspace, or, for what has no page of
+ * its own (a repository, a project), searches around it. `asInbox` opens
+ * an inbox item as the inbox would, such as work to read on its review.
+ */
+function runHomeNode(node, asInbox) {
+  if (!node.target) {
+    pivotHome(node);
+    return;
+  }
+  homeBox.input.blur();
+  if (asInbox && node.inbox) openInboxEntry(node.inbox);
+  else openTarget(node.target);
+}
+
+function activateHome(i = state.home.index) {
+  const hit = state.home.hits[i];
+  if (hit) runHomeNode(hit.node, state.home.scopes.at(-1)?.category === "needs");
+}
+
+/** Shows the home page afresh, with the caret in the finder. */
+function showHome() {
+  state.view = "home";
+  state.home = { query: "", scopes: [], hits: [], index: 0 };
+  homeBox.set("");
+  if (location.hash) history.replaceState(null, "", location.pathname);
+  // Closed sessions are searched too, once loaded.
+  if (!state.history && !state.historyLoading) void loadHistory();
+  render();
+  homeBox.focus();
+}
+
+function leaveHome() {
+  homeBox.input.blur();
+  state.view = "workspace";
+  render();
+}
+
+/** Which of the page's views is on show: home alone, or the workspace with its bar. */
+function applyView() {
+  const home = state.view === "home";
+  $("home").hidden = !home;
+  $("topbar").hidden = home;
+  $("layout").hidden = home;
+}
+
 // --- Data Loading & SSE ---
 
 function renderFoldersMenu() {
@@ -9002,6 +9763,7 @@ function renderFoldersMenu() {
 }
 
 function render() {
+  applyView();
   const graph = state.graph;
   if (!graph) return;
   rebuildEntityIndex();
@@ -9032,6 +9794,10 @@ function render() {
     notice.hidden = true;
   }
 
+  if (state.view === "home") {
+    renderHome();
+    return;
+  }
   const clearBtn = $("rail-filter-clear");
   if (clearBtn) clearBtn.hidden = !state.filterText;
   renderRail();
@@ -9180,6 +9946,7 @@ function adoptLocationHash() {
     id,
     scope,
   };
+  state.view = "workspace";
   render();
 }
 
@@ -9189,6 +9956,8 @@ $("btn-view-topology").onclick = () => executeCommand("view.topology");
 $("btn-picker").onclick = () => openPicker("all");
 $("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();
+$("btn-home").onclick = () => executeCommand("view.home");
+$("btn-home-workspace").onclick = () => leaveHome();
 $("btn-graph-focus").onclick = () => {
   state.graphMode = "focus";
   render();
@@ -9251,6 +10020,65 @@ const pickerBox = textBox({
   onSubmit: runPicked,
 });
 $("picker-box").append(pickerBox.node);
+// The home finder: what is typed ranks every node of the graph.
+const homeBox = textBox({
+  id: "home-find",
+  bare: true,
+  label: "Find anything",
+  placeholder: homePlaceholder(),
+  hints: [
+    ["↓ ↑", "choose"],
+    ["Tab", "search around it"],
+  ],
+  submit: "open",
+  cancel: "back",
+  onInput: (text) => {
+    state.home.query = text;
+    if (!state.graph) return;
+    rankHome(false);
+    renderHome();
+  },
+  onSubmit: () => activateHome(),
+});
+$("home-box").append(homeBox.node);
+// The keys the box answers to are named under the page, not between the box and its hits.
+$("home-foot").append(homeBox.foot);
+homeBox.input.setAttribute("aria-controls", "home-hits");
+homeBox.input.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  const home = state.home;
+  const ctrl = e.ctrlKey && !e.metaKey && !e.altKey;
+  if (e.key === "ArrowDown" || (ctrl && e.key === "n")) {
+    selectHome(home.index + 1);
+  } else if (e.key === "ArrowUp" || (ctrl && e.key === "p")) {
+    selectHome(home.index - 1);
+  } else if (e.key === "Tab" && !e.shiftKey && home.hits[home.index]) {
+    pivotHome(home.hits[home.index].node);
+  } else if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey && homeBox.value() === "" && home.scopes.length > 0) {
+    home.scopes.pop();
+    homeScopeChanged();
+  } else if (e.key === "Escape") {
+    // Each Esc takes one step back: the text, then a scope, then the page.
+    if (homeBox.value() !== "") {
+      homeBox.set("");
+      home.query = "";
+      rankHome(false);
+      renderHome();
+    } else if (home.scopes.length > 0) {
+      home.scopes.pop();
+      homeScopeChanged();
+    } else {
+      leaveHome();
+    }
+  } else {
+    return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+});
+$("home-card").addEventListener("click", (e) => {
+  if (!e.target.closest?.("button")) activateHome(0);
+});
 $("picker-backdrop").addEventListener("click", (e) => {
   if (e.target === $("picker-backdrop")) closePicker();
 });
@@ -9409,7 +10237,11 @@ function connectEvents() {
 async function bootstrap() {
   await signInFromHash();
   adoptLocationHash();
+  applyView();
+  if (state.view === "home") homeBox.focus();
   const [, graphStatus] = await Promise.all([loadConfig(), loadGraph()]);
+  // Closed sessions are searched from home too.
+  if (graphStatus === "ok" && state.view === "home" && !state.history) void loadHistory();
   if (graphStatus === "unauth") {
     closeEventStream();
     return;

@@ -10,7 +10,7 @@
 <body>
 <header id="topbar">
   <div class="brand-group">
-    <h1>switchboard</h1>
+    <h1><button type="button" id="btn-home" class="brand-btn" title="Home: find anything (SPC v h)">switchboard</button></h1>
     <span id="mode-pill" class="mode-pill mode-normal" title="Modal input state (Esc returns to NORMAL)">NORMAL</span>
     <span id="mark-pill" class="mark-pill" hidden></span>
   </div>
@@ -24,6 +24,27 @@
   </div>
 </header>
 <p id="notice" hidden></p>
+<main id="home" aria-label="Find anything" hidden>
+  <div class="home-column">
+    <div class="home-top">
+      <span class="home-brand">switchboard</span>
+      <span id="home-status" class="home-status"></span>
+      <button type="button" id="btn-home-workspace" class="home-link" title="Workspace (Esc)">Workspace</button>
+    </div>
+    <div id="home-finder" class="home-finder">
+      <div class="home-query">
+        <span id="home-scopes" class="home-scopes"></span>
+        <div id="home-box" class="grow"></div>
+      </div>
+      <div id="home-hits" role="listbox" aria-label="Matches">
+        <div id="home-card" class="home-card" role="option" hidden></div>
+        <ul id="home-results" class="home-results" role="presentation" hidden></ul>
+      </div>
+    </div>
+    <nav id="home-categories" class="home-categories" aria-label="Categories"></nav>
+    <div id="home-foot" class="home-foot"></div>
+  </div>
+</main>
 <main id="layout">
   <nav id="rail" aria-label="Modal workspace sidebar">
     <div id="rail-modes" role="tablist" aria-label="Sidebar mode">
@@ -119,6 +140,7 @@
 <script src="/review.js"></script>
 <script src="/leverage.js"></script>
 <script src="/entities.js"></script>
+<script src="/finder.js"></script>
 <script src="/graph.js"></script>
 <script src="/textbox.js"></script>
 <script src="/keys.js"></script>

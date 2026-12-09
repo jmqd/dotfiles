@@ -79,6 +79,7 @@ impl KeymapConfig {
             ("m p".into(), "batch.prompt".into()),
             ("m w".into(), "batch.moveWorkstream".into()),
             ("m x".into(), "batch.closeAcp".into()),
+            ("v h".into(), "view.home".into()),
             ("v m".into(), "view.workspace".into()),
             ("v g".into(), "view.topology".into()),
             ("?".into(), "help.toggle".into()),

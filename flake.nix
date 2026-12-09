@@ -573,6 +573,7 @@
                     "projects/switchboard/web/review.js"
                     "projects/switchboard/web/leverage.js"
                     "projects/switchboard/web/entities.js"
+                    "projects/switchboard/web/finder.js"
                     "projects/switchboard/web/graph.js"
                     "projects/switchboard/web/textbox.js"
                     "projects/switchboard/web/keys.js"
@@ -581,6 +582,7 @@
                     "projects/switchboard/tests/review.test.ts"
                     "projects/switchboard/tests/leverage.test.ts"
                     "projects/switchboard/tests/entities.test.ts"
+                    "projects/switchboard/tests/finder.test.ts"
                     "projects/switchboard/tests/graph.test.ts"
                     "projects/switchboard/tests/textbox.test.ts"
                     "projects/switchboard/tests/keys.test.ts"
@@ -591,6 +593,7 @@
                   projects/switchboard/tests/review.test.ts \
                   projects/switchboard/tests/leverage.test.ts \
                   projects/switchboard/tests/entities.test.ts \
+                  projects/switchboard/tests/finder.test.ts \
                   projects/switchboard/tests/graph.test.ts \
                   projects/switchboard/tests/textbox.test.ts \
                   projects/switchboard/tests/keys.test.ts \

@@ -640,7 +640,7 @@ function buildIndexDom(doc: FakeDocument): void {
     mk(
       "div",
       { class: "brand-group" },
-      mk("h1", {}, "switchboard"),
+      mk("h1", {}, mk("button", { type: "button", id: "btn-home", class: "brand-btn" }, "switchboard")),
       mk("span", { id: "mode-pill", class: "mode-pill mode-normal" }, "NORMAL"),
       mk("span", { id: "mark-pill", class: "mark-pill", hidden: true }),
     ),
@@ -710,6 +710,33 @@ function buildIndexDom(doc: FakeDocument): void {
   doc.body.append(
     topbar,
     mk("p", { id: "notice", hidden: true }),
+    mk(
+      "main",
+      { id: "home", hidden: true },
+      mk(
+        "div",
+        { class: "home-column" },
+        mk(
+          "div",
+          { class: "home-top" },
+          mk("span", { id: "home-status" }),
+          mk("button", { type: "button", id: "btn-home-workspace", class: "home-link" }, "Workspace"),
+        ),
+        mk(
+          "div",
+          { id: "home-finder", class: "home-finder" },
+          mk("div", { class: "home-query" }, mk("span", { id: "home-scopes" }), mk("div", { id: "home-box" })),
+          mk(
+            "div",
+            { id: "home-hits", role: "listbox" },
+            mk("div", { id: "home-card", class: "home-card", role: "option", hidden: true }),
+            mk("ul", { id: "home-results", class: "home-results", hidden: true }),
+          ),
+        ),
+        mk("nav", { id: "home-categories" }),
+        mk("div", { id: "home-foot" }),
+      ),
+    ),
     mk("main", { id: "layout" }, rail, stage),
     mk("aside", { id: "hover-card", role: "dialog", hidden: true }),
     mk("aside", { id: "which-key", role: "dialog", hidden: true }),
@@ -892,6 +919,7 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 async function bootApp(options: {
+  /** The page's location hash; the first session's, so the page opens on the workspace, unless given. "" opens home. */
   hash?: string;
   fetchImpl?: (url: string, init?: Record<string, unknown>) => Promise<{ ok: boolean; status: number; json?: () => Promise<unknown>; text?: () => Promise<string> }>;
 } = {}) {
@@ -904,7 +932,7 @@ async function bootApp(options: {
   const rafQueue: Array<{ id: number; fn: () => void }> = [];
   let nextRafId = 1;
   const hashListeners: Array<() => void> = [];
-  const locationObj = { hash: options.hash ?? "", pathname: "/" };
+  const locationObj = { hash: options.hash ?? "#session=s1", pathname: "/" };
 
   const defaultGraph = sampleGraph();
   const fetchMock = async (url: string, init?: Record<string, unknown>) => {
@@ -1010,6 +1038,7 @@ async function bootApp(options: {
     "review.js",
     "leverage.js",
     "entities.js",
+    "finder.js",
     "graph.js",
     "textbox.js",
     "keys.js",
@@ -1986,4 +2015,41 @@ test("openSheet resets #sheet-modal scrollTop and focuses with preventScroll so 
   assert.equal(sheetModal.scrollTop, 0);
   assert.equal(sheetBackdrop.scrollTop, 0);
   assert.equal(sheetModal.lastFocusOptions?.preventScroll, true);
+});
+
+test("home opens with the caret in the finder; typing ranks, Enter opens the top hit, Esc steps back", async () => {
+  const { doc, getState, fireKey } = await bootApp({ hash: "" });
+  assert.equal(doc.getElementById("home")!.hidden, false);
+  assert.equal(doc.getElementById("layout")!.hidden, true);
+  const input = doc.getElementById("home-find")!;
+  assert.equal(doc.activeElement, input, "the caret starts in the finder");
+
+  // A category narrows the finder to its own.
+  const tiles = doc.querySelectorAll("#home-categories .home-tile");
+  const sessionsTile = tiles.find((tile) => tile.textContent.includes("Sessions"))!;
+  sessionsTile.click();
+  assert.match(doc.getElementById("home-scopes")!.textContent, /Sessions/);
+  assert.match(doc.getElementById("home-card")!.textContent, /session/);
+  // Backspace on an empty box leaves the category.
+  fireKey(input, "Backspace");
+  assert.equal(getState().home.scopes.length, 0);
+
+  input.value = "wal race";
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  const card = doc.getElementById("home-card")!;
+  assert.equal(card.hidden, false);
+  assert.match(card.textContent, /Fix WAL race/);
+  // The session on the PR's branch is lifted by the PR, though its title does not match.
+  assert.match(doc.getElementById("home-results")!.textContent, /Primary session/);
+
+  fireKey(input, "Escape");
+  assert.equal(input.value, "", "the first Esc clears what is typed");
+  assert.equal(getState().view, "home");
+
+  input.value = "wal race";
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  fireKey(input, "Enter");
+  assert.equal(getState().view, "workspace");
+  assert.deepEqual({ ...getState().slot.target }, { type: "object", id: "pr-1", scope: "live" });
+  assert.equal(doc.getElementById("home")!.hidden, true);
 });
