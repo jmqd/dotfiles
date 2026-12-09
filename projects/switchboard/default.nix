@@ -15,7 +15,8 @@ let
     inherit pname version;
 
     # Scoped to what Cargo compiles, including web/* embedded via include_str!,
-    # so edits to extension/ and home-module.nix do not rebuild the binary.
+    # so edits to extension/, home-module.nix and the Playwright smoke harness
+    # (tests/ui) do not rebuild the binary.
     src = lib.fileset.toSource {
       root = ./.;
       fileset = lib.fileset.unions [
@@ -23,7 +24,7 @@ let
         ./Cargo.lock
         ./clippy.toml
         ./src
-        ./tests
+        (lib.fileset.difference ./tests ./tests/ui)
         ./web
       ];
     };
