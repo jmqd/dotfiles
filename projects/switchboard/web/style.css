@@ -215,8 +215,9 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   border-bottom: 1px solid var(--border);
 }
 
-/* Five tabs share the rail's width. Room to spare pads each of them; a row
-   that cannot fit shortens its labels, so no tab paints over the next. */
+/* Five tabs, six while Watches is open, share the rail's width. Room to
+   spare pads each of them; a row that cannot fit shortens its labels, so no
+   tab paints over the next. */
 .rail-mode-btn {
   display: inline-flex;
   align-items: center;

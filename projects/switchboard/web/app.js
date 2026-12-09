@@ -226,6 +226,8 @@ const state = {
   graphDepth: 2,
   graphIncludeMentioned: false,
   railMode: "sessions", // "inbox" | "sessions" | "prs" | "reviews" | "objects" | "watches"
+  // Where the Watches list's Done goes back to.
+  railModeBeforeWatches: "sessions",
   sessionsGrouped: false,
   prsFilter: "mine", // "mine" | "all"
   objectsFilter: "all", // "all" | "slackThread" | "issue" | "worktree" | "artifact" | "commit" | "link"
@@ -979,6 +981,7 @@ function setRailMode(mode, opts = {}) {
   if (!["inbox", "sessions", "prs", "reviews", "objects", "watches"].includes(mode)) return;
   // Save & restore per-tab filter text so switching tabs never leaves stale hidden lists.
   state.railFilters.set(state.railMode, state.filterText);
+  if (mode === "watches" && state.railMode !== "watches") state.railModeBeforeWatches = state.railMode;
   state.railMode = mode;
   if (typeof opts.sessionsGrouped === "boolean") state.sessionsGrouped = opts.sessionsGrouped;
   state.filterText = state.railFilters.get(mode) ?? "";
@@ -1077,6 +1080,8 @@ function updateModeBar() {
     const on = btn.dataset.railMode === state.railMode;
     btn.classList.toggle("is-active", on);
     btn.setAttribute("aria-selected", String(on));
+    // Watches has no tab of its own until it is open; SPC t opens it.
+    if (btn.dataset.railMode === "watches") btn.hidden = !on;
   }
 
   const graph = state.graph;
@@ -1125,6 +1130,8 @@ function updateModeBar() {
       co.textContent = String(otherObjectsCount);
       co.title = `${otherObjectsCount} Slack threads, issues, worktrees, docs and other non-PR objects`;
     }
+    const cw = $("count-watches");
+    if (cw) cw.textContent = String((graph.watches ?? []).length);
   }
 }
 
@@ -1264,7 +1271,11 @@ function renderRailSubbar() {
       bar,
       el("strong", { class: "grow" }, "Watches & Reactions"),
       el("button", { type: "button", class: "sub-pill", onclick: () => openWatchSheet() }, "+ Watch"),
-      el("button", { type: "button", class: "sub-pill", onclick: () => setRailMode("sessions") }, "Done"),
+      el(
+        "button",
+        { type: "button", class: "sub-pill", onclick: () => setRailMode(state.railModeBeforeWatches) },
+        "Done",
+      ),
     );
     return;
   }

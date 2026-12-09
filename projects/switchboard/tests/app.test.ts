@@ -663,7 +663,7 @@ function buildIndexDom(doc: FakeDocument): void {
     mk(
       "div",
       { id: "rail-modes", role: "tablist" },
-      ...["inbox", "sessions", "prs", "reviews", "objects"].map((m) =>
+      ...["inbox", "sessions", "prs", "reviews", "objects", "watches"].map((m) =>
         mk(
           "button",
           {
@@ -672,6 +672,7 @@ function buildIndexDom(doc: FakeDocument): void {
             "data-rail-mode": m,
             role: "tab",
             "aria-selected": String(m === "sessions"),
+            hidden: m === "watches",
           },
           mk("span", { class: "mode-label" }, m),
           mk("span", { id: `count-${m}`, class: "mode-count" }, "0"),
@@ -2189,4 +2190,23 @@ test("text cut short by an ellipsis shows in full on hover, without replacing a 
   pill.clientWidth = 40;
   pill.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
   assert.equal(pill.getAttribute("title"), own);
+});
+
+test("Watches shows as the selected tab while open, and Done goes back to the tab it came from", async () => {
+  const { doc, getState, fireKey } = await bootApp();
+  const tab = (mode: string) => doc.querySelector(`.rail-mode-btn[data-rail-mode="${mode}"]`)!;
+  assert.equal(tab("watches").hidden, true);
+  tab("prs").click();
+  const railList = doc.getElementById("rail-list")!;
+  fireKey(railList, " ");
+  fireKey(railList, "t");
+  assert.equal(getState().railMode, "watches");
+  assert.equal(tab("watches").hidden, false);
+  assert.equal(tab("watches").getAttribute("aria-selected"), "true");
+  assert.equal(tab("prs").getAttribute("aria-selected"), "false");
+
+  const done = doc.querySelectorAll("#rail-subbar button").find((b) => b.textContent === "Done")!;
+  done.click();
+  assert.equal(getState().railMode, "prs");
+  assert.equal(tab("watches").hidden, true);
 });
