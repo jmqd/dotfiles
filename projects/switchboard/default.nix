@@ -4,6 +4,8 @@
   rustPlatform,
   runCommandLocal,
   symlinkJoin,
+  git,
+  which,
 }:
 let
   pname = "switchboard";
@@ -29,6 +31,12 @@ let
 
     # The tests start the server on a loopback port.
     __darwinAllowLocalNetworking = true;
+
+    # The worktree rollback test drives a real git repository.
+    nativeCheckInputs = [
+      git
+      which
+    ];
 
     meta = {
       description = "Local page that maps live omp sessions to the PRs, issues and threads they touch";

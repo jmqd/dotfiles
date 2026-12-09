@@ -8139,9 +8139,11 @@ fn concurrent_prompts_to_external_live_tui_spawn_only_one_fork() {
     assert_eq!(b1["sessionId"], "acp-fork-1");
     assert_eq!(b2["sessionId"], "acp-fork-1");
 
-    // Both prompts must have reached the single spawned fork agent.
-    let log = logged(&agent.log, "second prompt");
-    assert!(log.contains("first prompt"), "{log}");
+    // Both prompts must have reached the single spawned fork agent. The two
+    // requests race, so either prompt may be logged first.
+    let log = logged_once(&agent.log, |log| {
+        log.contains("first prompt") && log.contains("second prompt")
+    });
     assert_eq!(
         log.matches(r#""method":"session/fork""#).count(),
         1,
