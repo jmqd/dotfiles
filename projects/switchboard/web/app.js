@@ -8568,7 +8568,8 @@ function renderWhichKey(prefix) {
   const row = ({ key, run, more }) => {
     if (!run) {
       const group = LEADER_GROUPS[prefix ? `${prefix} ${key}` : key];
-      return wkRowButton(key, group?.title ?? `+${key}`, "›", () => pressLeader(key), true);
+      const label = [group?.title ?? `+${key}`, group?.hint && el("span", { class: "wk-group-hint" }, group.hint)];
+      return wkRowButton(key, label, "›", () => pressLeader(key), true);
     }
     const meta = [wkCommandBadge(run), more && "›"].filter(Boolean).join(" ");
     const shown = run === `sidebar.${state.railMode}`;
