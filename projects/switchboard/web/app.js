@@ -4501,9 +4501,14 @@ function svgTextFit(px, fontPx) {
 
 function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
   if (!focusUri || !graph || typeof retopologizeAround !== "function") return null;
+  // The stage less what surrounds the card in a pane (slot and body padding,
+  // card padding and borders, a scrollbar). The card is built before it is
+  // attached, so the stage is the nearest measurable width.
+  const stageWidth = $("stage")?.clientWidth ?? 0;
   const layout = retopologizeAround(graph, focusUri, {
     maxDepth: state.graphDepth,
     includeMentioned: state.graphIncludeMentioned,
+    fitWidth: stageWidth > 0 ? stageWidth - 96 : 0,
   });
   if (!layout) return null;
 
