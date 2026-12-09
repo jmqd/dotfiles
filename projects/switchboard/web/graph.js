@@ -177,7 +177,7 @@ function indexGraphNodes(graph) {
     const subParts = [
       wt.branch,
       wt.dirtyCount > 0 ? `${wt.dirtyCount} uncommitted` : "clean",
-      wt.sessions?.length > 0 && `${wt.sessions.length} sess`,
+      wt.sessions?.length > 0 && `${wt.sessions.length} session${wt.sessions.length === 1 ? "" : "s"}`,
     ];
     nodes.set(uri, {
       uri,
