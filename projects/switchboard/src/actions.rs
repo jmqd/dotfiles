@@ -389,13 +389,22 @@ pub async fn open_external_url(open_bin: &Path, url: &str) -> Result<(), String>
     }
     let output = run(open_bin, &[trimmed], None, None, Duration::from_secs(10)).await?;
     if !output.success {
-        return Err(format!(
-            "{} failed: {}",
-            open_bin.display(),
-            output.stderr.trim()
-        ));
+        return Err(program_failed(open_bin, &output.stderr));
     }
     Ok(())
+}
+
+/// Why a host program failed, as the page shows it: the program's name,
+/// not the full store path, and what it said only when it said anything.
+fn program_failed(program: &Path, stderr: &str) -> String {
+    let name = program.file_name().map_or_else(
+        || program.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    match stderr.trim() {
+        "" => format!("{name} failed"),
+        why => format!("{name} failed: {why}"),
+    }
 }
 
 /// `path` as the editor may be given it: the absolute path of a file on
@@ -434,11 +443,7 @@ pub async fn open_editor(editor_bin: &Path, path: &str, line: Option<u32>) -> Re
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
     let output = run(editor_bin, &args, None, None, Duration::from_secs(10)).await?;
     if !output.success {
-        return Err(format!(
-            "{} failed: {}",
-            editor_bin.display(),
-            output.stderr.trim()
-        ));
+        return Err(program_failed(editor_bin, &output.stderr));
     }
     Ok(())
 }
@@ -717,6 +722,16 @@ pub fn ok_superseded_response(session_id: String, superseded: String) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_program_is_named_without_its_path_or_an_empty_reason() {
+        let bin = Path::new("/nix/store/abc-emacs/bin/emacsclient");
+        assert_eq!(program_failed(bin, "  \n"), "emacsclient failed");
+        assert_eq!(
+            program_failed(bin, "no server running\n"),
+            "emacsclient failed: no server running"
+        );
+    }
 
     #[test]
     fn url_allowlist_permits_only_https_and_slack_schemes() {
