@@ -5959,96 +5959,94 @@ async function renderObjectInPane(container, target) {
         { class: "slot-head-top" },
         el("span", { class: `dot ${objectDotClass(detail)}` }),
         el("h2", {}, detail.title),
-        el("span", { class: "grey-pill" }, KIND[detail.kind] ?? detail.kind),
-        detail.repository && el("span", { class: "grey-pill mono" }, detail.repository),
-        el("span", { class: "grey-pill" }, detail.state),
-        detail.authored && el("span", { class: "grey-pill" }, "mine"),
-        detail.reviewRequested && el("span", { class: "badge warn" }, "review requested"),
-        detail.inferred && el("span", { class: "badge warn" }, "inferred"),
-        detail.ciState &&
-          el(
-            "span",
-            { class: `badge ${detail.ciState === "failure" ? "bad" : detail.ciState === "success" ? "ok" : "warn"}` },
-            `CI: ${detail.ciState}`,
-          ),
-        detail.reviewDecision &&
-          (() => {
-            const rd = formatReviewDecision(detail.reviewDecision);
-            return el("span", { class: `badge${rd.tone ? ` ${rd.tone}` : ""}` }, rd.text);
-          })(),
-        isPr
-          ? el(
-              "button",
-              {
-                type: "button",
-                class: "btn primary",
-                title: "Start a backlinked local session to drive or review this PR",
-                onclick: () => drivePrInSession(detail, liveData),
-              },
-              driveLabel,
-            )
-          : el(
-              "button",
-              {
-                type: "button",
-                class: "btn primary",
-                title: "Start a local session linked to this object",
-                onclick: () =>
-                  chooseHarness(`Work on ${detail.label}`, (harness) =>
-                    openSpawnSheet({
-                      harness,
-                      cwd: firstSessionCwd ?? activeSession()?.cwd ?? "",
-                      prompt: `Context: ${detail.label}${detail.url ? ` (${detail.url})` : ""}\n\n`,
-                      autoLinkUri: focusUri,
-                    }),
-                  ),
-              },
-              "+ Start Session",
-            ),
         el(
-          "button",
-          {
-            type: "button",
-            class: "btn",
-            title: "Link to any session, PR, Slack thread, issue, or URL (SPC g l)",
-            onclick: () => openLinkNodesSheet(focusUri),
-          },
-          "+ Link…",
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn",
-            onclick: () =>
-              openWatchSheet({
-                session: detail.sessions[0]?.session ?? activeSession()?.id ?? null,
-                text: `When CI finishes or review changes on ${shortObjectRef(detail) || detail.label}, inspect the update and follow up`,
-              }),
-          },
-          "+ Watch",
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            class: "btn",
-            onclick: () => {
-              const num = /^#(\d+)\b/.exec(detail.label);
-              const tok = num && isPr ? `@pr#${num[1]}` : `@object:${detail.id}`;
-              insertMentionIntoActiveComposer(tok);
-            },
-          },
-          "@ Mention",
-        ),
-        detail.url &&
+          "div",
+          { class: "slot-head-controls" },
+          el("span", { class: "grey-pill" }, KIND[detail.kind] ?? detail.kind),
+          detail.repository && el("span", { class: "grey-pill mono" }, detail.repository),
+          el("span", { class: "grey-pill" }, detail.state),
+          detail.authored && el("span", { class: "grey-pill" }, "mine"),
+          detail.reviewRequested && el("span", { class: "badge warn" }, "review requested"),
+          detail.inferred && el("span", { class: "badge warn" }, "inferred"),
+          detail.ciState && el("span", { class: `badge ${formatCi(detail.ciState).tone}` }, formatCi(detail.ciState).text),
+          detail.reviewDecision &&
+            (() => {
+              const rd = formatReviewDecision(detail.reviewDecision);
+              return el("span", { class: `badge${rd.tone ? ` ${rd.tone}` : ""}` }, rd.text);
+            })(),
+          isPr
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  class: "btn primary",
+                  title: "Start a backlinked local session to drive or review this PR",
+                  onclick: () => drivePrInSession(detail, liveData),
+                },
+                driveLabel,
+              )
+            : el(
+                "button",
+                {
+                  type: "button",
+                  class: "btn primary",
+                  title: "Start a local session linked to this object",
+                  onclick: () =>
+                    chooseHarness(`Work on ${detail.label}`, (harness) =>
+                      openSpawnSheet({
+                        harness,
+                        cwd: firstSessionCwd ?? activeSession()?.cwd ?? "",
+                        prompt: `Context: ${detail.label}${detail.url ? ` (${detail.url})` : ""}\n\n`,
+                        autoLinkUri: focusUri,
+                      }),
+                    ),
+                },
+                "+ Start Session",
+              ),
           el(
             "button",
-            { type: "button", class: "btn", onclick: () => openExternalUrl(detail.url) },
-            "Open in Browser (o)",
+            {
+              type: "button",
+              class: "btn",
+              title: "Link to any session, PR, Slack thread, issue, or URL (SPC g l)",
+              onclick: () => openLinkNodesSheet(focusUri),
+            },
+            "+ Link…",
           ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () =>
+                openWatchSheet({
+                  session: detail.sessions[0]?.session ?? activeSession()?.id ?? null,
+                  text: `When CI finishes or review changes on ${shortObjectRef(detail) || detail.label}, inspect the update and follow up`,
+                }),
+            },
+            "+ Watch",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () => {
+                const num = /^#(\d+)\b/.exec(detail.label);
+                const tok = num && isPr ? `@pr#${num[1]}` : `@object:${detail.id}`;
+                insertMentionIntoActiveComposer(tok);
+              },
+            },
+            "@ Mention",
+          ),
+          detail.url &&
+            el(
+              "button",
+              { type: "button", class: "btn", onclick: () => openExternalUrl(detail.url) },
+              "Open in Browser (o)",
+            ),
+        ),
       ),
-      detail.url && el("div", { class: "slot-meta" }, externalLink(detail.url, detail.url)),
       unresolvedReason &&
         el(
           "div",
