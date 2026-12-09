@@ -1781,12 +1781,12 @@ function patchRailNode(node, item, active) {
           "div",
           { class: "rail-row" },
           el("span", { class: `badge ${kindBadge[1]}` }, kindBadge[0]),
-          el("span", { class: "rail-title" }, entry.title),
+          el("span", { class: "rail-title inbox-title" }, entry.title),
         ),
         entry.detail && el("div", { class: "rail-summary" }, entry.detail),
         el(
           "div",
-          { class: "rail-foot" },
+          { class: `rail-foot${entry.options?.length ? "" : " inbox-dismiss-only"}` },
           entry.options?.map((opt, idx) =>
             el(
               "button",
@@ -1806,7 +1806,7 @@ function patchRailNode(node, item, active) {
             "button",
             {
               type: "button",
-              class: "btn",
+              class: "btn inbox-dismiss",
               title: "Mark seen (x)",
               onclick: (e) => {
                 e.stopPropagation();
@@ -1819,7 +1819,7 @@ function patchRailNode(node, item, active) {
             "button",
             {
               type: "button",
-              class: "btn",
+              class: "btn inbox-dismiss",
               title: "Snooze until state changes (z)",
               onclick: (e) => {
                 e.stopPropagation();
