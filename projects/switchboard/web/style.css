@@ -373,6 +373,8 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1;
+  /* Pills beside the title shrink before it does. */
+  min-width: 50%;
 }
 /* Prominent Opus-low short summary in session rows */
 .rail-headline {
@@ -433,7 +435,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   border: 1px solid var(--border);
   color: var(--muted);
   white-space: nowrap;
-  flex: none;
+  flex: 0 1 auto;
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1125,6 +1127,7 @@ button.grey-pill:hover {
   z-index: 40;
 }
 #hover-card h3 { margin: 0 0 4px; font-size: 13.5px; }
+#hover-card .rail-row > h3 { min-width: 50%; }
 
 /* Polished SPC Leader Popup Menu */
 #which-key {
