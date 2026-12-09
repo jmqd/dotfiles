@@ -1271,6 +1271,18 @@ button.grey-pill:hover {
   overflow: hidden;
 }
 #sheet-modal { padding: 16px 18px; overflow-y: auto; gap: 10px; }
+/* Every sheet ends in its row of buttons; it stays in view when the sheet
+   is taller than the window and scrolls. The margins carry its background
+   to the sheet's edges, so nothing scrolled under it shows around it. */
+#sheet-modal > .chips:last-child {
+  position: sticky;
+  bottom: 0;
+  margin-inline: -18px;
+  margin-bottom: -16px;
+  padding: 10px 18px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
 .sheet-status {
   margin: 0;
   font-size: 12px;
