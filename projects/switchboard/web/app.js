@@ -548,6 +548,15 @@ function externalLink(url, text) {
   );
 }
 
+const URL_TEXT_MAX = 60;
+
+/** Text for a bare URL: long ones (search redirects, signed links) shrink to their host; the link title keeps the whole URL. */
+function urlText(url) {
+  if (url.length <= URL_TEXT_MAX) return url;
+  const host = url.startsWith("https://") ? url.slice(8).split(/[/?#]/)[0] : "";
+  return host ? `${host}/…` : `${url.slice(0, URL_TEXT_MAX - 1)}…`;
+}
+
 /** Linkifies https/slack URLs, owner/repo#N shorthand, and /abs/path:line in text (see `linkTokens`). */
 function linkifyText(text) {
   if (!text) return [""];
@@ -556,7 +565,7 @@ function linkifyText(text) {
       case "text":
         return token.text;
       case "url":
-        return externalLink(token.url, token.url);
+        return externalLink(token.url, urlText(token.url));
       case "path": {
         const link = editorLink(token.path, token.line, token.text);
         link.classList.add("mono");
@@ -731,8 +740,11 @@ function mdInlineNodes(content, inLink = false) {
       case "strong":
       case "del":
         return el(node.type, {}, mdInlineNodes(node.children, inLink));
-      case "link":
-        return mdLink(node.url, mdInlineNodes(node.children, true));
+      case "link": {
+        const [only] = node.children;
+        const bare = node.children.length === 1 && only.type === "text" && only.text === node.url;
+        return mdLink(node.url, bare ? urlText(node.url) : mdInlineNodes(node.children, true));
+      }
       default:
         throw new Error(`unknown Markdown inline ${node.type}`);
     }
