@@ -4957,7 +4957,7 @@ function renderSessionDetailsTab(session, scope, data) {
               {
                 type: "button",
                 class: "btn warn",
-                onclick: () => openTarget({ type: "overlap", id: overlapId(sessionOverlaps[0]), scope: "live" }),
+                onclick: () => chooseOverlap(sessionOverlaps),
               },
               `⚠ ${plural(sessionOverlaps.length, "overlap")}`,
             ),
@@ -5131,7 +5131,7 @@ function renderWorkstreamInPane(container, target) {
             {
               type: "button",
               class: "btn warn",
-              onclick: () => openConsolidateSheet(wsOverlaps[0].sessions),
+              onclick: () => chooseOverlap(wsOverlaps, (ov) => openConsolidateSheet(ov.sessions)),
             },
             `${plural(wsOverlaps.length, "overlap")} · Consolidate`,
           ),
@@ -6912,18 +6912,7 @@ function openPicker(kind = "all") {
         run: () => openTarget({ type: "workstream", id: ws.id, scope: "live" }),
       });
     }
-    for (const ov of graph.overlaps ?? []) {
-      const id = overlapId(ov);
-      const title = `${sessionsById.get(ov.sessions[0])?.title ?? ov.sessions[0]} ↔ ${sessionsById.get(ov.sessions[1])?.title ?? ov.sessions[1]}`;
-      const why = ov.details.map(overlapLabel).join(" · ");
-      items.push({
-        badge: "overlap",
-        label: title,
-        sub: why,
-        hay: `overlap ${title} ${why}`.toLowerCase(),
-        run: () => openTarget({ type: "overlap", id, scope: "live" }),
-      });
-    }
+    for (const ov of graph.overlaps ?? []) items.push(overlapPickerItem(ov, sessionsById));
     for (const wt of graph.worktrees ?? []) {
       items.push({
         badge: "worktree",
@@ -6962,6 +6951,30 @@ function openPicker(kind = "all") {
     }
   }
   showPickerItems("JUMP", "Space-separated tokens to jump to session, PR, worktree, artifact, watch, stream, or command…", items);
+}
+
+function openOverlap(ov) {
+  openTarget({ type: "overlap", id: overlapId(ov), scope: "live" });
+}
+
+function overlapPickerItem(ov, sessionsById, act = openOverlap) {
+  const title = `${sessionsById.get(ov.sessions[0])?.title ?? ov.sessions[0]} ↔ ${sessionsById.get(ov.sessions[1])?.title ?? ov.sessions[1]}`;
+  const why = ov.details.map(overlapLabel).join(" · ");
+  return { badge: "overlap", label: title, sub: why, hay: `overlap ${title} ${why}`.toLowerCase(), run: () => act(ov) };
+}
+
+/** Does `act` on the one overlap given, or lets the user choose among several. */
+function chooseOverlap(overlaps, act = openOverlap) {
+  if (overlaps.length === 1) {
+    act(overlaps[0]);
+    return;
+  }
+  const sessionsById = new Map((state.graph?.sessions ?? []).map((s) => [s.id, s]));
+  showPickerItems(
+    "OVERLAP",
+    `Choose one of ${plural(overlaps.length, "overlap")}…`,
+    overlaps.map((ov) => overlapPickerItem(ov, sessionsById, act)),
+  );
 }
 
 function showPickerItems(badgeText, placeholder, items) {

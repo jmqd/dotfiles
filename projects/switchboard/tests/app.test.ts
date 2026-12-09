@@ -2251,3 +2251,32 @@ test("Watches shows as the selected tab while open, and Done goes back to the ta
   assert.equal(getState().railMode, "prs");
   assert.equal(tab("watches").hidden, true);
 });
+
+test("a session's overlaps button lets the user choose among several overlaps", async () => {
+  const base = sampleGraph();
+  const g = sampleGraph({
+    sessions: [...base.sessions, { ...base.sessions[1], id: "s3", title: "Third session" }],
+    overlaps: [
+      { sessions: ["s1", "s2"], severity: "high", details: [{ kind: "sharedPullRequest" }] },
+      { sessions: ["s1", "s3"], severity: "low", details: [{ kind: "sameBranch", branch: "feat/wal" }] },
+    ],
+  });
+  const { doc, page, getState } = await bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  getState().slot.tab = "details";
+  vm.runInContext("render()", page);
+  const button = doc.querySelectorAll("#slot-0 button").find((b) => b.textContent === "⚠ 2 overlaps")!;
+  button.click();
+  assert.equal(getState().mode, "picker");
+  assert.deepEqual(
+    getState().pickerItems.map((item: { label: string }) => item.label),
+    ["Primary session ↔ Secondary session", "Primary session ↔ Third session"],
+  );
+  doc.getElementById("picker-opt-1")!.click();
+  assert.deepEqual({ ...getState().slot.target }, { type: "overlap", id: "s1:s3", scope: "live" });
+});
