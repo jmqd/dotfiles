@@ -75,6 +75,7 @@ const COMMAND_TITLES = {
   "sidebar.reviews": "Work to read, and PRs awaiting my review",
   "sidebar.objects": "Objects (Slack, Issues, Worktrees, Artifacts)",
   "sidebar.watches": "Watches & Reactions sidebar",
+  "sidebar.overlaps": "Overlaps, in the Triage Inbox",
   "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
   "mode.steer": "Steer active turn",
@@ -8397,35 +8398,86 @@ function formatKeyCap(k) {
   return k;
 }
 
+/** A key as the help sheet names it, with Shift spelled out where case alone tells keys apart. */
+function helpKeyCap(key) {
+  return /^[A-Z]$/.test(key) ? `Shift+${key}` : formatKeyCap(key);
+}
+
+/** The help sheet's sections: a command goes under the first with a prefix it starts with. */
+const HELP_GROUPS = [
+  ["Move around", ["nav.", "section.", "slot.", "sidebar.filter"]],
+  ["Open and act", ["entity.", "hover.", "picker.", "view."]],
+  ["Lists", ["sidebar.", "inbox."]],
+  ["Sessions", ["mode.insert", "mode.steer", "acp.", "mark.", "batch.", "workstream.", "group.", "watch."]],
+  ["Review", ["review."]],
+  ["Menus", ["mode.leader", "help."]],
+];
+
+/** Keys that only mean something in one place, so no keymap binds them. */
+const HELP_PLACE_KEYS = [
+  ["In the jump picker", [
+    [["↑", "↓", "Ctrl+N", "Ctrl+P"], "Choose a match"],
+    [["Enter"], "Go to it"],
+    [["Esc"], "Close the picker"],
+  ]],
+  ["On home", [
+    [["↑", "↓", "Ctrl+N", "Ctrl+P"], "Choose a match"],
+    [["Enter"], "Open it"],
+    [["Tab"], "Narrow to what is linked to it"],
+    [["Backspace"], "Widen again, from an empty box"],
+    [["Esc"], "Step back: the text, then a scope, then home"],
+  ]],
+  ["In the inbox", [[["1", "2", "3"], "Answer a permission request with that option"]]],
+];
+
 function openHelpSheet() {
   if (state.mode === "sheet" && state.sheetTag === "help") {
     closeSheet();
     return;
   }
-  const norm = Object.entries(state.keymap.normal);
-  const lead = Object.entries(state.keymap.leader);
+  // Every way to reach a command, in keymap order: aliases share one row.
+  const keysOf = new Map();
+  const bind = (cmd, strokes) => keysOf.set(cmd, [...(keysOf.get(cmd) ?? []), strokes]);
+  for (const [keys, cmd] of Object.entries(state.keymap.normal)) {
+    // "gg" is g then g; a named key such as Enter is one stroke.
+    bind(cmd, (keys.length === 1 || NAMED_KEY.test(keys) ? [keys] : [...keys]).map(helpKeyCap));
+  }
+  for (const [keys, cmd] of Object.entries(state.keymap.leader)) {
+    // Leader chords join their keys with spaces, and SPC is itself " ".
+    bind(cmd, ["SPC", ...(keys === " " ? [keys] : keys.split(" ")).map(helpKeyCap)]);
+  }
+  const sections = [...HELP_GROUPS, ["Other", []]].map(([title]) => [title, []]);
+  for (const [cmd, ways] of keysOf) {
+    const at = HELP_GROUPS.findIndex(([, prefixes]) => prefixes.some((p) => cmd.startsWith(p)));
+    sections[at === -1 ? HELP_GROUPS.length : at][1].push([ways, COMMAND_TITLES[cmd] ?? cmd]);
+  }
+  for (const [title, rows] of HELP_PLACE_KEYS) {
+    sections.push([title, rows.map(([keys, what]) => [keys.map((k) => [k]), what])]);
+  }
   openSheet(
     [
       el("h3", { class: "m0" }, `Keyboard Shortcuts (${state.keymap.preset} preset)`),
       el("p", { class: "muted m0" }, "Esc always returns to NORMAL mode without dropping live streams."),
-      el("strong", {}, "NORMAL mode"),
-      el(
-        "dl",
-        { class: "kv" },
-        norm.flatMap(([k, cmd]) => [
-          el("dt", {}, el("kbd", {}, formatKeyCap(k))),
-          el("dd", {}, COMMAND_TITLES[cmd] ?? cmd),
+      sections
+        .filter(([, rows]) => rows.length > 0)
+        .map(([title, rows]) => [
+          el("strong", {}, title),
+          el(
+            "dl",
+            { class: "kv" },
+            rows.flatMap(([ways, what]) => [
+              el(
+                "dt",
+                {},
+                ways.flatMap((strokes, i) => [
+                  i > 0 && " / ",
+                  ...strokes.flatMap((s, j) => [j > 0 && " ", el("kbd", {}, s)]),
+                ]),
+              ),
+              el("dd", {}, what),
+            ]),
+          ),
         ]),
-      ),
-      el("strong", {}, "SPC Leader"),
-      el(
-        "dl",
-        { class: "kv" },
-        lead.flatMap(([k, cmd]) => [
-          el("dt", {}, el("kbd", {}, `SPC ${k === " " ? "SPC" : k}`)),
-          el("dd", {}, COMMAND_TITLES[cmd] ?? cmd),
-        ]),
-      ),
       el("div", { class: "chips" }, el("button", { type: "button", class: "btn primary", onclick: closeSheet }, "Done")),
     ],
     null,
