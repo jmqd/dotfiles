@@ -237,6 +237,8 @@ class FakeElement extends FakeNode {
   scrollLeft = 0;
   scrollHeight = 400;
   clientHeight = 200;
+  scrollWidth = 0;
+  clientWidth = 0;
   rows = 1;
   spellcheck = false;
   autocapitalize = "";
@@ -2155,4 +2157,26 @@ test("home opens with the caret in the finder; typing ranks, Enter opens the top
   assert.equal(getState().view, "workspace");
   assert.deepEqual({ ...getState().slot.target }, { type: "object", id: "pr-1", scope: "live" });
   assert.equal(doc.getElementById("home")!.hidden, true);
+});
+
+test("text cut short by an ellipsis shows in full on hover, without replacing a title of its own", async () => {
+  const { doc } = await bootApp();
+  const title = doc.querySelector("#rail-list .rail-title")!;
+  title.scrollWidth = 300;
+  title.clientWidth = 120;
+  title.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+  assert.equal(title.getAttribute("title"), title.textContent);
+
+  // Once it fits again, the tooltip would only repeat it.
+  title.scrollWidth = 120;
+  title.scrollHeight = title.clientHeight;
+  title.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+  assert.equal(title.getAttribute("title"), null);
+
+  const pill = doc.querySelectorAll("#rail-list .grey-pill").find((p) => p.getAttribute("title")?.startsWith("Harness: "))!;
+  const own = pill.getAttribute("title");
+  pill.scrollWidth = 300;
+  pill.clientWidth = 40;
+  pill.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+  assert.equal(pill.getAttribute("title"), own);
 });

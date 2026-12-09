@@ -9142,6 +9142,41 @@ document.addEventListener("mouseout", (e) => {
   hoverTimer = setTimeout(() => hideHoverCard(false), 180);
 });
 
+// The text style.css cuts short with an ellipsis or a line clamp. While it
+// is cut short, hovering it shows it whole.
+const CLIPPED_TEXT = [
+  "#status",
+  ".mode-label",
+  ".rail-title",
+  ".rail-headline",
+  ".rail-sub",
+  ".rail-summary",
+  ".grey-pill",
+  ".slot-head-top h2",
+  ".chip .label",
+  ".tool-run > summary > .mono",
+  ".review-why",
+  ".picker-row-sub",
+  ".crumb-btn",
+  ".session-headline-text",
+  ".home-status",
+  ".home-scope-label",
+  ".home-card-sub",
+  ".home-linked button",
+  ".home-row-label",
+  ".home-row-meta",
+].join(", ");
+document.addEventListener("mouseover", (e) => {
+  const node = e.target.closest?.(CLIPPED_TEXT);
+  if (!node) return;
+  const text = node.textContent.trim();
+  const own = node.getAttribute("title");
+  // A title that says more than the text is the element's own.
+  if (own !== null && own !== text) return;
+  if (node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight) node.setAttribute("title", text);
+  else node.removeAttribute("title");
+});
+
 // --- Home: One Finder Over Everything ---
 //
 // web/finder.js ranks; this builds what it ranks from the graph and draws
