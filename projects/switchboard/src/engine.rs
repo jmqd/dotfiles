@@ -484,17 +484,20 @@ pub struct WorkstreamView {
     pub overlaps: usize,
 }
 
+/// What an inbox item asks of the user, in the order the inbox lists them:
+/// what blocks a session, then work to read or review, then overlaps to
+/// look into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum InboxKind {
     Permission,
     AgentWaiting,
-    CriticalOverlap,
     PrAttention,
     WatchFired,
     TurnUnread,
     /// A session stopped with work of its own that waits to be read.
     ReviewDue,
+    CriticalOverlap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -4094,6 +4097,8 @@ fn build_inbox(
         });
     }
 
+    // Newest first within a kind; the key breaks ties, so an inbox that did
+    // not change keeps its order.
     items.sort_by(|a, b| {
         (a.kind, std::cmp::Reverse(a.at), &a.key).cmp(&(b.kind, std::cmp::Reverse(b.at), &b.key))
     });
@@ -4820,6 +4825,62 @@ mod tests {
         assert_eq!(
             rows,
             [("Alpha ↔ Bravo", Some("both edited src/lib.rs (uncommitted)"))]
+        );
+    }
+
+    #[test]
+    fn inbox_puts_what_blocks_a_session_and_work_to_read_before_overlaps() {
+        let at = |id: &str, title: &str, activity: Activity, modified: u64| SessionView {
+            activity,
+            modified,
+            unread: activity == Activity::Idle,
+            ..live_view(id, title)
+        };
+        let views = vec![
+            at("s1", "Asking", Activity::Working, 2),
+            at("s2", "Waiting", Activity::WaitingOnUser, 1),
+            at("s3", "Older reply", Activity::Idle, 3),
+            at("s4", "Newer reply", Activity::Idle, 4),
+            at("s5", "Delta", Activity::Working, 9),
+            at("s6", "Echo", Activity::Working, 9),
+        ];
+        let permission = acp::PermissionView {
+            request_id: "r1".into(),
+            session: "s1".into(),
+            tool_call_id: None,
+            title: "Run the tests?".into(),
+            options: Vec::new(),
+        };
+        let overlap = OverlapView {
+            sessions: ["s5".into(), "s6".into()],
+            severity: OverlapSeverity::High,
+            details: vec![OverlapDetail::SameWorktree {
+                worktree: "/work/repo".into(),
+                both_edited: vec!["src/lib.rs".into()],
+            }],
+        };
+        let inbox = build_inbox(
+            &views,
+            &BTreeMap::new(),
+            &[overlap],
+            &[permission],
+            &[],
+            &[],
+            &BTreeMap::new(),
+        );
+        let rows: Vec<(InboxKind, &str)> = inbox
+            .iter()
+            .map(|item| (item.kind, item.title.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (InboxKind::Permission, "Run the tests?"),
+                (InboxKind::AgentWaiting, "Waiting"),
+                (InboxKind::TurnUnread, "Newer reply"),
+                (InboxKind::TurnUnread, "Older reply"),
+                (InboxKind::CriticalOverlap, "Delta ↔ Echo"),
+            ]
         );
     }
 }
