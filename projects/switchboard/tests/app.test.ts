@@ -1246,6 +1246,47 @@ test("a sheet closes from its backdrop only when the press starts there too", as
   assert.equal(backdrop.hidden, true);
 });
 
+test("a failed conversation, object or global map load says so and retries", async () => {
+  const failing = new Set(["/conversation", "/api/objects/", "/graph.svg"]);
+  const g = sampleGraph();
+  const app = await bootApp({
+    fetchImpl: async (url) => {
+      for (const part of failing) {
+        if (url.includes(part)) return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
+      }
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url.startsWith("/api/objects/")) {
+        return { ok: true, status: 200, json: async () => ({ ...g.objects[0], sessions: [] }) };
+      }
+      if (url.startsWith("/graph.svg")) return { ok: true, status: 200, text: async () => "<svg></svg>" };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  const retry = async (host: FakeElement, part: string) => {
+    const failed = host.querySelector(".load-failed");
+    assert.ok(failed, `a failed ${part} load must say so`);
+    failing.delete(part);
+    failed.querySelector("button")!.click();
+    await app.flushMicrotasks();
+    assert.equal(host.querySelector(".load-failed"), null, `Retry must load the ${part} again`);
+  };
+
+  const slot = app.doc.getElementById("slot-0")!;
+  await retry(slot, "/conversation");
+  assert.match(slot.textContent, /No messages in this transcript yet/);
+
+  vm.runInContext('openTarget({ type: "object", id: "pr-1", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  await retry(slot, "/api/objects/");
+
+  vm.runInContext('state.view = "topology"; state.graphMode = "global"; render()', app.page);
+  await app.flushMicrotasks();
+  const map = app.doc.getElementById("graph")!;
+  await retry(map, "/graph.svg");
+  assert.ok(map.querySelector("svg"));
+});
+
 test("rail exposes listbox ARIA attributes and ignores mouseover inside #hover-card", async () => {
   const { doc, page, runTimers } = await bootApp();
   const railList = doc.getElementById("rail-list")!;

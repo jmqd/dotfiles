@@ -1271,6 +1271,16 @@ button.grey-pill:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* A load that failed, with a button that tries it again. */
+.load-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  color: var(--bad-text);
+}
+
 /* Jump Picker & Sheet Modals */
 .modal-backdrop {
   position: fixed;

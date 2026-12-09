@@ -345,6 +345,16 @@ function fill(node, ...children) {
   node.replaceChildren(...children.flat(4).filter((child) => child || child === 0));
 }
 
+/** Says that a load failed, with a button that tries it again. */
+function loadFailedNode(text, retry) {
+  return el(
+    "div",
+    { class: "load-failed", role: "alert" },
+    el("span", {}, text),
+    el("button", { type: "button", class: "btn", onclick: retry }, "Retry"),
+  );
+}
+
 /**
  * A text box of this page: every place where something is typed is one
  * (web/textbox.js has the keys they share). Typing in a box is the page's
@@ -2679,7 +2689,9 @@ function drawPaneChat(body, session, scope, grewAbove) {
         linkInfo.queued.map((q) => renderMarkdown(q)),
       ),
     current.failed &&
-      el("p", { class: "muted" }, `Could not read conversation (${current.failed}).`),
+      loadFailedNode(`Could not read the conversation (${current.failed}).`, () =>
+        void refreshPaneChat({ scope }, session),
+      ),
     partialNode,
   );
 
@@ -5809,26 +5821,40 @@ async function renderObjectInPane(container, target) {
         el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object backtrace…")),
       );
     }
+    // Replaces even this object's earlier content, which would pass for current.
+    const failed = (why) => {
+      fill(
+        container,
+        el(
+          "div",
+          { class: "slot-body" },
+          loadFailedNode(why, () => {
+            delete container.dataset.kind;
+            delete container.dataset.entityKey;
+            void renderObjectInPane(container, target);
+          }),
+        ),
+      );
+    };
     try {
       const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
       if (container.dataset.kind !== key) return;
-      if (!resp.ok) {
+      if (resp.status === 404) {
         fill(
           container,
           el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Object no longer linked.")),
         );
         return;
       }
+      if (!resp.ok) {
+        failed(`Could not load this object (${resp.status}).`);
+        return;
+      }
       detail = await resp.json();
       cacheSet(objectDetailCache, cacheKey, { stamp: fetchStamp, detail }, ENTITY_CACHE_MAX);
     } catch {
       if (container.dataset.kind !== key) return;
-      if (!sameEntity) {
-        fill(
-          container,
-          el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Could not reach Switchboard daemon.")),
-        );
-      }
+      failed("Could not reach the Switchboard daemon.");
       return;
     }
     if (container.dataset.kind !== key) return;
@@ -6492,27 +6518,40 @@ async function loadGraphDrawing(expectedSig = topologyGlobalSig()) {
   }
   graphDrawPendingSig = expectedSig;
   const seq = ++graphDrawSeq;
+  const stale = () => seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global";
+  // A map already drawn stays up while it is redrawn.
+  if (!host.querySelector(":scope > svg")) {
+    delete host.dataset.topoSig;
+    fill(host, el("p", { class: "muted" }, "Drawing the map…"));
+  }
   const query = new URLSearchParams({
     min: $("strength").value,
     group: $("folder").value,
     cluster: $("cluster-mode").value,
   });
+  const failed = (why) => {
+    delete host.dataset.topoSig;
+    fill(host, loadFailedNode(why, () => void loadGraphDrawing()));
+  };
   let text;
   try {
     const response = await fetch(`/graph.svg?${query}`);
-    if (seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global") return;
-    if (!response.ok) return;
+    if (stale()) return;
+    if (!response.ok) {
+      failed(`Could not draw the map (${response.status}).`);
+      return;
+    }
     text = await response.text();
   } catch {
+    if (!stale()) failed("Could not reach the Switchboard daemon to draw the map.");
     return;
   } finally {
     if (graphDrawPendingSig === expectedSig) graphDrawPendingSig = null;
   }
-  if (seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global") return;
+  if (stale()) return;
   const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
   if (parsed.querySelector("parsererror")) {
-    delete host.dataset.topoSig;
-    fill(host, el("p", { class: "muted" }, "Could not draw topology SVG."));
+    failed("Could not draw the map: the daemon sent a broken drawing.");
     return;
   }
   const svg = document.importNode(parsed.documentElement, true);
