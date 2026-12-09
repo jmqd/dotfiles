@@ -17,7 +17,7 @@ const RELATION_LABEL = {
   pinned: "pinned",
   created: "created",
   branch: "branch PR",
-  acted: "acted on",
+  acted: "changed",
   pasted: "pasted",
   viewed: "looked at",
   mentioned: "mentioned",

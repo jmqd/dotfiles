@@ -113,13 +113,16 @@
         </div>
         <ul id="legend" aria-label="Legend">
           <li><span class="dot is-working"></span>working</li>
-          <li><span class="dot is-waitingOnUser"></span>waiting</li>
+          <li><span class="dot is-waitingOnUser"></span>waiting on you</li>
           <li><span class="dot is-idle"></span>idle</li>
-          <li class="gap"><span class="line created"></span>linked / created</li>
-          <li><span class="line branch"></span>branch / stack</li>
-          <li><span class="line acted"></span>acted</li>
+          <li class="gap"><span class="line created"></span>pinned / created</li>
+          <li><span class="line branch"></span>branch's PR / stack</li>
+          <li><span class="line acted"></span>changed</li>
           <li><span class="line pasted"></span>pasted / Slack</li>
-          <li><span class="line viewed"></span>viewed</li>
+          <li><span class="line viewed"></span>looked at</li>
+          <li><span class="line mentioned"></span>mentioned</li>
+          <li title="Global map: sessions that continue each other or share a branch, files or a link. Focused graph: lineage and superseded sessions."><span class="line rel"></span>related sessions</li>
+          <li title="Sessions that collide on a worktree, branch or pull request"><span class="line overlap"></span>overlap</li>
         </ul>
       </div>
       <div id="graph"></div>

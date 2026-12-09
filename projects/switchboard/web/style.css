@@ -1123,6 +1123,9 @@ button.grey-pill:hover {
 .line.acted { border-color: var(--acted); border-top-width: 3px; }
 .line.pasted { border-color: var(--pasted); }
 .line.viewed { border-top-style: dashed; }
+.line.mentioned { border-color: var(--mentioned); border-top-style: dotted; }
+.line.rel { border-color: var(--rel); }
+.line.overlap { border-color: var(--warn); border-top-style: dashed; }
 .swatch.inferred { width: 14px; height: 9px; border: 1px dashed var(--fg); border-radius: 4px; }
 
 #graph { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
