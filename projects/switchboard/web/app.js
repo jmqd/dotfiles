@@ -539,14 +539,44 @@ function openEditorPath(path, line) {
 }
 
 function notifyError(msg) {
-  const notice = $("notice");
-  notice.hidden = false;
-  notice.textContent = msg;
-  setTimeout(() => {
-    if (notice.textContent === msg && !state.graph?.leaseError) {
-      notice.hidden = true;
-    }
-  }, 4500);
+  showNotice(msg, msg, { error: true, ttl: 4500 });
+}
+
+// #notice holds one notice per key (the connection, the lease query, each
+// error text), so a new message replaces only its own kind and never wipes
+// out an unrelated one.
+const noticeTimers = new Map();
+
+function showNotice(key, msg, { error = false, ttl = 0 } = {}) {
+  const box = $("notice");
+  let item = [...box.children].find((n) => n.dataset.notice === key);
+  if (!item) {
+    item = el("div", { "data-notice": key });
+    box.append(item);
+  }
+  // An unchanged alert is left alone: redrawing it would announce it again
+  // on every graph update.
+  if (item.firstElementChild?.textContent !== msg || item.classList.contains("is-error") !== error) {
+    item.className = error ? "notice-item is-error" : "notice-item";
+    item.setAttribute("role", error ? "alert" : "status");
+    fill(
+      item,
+      el("span", { class: "grow" }, msg),
+      el("button", { type: "button", class: "notice-close", title: "Dismiss", "aria-label": "Dismiss", onclick: () => clearNotice(key) }, "×"),
+    );
+  }
+  box.hidden = false;
+  clearTimeout(noticeTimers.get(key));
+  noticeTimers.delete(key);
+  if (ttl > 0) noticeTimers.set(key, setTimeout(() => clearNotice(key), ttl));
+}
+
+function clearNotice(key) {
+  const box = $("notice");
+  clearTimeout(noticeTimers.get(key));
+  noticeTimers.delete(key);
+  [...box.children].find((n) => n.dataset.notice === key)?.remove();
+  box.hidden = box.children.length === 0;
 }
 
 /** Link button that delegates outbound URLs to the daemon. */
@@ -10165,13 +10195,8 @@ function render() {
     facts.map(([text, urgent], i) => [i > 0 && " · ", el("span", { class: urgent && "status-urgent" }, text)]),
   );
 
-  const notice = $("notice");
-  if (graph.leaseError) {
-    notice.hidden = false;
-    notice.textContent = `Cannot query session leases: ${graph.leaseError}`;
-  } else if (notice.textContent.startsWith("Cannot query")) {
-    notice.hidden = true;
-  }
+  if (graph.leaseError) showNotice("lease", `Cannot query session leases: ${graph.leaseError}`, { error: true });
+  else clearNotice("lease");
 
   if (state.view === "home") {
     renderHome();
@@ -10203,25 +10228,6 @@ async function loadConfig() {
   }
 }
 
-function showOfflineNotice(msg) {
-  const notice = $("notice");
-  if (!notice) return;
-  notice.hidden = false;
-  notice.textContent = msg;
-}
-
-function clearTransientNotices() {
-  const notice = $("notice");
-  if (!notice) return;
-  if (
-    notice.textContent.startsWith("Disconnected from Switchboard daemon") ||
-    notice.textContent.startsWith("Not signed in.")
-  ) {
-    notice.hidden = true;
-    notice.textContent = "";
-  }
-}
-
 /** Home before the first graph: says it is loading, or why it cannot. */
 function renderHomeWaiting() {
   const nav = $("home-categories");
@@ -10244,7 +10250,7 @@ async function loadGraph() {
     if (seq === state.graphLoadSeq) {
       state.offline = true;
       setGraphStatus("Reconnecting to daemon…");
-      showOfflineNotice("Disconnected from Switchboard daemon — reconnecting…");
+      showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     }
     return "error";
   }
@@ -10254,9 +10260,9 @@ async function loadGraph() {
     state.offline = false;
     closeEventStream();
     setGraphStatus("Not signed in.");
-    $("notice").hidden = false;
-    $("notice").textContent =
-      "Not signed in. Run `switchboard open` or `switchboard login-url` in a terminal.";
+    showNotice("connection", "Not signed in. Run `switchboard open` or `switchboard login-url` in a terminal.", {
+      error: true,
+    });
     return "unauth";
   }
   if (!response.ok) {
@@ -10272,7 +10278,7 @@ async function loadGraph() {
   if (seq !== state.graphLoadSeq) return "stale";
   state.unauth = false;
   state.offline = false;
-  clearTransientNotices();
+  clearNotice("connection");
   const beforeHist = state.graph?.historyCount;
   state.graph = nextGraph;
   if (
@@ -10570,7 +10576,7 @@ function connectEvents() {
     sseHadDisconnect = false;
     sseBackoffMs = 1000;
     state.offline = false;
-    clearTransientNotices();
+    clearNotice("connection");
     if (!state.configLoaded) void loadConfig();
     if (wasDisconnected || !state.graph) {
       // Force reload on reconnect even if a restarted daemon reset version to 1.
@@ -10582,7 +10588,7 @@ function connectEvents() {
     sseHadDisconnect = true;
     state.offline = true;
     if ($("status")) $("status").textContent = "Reconnecting to daemon…";
-    showOfflineNotice("Disconnected from Switchboard daemon — reconnecting…");
+    showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     const closedState = typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
     if (events.readyState === closedState) {
       closeEventStream();

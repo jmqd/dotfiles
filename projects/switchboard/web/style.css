@@ -20,6 +20,7 @@
   --warn-text: #a14d00;
   --bad: #dc2626;
   --bad-text: #b91c1c;
+  --on-bad: #ffffff;
   --done: #7c3aed;
   --on-done: #ffffff;
   --created: #16a34a;
@@ -56,6 +57,7 @@
     --warn-text: #fbbf24;
     --bad: #f87171;
     --bad-text: #f87171;
+    --on-bad: #18181b;
     --done: #c4b5fd;
     --on-done: #181028;
     --created: #4ade80;
@@ -179,14 +181,45 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .btn.bad { border-color: var(--bad); color: var(--bad-text); background: transparent; }
 .btn:disabled { opacity: 0.45; cursor: default; }
 
+/* Notices hang over the page just under the topbar: the zero height keeps
+   them out of the layout, so one showing up never pushes the page down. */
 #notice {
-  margin: 0;
-  padding: 6px 12px;
+  position: relative;
+  top: 8px;
+  z-index: 50;
+  height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.notice-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(720px, calc(100vw - 24px));
+  padding: 5px 6px 5px 12px;
+  border-radius: 8px;
+  box-shadow: var(--shadow-lg);
   background: var(--warn);
   color: #18181b;
   font-size: 12px;
   font-weight: 500;
+  pointer-events: auto;
 }
+.notice-item.is-error { background: var(--bad); color: var(--on-bad); }
+.notice-close {
+  all: unset;
+  flex: none;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 15px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.notice-close:hover { background: rgba(0, 0, 0, 0.14); }
+.notice-close:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 
 /* Main two-column layout: Modal Sidebar + Single Wide Main Pane */
 #layout {

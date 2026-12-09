@@ -713,7 +713,7 @@ function buildIndexDom(doc: FakeDocument): void {
   );
   doc.body.append(
     topbar,
-    mk("p", { id: "notice", hidden: true }),
+    mk("div", { id: "notice", hidden: true }),
     mk(
       "main",
       { id: "home", hidden: true },
@@ -1428,6 +1428,29 @@ test("malformed location hash does not block startup, and 401 gates SSE until #t
   assert.equal(unauth.eventSources.length, 1, "EventSource should open after hashchange sign-in");
   assert.equal(unauth.doc.getElementById("notice")!.hidden, true);
   assert.equal(unauth.getState().configLoaded, true);
+});
+
+test("notices stack instead of overwriting each other; errors are alerts and can be dismissed", async () => {
+  const { doc, page, eventSources, runTimers } = await bootApp();
+  const notice = doc.getElementById("notice")!;
+  eventSources[0].emit("error");
+  vm.runInContext('notifyError("Action failed (500)")', page);
+  assert.match(notice.textContent, /Disconnected/);
+  assert.match(notice.textContent, /Action failed/);
+
+  const alert = notice.querySelector('[role="alert"]')!;
+  assert.match(alert.textContent, /Action failed/);
+  assert.ok(alert.classList.contains("is-error"));
+  assert.equal(notice.querySelector('[role="status"]')!.classList.contains("is-error"), false);
+  alert.querySelector("button")!.click();
+  assert.doesNotMatch(notice.textContent, /Action failed/);
+  assert.equal(notice.hidden, false);
+
+  // An error that times out leaves the connection notice standing.
+  vm.runInContext('notifyError("Switchboard daemon did not answer.")', page);
+  runTimers(5000);
+  assert.doesNotMatch(notice.textContent, /did not answer/);
+  assert.match(notice.textContent, /Disconnected/);
 });
 
 test("SSE reconnect reloads config and version-1 graph, backs off when closed, prunes acp partials, and coalesces partial rAF", async () => {
