@@ -697,7 +697,6 @@ button.grey-pill:hover {
 .md th { font-weight: 600; background: color-mix(in srgb, var(--fg) 4%, transparent); }
 
 .md-code {
-  position: relative;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
@@ -711,8 +710,6 @@ button.grey-pill:hover {
   color: var(--muted);
 }
 .md-code-lang { flex: 1; font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; }
-/* Without a language there is no bar to sit in: the copy button floats over the code. */
-.md-code.bare .md-code-bar { position: absolute; top: 3px; right: 0; padding: 0 6px; }
 .md-copy {
   font: inherit;
   color: var(--muted);
@@ -721,10 +718,8 @@ button.grey-pill:hover {
   border-radius: 4px;
   padding: 0 6px;
   cursor: pointer;
-  opacity: 0;
   margin-left: auto;
 }
-.md-code:hover .md-copy, .md-copy:focus-visible { opacity: 1; }
 .md-copy:hover { color: var(--accent); border-color: var(--accent); }
 .md .md-code pre {
   margin: 0;

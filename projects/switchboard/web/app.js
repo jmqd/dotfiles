@@ -702,7 +702,7 @@ function mdCodeBlock(lang, code) {
   );
   return el(
     "div",
-    { class: lang ? "md-code" : "md-code bare" },
+    { class: "md-code" },
     el("div", { class: "md-code-bar" }, lang && el("span", { class: "md-code-lang" }, lang), copy),
     el("pre", {}, el("code", {}, /^(diff|patch)$/i.test(lang) ? mdDiffLines(code) : code)),
   );
