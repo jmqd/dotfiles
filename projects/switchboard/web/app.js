@@ -2185,8 +2185,11 @@ function objectRailTitle(o) {
 
 function overlapLabel(d) {
   switch (d.kind) {
-    case "sameWorktree":
-      return `same worktree (${d.dirtyCount > 0 ? `${d.dirtyCount} uncommitted` : "clean"})`;
+    case "sameWorktree": {
+      const [file, ...rest] = d.bothEdited;
+      if (!file) return "same worktree";
+      return `both edited ${file}${rest.length > 0 ? ` and ${rest.length} more` : ""} (uncommitted)`;
+    }
     case "sharedPullRequest":
       return "same active PR";
     case "sameBranch":

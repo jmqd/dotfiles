@@ -110,11 +110,14 @@ pub enum OverlapSeverity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum OverlapDetail {
-    /// Both live sessions share one git working tree with edits or dirty files.
+    /// Both live sessions share one git working tree that has uncommitted
+    /// files or that both wrote to.
     #[serde(rename_all = "camelCase")]
     SameWorktree {
         worktree: String,
-        dirty_count: usize,
+        /// Files, by their place in the repository, that both sessions
+        /// edited and that are uncommitted now.
+        both_edited: Vec<String>,
     },
     /// Both live sessions actively work on the same open pull request.
     SharedPullRequest { object: String },
@@ -216,6 +219,13 @@ fn in_repository<'a>(path: &'a str, worktree: Option<&str>) -> &'a str {
 
 /// Finds live session pairs whose work overlaps on a pull request, branch,
 /// dirty working tree, or edited file set.
+///
+/// In one worktree the checkout, its branch, its pull request and its
+/// uncommitted files belong to every session in it, so sessions sharing a
+/// worktree on purpose would all collide on them. Only files both sessions
+/// edited that are uncommitted now show them stepping on each other; that,
+/// or a branch or active pull request shared from separate checkouts, makes
+/// an overlap high.
 pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
     let written: Vec<BTreeSet<&str>> = subjects
         .iter()
@@ -263,10 +273,14 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
             }
             let mut details = Vec::new();
             let mut severity = OverlapSeverity::Medium;
+            let same_worktree =
+                matches!((a.worktree, b.worktree), (Some(wa), Some(wb)) if wa == wb);
 
             for key in &a.active_prs {
                 if b.active_prs.binary_search(key).is_ok() {
-                    severity = OverlapSeverity::High;
+                    if !same_worktree {
+                        severity = OverlapSeverity::High;
+                    }
                     details.push(OverlapDetail::SharedPullRequest { object: key.id() });
                 }
             }
@@ -277,22 +291,30 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
                     if ra == rb && ba == bb && !TRUNKS.contains(&ba)
             );
             if same_feature_branch && let Some(branch) = a.branch {
-                severity = OverlapSeverity::High;
+                if !same_worktree {
+                    severity = OverlapSeverity::High;
+                }
                 details.push(OverlapDetail::SameBranch {
                     branch: branch.to_owned(),
                 });
             }
 
-            let same_worktree =
-                matches!((a.worktree, b.worktree), (Some(wa), Some(wb)) if wa == wb);
             if same_worktree && let Some(wt) = a.worktree {
-                let dirty_count = a.dirty_files.map_or(0, BTreeSet::len);
-                let both_wrote = !written[i].is_empty() && !written[j].is_empty();
-                if dirty_count > 0 || both_wrote {
+                let dirty = a.dirty_files;
+                let both_edited: Vec<String> = a
+                    .files
+                    .intersection(b.files)
+                    .filter(|path| dirty.is_some_and(|dirty| dirty.contains(*path)))
+                    .map(|path| in_repository(path, Some(wt)).to_owned())
+                    .collect();
+                if !both_edited.is_empty() {
                     severity = OverlapSeverity::High;
+                }
+                let both_wrote = !written[i].is_empty() && !written[j].is_empty();
+                if dirty.is_some_and(|dirty| !dirty.is_empty()) || both_wrote {
                     details.push(OverlapDetail::SameWorktree {
                         worktree: wt.to_owned(),
-                        dirty_count,
+                        both_edited,
                     });
                 }
             }
@@ -351,13 +373,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_read_only_sessions_in_one_worktree_do_not_overlap_until_dirty_or_shared_pr() {
+    fn sessions_in_one_worktree_collide_only_on_files_both_left_uncommitted() {
         let pr = ObjectKey::GitHub {
             repo: "acme/widgets".into(),
             number: 42,
         };
         let empty = BTreeSet::new();
-        let dirty = BTreeSet::from(["/w/src/lib.rs".to_owned()]);
+        let dirty = BTreeSet::from(["/w/src/lib.rs".to_owned(), "/w/src/main.rs".to_owned()]);
+        let lib = BTreeSet::from(["/w/src/lib.rs".to_owned()]);
+        let main = BTreeSet::from(["/w/src/main.rs".to_owned()]);
 
         let clean = [
             Subject {
@@ -393,22 +417,78 @@ mod tests {
         assert_eq!(relate(&clean)[0].len(), 1);
         assert_eq!(overlaps(&clean), []);
 
-        let colliding = [
+        // The worktree's uncommitted files and its pull request belong to
+        // both sessions; each edited a file of its own.
+        let apart = [
             Subject {
                 dirty_files: Some(&dirty),
                 active_prs: vec![&pr],
+                files: &lib,
                 ..clean[0].clone()
             },
             Subject {
                 dirty_files: Some(&dirty),
                 active_prs: vec![&pr],
+                files: &main,
                 ..clean[1].clone()
             },
         ];
+        assert_eq!(
+            overlaps(&apart),
+            [Overlap {
+                a: 0,
+                b: 1,
+                severity: OverlapSeverity::Medium,
+                details: vec![
+                    OverlapDetail::SharedPullRequest { object: pr.id() },
+                    OverlapDetail::SameWorktree {
+                        worktree: "/w".into(),
+                        both_edited: vec![],
+                    },
+                ],
+            }]
+        );
+
+        // Both edited `src/lib.rs`, and it is still uncommitted.
+        let colliding = [
+            apart[0].clone(),
+            Subject {
+                files: &dirty,
+                ..apart[1].clone()
+            },
+        ];
         let found = overlaps(&colliding);
-        assert_eq!(found.len(), 1);
         assert_eq!(found[0].severity, OverlapSeverity::High);
-        assert_eq!(found[0].details.len(), 2);
+        assert_eq!(
+            found[0].details[1],
+            OverlapDetail::SameWorktree {
+                worktree: "/w".into(),
+                both_edited: vec!["src/lib.rs".into()],
+            }
+        );
+
+        // Once `src/lib.rs` is committed, what both edited is settled.
+        let committed = [
+            Subject {
+                dirty_files: Some(&main),
+                ..colliding[0].clone()
+            },
+            Subject {
+                dirty_files: Some(&main),
+                ..colliding[1].clone()
+            },
+        ];
+        assert_eq!(overlaps(&committed)[0].severity, OverlapSeverity::Medium);
+
+        // From separate checkouts, one active pull request is still a collision.
+        let checkouts = [
+            Subject {
+                worktree: Some("/w2"),
+                ..apart[0].clone()
+            },
+            apart[1].clone(),
+        ];
+        assert_eq!(overlaps(&checkouts)[0].severity, OverlapSeverity::High);
     }
 
     #[test]

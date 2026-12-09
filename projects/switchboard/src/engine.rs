@@ -3816,10 +3816,13 @@ fn build_workstreams(
 /// Why two sessions overlap, in the words the page uses for it.
 fn overlap_reason(detail: &OverlapDetail) -> String {
     match detail {
-        OverlapDetail::SameWorktree { dirty_count: 0, .. } => "same worktree (clean)".into(),
-        OverlapDetail::SameWorktree { dirty_count, .. } => {
-            format!("same worktree ({dirty_count} uncommitted)")
-        }
+        OverlapDetail::SameWorktree { both_edited, .. } => match both_edited.as_slice() {
+            [] => "same worktree".into(),
+            [file] => format!("both edited {file} (uncommitted)"),
+            [file, rest @ ..] => {
+                format!("both edited {file} and {} more (uncommitted)", rest.len())
+            }
+        },
         OverlapDetail::SharedPullRequest { .. } => "same active PR".into(),
         OverlapDetail::SameBranch { branch } => format!("branch {branch}"),
         OverlapDetail::CrossBranchFiles { shared, .. } => format!("{shared} shared edited files"),
@@ -4797,7 +4800,7 @@ mod tests {
             severity: OverlapSeverity::High,
             details: vec![OverlapDetail::SameWorktree {
                 worktree: "/work/repo".into(),
-                dirty_count: 2,
+                both_edited: vec!["src/lib.rs".into()],
             }],
         };
         let overlaps = [overlap("s2", "s1"), overlap("s1", "s2"), overlap("s1", "s0")];
@@ -4816,7 +4819,7 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [("Alpha ↔ Bravo", Some("same worktree (2 uncommitted)"))]
+            [("Alpha ↔ Bravo", Some("both edited src/lib.rs (uncommitted)"))]
         );
     }
 }

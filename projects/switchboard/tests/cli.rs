@@ -2986,7 +2986,9 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
     let overlaps = graph["overlaps"].as_array().unwrap();
     assert_eq!(overlaps.len(), 1);
     assert_eq!(overlaps[0]["sessions"], json!(["s1", "s2"]));
-    assert_eq!(overlaps[0]["severity"], "high");
+    // Both work in the one checkout `proj`, where the pull request is the
+    // checkout's: shown, but no collision until they edit the same file.
+    assert_eq!(overlaps[0]["severity"], "medium");
     assert_eq!(overlaps[0]["details"][0]["kind"], "sharedPullRequest");
     // Deterministic workstream forms around `s1` and `s2` even with `--no-llm`.
     assert_eq!(graph["workstreams"].as_array().unwrap().len(), 1);
@@ -3015,6 +3017,79 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
     assert_eq!(
         graph["workstreams"][0]["summary"],
         "Two sessions editing PR 42."
+    );
+}
+
+#[test]
+fn sessions_sharing_a_worktree_need_you_only_for_files_both_left_uncommitted() {
+    let world = World::new();
+    fs::create_dir_all(world.path("proj/src")).unwrap();
+    let status = world.path("wt-status.bin");
+    fs::write(
+        &status,
+        "# branch.oid 1111222233334444\0# branch.head main\0\
+         1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/a.rs\0\
+         1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/b.rs\0",
+    )
+    .unwrap();
+    world.program(
+        "git",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *--show-toplevel*) printf '%s\\n' \"$2\" ;;\n\
+             *remote\\ get-url*) printf 'git@github.com:acme/widgets.git\\n' ;;\n\
+             *status*) exec cat '{}' ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+            status.display()
+        ),
+    );
+    let a = world.path("proj/src/a.rs");
+    let b = world.path("proj/src/b.rs");
+    // All three work in `proj` on `main`; `s1` and `s3` both edited `src/a.rs`.
+    world.session("s1", "Alpha", &[writes("a1", "c1", a.to_str().unwrap())]);
+    world.session("s2", "Bravo", &[writes("a1", "c1", b.to_str().unwrap())]);
+    world.session("s3", "Charlie", &[writes("a1", "c1", a.to_str().unwrap())]);
+    world.hold(&["s1", "s2", "s3"]);
+
+    let graph = world.dump_with(&["--no-network"]);
+    let mut severities: Vec<(&str, &str, &str)> = graph["overlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ov| {
+            (
+                ov["sessions"][0].as_str().unwrap(),
+                ov["sessions"][1].as_str().unwrap(),
+                ov["severity"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    severities.sort_unstable();
+    assert_eq!(
+        severities,
+        [
+            ("s1", "s2", "medium"),
+            ("s1", "s3", "high"),
+            ("s2", "s3", "medium"),
+        ]
+    );
+    let needs_you: Vec<(&str, &str)> = graph["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "criticalOverlap")
+        .map(|item| {
+            (
+                item["title"].as_str().unwrap(),
+                item["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        needs_you,
+        [("Alpha ↔ Charlie", "both edited src/a.rs (uncommitted)")]
     );
 }
 
