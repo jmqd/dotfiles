@@ -1,0 +1,9 @@
+{
+  "name": "switchboard-ui-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Layout checks of the switchboard page in a real browser; run by scripts/ui-smoke.sh",
+  "devDependencies": {
+    "playwright": "1.65.2"
+  }
+}

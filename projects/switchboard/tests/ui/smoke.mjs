@@ -1,0 +1,293 @@
+// Drives the switchboard page in Chromium at three window sizes and checks
+// its layout with the geometry the browser measured: the fake DOM of the
+// unit tests cannot see overlaps, cut-off text or a page that scrolls.
+//
+// Usage: node smoke.mjs --url-file <file holding the login URL> --out <dir>
+//
+// Expects a daemon serving the world fixture.mjs writes. Prints one line per
+// assertion and exits 1 when any failed. Screenshots land in --out.
+
+import { mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { chromium } from "playwright";
+import { OPENED } from "./fixture.mjs";
+
+const SIZES = [
+  { width: 1365, height: 768 },
+  { width: 1024, height: 700 },
+  { width: 800, height: 900 },
+];
+/** From this width on, the session title has room to show whole. */
+const TITLE_WIDTH = 1024;
+const DOCS_LINK = 'button.inline-link[title="Open https://docs.acme.dev/runbooks/leases"]';
+const SEND = "#slot-0 .composer button[type=submit]";
+const TIMEOUT = 15_000;
+
+const { values: args } = parseArgs({ options: { "url-file": { type: "string" }, out: { type: "string" } } });
+if (!args["url-file"] || !args.out) {
+  console.error("usage: node smoke.mjs --url-file <file> --out <dir>");
+  process.exit(2);
+}
+const loginUrl = readFileSync(args["url-file"], "utf8").trim();
+const origin = new URL(loginUrl).origin;
+mkdirSync(args.out, { recursive: true });
+
+const results = [];
+function check(where, what, ok, measured) {
+  results.push({ ok, line: `${where}: ${what} (${measured})` });
+  console.log(`${ok ? "ok  " : "FAIL"} ${where}: ${what} (${measured})`);
+}
+
+/** Page errors and console errors since the last call. */
+let errors = [];
+/** Failed daemon actions the page is made to report, whose 502 Chromium logs as a console error. */
+let expectedActionFailures = 0;
+
+function watch(page) {
+  page.on("pageerror", (error) => errors.push(`page error: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() !== "error") return;
+    const url = message.location().url ?? "";
+    if (expectedActionFailures > 0 && url.endsWith("/api/actions") && message.text().includes("502")) {
+      expectedActionFailures -= 1;
+      return;
+    }
+    errors.push(`console error: ${message.text()} at ${url || "?"}`);
+  });
+}
+
+function checkErrors(where) {
+  check(where, "no page or console errors", errors.length === 0, errors.length === 0 ? "none" : errors.join("; "));
+  errors = [];
+}
+
+async function checkNoPageScroll(page, where) {
+  const m = await page.evaluate(() => ({ scroll: document.documentElement.scrollHeight, inner: innerHeight }));
+  check(where, "the document does not scroll", m.scroll <= m.inner, `scrollHeight ${m.scroll}, innerHeight ${m.inner}`);
+}
+
+async function checkComposer(page, where) {
+  const boxes = await page.evaluate((send) => {
+    const box = (node) => {
+      if (!node) return null;
+      const r = node.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    return {
+      textarea: box(document.querySelector("#slot-0 .composer textarea")),
+      send: box(document.querySelector(send)),
+      vw: innerWidth,
+      vh: innerHeight,
+    };
+  }, SEND);
+  for (const name of ["textarea", "send"]) {
+    const r = boxes[name];
+    const inside =
+      r !== null && r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= boxes.vw && r.bottom <= boxes.vh;
+    const measured = r ? `${describe(r)} in ${boxes.vw}x${boxes.vh}` : "missing";
+    check(where, `the reply ${name === "send" ? "send button" : "textarea"} is inside the viewport`, inside, measured);
+  }
+}
+
+async function checkTitle(page, where, size) {
+  if (size.width < TITLE_WIDTH) return;
+  const m = await page.$eval("#slot-0 .slot-head-top h2", (h2) => ({
+    scroll: h2.scrollWidth,
+    client: h2.clientWidth,
+    text: h2.textContent,
+  }));
+  check(where, `the session title "${m.text}" is not cut short`, m.scroll <= m.client, `scrollWidth ${m.scroll}, clientWidth ${m.client}`);
+}
+
+/** Boxes of the floating layers that are showing, and the send button. */
+async function layers(page) {
+  return page.evaluate((send) => {
+    const out = [];
+    const add = (name, node) => {
+      if (!node || node.closest("[hidden]")) return;
+      const r = node.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return;
+      out.push({ name, left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+    };
+    add("#hover-card", document.getElementById("hover-card"));
+    add("#which-key", document.getElementById("which-key"));
+    document.querySelectorAll("#notice .notice-item").forEach((node, i) => add(`#notice item ${i + 1}`, node));
+    add("send button", document.querySelector(send));
+    return out;
+  }, SEND);
+}
+
+function describe(r) {
+  const n = (v) => Math.round(v * 10) / 10;
+  return `[${n(r.left)},${n(r.top)} → ${n(r.right)},${n(r.bottom)}]`;
+}
+
+async function checkNoOverlap(page, where, opened) {
+  const boxes = await layers(page);
+  const names = boxes.map((b) => b.name);
+  check(where, `${opened} is showing`, names.includes(opened), `showing: ${names.join(", ") || "nothing"}`);
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      const [a, b] = [boxes[i], boxes[j]];
+      const overlap = a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      check(where, `${a.name} and ${b.name} do not overlap`, !overlap, `${describe(a)} vs ${describe(b)}`);
+    }
+  }
+}
+
+async function shoot(page, name, size) {
+  const path = join(args.out, `${name}-${size.width}x${size.height}.png`);
+  await page.screenshot({ path, fullPage: true });
+  console.log(`     screenshot ${path}`);
+}
+
+/** Waits until the page has drawn the fixture's sessions and pull requests. */
+async function ready(page) {
+  await page.locator(`#rail-list .rail-item[data-entity="session:${OPENED}"], #home:not([hidden])`).first().waitFor();
+  await page.waitForFunction(() => Number(document.getElementById("count-prs")?.textContent) > 0);
+  await page.evaluate(() => document.fonts.ready);
+}
+
+async function toWorkspace(page) {
+  if (await page.locator("#home").isVisible()) await page.click("#btn-home-workspace");
+  await page.locator("#layout").waitFor();
+}
+
+async function slotTab(page, label) {
+  const tab = page.locator("#slot-0 .slot-head-controls button", { hasText: new RegExp(`^${label}$`) });
+  await tab.click();
+  await page.waitForFunction(
+    (label) =>
+      [...document.querySelectorAll("#slot-0 .slot-head-controls button")].some(
+        (b) => b.textContent === label && b.getAttribute("aria-pressed") === "true",
+      ),
+    label,
+  );
+}
+
+async function home(page, size) {
+  const where = `${size.width}x${size.height} home`;
+  // The page opens on home; later sizes come back to it from the topbar.
+  if (!(await page.locator("#home").isVisible())) await page.click("#btn-home");
+  await page.locator("#home").waitFor();
+  await page.locator("#home-categories > *").first().waitFor();
+  await checkNoPageScroll(page, where);
+  await shoot(page, "home", size);
+  checkErrors(where);
+}
+
+async function sessionChat(page, size) {
+  const where = `${size.width}x${size.height} session chat`;
+  await toWorkspace(page);
+  await page.click('.rail-mode-btn[data-rail-mode="sessions"]');
+  await page.click(`#rail-list .rail-item[data-entity="session:${OPENED}"]`);
+  await page.locator("#slot-0 .slot-head-top h2").waitFor();
+  await slotTab(page, "Chat");
+  await page.locator(`#slot-0 ${DOCS_LINK}`).waitFor();
+  await checkNoPageScroll(page, where);
+  await checkComposer(page, where);
+  await checkTitle(page, where, size);
+  await shoot(page, "session-chat", size);
+  checkErrors(where);
+
+  // A link the daemon cannot open puts an error notice up for a few
+  // seconds; both overlays are opened while it shows.
+  expectedActionFailures += 1;
+  await page.click(`#slot-0 ${DOCS_LINK}`);
+  await page.locator("#notice .notice-item").first().waitFor();
+
+  const hover = `${where} + hover card`;
+  await page.mouse.move(1, 1);
+  await page.hover("#slot-0 .slot-head-top h2");
+  await page.locator("#hover-card").waitFor();
+  await checkNoOverlap(page, hover, "#hover-card");
+  await shoot(page, "session-chat-hover", size);
+  await page.keyboard.press("Escape");
+  await page.locator("#hover-card").waitFor({ state: "hidden" });
+  checkErrors(hover);
+
+  const leader = `${where} + leader menu`;
+  await page.keyboard.press("Space");
+  await page.locator("#which-key").waitFor();
+  await checkNoOverlap(page, leader, "#which-key");
+  await shoot(page, "session-chat-leader", size);
+  await page.keyboard.press("Escape");
+  await page.locator("#which-key").waitFor({ state: "hidden" });
+  check(where, "the failed link was reported to the page", expectedActionFailures === 0, `${expectedActionFailures} unreported`);
+  expectedActionFailures = 0;
+  checkErrors(leader);
+  // Later views are drawn without it, once it has gone by itself.
+  await page.locator("#notice").waitFor({ state: "hidden" });
+}
+
+async function sessionDetails(page, size) {
+  const where = `${size.width}x${size.height} session details`;
+  await slotTab(page, "Details");
+  await page.waitForFunction(() => document.querySelector("#slot-0 .slot-body")?.dataset.mode?.startsWith("details:"));
+  await checkNoPageScroll(page, where);
+  await checkTitle(page, where, size);
+  await shoot(page, "session-details", size);
+  checkErrors(where);
+}
+
+async function pullRequest(page, size) {
+  const where = `${size.width}x${size.height} pull request`;
+  await page.click('.rail-mode-btn[data-rail-mode="prs"]');
+  await page.locator('#rail-list .rail-item[data-entity^="object:"]', { hasText: "#12" }).first().click();
+  await page.locator("#slot-0", { hasText: "when the lease file follows them to a new worktree" }).waitFor();
+  await checkNoPageScroll(page, where);
+  await shoot(page, "pull-request", size);
+  checkErrors(where);
+}
+
+async function topology(page, size) {
+  const where = `${size.width}x${size.height} topology`;
+  await page.click("#btn-view-topology");
+  await page.locator("#topology-view #graph svg").first().waitFor();
+  await checkNoPageScroll(page, where);
+  await shoot(page, "topology", size);
+  checkErrors(where);
+}
+
+async function main() {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: SIZES[0] });
+    context.setDefaultTimeout(TIMEOUT);
+    const page = await context.newPage();
+    watch(page);
+    await page.goto(loginUrl);
+    await ready(page);
+    for (const size of SIZES) {
+      await page.setViewportSize(size);
+      await page.goto(`${origin}/`);
+      await ready(page);
+      for (const view of [home, sessionChat, sessionDetails, pullRequest, topology]) {
+        try {
+          await view(page, size);
+        } catch (error) {
+          const where = `${size.width}x${size.height} ${view.name}`;
+          check(where, "the view could be driven", false, error.message.split("\n")[0]);
+          await shoot(page, `failed-${view.name}`, size);
+          await page.keyboard.press("Escape");
+          errors = [];
+          expectedActionFailures = 0;
+        }
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length} passed, ${failed.length} failed`);
+  for (const r of failed) console.log(`FAIL ${r.line}`);
+  return failed.length === 0;
+}
+
+try {
+  process.exitCode = (await main()) ? 0 : 1;
+} catch (error) {
+  console.error(`ui smoke: could not finish: ${error.message}`);
+  process.exitCode = 1;
+}
