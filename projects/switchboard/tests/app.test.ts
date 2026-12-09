@@ -1216,6 +1216,23 @@ test("Esc in a sheet's box first leaves edited text, then closes; the hint says 
   assert.equal(backdrop.hidden, true);
 });
 
+test("a sheet closes from its backdrop only when the press starts there too", async () => {
+  const { doc, page } = await bootApp();
+  const backdrop = doc.getElementById("sheet-backdrop")!;
+  vm.runInContext("openWatchSheet()", page);
+  const box = doc.querySelector("#sheet-modal textarea")!;
+
+  // Selecting text in the box and letting go over the backdrop.
+  box.dispatchEvent(new FakeEvent("mousedown", { bubbles: true }));
+  backdrop.dispatchEvent(new FakeEvent("mouseup", { bubbles: true }));
+  backdrop.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  assert.equal(backdrop.hidden, false, "a drag out of the sheet must not close it");
+
+  backdrop.dispatchEvent(new FakeEvent("mousedown", { bubbles: true }));
+  backdrop.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  assert.equal(backdrop.hidden, true);
+});
+
 test("rail exposes listbox ARIA attributes and ignores mouseover inside #hover-card", async () => {
   const { doc, page, runTimers } = await bootApp();
   const railList = doc.getElementById("rail-list")!;

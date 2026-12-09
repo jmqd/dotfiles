@@ -10200,12 +10200,21 @@ homeBox.input.addEventListener("keydown", (e) => {
 $("home-card").addEventListener("click", (e) => {
   if (!e.target.closest?.("button")) activateHome(0);
 });
-$("picker-backdrop").addEventListener("click", (e) => {
-  if (e.target === $("picker-backdrop")) closePicker();
-});
-$("sheet-backdrop").addEventListener("click", (e) => {
-  if (e.target === $("sheet-backdrop")) closeSheet();
-});
+// Only a press that both starts and ends on the backdrop closes the dialog:
+// a text selection dragged out of the dialog lets go over the backdrop too.
+for (const [backdrop, close] of [
+  [$("picker-backdrop"), () => closePicker()],
+  [$("sheet-backdrop"), () => closeSheet()],
+]) {
+  let pressed = false;
+  backdrop.addEventListener("mousedown", (e) => {
+    pressed = e.target === backdrop;
+  });
+  backdrop.addEventListener("click", (e) => {
+    if (pressed && e.target === backdrop) close();
+    pressed = false;
+  });
+}
 $("strength").addEventListener("change", () => void loadGraphDrawing());
 $("folder").addEventListener("change", () => void loadGraphDrawing());
 $("cluster-mode").addEventListener("change", () => void loadGraphDrawing());
