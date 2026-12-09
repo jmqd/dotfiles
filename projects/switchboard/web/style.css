@@ -938,6 +938,23 @@ button.grey-pill:hover {
 .textbox-hint { white-space: nowrap; }
 .textbox:not(:focus-within) .textbox-hints { display: none; }
 .composer-status { flex: 1; font-size: 11.5px; color: var(--muted); }
+/* The composer's controls keep to one line. Short of room, its hints are
+   cut short first, then its selects narrow; what it says about the reply
+   keeps a short column and wraps within it. */
+.composer .textbox-foot { flex-wrap: nowrap; }
+.composer .textbox-foot > button { flex: none; white-space: nowrap; }
+.composer .textbox-foot > select { min-width: 4em; }
+.composer .textbox-foot > .composer-status { flex: 1 1 auto; min-width: 0; }
+.composer .textbox-foot > .composer-status:not(:empty) { min-width: min(16ch, 100%); }
+.composer .textbox-hints {
+  display: block;
+  flex-shrink: 100;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.composer .textbox-hint + .textbox-hint { margin-left: 8px; }
 
 /* Review of a session's commits */
 .review-head { display: flex; flex-direction: column; gap: 3px; margin-bottom: 10px; }
