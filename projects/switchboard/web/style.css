@@ -1168,7 +1168,8 @@ button.grey-pill:hover {
   border-radius: 11px;
   box-shadow: var(--shadow-lg);
   padding: 12px 15px;
-  z-index: 40;
+  /* Under the composer's @-mention menu (35): what is being typed wins. */
+  z-index: 30;
 }
 #hover-card h3 { margin: 0 0 4px; font-size: 13.5px; }
 #hover-card .rail-row > h3 { min-width: 50%; }
