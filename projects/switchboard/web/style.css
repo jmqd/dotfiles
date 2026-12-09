@@ -181,25 +181,28 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .btn.bad { border-color: var(--bad); color: var(--bad-text); background: transparent; }
 .btn:disabled { opacity: 0.45; cursor: default; }
 
-/* Notices float over the top of the rail, just under the topbar: out of the
-   layout, so one showing up never pushes the page down, and clear of the
-   stage's header buttons, the topology toolbar and the composer. */
+/* Notices hang over the top of the rail just under the topbar. The
+   zero-height box stays in the layout, so it follows the topbar's real
+   height when that wraps, yet never pushes the page down; keeping to the
+   rail's width keeps it off the stage's header buttons, the topology
+   toolbar and the composer. */
 #notice {
-  position: fixed;
-  top: 46px;
-  left: 12px;
-  width: 346px;
+  position: relative;
+  top: 8px;
   z-index: 50;
+  height: 0;
   display: flex;
   flex-direction: column;
-  align-items: stretch;
+  align-items: flex-start;
   gap: 6px;
+  padding-left: 12px;
   pointer-events: none;
 }
 .notice-item {
   display: flex;
   align-items: center;
   gap: 10px;
+  max-width: 346px;
   overflow-wrap: anywhere;
   padding: 5px 6px 5px 12px;
   border-radius: 8px;
@@ -1977,5 +1980,6 @@ button.grey-pill:focus-visible,
     grid-template-rows: minmax(0, 4fr) minmax(0, 5fr);
   }
   #rail { border-right: 0; border-bottom: 1px solid var(--border); }
-  #notice { width: min(720px, calc(100vw - 24px)); }
+  #notice { align-items: center; padding-left: 0; }
+  .notice-item { max-width: min(720px, calc(100vw - 24px)); }
 }
