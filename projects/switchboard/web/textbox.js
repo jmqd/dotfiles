@@ -45,10 +45,11 @@ function textBoxGhost(suggestions, text, picked) {
  * What a key does in a box, or null when the box leaves it to the browser
  * and to the page.
  *
- * `box` is `{submits, also, ghost, menu}`: whether Enter and Ctrl+Enter are
- * for something, the suggestion on show, which is there only while the
- * caret stands at the end of the text, and the list of completions on show
- * as `{count, at}`. `key` is `{key, shift, ctrl, alt, meta, composing}`.
+ * `box` is `{submits, also, keeps, ghost, menu}`: whether Enter and
+ * Ctrl+Enter are for something, whether what was typed is to be kept from
+ * an Esc, the suggestion on show, which is there only while the caret
+ * stands at the end of the text, and the list of completions on show as
+ * `{count, at}`. `key` is `{key, shift, ctrl, alt, meta, composing}`.
  *
  * A list of completions takes the keys that choose from it before anything
  * else does: Esc closes the list and leaves the box as it is.
@@ -65,7 +66,8 @@ function textBoxAction(box, key) {
       if (key.key === "Enter" || key.key === "Tab") return "menuTake";
     }
   }
-  if (key.key === "Escape") return "cancel";
+  // Kept text is left in the box rather than thrown away with what it stands in.
+  if (key.key === "Escape") return box.keeps ? "leave" : "cancel";
   if (key.alt) return null;
   if (chord) return key.key === "Enter" && !key.shift && box.also ? "also" : null;
   if (key.key === "Enter") return !key.shift && box.submits ? "submit" : null;
@@ -158,11 +160,15 @@ function textBoxOneLine(text) {
  *                gives the text with it put in, as `{text, caret}`.
  *   over         completions are listed over what stands above the box,
  *                not under it: for a box at the foot of the page
+ *   keeps()      whether what is typed is worth keeping now; while the box
+ *                holds other than what it held at first, Esc then only
+ *                leaves the box
  *   onSubmit(text), onCancel(), onInput(text), onFocus(), onBlur()
  *
  * The box stops a key it acts on from reaching the page, except Esc that
  * leaves the box, which the page also answers by leaving whatever the box
- * stands in.
+ * stands in. A box that keeps what was typed stops that Esc too, so a second
+ * Esc is needed to leave what it stands in.
  *
  * Returns `{node, input, foot, value, set, focus, suggest, status}`: the
  * element to place, the field itself, the line under it, where the place
@@ -230,6 +236,11 @@ function createTextBox(options) {
     const live = document.activeElement === input && atEnd && !input.disabled && !menu;
     return live ? textBoxGhost(suggestions, text, picked) : null;
   };
+
+  const first = input.value;
+  /** Whether an Esc now would only leave the box, to keep what was typed in it. */
+  const keeping = () =>
+    document.activeElement === input && input.value !== first && Boolean(options.keeps?.());
 
   /** What completes the word at the caret now, keeping the choice made among it. */
   const completing = () => {
@@ -314,7 +325,7 @@ function createTextBox(options) {
       lines,
       submit: options.submit,
       also: options.also?.label,
-      cancel: options.cancel ?? "leave",
+      cancel: keeping() ? "leave" : (options.cancel ?? "leave"),
       extra: options.hints,
       ghost,
       menu: menu && { count: menu.items.length, at: menu.at },
@@ -371,6 +382,7 @@ function createTextBox(options) {
     const box = {
       submits: Boolean(options.onSubmit),
       also: Boolean(options.also),
+      keeps: keeping(),
       ghost,
       menu: menu && { count: menu.items.length, at: menu.at },
     };
@@ -387,6 +399,9 @@ function createTextBox(options) {
     switch (action) {
       case "submit":
         options.onSubmit(input.value);
+        break;
+      case "leave":
+        input.blur();
         break;
       case "also":
         options.also.run();

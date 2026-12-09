@@ -353,6 +353,8 @@ function textBox(options) {
   const modal = () => state.mode === "picker" || state.mode === "sheet";
   return createTextBox({
     ...options,
+    // A sheet's Esc closes it, which would take what was typed with it.
+    keeps: () => state.mode === "sheet",
     onFocus: () => {
       if (!modal()) setMode(options.mode?.() ?? "insert");
       options.onFocus?.();

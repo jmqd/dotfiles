@@ -1187,6 +1187,35 @@ test("modals trap Tab focus, label #sheet-title, cancel hover timer, and restore
   assert.equal(getState().mode, "normal");
 });
 
+test("Esc in a sheet's box first leaves edited text, then closes; the hint says which", async () => {
+  const { doc, page, fireKey } = await bootApp();
+  const backdrop = doc.getElementById("sheet-backdrop")!;
+  vm.runInContext("openWatchSheet()", page);
+  const box = doc.querySelector("#sheet-modal textarea")!;
+  const hints = doc.querySelector("#sheet-modal .textbox-hints")!;
+  box.focus();
+  assert.match(hints.textContent, /Esc close/, "an untouched box closes the sheet");
+
+  box.value = "when ci passes";
+  box.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.match(hints.textContent, /Esc leave/);
+  fireKey(box, "Escape");
+  assert.equal(backdrop.hidden, false, "the first Esc keeps the sheet and what was typed");
+  assert.equal(box.value, "when ci passes");
+  assert.notEqual(doc.activeElement, box, "the first Esc leaves the box");
+  assert.match(hints.textContent, /Esc close/);
+
+  fireKey(doc.activeElement, "Escape");
+  assert.equal(backdrop.hidden, true, "the second Esc closes the sheet");
+
+  // A box that holds only what it started with closes at once.
+  vm.runInContext("openWatchSheet()", page);
+  const fresh = doc.querySelector("#sheet-modal textarea")!;
+  fresh.focus();
+  fireKey(fresh, "Escape");
+  assert.equal(backdrop.hidden, true);
+});
+
 test("rail exposes listbox ARIA attributes and ignores mouseover inside #hover-card", async () => {
   const { doc, page, runTimers } = await bootApp();
   const railList = doc.getElementById("rail-list")!;
