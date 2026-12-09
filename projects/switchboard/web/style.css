@@ -1838,8 +1838,12 @@ button.grey-pill:focus-visible,
 .home-foot { display: flex; justify-content: center; }
 .home-foot .textbox-foot { justify-content: center; }
 
+/* Stacked, the rail and the stage still share the window's height, so
+   the transcript scrolls inside the stage and the composer stays in view. */
 @media (max-width: 900px) {
-  body { overflow: auto; height: auto; }
-  #layout { grid-template-columns: minmax(0, 1fr); }
-  #rail { max-height: 44vh; border-right: 0; border-bottom: 1px solid var(--border); }
+  #layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 4fr) minmax(0, 5fr);
+  }
+  #rail { border-right: 0; border-bottom: 1px solid var(--border); }
 }
