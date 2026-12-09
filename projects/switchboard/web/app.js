@@ -376,9 +376,17 @@ function ago(millis) {
   return `${Math.round(minutes / 1440)}d`;
 }
 
+/** An absolute time as "Dec 6, 5:43 PM", with the year only when it is not this one. */
 function when(iso) {
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+  if (Number.isNaN(date.getTime())) return String(iso);
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 function scopeData(scope) {
