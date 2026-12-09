@@ -1581,7 +1581,11 @@ ul.plain li:first-child { border-top: 0; }
 button.grey-pill:focus-visible,
 .inline-link:focus-visible,
 .topology-bar select:focus-visible,
-.field-group select:focus-visible {
+.field-group select:focus-visible,
+.home-link:focus-visible,
+.home-scope button:focus-visible,
+.home-linked button:focus-visible,
+.home-more button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
