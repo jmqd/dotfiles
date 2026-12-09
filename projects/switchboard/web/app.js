@@ -4570,6 +4570,7 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
   );
 
   const edgeNodes = [];
+  const edgeLabels = [];
   for (const lk of layout.links) {
     const mx = (lk.x1 + lk.x2) / 2;
     const d = `M ${lk.x1} ${lk.y1} C ${mx} ${lk.y1}, ${mx} ${lk.y2}, ${lk.x2} ${lk.y2}`;
@@ -4580,20 +4581,26 @@ function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
       }),
     );
     if (showLabels && lk.hop === 1 && lk.label) {
-      edgeNodes.push(
+      // Each label sits on its edge where it leaves the neighbor, a row
+      // apart from the next; at the midpoints, where the edges converge on
+      // the focus, they stacked.
+      const fromNeighbor = lk.toUri === focusUri;
+      edgeLabels.push(
         svgEl(
           "text",
           {
             class: "fg-edge-label",
-            x: mx,
-            y: (lk.y1 + lk.y2) / 2 - 4,
-            "text-anchor": "middle",
+            x: fromNeighbor ? lk.x1 + 6 : lk.x2 - 6,
+            y: (fromNeighbor ? lk.y1 : lk.y2) - 5,
+            "text-anchor": fromNeighbor ? "start" : "end",
           },
-          clipText(lk.label, 14),
+          clipText(lk.label, svgTextFit(Math.abs(lk.x2 - lk.x1) - 12, 11)),
         ),
       );
     }
   }
+  // Over every edge, so no line runs through a label.
+  edgeNodes.push(...edgeLabels);
 
   const nodeGroups = layout.placed.map((p) => {
     const isFocus = p.col === "focus";
