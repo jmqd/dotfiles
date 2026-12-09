@@ -1326,6 +1326,12 @@ button.grey-pill:hover {
 #picker-results li.is-selected, #picker-results li:hover {
   background: var(--point-bg);
 }
+#picker-results li.picker-note {
+  cursor: default;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+}
 .picker-row-top {
   display: flex;
   align-items: center;

@@ -6987,6 +6987,7 @@ function runPicked() {
 function renderPickerResults() {
   const list = $("picker-results");
   const visible = state.pickerItems.slice(0, PICKER_VISIBLE_CAP);
+  const unshown = state.pickerItems.length - visible.length;
   fill(
     list,
     visible.map((item, idx) =>
@@ -7012,6 +7013,9 @@ function renderPickerResults() {
         item.sub && el("div", { class: "picker-row-sub" }, item.sub),
       ),
     ),
+    visible.length === 0 && el("li", { class: "picker-note", role: "presentation" }, "No matches."),
+    unshown > 0 &&
+      el("li", { class: "picker-note", role: "presentation" }, `+${unshown} more — keep typing to narrow`),
   );
   if (visible.length > 0) {
     const activeId = `picker-opt-${state.pickerIndex}`;
