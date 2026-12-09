@@ -1147,6 +1147,16 @@ test("SVG focus-graph node keyboard Enter pivots without bubbling to rail entity
   assert.equal(doc.getElementById("which-key")!.hidden, true);
 });
 
+test("an overlap's breadcrumb names its sessions, not their ids", async () => {
+  const { page } = await bootApp();
+  const label = vm.runInContext(
+    `state.graph.overlaps = [{ sessions: ["s1", "s2"], severity: "high", details: [] }];
+     targetLabel({ type: "overlap", id: "s1:s2", scope: "live" })`,
+    page,
+  );
+  assert.equal(label, "Primary session ↔ Secondary session");
+});
+
 test("modals trap Tab focus, label #sheet-title, cancel hover timer, and restore trigger focus", async () => {
   const { doc, page, getState, fireKey, runTimers } = await bootApp();
   const helpBtn = doc.getElementById("btn-help")!;

@@ -876,6 +876,11 @@ function targetLabel(target) {
   if (target.type === "workstream") {
     return data?.workstreams?.find((w) => w.id === target.id)?.name ?? target.id;
   }
+  if (target.type === "overlap") {
+    const ov = data?.overlaps?.find((o) => overlapId(o) === target.id);
+    if (!ov) return "Overlap";
+    return ov.sessions.map((id) => data.sessions.find((s) => s.id === id)?.title ?? id).join(" ↔ ");
+  }
   return target.id;
 }
 
@@ -5281,7 +5286,7 @@ async function renderWorktreeInPane(container, target) {
         el("span", { class: `dot ${wt.dirtyCount > 0 ? "draft" : "open"}` }),
         el("h2", { class: "mono", "data-entity": `worktree:${wt.id}` }, wt.folder),
         wt.branch && el("span", { class: "grey-pill" }, wt.branch),
-        wt.headOid && el("span", { class: "grey-pill mono" }, wt.headOid),
+        wt.headOid && el("span", { class: "grey-pill mono", title: "Checked-out commit" }, `HEAD ${wt.headOid}`),
         wt.ahead > 0 && el("span", { class: "badge ok" }, `↑${wt.ahead}`),
         wt.behind > 0 && el("span", { class: "badge warn" }, `↓${wt.behind}`),
         el(
@@ -7184,7 +7189,8 @@ function openActOnUri(uri) {
       insertMentionIntoActiveComposer(`@session:${s.id}`),
     );
     add("b", "Spawn Sibling Worktree + ACP Session", s.cwd, () => newWorktreeSession(s.cwd));
-    add("m", "Move Session to Workstream…", s.workstreamId ?? "unassigned", () =>
+    const workstream = s.workstreamId ? targetLabel({ type: "workstream", id: s.workstreamId }) : "unassigned";
+    add("m", "Move Session to Workstream…", workstream, () =>
       openMoveWorkstreamSheet([s.id]),
     );
     add("l", "Link to Another Object / PR / URL…", "Bidirectional graph edge (SPC g l)", () =>
