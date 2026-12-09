@@ -1123,7 +1123,7 @@ test("SVG focus-graph node keyboard Enter pivots without bubbling to rail entity
   vm.runInContext('showSlotTab("details")', page);
   await flushMicrotasks();
 
-  // Point rail at s2 while slot displays s1's Graph tab.
+  // Point rail at s2 while slot displays s1's Details tab.
   getState().pointKey = "live:s2";
   const prNode = doc.querySelector('.fg-node[data-entity="object:pr-1"]')!;
   assert.ok(prNode, "expected PR node in focus graph");

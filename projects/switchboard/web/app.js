@@ -135,7 +135,7 @@ const LEADER_GROUPS = {
 
 const SLOT_TABS = [
   ["chat", "Chat", null],
-  ["details", "Graph", "Focus graph, linked PRs, worktree & details"],
+  ["details", "Details", "Summary, relationship graph, IDs, uncommitted paths & linked objects"],
   ["review", "Review", "Review local session commits (SPC s r)"],
 ];
 
@@ -2479,10 +2479,10 @@ function patchSessionHead(head, session, scope, data) {
           {
             type: "button",
             class: "chip",
-            title: `${plural(otherEdges, "more object")} in this session's Graph tab`,
+            title: `${plural(otherEdges, "more linked object")} in this session's Details tab`,
             onclick: () => showSlotTab("details"),
           },
-          `+${otherEdges} in Graph`,
+          `+${otherEdges} more`,
         ),
     ),
   );
