@@ -1157,11 +1157,9 @@ button.grey-pill:hover {
 #graph svg.focused .edge:not(.on), #graph svg.focused .rel:not(.on) { opacity: .35; }
 #graph .edge.on { stroke-width: 3; }
 
-/* Hover / K Detail Card */
+/* Hover / K Detail Card: placeHoverCard sets left and top beside its trigger. */
 #hover-card {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
   width: min(460px, calc(100vw - 32px));
   max-height: min(70vh, 540px);
   overflow-y: auto;

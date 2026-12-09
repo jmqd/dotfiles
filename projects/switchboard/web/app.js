@@ -6599,17 +6599,23 @@ function markTopologySelection() {
 
 // --- Hover & `K`-at-Point Detail Card ---
 
-function showHoverCard(uri, pinned) {
+function showHoverCard(uri, pinned, anchor = null) {
   const entity = state.entities.get(uri);
   const card = $("hover-card");
-  if (!entity) {
+  // A permission request has no card: its row says all there is. The card
+  // of what was pointed at before must not stay.
+  if (!entity || !fillHoverCard(card, entity)) {
     hideHoverCard(true);
     return;
   }
   state.hoverUri = uri;
   state.hoverPinned = pinned;
   card.hidden = false;
+  placeHoverCard(card, anchor);
+}
 
+/** Draws `entity` into the card; false when its kind has no card. */
+function fillHoverCard(card, entity) {
   const closeBtn = el(
     "button",
     { type: "button", class: "btn", onclick: () => hideHoverCard(true) },
@@ -6655,7 +6661,7 @@ function showHoverCard(uri, pinned) {
             el("span", { class: "muted" }, `+${s.objects.filter((e) => !e.main).length} more`),
         ),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "object") {
@@ -6715,7 +6721,7 @@ function showHoverCard(uri, pinned) {
           ),
         ),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "inbox") {
@@ -6759,7 +6765,7 @@ function showHoverCard(uri, pinned) {
         ),
       ),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "workstream") {
@@ -6770,7 +6776,7 @@ function showHoverCard(uri, pinned) {
       ws.summary && el("p", { class: "mt6 m0" }, ws.summary),
       el("div", { class: "slot-meta mt6" }, `${plural(ws.sessions.length, "session")} · ${plural(ws.overlaps, "overlap")}`),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "overlap") {
@@ -6780,7 +6786,7 @@ function showHoverCard(uri, pinned) {
       el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, `Overlap (${ov.severity})`), closeBtn),
       el("p", { class: "mt6 m0" }, ov.details.map(overlapLabel).join(" · ")),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "worktree") {
@@ -6792,7 +6798,7 @@ function showHoverCard(uri, pinned) {
       (wt.modifiedFiles?.length ?? 0) > 0 &&
         el("p", { class: "mono muted mt6 m0" }, wt.modifiedFiles.slice(0, 8).join(", ")),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "artifact") {
@@ -6802,7 +6808,7 @@ function showHoverCard(uri, pinned) {
       el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, art.title), el("span", { class: "grey-pill" }, art.kind), closeBtn),
       el("div", { class: "slot-meta mono mt6" }, art.displayPath),
     );
-    return;
+    return true;
   }
 
   if (entity.kind === "watch") {
@@ -6812,12 +6818,47 @@ function showHoverCard(uri, pinned) {
       el("div", { class: "rail-row" }, el("span", { class: "badge" }, w.status), el("h3", { class: "grow m0" }, w.trigger.condition), closeBtn),
       el("p", { class: "mt6 m0" }, w.rawText),
     );
-    return;
+    return true;
   }
 
-  // A permission request has no card: its row says all there is. The card
-  // of what was pointed at before must not stay.
-  hideHoverCard(true);
+  return false;
+}
+
+// Beside its trigger (to the right, else the left, else below or above) so
+// the pointer can reach it, inside the viewport, and above the composer it
+// would otherwise hide. With no trigger on screen (K on the stage) it takes
+// the stage's top right corner.
+function placeHoverCard(card, anchor) {
+  const gap = 6;
+  const edge = 8;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const { width: w, height: h } = card.getBoundingClientRect();
+  const a = anchor?.isConnected ? anchor.getBoundingClientRect() : null;
+  let left;
+  let top;
+  if (!a) {
+    const stage = $("stage").getBoundingClientRect();
+    left = stage.right - w - edge;
+    top = stage.top + edge;
+  } else if (a.right + gap + w <= vw - edge) {
+    left = a.right + gap;
+    top = a.top;
+  } else if (a.left - gap - w >= edge) {
+    left = a.left - gap - w;
+    top = a.top;
+  } else {
+    left = a.left;
+    top = a.bottom + gap + h <= vh - edge ? a.bottom + gap : a.top - gap - h;
+  }
+  left = Math.max(edge, Math.min(left, vw - w - edge));
+  top = Math.max(edge, Math.min(top, vh - h - edge));
+  const composer = $("slot-0")?.querySelector(".composer")?.getBoundingClientRect();
+  if (composer && composer.width > 0 && left < composer.right && left + w > composer.left && top + h > composer.top - gap) {
+    top = Math.max(edge, composer.top - gap - h);
+  }
+  card.style.left = `${Math.round(left)}px`;
+  card.style.top = `${Math.round(top)}px`;
 }
 
 function hideHoverCard(force = false) {
@@ -8625,7 +8666,7 @@ function movePoint(delta) {
   renderRail();
   const dom = $("rail-list").children[next];
   dom?.scrollIntoView({ block: "nearest" });
-  if (state.hoverPinned && items[next].uri) showHoverCard(items[next].uri, true);
+  if (state.hoverPinned && items[next].uri) showHoverCard(items[next].uri, true, dom);
 }
 
 function activateRailItem(item) {
@@ -8805,8 +8846,9 @@ function executeCommand(cmd) {
     case "hover.toggle":
       if (state.hoverPinned) hideHoverCard(true);
       else {
-        const uri = state.focusPane === "stage" ? nodeUriOf(currentTarget()) : item?.uri;
-        if (uri) showHoverCard(uri, true);
+        const onStage = state.focusPane === "stage";
+        const uri = onStage ? nodeUriOf(currentTarget()) : item?.uri;
+        if (uri) showHoverCard(uri, true, onStage ? null : document.getElementById(domId("rail-item", item.key)));
       }
       break;
     case "entity.openExternal": {
@@ -9270,22 +9312,46 @@ document.addEventListener("click", (e) => {
   }
 });
 
+// A card opens only for a pointer that moved onto its trigger. A click, a key
+// or a closed dialog can put new content under a resting pointer, and that
+// must not open a card nobody pointed at.
+let hoverArmed = false;
+let pointerX = NaN;
+let pointerY = NaN;
+document.addEventListener("mousemove", (e) => {
+  if (e.clientX === pointerX && e.clientY === pointerY) return;
+  pointerX = e.clientX;
+  pointerY = e.clientY;
+  hoverArmed = true;
+});
+for (const type of ["mousedown", "keydown"]) {
+  document.addEventListener(type, () => {
+    hoverArmed = false;
+  }, true);
+}
+
 // Mouse hover detail popover (with 240ms intent delay)
 document.addEventListener("mouseover", (e) => {
   if (state.hoverPinned || state.mode === "picker" || state.mode === "sheet" || state.mode === "leader") return;
-  if (e.target.closest?.("#hover-card")) return;
+  if (e.target.closest?.("#hover-card")) {
+    // Reaching the card cancels the hide that leaving its trigger started.
+    clearTimeout(hoverTimer);
+    return;
+  }
   const target = e.target.closest?.("[data-entity]");
   if (!target) return;
   clearTimeout(hoverTimer);
   const uri = target.dataset.entity;
-  hoverTimer = setTimeout(() => showHoverCard(uri, false), 240);
+  hoverTimer = setTimeout(() => {
+    if (hoverArmed) showHoverCard(uri, false, target);
+  }, 240);
 });
 document.addEventListener("mouseout", (e) => {
   if (state.hoverPinned) return;
   const related = e.relatedTarget;
   if (related?.closest?.("#hover-card") || related?.closest?.("[data-entity]")) return;
   clearTimeout(hoverTimer);
-  hoverTimer = setTimeout(() => hideHoverCard(false), 180);
+  hoverTimer = setTimeout(() => hideHoverCard(false), 300);
 });
 
 // The text style.css cuts short with an ellipsis or a line clamp. While it

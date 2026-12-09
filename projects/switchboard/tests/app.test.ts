@@ -247,6 +247,7 @@ class FakeElement extends FakeNode {
   scrolledBy: Array<{ top: number }> = [];
   scrolledTo: Array<{ top: number }> = [];
   scrolledIntoView = 0;
+  style: Record<string, string> = {};
   lastFocusOptions: { preventScroll?: boolean } | undefined = undefined;
   onclick: Handler | null = null;
   onsubmit: Handler | null = null;
@@ -1032,6 +1033,8 @@ async function bootApp(options: {
       const idx = rafQueue.findIndex((item) => item.id === id);
       if (idx !== -1) rafQueue.splice(idx, 1);
     },
+    innerWidth: 1280,
+    innerHeight: 800,
     console,
   };
   ctx.window = ctx;
@@ -1167,6 +1170,7 @@ test("modals trap Tab focus, label #sheet-title, cancel hover timer, and restore
 
   // Hover an entity to start the 240ms hover timer, then immediately open Help sheet.
   const railItem = doc.querySelector('#rail-list [data-entity]')!;
+  railItem.dispatchEvent(new FakeEvent("mousemove", { bubbles: true, clientX: 10, clientY: 10 }));
   railItem.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
   vm.runInContext("openHelpSheet()", page);
   runTimers(500);
@@ -1317,6 +1321,55 @@ test("opening the leader menu closes the hover card", async () => {
   fireKey(doc.getElementById("rail-list")!, " ");
   assert.equal(getState().mode, "leader");
   assert.equal(hoverCard.hidden, true, "the which-key menu must not draw over a card left open");
+});
+
+test("the hover card stays open while the pointer crosses over to it", async () => {
+  const { doc, page, runTimers } = await bootApp();
+  const trigger = doc.querySelector("#rail-list [data-entity]")!;
+  vm.runInContext(`showHoverCard(${JSON.stringify(trigger.dataset.entity)}, false)`, page);
+  const hoverCard = doc.getElementById("hover-card")!;
+  const inCard = hoverCard.firstElementChild!;
+  // Leaving the trigger for the gap starts the hide; reaching the card must cancel it.
+  trigger.dispatchEvent(new FakeEvent("mouseout", { bubbles: true, relatedTarget: doc.body }));
+  inCard.dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+  runTimers(500);
+  assert.equal(hoverCard.hidden, false);
+
+  inCard.dispatchEvent(new FakeEvent("mouseout", { bubbles: true, relatedTarget: doc.body }));
+  runTimers(500);
+  assert.equal(hoverCard.hidden, true);
+});
+
+test("the hover card opens beside what the pointer moved onto, never under a resting pointer", async () => {
+  const { doc, runTimers, fireKey } = await bootApp();
+  const hoverCard = doc.getElementById("hover-card")!;
+  const railList = doc.getElementById("rail-list")!;
+  const trigger = () => railList.querySelector("[data-entity]")!;
+  const hover = () => {
+    trigger().dispatchEvent(new FakeEvent("mouseover", { bubbles: true }));
+    runTimers(500);
+  };
+
+  // A key press redraws the rail under the resting pointer: no card.
+  trigger().dispatchEvent(new FakeEvent("mousemove", { bubbles: true, clientX: 40, clientY: 20 }));
+  fireKey(railList, "j");
+  hover();
+  assert.equal(hoverCard.hidden, true);
+
+  trigger().dispatchEvent(new FakeEvent("mousemove", { bubbles: true, clientX: 41, clientY: 20 }));
+  hover();
+  assert.equal(hoverCard.hidden, false);
+  // Every fake rect is 0..200 × 0..50, so the card sits right of its trigger, inside the viewport margin.
+  assert.equal(hoverCard.style.left, "206px");
+  assert.equal(hoverCard.style.top, "8px");
+
+  hoverCard.firstElementChild!.dispatchEvent(new FakeEvent("mouseout", { bubbles: true, relatedTarget: doc.body }));
+  runTimers(500);
+  assert.equal(hoverCard.hidden, true);
+  // Nor does a click, or the dialog it closes, open one.
+  railList.dispatchEvent(new FakeEvent("mousedown", { bubbles: true }));
+  hover();
+  assert.equal(hoverCard.hidden, true);
 });
 
 test("topology view scrolls #topology-view on stage nav and gates nav.right section unfold on rail focus", async () => {
