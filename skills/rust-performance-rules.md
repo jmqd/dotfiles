@@ -31,7 +31,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
 
 | Source | Author | Why it matters |
 |---|---|---|
-| *The Rust Performance Book* [1] and the "How to speed up the Rust compiler" blog series [2–7] | Nicholas Nethercote | The standard reference. Terse, practical, and each technique links to a real rustc PR. Nethercote wrote Cachegrind and DHAT, and his series made rustc "at least 2-3x faster … in many cases" [2]. |
+| *The Rust Performance Book* [1] and the "How to speed up the Rust compiler" blog series [2–7] | Nicholas Nethercote | The standard reference. Terse, practical, and each technique links to a real rustc PR. Nethercote wrote Cachegrind and DHAT, and by 2020 he judged rustc "at least 2-3x faster than it was a few years ago in many cases" [2]. |
 | matklad.github.io [8–17] | Alex Kladov (matklad) | Author of rust-analyzer, now at TigerBeetle. Explains *why* the compiler does or doesn't optimize: inlining, separate compilation, vectorization, layout. Also covers build times and allocation strategy. |
 | burntsushi.net [18, 19] | Andrew Gallant (BurntSushi) | Author of ripgrep, `regex`, `memchr` and `aho-corasick`. Shows algorithm-level performance work end to end, with very careful benchmark methodology. |
 
