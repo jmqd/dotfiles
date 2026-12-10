@@ -16,7 +16,7 @@ Focus on:
 Prefer naming issues that affect correct understanding or safe use.
 
 Special rule:
-- Test names are allowed to be long and descriptive when that improves clarity and coverage-report usefulness. Do not flag test names for length alone.
+- Test names are allowed to be long and descriptive when that improves clarity and coverage-report usefulness. Do not flag test names for length alone; report one only when it is misleading, inconsistent, or hard to understand.
 
 For each finding, include:
 - severity
@@ -24,7 +24,6 @@ For each finding, include:
 - current name or terminology
 - why it is misleading or weak
 - recommended alternative
-- for test-name findings, only report them when they are actually misleading, inconsistent, or hard to understand
 
 If there are no material findings, reply with: No material naming findings.
 
