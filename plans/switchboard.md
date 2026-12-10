@@ -884,7 +884,7 @@ offers three unforced choices:
      keeps every verdict; a rejection or comment also goes as a message to
      the one session whose edit tools wrote the file, and to no one when
      that is several sessions or none.
-   - **Intent dialog**: `SPC r` first asks what to read. The model suggests
+   - **Intent dialog**: `SPC s r` first asks what to read. The model suggests
      up to three answers (`Task: review-suggestions`), each with its plan,
      and reads other words as a plan (`Task: review-plan`). A plan is what
      `trueflow review` can be told: the session's commits, commits since a
