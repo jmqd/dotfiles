@@ -73,7 +73,7 @@ page. There is no markup.
 
 Every section has `type` and `title`. `intro` (a muted line under the title)
 is optional on all of them. `new_page: true` starts the section on a new
-page; photos, plans and maps do so by default (`new_page: false` stops it).
+page; otherwise only the first section after the cover does.
 
 ### `table`: labelled facts
 
