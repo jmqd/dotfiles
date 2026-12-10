@@ -155,9 +155,9 @@ Push uses outbound HTTPS through Apple/Google/Mozilla infrastructure; encrypted
 payloads contain machine/session titles and up to 160 characters of the latest
 assistant response, with whitespace collapsed. If the transcript ends with a user
 message or tool result, or the response is empty, only the session title is shown.
-Response previews may appear on your phone's lock screen. Replies while busy are
-queued as follow-ups. Stop
-interrupts the existing agent. Questions and approvals remain terminal-only.
+Response previews may appear on your phone's lock screen. Replies sent while the
+agent is working are queued as follow-ups. **Stop** interrupts the existing
+agent. Questions and approvals remain terminal-only.
 The browser shows recent user/assistant text and tool output, not full history or
 image previews. Disconnected sessions disappear; stale replies are rejected.
 
