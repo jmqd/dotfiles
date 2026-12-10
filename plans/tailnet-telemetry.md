@@ -144,8 +144,8 @@ or exactly-once metric delivery based on configuration alone.
 
 If the tested disk buffer cannot meet the agreed contract, return with explicit
 alternatives and tradeoffs. **Do not silently substitute memory-only buffering.**
-A memory-only mode would require acceptance of gaps across collector restarts
-and sufficiently long outages.
+A memory-only mode loses samples across collector restarts and long outages;
+the owner must accept those gaps first.
 
 Acceptance: a concrete capability report and a demonstrated, bounded delivery
 contract for the pinned collector version, with limitations stated explicitly.
