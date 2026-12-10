@@ -115,8 +115,8 @@ before you start.
   advice, no assessment, no guesses. What the agent claims stays the agent's
   claim ("From the agent").
 - **Leave nothing out.** Every field, caption and photo of the listing is in
-  the brochure or is listed as omitted with a reason. The build enforces
-  this.
+  the brochure or is listed as omitted with a reason. The build stops on a
+  photo that is neither, and warns about a field that no row names.
 - **Numbers are copied, then converted.** Keep the listing's figure and add
   the conversion: `409.22 m² (123.78 tsubo)`, `¥488,000,000 (4億8,800万円)`,
   `40.4 jō (about 65 m²)`. Dates become `June 2006`; era years become
