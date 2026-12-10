@@ -21,13 +21,21 @@ require_macos() {
 	fi
 }
 
+# HM_PROFILE=work selects the work Mac profile; see bin/hm-switch.sh.
 detect_flake_ref() {
-	case "$arch_name" in
-	arm64)
+	if [[ "$arch_name" != arm64 ]]; then
+		echo "Unsupported macOS architecture: $arch_name" >&2
+		exit 1
+	fi
+	case "${HM_PROFILE:-full}" in
+	full)
 		printf '%s#macos-aarch64\n' "$checkout_dir"
 		;;
+	work)
+		printf '%s#work-macos-aarch64\n' "$checkout_dir"
+		;;
 	*)
-		echo "Unsupported macOS architecture: $arch_name" >&2
+		echo "Unsupported HM_PROFILE: $HM_PROFILE (expected full or work)" >&2
 		exit 1
 		;;
 	esac

@@ -584,6 +584,15 @@ git clone https://github.com/jmqd/dotfiles.git ~/src/dotfiles
 bash ~/src/dotfiles/bin/hm-switch.sh
 ```
 
+On the work Mac, set `HM_PROFILE=work` for the first switch (or prefix
+`bash` with it in the bootstrap pipe). The work profile exports
+`HM_PROFILE=work`, so later `just switch` runs select `#work-macos-aarch64`
+and skip personal-only modules such as the Xcode install.
+
+```bash
+HM_PROFILE=work bash ~/src/dotfiles/bin/hm-switch.sh
+```
+
 Binaries come only from `cache.nixos.org` and the Nix installer's defaults.
 Earlier versions of this repo also trusted the Nix community binary cache. On a
 Mac that was set up then, remove it once:

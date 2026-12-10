@@ -156,7 +156,31 @@ if [[ $status -ne 73 ]] ||
 	exit 1
 fi
 
-# 5. Invalid automatic profile selection must stop before Home Manager runs.
+# 5. HM_PROFILE=work on a Mac picks the work target without an explicit ref,
+#    so the personal profile (and its Xcode install) never runs there.
+: >"$args_log"
+set +e
+output="$(
+	PATH="$tmp_dir/bin:$PATH" \
+		HM_TEST_ARGS_LOG="$args_log" \
+		HOME="/Users/jmq" \
+		USER="jmq" \
+		HM_USER="" \
+		HM_BOOTSTRAP_USER="" \
+		HM_PROFILE="work" \
+		bash "$repo_root/bin/hm-switch.sh" 2>&1
+)"
+status=$?
+set -e
+
+if [[ $status -ne 73 ]] || ! grep -Fxq "${repo_root}#work-macos-aarch64" "$args_log"; then
+	printf '%s\n' "$output" >&2
+	cat "$args_log" >&2
+	printf 'expected HM_PROFILE=work to select work-macos-aarch64\n' >&2
+	exit 1
+fi
+
+# 6. Invalid automatic profile selection must stop before Home Manager runs.
 export test_os=Linux
 for test_arch in x86_64 aarch64; do
 	export test_arch

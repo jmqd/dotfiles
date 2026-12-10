@@ -53,11 +53,29 @@ linux_profile_suffix() {
 	esac
 }
 
+# Darwin profiles: full (personal Mac) or work. The work profile exports
+# HM_PROFILE=work, so later switches on that machine stay on it.
+darwin_target() {
+	case "$home_profile" in
+	full)
+		printf '%s\n' "macos-aarch64"
+		;;
+	work)
+		printf '%s\n' "work-macos-aarch64"
+		;;
+	*)
+		echo "Unsupported HM_PROFILE on macOS: $home_profile (expected full or work)" >&2
+		exit 1
+		;;
+	esac
+}
+
 detect_flake_ref() {
-	local profile_suffix
+	local profile_suffix target
 	case "${os_name}:$(uname -m)" in
 	Darwin:arm64)
-		printf '%s\n' "${repo_root}#macos-aarch64"
+		target="$(darwin_target)" || return
+		printf '%s\n' "${repo_root}#${target}"
 		;;
 	Linux:aarch64)
 		profile_suffix="$(linux_profile_suffix)" || return
