@@ -11,7 +11,7 @@ Primary objectives:
 - retire the old `/etc/nixos/configuration.nix` symlink workflow
 
 ## Current State
-Today the repo has:
+When this plan was written, the repo had:
 - `homeConfigurations` in `flake.nix`
 - no `nixosConfigurations` yet
 - old Linux system config in `nixos/configuration.nix`
