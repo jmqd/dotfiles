@@ -123,7 +123,7 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
   by hand, 3 of Haiku's 57 suggestions had a plan that differed from their
   words, against 1 of Opus's 30. With thinking on, Haiku was no quicker:
   3.4 s for 5.5 at `low`, about 14 s for 4.5 at `minimal`. So suggestions are
-  asked of the one model unless `suggestModel` names another.
+  asked of the main model (`--model`) unless `suggestModel` names another.
 - **Turso locks its file per process.** One switchboard process owns a state
   directory at a time.
 
@@ -895,7 +895,7 @@ offers three unforced choices:
      (`/api/sessions/{id}/review?plan=`, `/review/plan`,
      `/review/suggestions`). Suggestions can be asked of a model of their
      own (`--suggest-model`, `services.switchboard.suggestModel`), since
-     someone waits on them; left out, the one model answers both.
+     someone waits on them; without it, the main model answers both.
 7. **Phase 7 — Sessions started from the keyboard**:
    - **New session (`SPC s n`, also `SPC a n`)**: a picker asks which
      harness runs it, then a dialog asks where it works and what it is told
