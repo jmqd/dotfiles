@@ -36,7 +36,7 @@
 ## Emacs cleanup
 - [ ] Inventory any remaining `.doom.d/` assumptions and delete/archive stale Doom config if it is truly unused.
 - [ ] Document handcrafted Emacs parity gaps only if they still matter in practice.
-- [ ] Make the launchd/systemd Emacs service and `emacs-handcrafted-client` use one server socket. The service serves `server`, the client connects to `handcrafted`, so the first `$EDITOR` call after login cold-starts a second daemon (8-20 s measured under load).
+- [x] Make the launchd/systemd Emacs service and `emacs-handcrafted-client` use one server socket. The service serves `server`, the client connects to `handcrafted`, so the first `$EDITOR` call after login cold-starts a second daemon (8-20 s measured under load).
 
 ## Pi / review tooling
 - [ ] Decide whether to add opinionated pi style defaults beyond the current agent config.
