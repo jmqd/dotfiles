@@ -54,7 +54,7 @@ You edit the queue. You are not a third reader adding flags.
   is said to rest on it. Find callers with the language server or a search.
 - Keep a flag both readers raised. Keep a flag one reader raised only if it
   passes the brief's test when you check it. When a reader failed, every
-  flag is of that kind: say the queue rests on one reading.
+  flag comes from one reader: say the queue rests on one reading.
 - Drop what could be fixed in place, what names no alternative, and repeats.
 - Join the stories, the call lists and the lists of names and shapes into
   one of each. Mark a call you could not confirm.
