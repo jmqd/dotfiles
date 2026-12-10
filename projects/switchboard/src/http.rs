@@ -1303,6 +1303,17 @@ impl Message {
     fn expanded(&self) -> &str {
         self.expanded.as_deref().unwrap_or(&self.typed)
     }
+
+    /// Whether the message is one of the commands Switchboard carries out as
+    /// a control for the session it names.
+    fn is_typed_control(&self) -> bool {
+        control::slash_command(&self.typed).is_some_and(|command| {
+            matches!(
+                control::typed_control(command.name, command.args, false),
+                Some(TypedOutcome::Control(_))
+            )
+        })
+    }
 }
 
 /// What the page asks of a running session other than a message.
@@ -1611,7 +1622,9 @@ async fn deliver_prompt(
             resumed: true,
         });
     }
-    if when_held == WhenHeld::Refuse {
+    // A control for a terminal's session would act on the fork instead, and
+    // leave the terminal's copy superseded.
+    if when_held == WhenHeld::Refuse || message.is_typed_control() {
         return Err(unconnected());
     }
     let auto_fork = shared
@@ -1746,7 +1759,7 @@ pub async fn deliver_watch_prompt(
     {
         Ok(delivered) => Ok(delivered.session),
         Err(Undelivered::Unanswered) => Err("session did not answer".into()),
-        Err(why) => Err(why.reason()),
+        Err(why @ (Undelivered::Refused(..) | Undelivered::TerminalOnly(_))) => Err(why.reason()),
     }
 }
 
@@ -2225,12 +2238,14 @@ async fn tell_owner(
                     text,
                     id,
                 },
-                Err(why) => Feedback::Undelivered {
-                    session_id: recipient,
-                    reason: why.reason(),
-                    text,
-                    id,
-                },
+                Err(why @ (Undelivered::Refused(..) | Undelivered::TerminalOnly(_))) => {
+                    Feedback::Undelivered {
+                        session_id: recipient,
+                        reason: why.reason(),
+                        text,
+                        id,
+                    }
+                }
             }
         }
         owner @ (Owner::Shared { .. } | Owner::Unknown) => Feedback::Unsent { owner, text, id },
@@ -3028,7 +3043,7 @@ async fn dispatch_action(
                             "error": "session did not answer",
                         }));
                     }
-                    Some(Err(why)) => {
+                    Some(Err(why @ (Undelivered::Refused(..) | Undelivered::TerminalOnly(_)))) => {
                         results.push(json!({
                             "session": sid,
                             "ok": false,

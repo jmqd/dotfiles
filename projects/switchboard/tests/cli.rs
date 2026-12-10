@@ -1944,13 +1944,14 @@ fn slash_commands_typed_for_a_terminal_session_become_controls_or_are_refused() 
 
     std::thread::scope(|scope| {
         // omp's extension API would send `/compact` to the model as text, so
-        // Switchboard has the terminal compact, focused on the words typed.
-        let sent = scope.spawn(|| say("/compact keep the API notes"));
+        // Switchboard has the terminal compact, focused on the words typed:
+        // a mention stays as typed rather than becoming its context.
+        let sent = scope.spawn(|| say("/compact keep @session:s1 notes"));
         let command = extension.answer(json!({"ok": true}));
         assert_eq!(command["action"], "control");
         assert_eq!(
             command["control"],
-            json!({"kind": "compact", "instructions": "keep the API notes"})
+            json!({"kind": "compact", "instructions": "keep @session:s1 notes"})
         );
         assert_eq!(sent.join().unwrap().0, 200);
 
@@ -8623,6 +8624,33 @@ fn concurrent_prompts_to_external_live_tui_spawn_only_one_fork() {
         pids.lines().count(),
         1,
         "expected only one ACP agent process, got: {pids}"
+    );
+}
+
+#[test]
+fn a_control_for_a_terminal_session_without_the_extension_is_refused_not_forked() {
+    let world = World::new();
+    world.session("s-ext", "External terminal", &[user("u1", "start")]);
+    world.hold(&["s-ext"]);
+    let agent = world.acp_agent(AcpAgent::default());
+    let server = world.serve();
+    let _ = server.wait_for(|g| session(g, "s-ext")["controlMode"] == "externalLiveTui");
+
+    // Compacting a fork would leave the terminal's own session as it was,
+    // and mark it superseded.
+    let (status, why) = server.post(
+        "/api/actions",
+        json!({"type": "sessionPrompt", "session": "s-ext", "text": "/compact keep notes"}),
+    );
+    assert_eq!(
+        (status, why.as_str()),
+        (409, "the session is not connected to switchboard")
+    );
+    assert!(
+        fs::read_to_string(&agent.pids)
+            .unwrap_or_default()
+            .is_empty(),
+        "no omp may start for a control"
     );
 }
 
