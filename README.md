@@ -507,8 +507,8 @@ curl -s -H "Authorization: Bearer $(switchboard login-url | sed 's/.*#token=//')
 switchboard act pin <session-id> https://github.com/owner/repo/pull/1
 ```
 
-Home Manager runs `switchboard serve` at login when locally packaged CLIs are
-enabled (`services.switchboard.enable`). State lives in a
+Home Manager runs `switchboard serve` at login when `services.switchboard.enable`
+is set; it defaults to `jmq.packageSets.customCli.enable`. State lives in a
 [Turso](https://github.com/tursodatabase/turso) database under
 `~/.local/state/switchboard`; moving that directory away costs a rescan and a
 new sign-in. The database cleans itself once a day: it drops rows unused for
