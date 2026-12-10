@@ -209,7 +209,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 
 ## 6. Transport security
 
-1. **TLS-1** **Refuse SSL and TLS 1.0 and 1.1. Use TLS 1.2 as the floor and prefer 1.3.** "Implementations MUST NOT negotiate TLS version 1.0", and they "MUST prefer to negotiate TLS 1.3 over earlier versions" [11 §3.1.1]. Two later RFCs tighten this for new protocols (see reference 11).
+1. **TLS-1** **Refuse SSL and TLS 1.0 and 1.1. Use TLS 1.2 as the floor and prefer 1.3.** "Implementations MUST NOT negotiate TLS version 1.0", and they "MUST prefer to negotiate TLS 1.3 over earlier versions" [11 §3.1.1]. Two later RFCs tighten this: new protocols must support TLS 1.3, and TLS 1.2 must not use static RSA or finite-field Diffie-Hellman suites (see reference 11).
 2. **TLS-2** **Never fall back to plaintext.** Set "a strict local policy that forbids use of plaintext in the absence of a negotiated TLS channel" [11 §3.2]. APIs "should fail requests made over unencrypted HTTP connections instead of redirecting them" [4 TLS]; with a silent redirect, "the leakage of sensitive data goes undiscovered" [3 4.1.2].
 3. **TLS-3** **Offer only forward-secret, authenticated cipher suites.** "Implementations MUST NOT negotiate RC4 cipher suites", and they "MUST support and prefer to negotiate cipher suites offering forward secrecy" [11 §4.1].
 4. **TLS-4** **Start from a maintained profile.** TLSRef's Intermediate profile is the "recommended configuration for a general-purpose server"; Modern is for clients "that support TLS 1.3, with no need for backwards compatibility" [12]. Pin generated configuration to a versioned guideline file; the rolling one "may change without warning" [12].
