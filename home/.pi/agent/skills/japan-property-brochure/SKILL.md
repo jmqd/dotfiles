@@ -81,7 +81,8 @@ python3 SKILL/scripts/brochure maps DIR      # aerial photograph and area map
   new capture: a photo keeps its id, and new photos take new ids.
 - **`photos`** downloads politely and checks robots.txt for each image host.
   A photo it reports as failed must be saved from the browser and registered
-  with `brochure add-photo DIR FILE --id pNNN`, or accounted for later.
+  with `brochure add-photo DIR FILE --id pNNN`, or listed in `omitted_photos`
+  with a reason.
 - **`sheets`**: read every `DIR/sheets/sheet-NN.png`. This is how you see all
   the photos. Then open at full size each floor plan, lot plan,
   specification sheet and map in `DIR/photos/`, because you will transcribe
