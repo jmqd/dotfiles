@@ -457,10 +457,12 @@ same sessions, with no headings, legend or grouping, and was hard to read.
 
 ## Security
 
-- Session transcripts are untrusted input. Model calls run with `--no-tools`,
-  so injected text can at worst corrupt a label or fabricate an object that is
-  marked inferred. The page inserts model output and excerpts as text, the SVG
-  is escaped by the server, and links come only from the extractor.
+- Session transcripts are untrusted input. Most model calls run with
+  `--no-tools`, so injected text can at worst corrupt a label or fabricate an
+  object that is marked inferred. Two go further: leverage readers run with
+  tools that read the repository, and a watch delivers a model-written prompt
+  into its target session. The page inserts model output and excerpts as text,
+  the SVG is escaped by the server, and links come only from the extractor.
 - The page returns transcript text, which can hold secrets, and can type into
   sessions that run tools without asking. Being a process on this machine is
   therefore not enough: every request but the page's own three files must
