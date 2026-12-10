@@ -272,7 +272,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 5. **PAR-5** **Take a lock once per batch, not once per element,** unless that raises contention [13 §Amortize lock acquisition].
 6. **PAR-6** **Shard contended structures.** Sharding a cache 16 ways roughly doubled throughput under load. Pick shard bits that the inner hash table does not reuse [13 §Reduce contention by sharding].
 7. **PAR-7** **Do not let threads write the same cache line.** An atomic counter written by many threads "effectively serializes accesses"; accumulate per thread and merge. Pad separate per-thread data onto separate lines, and do not hard-code the line size [11 §13-6]. Padding grows objects, so confirm the gain [13 §Reduce false sharing].
-8. **PAR-8** **When code does not scale, check frequency and shared resources first.** More active cores run at a lower clock, and memory bandwidth and the last-level cache are shared. With frequency boost off, one program's 16-thread scaling went from 38% to 69% [11 §13-3].
+8. **PAR-8** **When code does not scale, check frequency and shared resources first.** More active cores run at a lower clock, and memory bandwidth and the last-level cache are shared. With frequency boost off, one program's 16-thread scaling (speedup divided by thread count) went from 38% to 69% [11 §13-3].
 9. **PAR-9** **Split work dynamically and do not oversubscribe.** On uneven cores, pinned threads with static partitions leave a long tail on the slow cores. High time spent preempted signals too many threads [11 §13-4, §13-1].
 
 ---
