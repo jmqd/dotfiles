@@ -6,7 +6,7 @@ Nothing here has been measured. Under `PRIN-1`, every item stays a candidate unt
 
 ## Summary
 
-Both crates are I/O- and subprocess-bound. The rule families for CPU-bound code found nothing to change: `BOUNDS`, `SIMD`, `INLINE`, `LAYOUT` (except one item), `CONC` and `STD`. All the real candidates are algorithm-level or "call it less" changes, mostly in `flow search`, plus one streaming hot path in omp-phone and a few build-time dependency cuts.
+Both crates are I/O- and subprocess-bound. The rule families for CPU-bound code found nothing to change in `BOUNDS`, `SIMD`, `INLINE` and `LAYOUT`, and one item each in `CONC` (F8) and `STD` (P2). All the real candidates are algorithm-level or "call it less" changes, mostly in `flow search`, plus one streaming hot path in omp-phone and a few build-time dependency cuts.
 
 | # | Change | Crate | Rules | Path | Confidence | Effort | Behavior change |
 |---|---|---|---|---|---|---|---|
