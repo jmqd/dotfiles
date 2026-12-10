@@ -8,7 +8,8 @@ command with the field at fault.
 ## How a property is judged
 
 Listings of one house are grouped first, then the house is judged once. Each
-criterion gives one of four results, and the worst decides the status:
+criterion passes, is near, is unknown or fails, and the worst result decides
+the status (fail, then unknown, then near):
 
 | Status | Meaning |
 |---|---|
