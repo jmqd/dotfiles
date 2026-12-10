@@ -299,12 +299,20 @@ const composerTransformBusy = new Set(); // sessionId
 /** The text box of each reply form on the page. */
 const composerBoxes = new WeakMap();
 
+/** The reply form whose box holds session `sessionId`'s draft, or null when none is shown. */
+function shownComposer(sessionId) {
+  return (
+    [...document.querySelectorAll(".composer")].find(
+      (form) => composerBoxes.get(form)?.input.dataset.sessionId === sessionId,
+    ) ?? null
+  );
+}
+
 /** Puts `text` in a session's reply box, whether the box is shown or not,
  * after anything already typed there. */
 function draftInto(sessionId, text, sep = "\n\n") {
-  const box = [...document.querySelectorAll(".composer")]
-    .map((form) => composerBoxes.get(form))
-    .find((shown) => shown?.input.dataset.sessionId === sessionId);
+  const form = shownComposer(sessionId);
+  const box = form && composerBoxes.get(form);
   const held = (box ? box.value() : drafts.get(sessionId)) ?? "";
   const next = held.includes(text)
     ? held
@@ -312,7 +320,10 @@ function draftInto(sessionId, text, sep = "\n\n") {
       ? `${held}${held.endsWith(" ") || held.endsWith("\n") ? "" : sep}${text}`
       : text;
   drafts.set(sessionId, next);
-  if (box) box.set(next);
+  if (box) {
+    box.set(next);
+    drawComposerAids(form);
+  }
 }
 
 let hoverTimer = null;
@@ -518,7 +529,8 @@ async function daemonAction(payload, opts = {}) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (!opts.quiet) notifyError(data.error ?? `Action failed (${response.status})`);
-      return { ok: false, error: data.error };
+      // `code` names a refusal the caller may answer, such as `terminalOnly`.
+      return { ok: false, error: data.error, code: data.code };
     }
     return { ok: true, data };
   } catch {
@@ -2408,6 +2420,49 @@ function chatBody(chat) {
   return body?.dataset.mode === `chat:${chat.key}` ? body : null;
 }
 
+/**
+ * What omp says of a session's run, from its terminal or from the daemon
+ * running it: the model, the thinking level, the plan and goal modes, which
+ * only a terminal reports, and the follow-ups it holds until the turn ends.
+ */
+function sessionRun(sid) {
+  const link = state.links.get(sid);
+  const hosted = state.acp.sessions.find((s) => s.session === sid);
+  return {
+    model: link?.model ?? hosted?.model ?? null,
+    thinking: link?.thinking ?? hosted?.thinking ?? null,
+    modes: link?.modes ?? null,
+    queued: link?.queued?.length ? link.queued : (hosted?.queued ?? []),
+  };
+}
+
+/** A plan or goal mode as a badge, or null while it is off. */
+function runModeBadge(mode, status) {
+  switch (status) {
+    case undefined:
+    case "inactive":
+      return null;
+    case "active":
+      return el("span", { class: "badge ok", title: `${mode} mode is on` }, mode);
+    case "paused":
+      return el("span", { class: "badge warn", title: `${mode} mode is paused` }, `${mode} paused`);
+    default:
+      throw new Error(`unknown ${mode} mode status ${status}`);
+  }
+}
+
+/** The model and thinking level a session runs with, and its plan and goal modes, as pills. */
+function sessionRunPills(run) {
+  const model = run.model && run.model.slice(run.model.lastIndexOf("/") + 1);
+  const title = [run.model && `Model: ${run.model}`, run.thinking && `Thinking: ${run.thinking}`].filter(Boolean);
+  return [
+    (model || run.thinking) &&
+      el("span", { class: "grey-pill", title: title.join("\n") }, [model, run.thinking].filter(Boolean).join(" · ")),
+    runModeBadge("plan", run.modes?.plan),
+    runModeBadge("goal", run.modes?.goal),
+  ].filter(Boolean);
+}
+
 function patchSessionHead(head, session, scope, data) {
   const objectsById = new Map(data.objects.map((o) => [o.id, o]));
   const sessionOverlaps =
@@ -2420,6 +2475,7 @@ function patchSessionHead(head, session, scope, data) {
     const o = objectsById.get(e.object);
     return [e.object, e.kind, o?.label, o?.state, o?.ciState, o?.reviewDecision, o?.unresolvedThreads];
   });
+  const run = sessionRun(session.id);
   const sig = JSON.stringify([
     session.id,
     session.title,
@@ -2439,6 +2495,7 @@ function patchSessionHead(head, session, scope, data) {
     sessionOverlaps.length,
     state.slot.tab,
     state.navStack.map((c) => `${c.type}:${c.id}`),
+    [run.model, run.thinking, run.modes],
   ]);
   if (head.dataset.sig === sig) return;
   head.dataset.sig = sig;
@@ -2470,6 +2527,7 @@ function patchSessionHead(head, session, scope, data) {
         "div",
         { class: "slot-head-controls" },
         ...sessionGreyPills(session, null, false),
+        ...sessionRunPills(run),
         session.supersededBy &&
           el(
             "button",
@@ -2665,16 +2723,36 @@ async function loadEarlierTurns(target, session) {
   if (body) drawPaneChat(body, latestSession, target.scope, true);
 }
 
+/** The `seq` of the last omp command output the user dismissed, by session. */
+const dismissedCommandOutput = new Map();
+
+/**
+ * What omp last printed for a slash command it ran itself in a session the
+ * daemon runs, as `{seq, text}`, or null once the user dismissed it. omp
+ * says it outside the conversation, so the transcript never holds it.
+ */
+function commandOutputShown(sid) {
+  const output = state.acp.sessions.find((s) => s.session === sid)?.commandOutput;
+  return output && output.seq > (dismissedCommandOutput.get(sid) ?? -Infinity) ? output : null;
+}
+
 function drawPaneChat(body, session, scope, grewAbove) {
   const current = paneChat;
   if (!current?.turns) return;
-  const linkInfo = state.links.get(session.id);
+  const { queued } = sessionRun(session.id);
+  const output = commandOutputShown(session.id);
+  const redraw = () => {
+    const shown = chatBody(current);
+    current.drawn = null;
+    if (shown) drawPaneChat(shown, session, scope, false);
+  };
   const drawn = JSON.stringify([
     current.turnsVersion,
     current.earlier,
     current.failed,
     session.activity,
-    linkInfo?.queued?.length ? linkInfo.queued : null,
+    queued,
+    output,
     fullEntriesVersion,
   ]);
   if (current.drawn === drawn) return;
@@ -2706,19 +2784,40 @@ function drawPaneChat(body, session, scope, grewAbove) {
         scope,
         turn,
         turn === last && session.activity === "working",
-        () => {
-          const shown = chatBody(current);
-          current.drawn = null;
-          if (shown) drawPaneChat(shown, session, scope, false);
-        },
+        redraw,
       ),
     ),
-    linkInfo?.queued?.length > 0 &&
+    queued.length > 0 &&
       el(
         "div",
         { class: "turn user" },
         el("div", { class: "who" }, "Queued follow-up"),
-        linkInfo.queued.map((q) => renderMarkdown(q)),
+        queued.map((q) => renderMarkdown(q)),
+      ),
+    output &&
+      el(
+        "div",
+        { class: "turn command-output" },
+        el(
+          "div",
+          { class: "who" },
+          "omp:",
+          el(
+            "button",
+            {
+              type: "button",
+              class: "notice-close",
+              title: "Dismiss",
+              "aria-label": "Dismiss omp's output",
+              onclick: () => {
+                dismissedCommandOutput.set(session.id, output.seq);
+                redraw();
+              },
+            },
+            "×",
+          ),
+        ),
+        el("pre", {}, output.text),
       ),
     current.failed &&
       loadFailedNode(`Could not read the conversation (${current.failed}).`, () =>
@@ -2960,6 +3059,157 @@ function mentionsAt(text, caret) {
   };
 }
 
+// --- Slash Commands & Magic Words ---
+
+/**
+ * What `GET /api/sessions/{id}/commands` gave, by session, as `{at,
+ * commands, loading}`: when it was loaded, the list or null before the
+ * first answer, and whether a load is out.
+ */
+const commandCatalogs = new Map();
+// How long a session's commands and the magic words are kept before they are asked for again.
+const CATALOG_TTL_MS = 60_000;
+
+/**
+ * The slash commands session `sid` knows, or null until they are loaded. A
+ * missing or stale list is loaded again, and the reply box of the session
+ * lists it when it arrives. Asking may start an omp process for a terminal
+ * session, so it is asked only while a command is being typed.
+ */
+function commandCatalog(sid) {
+  const held = commandCatalogs.get(sid);
+  const fresh = held && (held.loading || Date.now() - held.at < CATALOG_TTL_MS);
+  if (!fresh) void loadCommandCatalog(sid, held?.commands ?? null);
+  return held?.commands ?? null;
+}
+
+async function loadCommandCatalog(sid, stale) {
+  const entry = { at: 0, commands: stale, loading: true };
+  commandCatalogs.set(sid, entry);
+  let data = null;
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/commands`);
+    data = response.ok ? await response.json() : null;
+  } catch {
+    data = null;
+  }
+  // The session was opened again meanwhile, which asked for the list afresh.
+  if (commandCatalogs.get(sid) !== entry) return;
+  // A failed load is tried again when the list is next stale, not on every key.
+  const commands = Array.isArray(data?.commands) ? data.commands : (stale ?? []);
+  commandCatalogs.set(sid, { at: Date.now(), commands, loading: false });
+  const form = shownComposer(sid);
+  if (form) composerBoxes.get(form).refresh();
+}
+
+/**
+ * The user's magic words from `GET /api/magic-words`, as `{at, words,
+ * loading}` like a session's commands. They are the same for every session.
+ */
+let magicWordsHeld = { at: 0, words: null, loading: false };
+
+/** The magic words omp knows, or null until they are loaded; a missing or stale list is loaded again. */
+function knownMagicWords() {
+  const held = magicWordsHeld;
+  if (!held.loading && Date.now() - held.at >= CATALOG_TTL_MS) void loadMagicWords(held.words);
+  return held.words;
+}
+
+async function loadMagicWords(stale) {
+  magicWordsHeld = { at: 0, words: stale, loading: true };
+  let data = null;
+  try {
+    const response = await fetch("/api/magic-words");
+    data = response.ok ? await response.json() : null;
+  } catch {
+    data = null;
+  }
+  // A failed load is tried again when the list is next stale, not on every key.
+  const words = Array.isArray(data?.magicWords) ? data.magicWords : (stale ?? []);
+  magicWordsHeld = { at: Date.now(), words, loading: false };
+  for (const form of document.querySelectorAll(".composer")) drawComposerAids(form);
+}
+
+/** The badge that says who runs a command typed on the page; the agent's own need none. */
+function commandRunsBadge(runs) {
+  switch (runs) {
+    case "agent":
+      return null;
+    case "switchboard":
+      return "Switchboard";
+    case "terminal":
+      return "terminal only";
+    default:
+      throw new Error(`unknown command runner ${runs}`);
+  }
+}
+
+/**
+ * What completes the slash command typed at the start of a reply to
+ * session `sid`: the commands the session knows whose name or an alias
+ * starts with what is typed. Nothing is listed until the session's
+ * commands are loaded.
+ */
+function commandsAt(sid, text, caret) {
+  const span = findSlashSpan(text, caret);
+  const commands = span && sid ? commandCatalog(sid) : null;
+  if (!commands) return null;
+  return {
+    items: rankCommands(commands, span.query)
+      .slice(0, 12)
+      .map(({ command, alias }) => ({
+        name: command.name,
+        token: `/${command.name}`,
+        hint: [command.hint, alias && `as /${alias}`].filter(Boolean).join(" "),
+        label: "",
+        note: command.description,
+        badge: commandRunsBadge(command.runs),
+      })),
+    take: (item) => {
+      const put = applySlashCommand(text, span, item.name);
+      return { text: put.text, caret: put.cursor };
+    },
+  };
+}
+
+/**
+ * A command the terminal alone can run, refused when sent to a session, by
+ * session: `{text, id}`, the draft that was refused and the id that names
+ * its paste. The reply box offers to paste it into the terminal for as long
+ * as it holds that draft.
+ */
+const terminalOnlyDrafts = new Map();
+
+/**
+ * Draws what the reply box `form` shows of its draft: the magic words in
+ * it, each in omp's colors, and the offer to paste a command into the
+ * terminal. Only omp reads magic words, so other agents' drafts show none.
+ */
+function drawComposerAids(form) {
+  const box = composerBoxes.get(form);
+  const sid = box.input.dataset.sessionId;
+  const text = box.value();
+  const reads = sid && box.input.dataset.harness === "omp" && text.trim() && !box.input.disabled;
+  const known = reads ? knownMagicWords() : null;
+  const words = known ? findMagicWords(text, known) : [];
+  const row = form.querySelector(".magic-words");
+  const sig = JSON.stringify(words);
+  if (row.dataset.sig !== sig) {
+    row.dataset.sig = sig;
+    row.hidden = words.length === 0;
+    fill(
+      row,
+      words.map((magic) => {
+        const chip = el("span", { class: "magic-word", title: "Magic word: omp adds its instructions to this turn" }, magic.word);
+        chip.style.backgroundImage = magicWordGradient(magic);
+        return chip;
+      }),
+    );
+  }
+  const offer = sid ? terminalOnlyDrafts.get(sid) : null;
+  form.querySelector(".composer-paste").hidden = !offer || offer.text !== text;
+}
+
 /**
  * What was sent to session `sid`, oldest first, as far back as its
  * conversation is loaded, without a prompt repeated right after itself. A
@@ -3012,6 +3262,17 @@ function buildComposerNode() {
   const statusEl = el("span", { class: "composer-status", role: "status" });
   const stopBtn = el("button", { type: "button", class: "btn bad", hidden: true }, "Stop");
   const sendBtn = el("button", { type: "submit", class: "btn primary" }, "Send");
+  const pasteBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn composer-paste",
+      hidden: true,
+      title: "Put this command in the terminal's own composer, where it runs",
+    },
+    "Paste into terminal",
+  );
+  const magicRow = el("div", { class: "magic-words", hidden: true, "aria-label": "Magic words in this reply" });
 
   const runTransform = async () => {
     const sid = textarea.dataset.sessionId;
@@ -3048,6 +3309,7 @@ function buildComposerNode() {
           drafts.set(sid, data.transformed);
           if (stillShown) {
             box.set(data.transformed);
+            drawComposerAids(form);
             statusEl.textContent = `Transformed (${(data.steps ?? []).map((s) => s.name).join(" → ")})`;
             renderTransformPreview(transformBox, revertBtn, sid);
           }
@@ -3068,6 +3330,10 @@ function buildComposerNode() {
     const sid = textarea.dataset.sessionId;
     if (sid) drafts.set(sid, textarea.value);
   };
+  const onInput = () => {
+    keepDraft();
+    drawComposerAids(form);
+  };
   const box = textBox({
     lines: "many",
     rows: 2,
@@ -3076,13 +3342,16 @@ function buildComposerNode() {
     placeholder: "Reply…",
     submit: "send",
     also: { label: "transform", run: () => void runTransform() },
-    hints: [["@", "mention"]],
-    complete: mentionsAt,
+    hints: [
+      ["/", "command"],
+      ["@", "mention"],
+    ],
+    complete: (text, caret) => commandsAt(textarea.dataset.sessionId, text, caret) ?? mentionsAt(text, caret),
     // The reply box stands at the foot of the page.
     over: true,
     mode: () => (!modeSelect.hidden && modeSelect.value === "steer" ? "steer" : "insert"),
     onSubmit: () => form.requestSubmit(),
-    onInput: keepDraft,
+    onInput,
     history: () => sentPrompts(textarea.dataset.sessionId),
     onBlur: keepDraft,
     onFocus: () => {
@@ -3108,6 +3377,7 @@ function buildComposerNode() {
     const held = sid ? transformHistory.get(sid) : null;
     if (!sid || !held) return;
     box.set(held.original);
+    drawComposerAids(form);
     drafts.set(sid, held.original);
     transformHistory.delete(sid);
     statusEl.textContent = "Reverted to original draft.";
@@ -3131,6 +3401,52 @@ function buildComposerNode() {
     const sid = textarea.dataset.sessionId;
     if (!sid) return;
     await daemonAction({ type: "sessionAbort", session: sid });
+  });
+  // The terminal runs a command typed into its own composer, so a command
+  // only it can run is put there for the user to send.
+  pasteBtn.addEventListener("click", async () => {
+    const sid = textarea.dataset.sessionId;
+    const text = textarea.value;
+    const offer = sid ? terminalOnlyDrafts.get(sid) : null;
+    if (!offer || offer.text !== text || pasteBtn.disabled) return;
+    pasteBtn.disabled = true;
+    statusEl.textContent = "Pasting into the terminal…";
+    let error = null;
+    // Whether the paste may have landed although no answer said so.
+    let unknown = false;
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "paste", text, id: offer.id }),
+      });
+      if (!response.ok) {
+        unknown = response.status === 504;
+        error = (await response.json().catch(() => ({}))).error ?? `the daemon answered ${response.status}`;
+      }
+    } catch {
+      unknown = true;
+      error = "the daemon did not answer";
+    }
+    pasteBtn.disabled = false;
+    const shown = textarea.dataset.sessionId === sid;
+    if (error) {
+      // Trying again after an unknown outcome repeats the id, so a paste
+      // that did land is not pasted twice; after a refusal it is a new paste.
+      if (!unknown && terminalOnlyDrafts.get(sid) === offer) {
+        terminalOnlyDrafts.set(sid, { text, id: crypto.randomUUID() });
+      }
+      if (shown) statusEl.textContent = `Not pasted: ${error}`;
+      return;
+    }
+    terminalOnlyDrafts.delete(sid);
+    attempts.delete(sid);
+    drafts.delete(sid);
+    if (shown) {
+      box.set("");
+      statusEl.textContent = "Pasted: it is waiting in the terminal's composer.";
+      drawComposerAids(form);
+    }
   });
 
   const form = el(
@@ -3168,10 +3484,12 @@ function buildComposerNode() {
             attempts.delete(sid);
             drafts.delete(sid);
             transformHistory.delete(sid);
+            terminalOnlyDrafts.delete(sid);
             if (shown) {
               box.set("");
               statusEl.textContent = "";
               renderTransformPreview(transformBox, revertBtn, sid);
+              drawComposerAids(form);
             }
             if (res.data?.sessionId && res.data.sessionId !== sid) {
               await untilListed(res.data.sessionId);
@@ -3180,8 +3498,13 @@ function buildComposerNode() {
                 openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
               }
             }
-          } else if (shown) {
-            statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
+          } else {
+            // The draft stays, to be pasted into the terminal or changed.
+            if (res.code === "terminalOnly") terminalOnlyDrafts.set(sid, { text, id: crypto.randomUUID() });
+            if (shown) {
+              statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
+              drawComposerAids(form);
+            }
           }
         } finally {
           composerSendBusy.delete(sid);
@@ -3192,11 +3515,12 @@ function buildComposerNode() {
     },
     transformBox,
     box.node,
+    magicRow,
   );
   // One line under the box: how the reply is delivered and transformed,
   // what became of it, the keys, and the buttons.
   box.foot.prepend(modeSelect, pipeSelect, transformBtn, revertBtn, statusEl);
-  box.foot.append(stopBtn, sendBtn);
+  box.foot.append(pasteBtn, stopBtn, sendBtn);
   composerBoxes.set(form, box);
   return form;
 }
@@ -3266,6 +3590,9 @@ function patchComposerNode(form, session, scope) {
       drafts.set(textarea.dataset.sessionId, textarea.value);
     }
     textarea.dataset.sessionId = session.id;
+    // A session's commands are asked for afresh each time it is opened.
+    commandCatalogs.delete(session.id);
+    textarea.dataset.harness = session.harness;
     box.set(drafts.get(session.id) ?? "");
     statusEl.textContent = composerSendBusy.has(session.id)
       ? "Sending…"
@@ -3321,6 +3648,7 @@ function patchComposerNode(form, session, scope) {
   ) {
     statusEl.textContent = "";
   }
+  drawComposerAids(form);
 }
 
 // --- Review Tab (SPC r) ---

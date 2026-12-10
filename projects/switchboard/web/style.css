@@ -690,6 +690,15 @@ button.grey-pill:hover {
   margin: 7px 0;
 }
 .turn .who { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 3px; }
+/* What omp printed for a command it ran itself, outside the conversation. */
+.turn.command-output { color: var(--muted); }
+.turn.command-output .who { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.turn.command-output pre {
+  margin: 0;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .inline-link {
   font: inherit;
   color: var(--accent);
@@ -966,19 +975,42 @@ button.grey-pill:hover {
 .textbox-menu li {
   padding: 6px 11px;
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 2px;
   font-size: 12px;
   cursor: pointer;
 }
 .textbox-menu li.is-picked, .textbox-menu li:hover { background: var(--point-bg); }
+.textbox-menu-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .textbox-menu-token {
+  flex: none;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   color: var(--accent);
   font-weight: 600;
 }
-.textbox-menu-label { flex: 1; }
+.textbox-menu-label { flex: 1; min-width: 0; }
+.textbox-menu-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+.textbox-menu .textbox-menu-badge { flex: none; max-width: none; }
+/* What a completion is, under it, cut to two lines. */
+.textbox-menu-note {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+}
 /* The line under a box: what it says, the keys it answers to, and what
    the place it stands in adds. It takes no room while it shows nothing. */
 .textbox-foot {
@@ -1022,6 +1054,20 @@ button.grey-pill:hover {
   text-overflow: ellipsis;
 }
 .composer .textbox-hint + .textbox-hint { margin-left: 8px; }
+/* The magic words of a reply, drawn in the colors omp gives them. */
+.magic-words { display: flex; flex-wrap: wrap; gap: 6px; }
+.magic-word {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+}
 
 /* Review of a session's commits */
 .review-head { display: flex; flex-direction: column; gap: 3px; margin-bottom: 10px; }

@@ -60,6 +60,7 @@ class FakeNode {
     return this.children.filter((c) => c instanceof FakeNode).length;
   }
   setAttribute() {}
+  removeAttribute() {}
   append(...nodes: (FakeNode | string)[]) {
     this.children.push(...nodes);
   }

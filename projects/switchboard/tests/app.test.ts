@@ -1930,6 +1930,221 @@ test("shared composer isolates busy state, gates fork navigation, protects in-fl
   assert.ok(app.doc.activeElement === ta);
 });
 
+const sessionCommands = {
+  commands: [
+    { name: "compact", description: "Compact the context", hint: "[focus]", source: "builtin", runs: "switchboard" },
+    { name: "effort", aliases: ["thinking"], hint: "[level]", source: "builtin", runs: "switchboard" },
+    { name: "share", description: "Share the session", source: "builtin", runs: "terminal" },
+    { name: "review", source: "skill", runs: "agent" },
+  ],
+};
+
+test("the reply box completes a session's slash commands, shows its magic words, and pastes a terminal-only command into the terminal", async () => {
+  const g = sampleGraph();
+  // The first paste times out without saying whether it landed.
+  const pasteAnswers = [
+    { ok: false, status: 504, json: async () => ({ error: "the terminal did not answer" }) },
+    { ok: true, status: 204 },
+  ];
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/sessions/s1/commands") return { ok: true, status: 200, json: async () => sessionCommands };
+      if (url === "/api/magic-words") {
+        return { ok: true, status: 200, json: async () => ({ magicWords: [{ word: "ultrathink", hue: [0, 330] }] }) };
+      }
+      if (url === "/api/sessions/s1/control") return pasteAnswers.shift()!;
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.type === "sessionPrompt" && body.text === "/share") {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ error: "/share runs only in the terminal", code: "terminalOnly", command: "share" }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  const form = app.doc.querySelector("#slot-0 > .composer")!;
+  const ta = form.querySelector("textarea")!;
+  const menu = form.querySelector(".textbox-menu")!;
+  const statusEl = form.querySelector(".composer-status")!;
+  const pasteBtn = form.querySelector(".composer-paste")!;
+  const type = (text: string) => {
+    ta.value = text;
+    ta.selectionStart = text.length;
+    ta.selectionEnd = text.length;
+    ta.dispatchEvent(new FakeEvent("input"));
+  };
+  const options = () => menu.children.filter((c): c is FakeElement => c instanceof FakeElement);
+  const calls = (url: string) => app.fetchCalls.filter((c) => c.url === url);
+  const chips = form.querySelector(".magic-words")!;
+
+  // Magic words show for prose, without asking the session for its commands.
+  ta.focus();
+  type("please ultrathink, not `ultrathink`");
+  await app.flushMicrotasks();
+  assert.equal(chips.hidden, false);
+  assert.deepEqual(
+    chips.children.map((c) => (c as FakeElement).textContent),
+    ["ultrathink"],
+  );
+  assert.match((chips.children[0] as FakeElement).style.backgroundImage, /^linear-gradient\(90deg, hsl\(0 90% 62%\)/);
+  assert.equal(calls("/api/sessions/s1/commands").length, 0, "commands are asked for only once one is typed");
+
+  type("/");
+  assert.equal(menu.hidden, true, "nothing is listed before the session's commands arrive");
+  assert.equal(ta.getAttribute("aria-expanded"), "false");
+  await app.flushMicrotasks();
+  assert.equal(calls("/api/sessions/s1/commands").length, 1);
+  assert.equal(menu.hidden, false);
+  assert.equal(ta.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(
+    options().map((o) => [o.getAttribute("role"), o.querySelector(".textbox-menu-token")!.textContent]),
+    [
+      ["option", "/compact"],
+      ["option", "/effort"],
+      ["option", "/share"],
+      ["option", "/review"],
+    ],
+  );
+  assert.equal(options()[0].querySelector(".textbox-menu-note")!.textContent, "Compact the context");
+  assert.equal(options()[0].querySelector(".grey-pill")!.textContent, "Switchboard");
+  assert.equal(options()[2].querySelector(".grey-pill")!.textContent, "terminal only");
+  assert.equal(options()[3].querySelector(".grey-pill"), null, "the agent's own commands need no badge");
+  app.fireKey(ta, "ArrowDown");
+  assert.equal(ta.getAttribute("aria-activedescendant"), options()[1].id);
+  // An alias finds the command it stands for, and Enter takes it.
+  type("/thi");
+  assert.deepEqual(
+    options().map((o) => o.querySelector(".textbox-menu-token")!.textContent),
+    ["/effort"],
+  );
+  const take = app.fireKey(ta, "Enter");
+  assert.equal(take.defaultPrevented, true);
+  assert.equal(ta.value, "/effort ");
+  assert.equal(menu.hidden, true);
+  assert.equal(app.fetchCalls.filter((c) => c.url === "/api/actions").length, 0, "taking a command sends nothing");
+
+  // Esc closes the list and stays in INSERT.
+  type("/");
+  assert.equal(menu.hidden, false);
+  app.fireKey(ta, "Escape");
+  assert.equal(menu.hidden, true);
+  assert.equal(ta.getAttribute("aria-expanded"), "false");
+  assert.equal(app.getState().mode, "insert");
+
+  // A command only the terminal runs is refused, kept, and offered to the terminal.
+  type("/share");
+  app.fireKey(ta, "Escape");
+  form.requestSubmit();
+  await app.flushMicrotasks();
+  assert.equal(ta.value, "/share");
+  assert.match(statusEl.textContent, /Not sent: \/share runs only in the terminal/);
+  assert.equal(pasteBtn.hidden, false);
+  pasteBtn.click();
+  await app.flushMicrotasks();
+  assert.match(statusEl.textContent, /Not pasted: the terminal did not answer/);
+  assert.equal(ta.value, "/share");
+  assert.equal(pasteBtn.hidden, false);
+  // Trying again names the same paste, so one that did land is not pasted twice.
+  pasteBtn.click();
+  await app.flushMicrotasks();
+  const pastes = calls("/api/sessions/s1/control").map((c) => JSON.parse(String(c.init?.body)));
+  assert.equal(pastes.length, 2);
+  assert.deepEqual(pastes[0], { kind: "paste", text: "/share", id: pastes[0].id });
+  assert.equal(typeof pastes[0].id, "string");
+  assert.equal(pastes[1].id, pastes[0].id);
+  assert.equal(ta.value, "");
+  assert.match(statusEl.textContent, /waiting in the terminal's composer/);
+  assert.equal(pasteBtn.hidden, true);
+
+  // Only omp reads magic words.
+  vm.runInContext('openTarget({ type: "session", id: "s2", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  type("please ultrathink");
+  assert.equal(chips.hidden, true);
+});
+
+test("the session header shows the model, thinking level and modes, and the chat shows what a daemon-run session holds queued", async () => {
+  const app = await bootApp();
+  await app.flushMicrotasks();
+  const head = () => app.doc.querySelector("#slot-0 > .slot-head")!.textContent;
+  const body = () => app.doc.querySelector("#slot-0 > .slot-body")!.textContent;
+
+  app.getState().links = new Map([
+    [
+      "s1",
+      {
+        session: "s1",
+        working: false,
+        model: "anthropic/claude-opus-4-5",
+        thinking: "high",
+        modes: { plan: "active", goal: "paused" },
+      },
+    ],
+  ]);
+  vm.runInContext("render()", app.page);
+  assert.match(head(), /claude-opus-4-5 · high/);
+  assert.match(head(), /plan/);
+  assert.match(head(), /goal paused/);
+
+  app.getState().links = new Map();
+  app.getState().acp = {
+    sessions: [
+      {
+        session: "s1",
+        working: true,
+        supportsSteering: true,
+        protocol: "ompRpc",
+        model: "openai/gpt-5",
+        thinking: "medium",
+        queued: ["then run the tests"],
+      },
+    ],
+    permissions: [],
+  };
+  vm.runInContext("render()", app.page);
+  assert.match(head(), /gpt-5 · medium/);
+  assert.doesNotMatch(head(), /plan/);
+  assert.match(body(), /Queued follow-up/);
+  assert.match(body(), /then run the tests/);
+});
+
+test("omp's output for a command it ran shows under the turns as plain text until dismissed, and newer output shows again", async () => {
+  const app = await bootApp();
+  await app.flushMicrotasks();
+  const block = () => app.doc.querySelector("#slot-0 > .slot-body .command-output");
+  const printed = (seq: number, text: string) => {
+    app.getState().acp = {
+      sessions: [{ session: "s1", working: false, protocol: "ompRpc", commandOutput: { seq, text } }],
+      permissions: [],
+    };
+    vm.runInContext("render()", app.page);
+  };
+
+  printed(3, "<b>Context</b> 12% used\n  system 4k");
+  const shown = block()!;
+  assert.match(shown.querySelector(".who")!.textContent, /^omp:/);
+  const pre = shown.querySelector("pre")!;
+  assert.equal(pre.textContent, "<b>Context</b> 12% used\n  system 4k");
+  assert.equal(pre.querySelector("b"), null, "the output is text, not markup");
+
+  shown.querySelector("button")!.click();
+  assert.equal(block(), null);
+  // The same output, sent again with the next update, stays dismissed.
+  printed(3, "<b>Context</b> 12% used\n  system 4k");
+  assert.equal(block(), null);
+
+  printed(4, "Usage: 3 requests");
+  assert.equal(block()!.querySelector("pre")!.textContent, "Usage: 3 requests");
+});
+
 test("review note preserves element and caret across updates, disables while recording, and resets mode on detach", async () => {
   let releaseVerdict!: () => void;
   let verdictCalls = 0;

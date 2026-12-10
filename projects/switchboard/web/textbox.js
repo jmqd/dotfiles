@@ -162,6 +162,9 @@ function textBoxOneLine(text) {
   return text.replace(/\s*[\r\n]+\s*/g, " ");
 }
 
+// Names each box's list of completions, which its options are named after.
+let textBoxCount = 0;
+
 // --- Drawing ---
 
 /**
@@ -183,8 +186,10 @@ function textBoxOneLine(text) {
  *   complete(text, caret)
  *                what could complete the word at the caret, as `{items,
  *                take}`, or null when nothing there can be completed. Each
- *                of `items` is `{token, label, badge}`, and `take(item)`
- *                gives the text with it put in, as `{text, caret}`.
+ *                of `items` is `{token, label, badge, hint, note}`, where
+ *                `hint` says what follows the token and `note`, shown on
+ *                a line of its own, says more, and `take(item)` gives the
+ *                text with it put in, as `{text, caret}`.
  *   over         completions are listed over what stands above the box,
  *                not under it: for a box at the foot of the page
  *   keeps()      whether what is typed is worth keeping now; while the box
@@ -200,10 +205,10 @@ function textBoxOneLine(text) {
  * stands in. A box that keeps what was typed stops that Esc too, so a second
  * Esc is needed to leave what it stands in.
  *
- * Returns `{node, input, foot, value, set, focus, suggest, status}`: the
- * element to place, the field itself, the line under it, where the place
- * the box stands in may put controls of its own, and what reads and
- * changes the box.
+ * Returns `{node, input, foot, value, set, focus, suggest, status,
+ * refresh}`: the element to place, the field itself, the line under it,
+ * where the place the box stands in may put controls of its own, and what
+ * reads and changes the box.
  */
 function createTextBox(options) {
   const lines = options.lines === "many" ? "many" : "one";
@@ -233,8 +238,17 @@ function createTextBox(options) {
   field.append(mirror, input);
 
   const listed = make("ul", "textbox-menu");
+  textBoxCount += 1;
+  listed.id = `textbox-menu-${textBoxCount}`;
   listed.setAttribute("role", "listbox");
   listed.hidden = true;
+  // A box that completes words is a combobox whose popup is the list.
+  if (options.complete) {
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-controls", listed.id);
+    input.setAttribute("aria-expanded", "false");
+  }
   const offered = make("ul", "textbox-suggestions");
   const said = make("span", "textbox-status");
   said.setAttribute("role", "status");
@@ -316,22 +330,43 @@ function createTextBox(options) {
     mirror.scrollLeft = input.scrollLeft;
 
     const menuSig = menu
-      ? JSON.stringify([menu.at, menu.items.map((item) => [item.token, item.label, item.badge ?? ""])])
+      ? JSON.stringify([
+          menu.at,
+          menu.items.map((item) => [item.token, item.label, item.badge ?? "", item.hint ?? "", item.note ?? ""]),
+        ])
       : "";
     if (menuSig !== lastMenuSig) {
       lastMenuSig = menuSig;
       listed.replaceChildren(
         ...(menu ? menu.items : []).map((item, index) => {
           const row = make("li", index === menu.at ? "is-picked" : "");
+          row.id = `${listed.id}-${index}`;
+          row.setAttribute("role", "option");
+          row.setAttribute("aria-selected", String(index === menu.at));
+          // The token, its hint and the badge keep to one line; the note
+          // goes under them, so a narrow list squeezes neither.
+          const line = make("span", "textbox-menu-line");
           const token = make("span", "textbox-menu-token");
           token.textContent = item.token;
+          line.append(token);
+          if (item.hint) {
+            const hint = make("span", "textbox-menu-hint");
+            hint.textContent = item.hint;
+            line.append(hint);
+          }
           const label = make("strong", "textbox-menu-label");
           label.textContent = item.label;
-          row.append(token, label);
+          line.append(label);
           if (item.badge) {
-            const badge = make("span", "grey-pill");
+            const badge = make("span", "grey-pill textbox-menu-badge");
             badge.textContent = item.badge;
-            row.append(badge);
+            line.append(badge);
+          }
+          row.append(line);
+          if (item.note) {
+            const note = make("span", "textbox-menu-note");
+            note.textContent = item.note;
+            row.append(note);
           }
           // Before the field loses the caret to the press.
           row.addEventListener("mousedown", (e) => {
@@ -342,7 +377,13 @@ function createTextBox(options) {
         }),
       );
       listed.hidden = !menu;
-      if (menu) listed.querySelector(".is-picked")?.scrollIntoView({ block: "nearest" });
+      if (options.complete) input.setAttribute("aria-expanded", String(Boolean(menu)));
+      if (menu) {
+        input.setAttribute("aria-activedescendant", `${listed.id}-${menu.at}`);
+        listed.querySelector(".is-picked")?.scrollIntoView({ block: "nearest" });
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
     }
 
     const offeredRows = ghost && ghost.candidates.length > 1 ? textBoxReach(ghost) : [];
@@ -552,6 +593,12 @@ function createTextBox(options) {
     status: (text, tone) => {
       said.textContent = text;
       said.className = `textbox-status${tone ? ` is-${tone}` : ""}`;
+    },
+    /** Lists the completions again, for when what `complete` knows has changed. */
+    refresh: () => {
+      if (menuShut || document.activeElement !== input) return;
+      menu = completing();
+      draw();
     },
   };
 }

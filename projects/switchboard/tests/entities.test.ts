@@ -23,6 +23,11 @@ const buildMentionCandidates = fromPage("buildMentionCandidates");
 const filterOrderless = fromPage("filterOrderless");
 const diffTransformLines = fromPage("diffTransformLines");
 const inboxPrimaryOption = fromPage("inboxPrimaryOption");
+const findSlashSpan = fromPage("findSlashSpan");
+const rankCommands = fromPage("rankCommands");
+const applySlashCommand = fromPage("applySlashCommand");
+const findMagicWords = fromPage("findMagicWords");
+const magicWordGradient = fromPage("magicWordGradient");
 
 test("detects @mention tokens at cursor boundaries and ignores email addresses", () => {
   assert.deepEqual(findMentionSpan("Check @pr#4", 11), {
@@ -89,4 +94,103 @@ test("computes line diffs and picks primary allow option for inbox items", () =>
     ],
   });
   assert.equal(opt.optionId, "allow");
+});
+
+test("a slash command is completed only while the caret is in the first word of a draft that starts with /", () => {
+  assert.deepEqual(findSlashSpan("/", 1), { end: 1, query: "" });
+  assert.deepEqual(findSlashSpan("/eff", 4), { end: 4, query: "eff" });
+  // The query is what stands before the caret; the whole word is replaced.
+  assert.deepEqual(findSlashSpan("/effort high", 3), { end: 7, query: "ef" });
+  assert.equal(findSlashSpan("/effort high", 9), null, "the caret is in the arguments");
+  assert.equal(findSlashSpan(" /effort", 2), null, "the draft does not start with /");
+  assert.equal(findSlashSpan("please /effort", 14), null);
+  assert.equal(findSlashSpan("/Users/me/notes.md", 6), null, "a path is not a command");
+  assert.equal(findSlashSpan("/effort", 0), null, "the caret stands before the /");
+});
+
+test("commands are ranked exact name, exact alias, name prefix, alias prefix, keeping the session's order", () => {
+  const commands = [
+    { name: "model", aliases: ["models"], runs: "switchboard" },
+    { name: "effort", aliases: ["thinking"], runs: "switchboard" },
+    { name: "mcp", runs: "terminal" },
+    { name: "memory", runs: "agent" },
+    { name: "m", runs: "agent" },
+    { name: "think-hard", aliases: [], runs: "agent" },
+  ];
+  const ranked = (query: string) =>
+    rankCommands(commands, query).map((r: { command: { name: string }; alias: string | null }) =>
+      r.alias ? `${r.command.name}(${r.alias})` : r.command.name,
+    );
+  assert.deepEqual(ranked(""), ["model", "effort", "mcp", "memory", "m", "think-hard"]);
+  // The exact name beats the others that start with it, which keep their order.
+  assert.deepEqual(ranked("m"), ["m", "model", "mcp", "memory"]);
+  assert.deepEqual(ranked("Mo"), ["model"], "case aside");
+  // An exact alias beats a name that only starts with what is typed.
+  assert.deepEqual(ranked("models"), ["model(models)"]);
+  assert.deepEqual(ranked("thi"), ["think-hard", "effort(thinking)"]);
+  assert.deepEqual(ranked("thinking"), ["effort(thinking)"]);
+  assert.deepEqual(ranked("zzz"), []);
+});
+
+test("taking a command puts its name in place of the typed word with one space after it", () => {
+  assert.deepEqual(applySlashCommand("/eff", findSlashSpan("/eff", 4), "effort"), { text: "/effort ", cursor: 8 });
+  // The arguments already typed stay, with the space before them.
+  assert.deepEqual(applySlashCommand("/thi high", findSlashSpan("/thi high", 4), "effort"), {
+    text: "/effort high",
+    cursor: 8,
+  });
+});
+
+test("magic words are found in prose only, with omp's boundaries, in the order they appear", () => {
+  const words = [
+    { word: "ultrathink", hue: [0, 330] },
+    { word: "chillax", hue: [180, 235], lightness: [62, 45] },
+  ];
+  const found = (text: string) => findMagicWords(text, words).map((w: { word: string }) => w.word);
+  assert.deepEqual(found("chillax, then ultrathink."), ["chillax", "ultrathink"]);
+  assert.deepEqual(found("Ultrathink ULTRATHINK"), [], "only the exact lowercase word");
+  assert.deepEqual(found("ultrathinking preultrathink"), [], "part of a longer word");
+  for (const text of [
+    "src/ultrathink",
+    "ultrathink/x",
+    "a.ultrathink",
+    "ultrathink.rs",
+    "mod::ultrathink",
+    "ultrathink()",
+    "x-ultrathink",
+    "ultrathink_x",
+    "\\ultrathink",
+  ]) {
+    assert.deepEqual(found(text), [], `${text} is a name, not prose`);
+  }
+  // A sentence may end on the word, and brackets and quotes stand outside it.
+  assert.deepEqual(found("go. ultrathink. (ultrathink) \"chillax\""), ["ultrathink", "chillax"]);
+  assert.deepEqual(found("¿ultrathink?"), ["ultrathink"]);
+});
+
+test("magic words in fenced code blocks and inline code spans do not count", () => {
+  const words = [{ word: "ultrathink", hue: [0, 330] }];
+  const found = (text: string) => findMagicWords(text, words).map((w: { word: string }) => w.word);
+  assert.deepEqual(found("run `ultrathink` here"), []);
+  assert.deepEqual(found("run ``a ` ultrathink`` here"), []);
+  assert.deepEqual(found("```\nultrathink\n```"), []);
+  assert.deepEqual(found("~~~~ text\nultrathink\n~~~\nstill code\n~~~~\n"), []);
+  // A fence that is never closed runs to the end.
+  assert.deepEqual(found("```sh\nultrathink"), []);
+  // A backtick run with no closing run of its length is text.
+  assert.deepEqual(found("a ` ultrathink"), ["ultrathink"]);
+  assert.deepEqual(found("```\ncode\n```\nnow ultrathink"), ["ultrathink"]);
+  // A backtick fence's info string holds no backtick, so this line is inline code.
+  assert.deepEqual(found("```x`ultrathink` ultrathink"), ["ultrathink"]);
+});
+
+test("a magic word is drawn over its hue range, at omp's default lightness when it names none", () => {
+  assert.equal(
+    magicWordGradient({ word: "jevify", hue: [300, 420] }),
+    "linear-gradient(90deg, hsl(300 90% 62%), hsl(330 90% 62%), hsl(0 90% 62%), hsl(30 90% 62%), hsl(60 90% 62%))",
+  );
+  assert.equal(
+    magicWordGradient({ word: "chillax", hue: [180, 236], lightness: [62, 46] }),
+    "linear-gradient(90deg, hsl(180 90% 62%), hsl(194 90% 58%), hsl(208 90% 54%), hsl(222 90% 50%), hsl(236 90% 46%))",
+  );
 });
