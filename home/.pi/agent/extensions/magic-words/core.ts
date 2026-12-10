@@ -175,6 +175,24 @@ const PERSONAREVIEW_NOTICE = [
 	"Unless the user asked you to apply the changes, stay review-only and offer to apply them in the reported order. Keep the PR worktree until they answer; if they decline, remove a worktree you created with `git worktree remove`. When applying to a PR in a worktree you created, first run `gh pr checkout <N>` without `--detach` inside it, which moves it onto the PR's local branch at the same head; edit and commit only in the PR's worktree, and keep it. Follow the reported order, verify each change with the repository's relevant checks, and commit each coherent change on its own following the repository's commit conventions. Report the branch, worktree path, and commits. Do not push, comment on, or post to GitHub unless the user asks.",
 ].join("\n");
 
+const WRITINGREVIEW_NOTICE = [
+	"The user invoked the `writingreview` keyword for a multi-agent persona review of their writing, merged into one ordered, coherent set of suggested edits.",
+	"",
+	"Scope: text the user pasted in this message, else the files or paths they named, else a PR they gave (its description plus the prose in its diff: docs, comments, commit messages), else the prose in the local work in progress (uncommitted and unpushed changes to docs, comments, and commit messages). Do not fetch or check out anything to read it. State the scope, the intended reader if the text or user says, and the word count.",
+	"",
+	"1. Review: launch one read-only subagent per persona, all in one parallel batch. Give each the full text (or its paths), the intended reader, and its lens. Each stays in its lens and returns findings that quote the exact passage (with `file:line` when there is one), name the problem, give a concrete rewrite, and rate severity and high or medium confidence, or says it found nothing. Judge by the persona's stated rules, not an imitation of their voice. No edits.",
+	"   - George Orwell: plain, honest words. Cut words that add nothing; prefer the short everyday word to jargon or a long word; use the active voice; replace stale metaphors and stock phrases; flag vague language that hides a weak or missing claim.",
+	"   - Joseph M. Williams: sentence structure. Make the actors the subjects and the actions the verbs (turn nominalizations back into verbs); put old information before new; put the important point at the end of the sentence, where it gets stress; keep subjects short and close to their verbs; state each paragraph's and the document's point early; keep topic strings consistent so the text coheres.",
+	"   - Steven Pinker: the curse of knowledge. Find undefined terms and acronyms, skipped steps, and abstractions with no concrete example; flag excessive hedging, signposting, and metadiscourse; check that the text shows the reader something they can see and that the argument flows from paragraph to paragraph.",
+	"   - Brian Kernighan: technical clarity and correctness. Check that names, commands, flags, code samples, paths, numbers, and units are accurate and consistent (verify against the code or `--help` without side effects); that examples are small, correct, and the simplest that teach the point; that one term means one thing throughout; and that the structure and headings match how a reader will use the text. Flag cleverness that costs clarity.",
+	"   - Dan Luu: evidence. Every claim should be measured, cited, or labeled as inference or opinion. Flag generalizations stated as laws, missing trade-offs and counterexamples, numbers without source or conditions, anecdotes presented as data, and claims the text implies were checked but were not.",
+	"2. Merge: check every finding against the text yourself before keeping it. Drop what you cannot confirm, nits, and preferences that contradict the user's own writing rules or the repository's conventions. Never change a technical fact or the author's meaning without confirming it. Collapse duplicates and record which personas raised each.",
+	"3. Synthesize in a second pass: treat the findings as constraints on one revision, not a list of patches. Where personas pull against each other (Orwell's brevity versus Pinker's added example, Luu's caveats versus a clear assertion), pick the edit that satisfies the most concerns and name the trade-off. Fold overlapping edits into one, drop edits a larger restructuring makes moot, and order the result from structure (point, order, sections) down to sentences and words.",
+	"4. Report: the scope and any persona whose review failed; then an ordered list of high-confidence edits, most important first, each with where (quoted passage or `file:line`), before and after, why, and the personas behind it; then the tensions you resolved and how; then, briefly, medium-confidence or disputed findings you left out and why. For pasted text, end with the full revised text in one fenced code block, tagged `markdown` for documents, PR or issue text, and other coding-related writing, else `text` with no Markdown.",
+	"",
+	"Unless the user asked you to apply the edits, stay review-only and offer to apply them in the reported order. When applying to files, keep the author's voice and meaning, run the repository's relevant checks (for example, Markdown lint or doc tests), and commit following the repository's commit conventions. Do not push, comment on, or edit anything on GitHub unless the user asks.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -290,6 +308,16 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		summary: "Ten-persona parallel review merged into one ordered plan",
 		example: "personareview <pr-url>",
 		notice: PERSONAREVIEW_NOTICE,
+	},
+	{
+		id: "writingreview",
+		word: "writingreview",
+		// Sepia ink -> aged parchment gold.
+		hue: [22, 58],
+		lightness: [50, 38],
+		summary: "Five-writer prose review merged into one ordered edit plan",
+		example: "writingreview docs/README.md",
+		notice: WRITINGREVIEW_NOTICE,
 	},
 ];
 

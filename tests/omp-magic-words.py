@@ -41,6 +41,7 @@ CUSTOM_WORDS = [
     "tokenburn",
     "prtriage",
     "personareview",
+    "writingreview",
 ]
 
 
