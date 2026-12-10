@@ -305,7 +305,7 @@ cargo hakari init
 cargo hakari generate
 ```
 
-Can reduce build times by up to 50% in large workspaces.
+In some scenarios, this cuts consecutive build times by up to 50% ([corrode][2]).
 
 ---
 
