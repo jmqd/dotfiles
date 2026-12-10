@@ -114,7 +114,7 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
   off, so the daemon passes `--config` with a settings overlay that does
   (`omp-model.yml` in the state directory). A review suggestion then took
   2.9 s where it had taken 6.6 s.
-- **A smaller model suggests sooner, and breaks its reply more often.**
+- **A smaller model suggests sooner, and some of its replies break.**
   Measured on 2026-12-06 through the daemon, with the advisor off, on a
   sandbox repository of six changed files and five sessions.
   `anthropic/claude-opus-5-5:low` suggested in 2.9 s (median of 5) and
