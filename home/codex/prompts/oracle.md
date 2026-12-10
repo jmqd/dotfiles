@@ -26,7 +26,7 @@ oracle --engine browser --model gpt-5.6-sol \
   --file "<glob-or-path>"
 ```
 
-4. If the preview is reasonable, run Oracle. Use a short slug when the prompt is likely to run for a while:
+4. If the preview is reasonable, run Oracle. Use a short slug when the prompt is likely to run for a while, so step 5 can reattach to it by name:
 
 ```sh
 oracle --engine browser --model gpt-5.6-sol \
