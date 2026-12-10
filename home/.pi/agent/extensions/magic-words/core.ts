@@ -51,6 +51,11 @@ export type MagicWordsExtensionHost = {
 		message: MagicWordsTableMessage,
 		options?: { triggerTurn?: boolean },
 	): void;
+	/** omp's bus shared by every extension of a session. */
+	events: {
+		on(channel: string, handler: (data: unknown) => void): unknown;
+		emit(channel: string, data: unknown): void;
+	};
 };
 
 export type MagicKeywordRuntime = {
@@ -479,20 +484,34 @@ export function registerMagicWords(
 	definitions: readonly MagicWordDefinition[] = CUSTOM_MAGIC_WORDS,
 	runtime?: MagicKeywordRuntime,
 ): void {
+	const highlights = runtime ? mergeMagicKeywords(runtime.builtins, definitions) : definitions;
 	const applyHighlights = () => {
 		if (!runtime) {
 			return;
 		}
-		const merged = mergeMagicKeywords(runtime.builtins, definitions);
-		runtime.setMagicKeywords(merged);
+		runtime.setMagicKeywords(highlights);
+	};
+	// Other extensions (Switchboard) draw the same words. They may load before
+	// or after this one, so the list goes out at load, at session start, and
+	// whenever one asks with `magic-words:request`.
+	const announce = () => {
+		pi.events.emit(
+			"magic-words:catalog",
+			highlights.map(({ word, hue, lightness }) =>
+				lightness ? { word, hue: [...hue], lightness: [...lightness] } : { word, hue: [...hue] },
+			),
+		);
 	};
 
 	const matchesWord = runtime?.containsMagicKeyword ?? containsStandaloneWord;
 
 	applyHighlights();
+	announce();
 	pi.on("session_start", () => {
 		applyHighlights();
+		announce();
 	});
+	pi.events.on("magic-words:request", announce);
 
 	pi.registerCommand("magicwords", {
 		description: "Print a table of all custom magic words",

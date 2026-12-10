@@ -29,6 +29,8 @@ function createFakeHost() {
 		message: MagicWordsTableMessage;
 		options?: { triggerTurn?: boolean };
 	}> = [];
+	const busHandlers = new Map<string, Array<(data: unknown) => void>>();
+	const busMessages: Array<{ channel: string; data: unknown }> = [];
 
 	const host: MagicWordsExtensionHost = {
 		on(event: string, handler: never) {
@@ -48,12 +50,24 @@ function createFakeHost() {
 		sendMessage(message, options) {
 			sentMessages.push({ message, options });
 		},
+		events: {
+			on(channel, handler) {
+				busHandlers.set(channel, [...(busHandlers.get(channel) ?? []), handler]);
+			},
+			emit(channel, data) {
+				busMessages.push({ channel, data });
+				for (const handler of busHandlers.get(channel) ?? []) {
+					handler(data);
+				}
+			},
+		},
 	};
 
 	return {
 		host,
 		commands,
 		sentMessages,
+		busMessages,
 		async emitSessionStart() {
 			for (const handler of sessionStartHandlers) {
 				await handler();
@@ -159,6 +173,33 @@ test("registers highlighter on load and again on session_start so InteractiveMod
 	assert.deepEqual(
 		registeredBatches[1]?.map((entry) => entry.word),
 		["workflowz", ...CUSTOM_MAGIC_WORDS.map((entry) => entry.word)],
+	);
+});
+
+test("answers a magic-words:request from another extension with the merged word list", () => {
+	const fake = createFakeHost();
+	const builtins: MagicWordHighlightSpec[] = [
+		{ word: "chillax", hue: [180, 235], lightness: [62, 45] },
+	];
+	registerMagicWords(fake.host, CUSTOM_MAGIC_WORDS, { builtins, setMagicKeywords() {} });
+	fake.busMessages.length = 0;
+
+	fake.host.events.emit("magic-words:request", undefined);
+	const catalogs = fake.busMessages.filter((message) => message.channel === "magic-words:catalog");
+	assert.equal(catalogs.length, 1);
+	assert.deepEqual(catalogs[0]?.data, [
+		{ word: "chillax", hue: [180, 235], lightness: [62, 45] },
+		...CUSTOM_MAGIC_WORDS.map(({ word, hue, lightness }) =>
+			lightness ? { word, hue: [...hue], lightness: [...lightness] } : { word, hue: [...hue] },
+		),
+	]);
+
+	// Without omp's runtime the custom words are the whole list.
+	const fallback = createFakeHost();
+	registerMagicWords(fallback.host, CUSTOM_MAGIC_WORDS);
+	assert.deepEqual(
+		(fallback.busMessages.at(-1)?.data as MagicWordHighlightSpec[]).map((entry) => entry.word),
+		CUSTOM_MAGIC_WORDS.map((entry) => entry.word),
 	);
 });
 
