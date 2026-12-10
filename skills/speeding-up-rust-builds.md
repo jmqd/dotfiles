@@ -491,7 +491,7 @@ On Linux, mount a `tmpfs` for `target/`:
 sudo mount -t tmpfs -o size=4G tmpfs ./target
 ```
 
-Eliminates disk I/O as a bottleneck. Not persistent across reboots — treat as ephemeral.
+Takes disk I/O out of the build, but `tmpfs` is capped by RAM plus swap, so a large `target/` can fill it ([corrode][2]). Not persistent across reboots — treat as ephemeral.
 
 ---
 
