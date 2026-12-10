@@ -184,7 +184,7 @@ No, but it makes code search much faster. `zoekt-webserver -rpc` keeps the shard
 - ask the webserver at `FLOW_SEARCH_ZOEKT_LISTEN` for the top `--limit` files, with the same match limits the CLI uses, so both return the same ranked results
 - fall back to the `zoekt` CLI when the webserver is not reachable, answers with an error, or is not serving exactly the index on disk
 
-The last check matters after a reindex. `flow search reindex` replaces the index directory, and the webserver notices only some time later; on a 618 MB index it served partial or stale results for 25-40 s. Its answers in that window would be wrong rather than slow, so before and after each search flow compares the webserver's `/api/list` (repo names, `HEAD` commits and shard counts) with `flow-index.json` in the index directory. Any difference, or an index built before flow wrote that file, means the search goes to the CLI. A webserver pointed at another index directory is skipped the same way.
+The last check matters after a reindex. `flow search reindex` replaces the index directory, and the webserver notices only some time later; on a 618 MB index it served partial or stale results for 25-40 s. Its answers in that window would be wrong rather than slow, so before and after each search, flow compares the webserver's `/api/list` (repo names, `HEAD` commits and shard counts) with `flow-index.json` in the index directory. Any difference, or an index built before flow wrote that file, means the search goes to the CLI. A webserver pointed at another index directory is skipped the same way.
 
 `flow search reindex` never uses the webserver.
 
