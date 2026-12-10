@@ -819,8 +819,8 @@ It keeps:
   and anything holding a socket or FIFO;
 - git checkouts with uncommitted changes, stashes, dependent worktrees, or
   commits no remote or tag holds, except linked worktrees whose diff the
-  default branch holds; a worktree whose diff touches a path the default
-  branch has changed since stays. The plan deletes around them and lists them
+  default branch holds; a worktree stays if its diff touches a path the
+  default branch has changed since. The plan deletes around them and lists them
   under "Kept or skipped". This also covers checkouts inside cache folders:
   the cache entry is cleaned around them;
 - git checkouts whose own config can run commands (a filter, a diff or merge
