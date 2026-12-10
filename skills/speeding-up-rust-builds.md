@@ -127,7 +127,7 @@ These go in your workspace root `Cargo.toml`.
 opt-level = 0          # Don't optimize your own code in dev
 debug = "line-tables-only"  # Enough for backtraces, much cheaper than full debuginfo
 incremental = true     # Default, but be explicit
-codegen-units = 256    # Maximum parallelism for LLVM codegen
+codegen-units = 256    # Default for incremental builds, but be explicit
 
 [profile.dev.package."*"]
 opt-level = 3          # Fully optimize dependencies (they rarely change)
