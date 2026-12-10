@@ -696,9 +696,9 @@ Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
 ### Worktrees, enriched GitHub resolution, and deep links
 
 - **`Worktree` entity**: resolved per working directory via
-  `git rev-parse --show-toplevel --git-common-dir` and sampled with
-  `git --no-optional-locks status --porcelain=v2 --branch -uno -z` (recording
-  `root`, `repo`, `branch`, `ahead_behind`, and uncommitted `modified_paths` in
+  `git rev-parse --show-toplevel` and `git remote get-url origin`, and sampled
+  with `git --no-optional-locks status --porcelain=v2 --branch -uno -z`
+  (recording `branch`, `ahead`, `behind`, and uncommitted `modified_paths` in
   one call, without taking the index lock a running session's git may want).
 - **Batched GitHub GraphQL**: `branch_pull_request` joins the single batched
   alias query in `src/github.rs` instead of running per session. `PullRequest`
