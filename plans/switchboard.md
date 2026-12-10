@@ -825,7 +825,7 @@ offers three unforced choices:
     config (`--keymap hjkl|ijkl` plus per-binding overrides), exposed as typed
     options in `services.switchboard` (`home-module.nix`).
   - **Dotfiles default (`home/switchboard.nix`)**: sets the `ijkl` preset (`i`
-    up, `j` left/fold, `k` down, `l` right/unfold, `SPC w i/j/k/l` slot focus)
+    up, `j` left/fold, `k` down, `l` right/unfold)
     with **`I` (`Shift-I`)** bound to enter `INSERT` mode.
 
 ### Build sequence
