@@ -190,8 +190,6 @@ The last check matters after a reindex. `flow search reindex` replaces the index
 
 ## Current limitations worth knowing
 
-These are current shipped limitations, not proposal text:
-
 - reindexing is manual
 - indexed search freshness depends on the last successful `flow search reindex`
 - `query` merges backend results but does not rank/deduplicate them across backends
