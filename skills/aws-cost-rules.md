@@ -80,7 +80,7 @@ Lost:     <signal or data given up>
 
 | Source | Author | Focus |
 |---|---|---|
-| State of Cloud Costs (2024) [5] | Datadog | Measured prevalence across hundreds of organizations: idle containers, gp2, previous generations, cross-zone transfer. |
+| State of Cloud Costs (2024) [5] | Datadog | Measured prevalence across hundreds of organizations that use Datadog Cloud Cost Management: idle containers, gp2, previous generations, cross-zone transfer. |
 | Cloud Cost Handbook [6] | Vantage | Per-service pricing notes. Pages date from 2021 to 2024, so use them for mechanisms, not prices. |
 | AWS Thrifty mod v1.2.0 [7] | Turbot | Open-source checks with explicit default thresholds. |
 | AWS Knowledge Center [16] | AWS Support | Short diagnostic articles for a rising CloudTrail, CloudWatch or Config bill. |
