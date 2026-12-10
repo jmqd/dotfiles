@@ -294,7 +294,9 @@ an inferred Slack thread, the original data is the pasted message.
 
 ### Stored state
 
-The database is a cache of four tables; every row can be made again.
+In v0.1 the database was a cache of four tables; every row could be made
+again. Later phases add tables, such as `pinned_edges`, `muted_overlaps` and
+`watches`, that hold what the user decided and cannot be made again.
 
 | Table | Key | Holds |
 |---|---|---|
