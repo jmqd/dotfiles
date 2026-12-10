@@ -184,7 +184,8 @@ nix develop .#omp-phone --command cargo run --manifest-path projects/omp-phone/C
 
 For standalone development, wrap the public enrollment record in a JSON array,
 set `OMP_PHONE_CREDENTIALS_FILE` to that file's absolute path, and restart the
-server. Use `http://localhost:8787/omp/`, not an IP-address RP identity. Localhost
+server. Use `http://localhost:8787/omp/`, not `http://127.0.0.1:8787/omp/`:
+WebAuthn does not accept an IP address as the relying-party ID. Localhost
 credentials and HTTPS tailnet credentials are separate. Keep test credentials out
 of the tracked hardware inventory.
 
