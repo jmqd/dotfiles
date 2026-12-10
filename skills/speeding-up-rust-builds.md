@@ -2,7 +2,7 @@
 
 How to cut Rust compile times. Each section is self-contained, so you can apply any one on its own.
 
-Sources: [matklad][1], [corrode][2], [nnethercote perf book][3], [Feldera][4], [Bevy][5], [Rust blog][6].
+Sources: [matklad][1], [corrode][2], [nnethercote perf book][3], [Feldera][4], [Bevy][5], [Rust blog][6], [parallel frontend][7].
 
 [1]: https://matklad.github.io/2021/09/04/fast-rust-builds.html
 [2]: https://corrode.dev/blog/tips-for-faster-rust-compile-times/
@@ -10,6 +10,7 @@ Sources: [matklad][1], [corrode][2], [nnethercote perf book][3], [Feldera][4], [
 [4]: https://www.feldera.com/blog/cutting-down-rust-compile-times-from-30-to-2-minutes-with-one-thousand-crates
 [5]: https://bevy.org/learn/quick-start/getting-started/setup/
 [6]: https://blog.rust-lang.org/2025/09/10/rust-compiler-performance-survey-2025-results/
+[7]: https://blog.rust-lang.org/2026/11/16/enabling-parallel-frontend-on-nightly/
 
 ---
 
@@ -449,10 +450,10 @@ CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodegen-backe
 ### Parallel compiler frontend
 
 ```sh
-RUSTFLAGS="-Z threads=8" cargo +nightly build
+RUSTFLAGS="-Zunstable-options --jobs-frontend=8" cargo +nightly build
 ```
 
-Parallelizes the compiler frontend. Claims up to 50% speedup depending on code structure.
+Parallelizes the compiler frontend. Nightly turns it on with 2 threads since `nightly-2026-11-14`; stable still runs it on one thread. With 8 threads, the compiler team measured 28–44% less time to compile a single crate, about 15% for `cargo check` of the whole cargo crate graph, and 3–5% for incremental rebuilds ([parallel frontend][7]).
 
 ### `sccache` for multi-project environments
 
