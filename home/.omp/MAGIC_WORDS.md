@@ -14,7 +14,7 @@ Standalone prose keywords recognized by the [`magic-words`](../.pi/agent/extensi
 | `testrigor` | Add behavioral/fuzz/gap tests or cut low-value tests | `testrigor src/parser` |
 | `tokenburn` | Autonomous sweep for high-confidence bugs, perf, cleanups | `tokenburn workflowz` |
 | `prtriage` | Rank open/draft PRs by mergeability: CI, reviews, next steps | `prtriage tursodatabase org` |
-| `personareview` | Ten-persona parallel review merged into one ordered plan | `personareview <pr-url>` |
+| `personareview` | Eleven-persona parallel review merged into one ordered plan | `personareview <pr-url>` |
 | `writingreview` | Five-writer prose review merged into one ordered edit plan | `writingreview docs/README.md` |
 
 Notes:

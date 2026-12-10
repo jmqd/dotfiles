@@ -173,6 +173,7 @@ const PERSONAREVIEW_NOTICE = [
 	"   - A Rust expert: ownership, lifetimes, `unsafe` soundness, error types, the Rust API Guidelines, clippy. With no Rust in scope, review the change's main language idioms instead and say so.",
 	"   - A performance expert: hot paths, allocations and copies, complexity, data layout and cache behavior, I/O, measured before and after.",
 	"   - Mike Burrows: concurrency and distributed correctness, races, ordering and consistency, locking, edge cases in core algorithms.",
+	"   - A naming expert: accurate, simple, expressive names for types, variables, functions, modules, and other identifiers; names that match what the thing is and does, consistent vocabulary, no misleading or vague names.",
 	"2. Merge: check every finding against the code yourself before keeping it. Drop what you cannot confirm, nits, and style preferences the repository's conventions contradict. Collapse duplicates and record which personas raised each. Keep a single-persona finding only if you confirm it; agreement across personas raises confidence but is not proof.",
 	"3. Synthesize in a second pass: treat the findings as constraints on one design, not a list of patches. Where personas pull against each other (performance versus simplicity, compatibility versus cleanup), pick the approach that satisfies the most concerns and name the trade-off. Fold overlapping fixes into one change, drop fixes a deeper change makes moot, and order the result so each change builds on the ones before it.",
 	"4. Report: the scope and any persona whose review failed; then an ordered list of high-confidence changes, most important first, each with what to change, where (`file:line`), why, the concerns it resolves, and the personas behind it; then the tensions you resolved and how; then, briefly, medium-confidence or disputed findings you left out and why.",
@@ -310,7 +311,7 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		// Violet -> magenta -> amber: many voices, one verdict.
 		hue: [270, 390],
 		lightness: [58, 46],
-		summary: "Ten-persona parallel review merged into one ordered plan",
+		summary: "Eleven-persona parallel review merged into one ordered plan",
 		example: "personareview <pr-url>",
 		notice: PERSONAREVIEW_NOTICE,
 	},
