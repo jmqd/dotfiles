@@ -877,7 +877,7 @@ offers three unforced choices:
      `decisions`), and `workstream_sessions` surviving closed sessions and
      seeding new ACP spawns inside a workstream.
 6. **Phase 6 — Reviews through trueflow, asked for in words**:
-   - **Review tab (`SPC r`)**: the blocks of a session's commits that have no
+   - **Review tab (`SPC s r`)**: the blocks of a session's commits that have no
      approval, as `trueflow review --json` lists them, read block by block
      (`n`/`p`, `a` approve, `x` reject, `c` comment, `e` editor). trueflow
      keeps every verdict; a rejection or comment also goes as a message to
