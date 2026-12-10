@@ -59,7 +59,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
 ## 1. Measurement and benchmarking
 
 1. **MEAS-1** **Benchmark the user's actual problem with realistic workloads.** Microbenchmarks are fine in moderation. Mediocre benchmarking is far better than none [1 §Benchmarking].
-2. **MEAS-2** **To compare two nearly identical builds, use instruction counts.** Noise is "±0.1% vs ±3%" for wall time, and instruction-count changes rarely disagree with wall time in that setting. Don't use instruction counts to compare unrelated programs [2].
+2. **MEAS-2** **To compare two nearly identical builds, use instruction counts.** Instruction counts are much less noisy than wall time ("±0.1% vs ±3%"), and instruction-count changes rarely disagree with wall time in that setting. Don't use instruction counts to compare unrelated programs [2].
 3. **MEAS-3** **Keep an untouched baseline next to your change** (two clones or two binaries) and compare them on many benchmarks [4]. Judge results per benchmark, not by one aggregate, because many wins show up only on a few inputs [2][4]. If you must aggregate, use the geometric mean, which is "very crude", and show per-benchmark diffs as well [19].
 4. **MEAS-4** **Keep the compiler from deleting the work.** Make inputs runtime-overridable (from CLI or stdin) and print a hash or other summary of the outputs. This beats sprinkling `black_box`, and the hash also catches wrong results [17][20].
 5. **MEAS-5** **Make runs reproducible.** Pin the CPU frequency, disable SMT if you can, take 5 runs and report the median plus spread [23]. Alternatively, warm the cache with 3 runs, then report mean ± stddev over 10 [18].
