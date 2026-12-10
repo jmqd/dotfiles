@@ -317,13 +317,14 @@ Each file in `tests/` produces a separate binary. Each binary links independentl
 
 ```
 tests/
-  main.rs        # Single entry point
-  mod_a.rs
-  mod_b.rs
+  it/
+    main.rs      # Single entry point
+    mod_a.rs
+    mod_b.rs
 ```
 
 ```rust
-// tests/main.rs
+// tests/it/main.rs
 mod mod_a;
 mod mod_b;
 ```
