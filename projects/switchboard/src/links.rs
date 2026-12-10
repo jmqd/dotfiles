@@ -29,6 +29,9 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::acp::DeliveryMode;
+use crate::control::{
+    CommandInfo, Control, MAX_MAGIC_WORDS, MagicWord, ThinkingLevel, commands_from,
+};
 
 const SOCKET: &str = "extension.sock";
 /// Longest frame a session may send.
@@ -60,6 +63,22 @@ pub struct LinkView {
     /// omp's plan and goal modes, when the terminal reports them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modes: Option<Modes>,
+}
+
+/// omp's plan and goal modes. A state this daemon does not know drops the
+/// whole value rather than reach the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Modes {
+    pub plan: ModeState,
+    pub goal: ModeState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModeState {
+    Inactive,
+    Active,
+    Paused,
 }
 
 /// The text a session's assistant has written so far in an unfinished message.
@@ -175,6 +194,20 @@ enum Frame {
     /// A frame a newer extension sends that this daemon does not know.
     #[serde(other)]
     Unknown,
+}
+
+/// A short single-line value, or nothing.
+fn short(text: Option<String>, max: usize) -> Option<String> {
+    text.filter(|t| !t.is_empty() && t.len() <= max && !t.chars().any(char::is_control))
+}
+
+fn read_magic_words(words: Vec<serde_json::Value>) -> Vec<MagicWord> {
+    words
+        .into_iter()
+        .filter_map(|word| serde_json::from_value::<MagicWord>(word).ok())
+        .filter(MagicWord::is_valid)
+        .take(MAX_MAGIC_WORDS)
+        .collect()
 }
 
 impl Links {
@@ -578,8 +611,14 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
             // The end of the stream, or an error reading it.
             Ok(_) | Err(_) => return,
         }
-        let Ok(frame) = serde_json::from_slice::<Frame>(&line) else {
-            return;
+        let frame = match serde_json::from_slice::<Frame>(&line) {
+            Ok(frame) => frame,
+            Err(err) => {
+                eprintln!(
+                    "a session's extension sent a frame this daemon cannot read ({err}); hanging up"
+                );
+                return;
+            }
         };
         if frames.send(frame).await.is_err() {
             return;

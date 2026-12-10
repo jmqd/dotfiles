@@ -412,6 +412,43 @@ struct AcpTurns {
     supports_steering: bool,
 }
 
+/// omp queues messages sent during a turn itself, so the daemon only
+/// follows what it reports.
+struct OmpTurns {
+    /// Between `agent_start` and the terminal `agent_end`.
+    running: bool,
+    /// Prompts sent to an idle session that have neither started a turn nor
+    /// ended without one, by request id.
+    admitting: Vec<u64>,
+    /// omp's queue: steering messages, then follow-ups.
+    queued: Vec<String>,
+    model: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    /// What omp printed last for a slash command it ran itself.
+    output: Option<CommandOutput>,
+}
+
+impl OmpTurns {
+    fn working(&self) -> bool {
+        self.running || !self.admitting.is_empty()
+    }
+
+    /// Takes what `get_state` says of the model and thinking level.
+    fn read_state(&mut self, state: &Value) {
+        self.model = model_name(&state["model"]);
+        self.thinking = state["thinkingLevel"]
+            .as_str()
+            .and_then(ThinkingLevel::parse);
+    }
+}
+
+/// `provider/id` of an omp model object.
+fn model_name(model: &Value) -> Option<String> {
+    let provider = model["provider"].as_str()?;
+    let id = model["id"].as_str()?;
+    Some(format!("{provider}/{id}"))
+}
+
 struct PendingPermission {
     view: PermissionView,
     question: Question,
@@ -1317,22 +1354,64 @@ impl AcpHub {
         }
         let route = {
             let mut state = self.lock();
-            let hosted = state
-                .sessions
-                .get_mut(session_id)
-                .ok_or("session is not hosted over ACP")?;
-            if let Some(pid) = &prompt_id {
-                if hosted.taken_prompts.contains(pid) {
+            let hosted = state.sessions.get_mut(session_id).ok_or_else(not_hosted)?;
+            if let Some(pid) = &prompt_id
+                && !take_id(hosted, pid)
+            {
+                return Ok(());
+            }
+            let peer = Arc::clone(&hosted.peer);
+            let route = match &mut hosted.turns {
+                Turns::Acp(turns) if turns.working && turns.supports_steering => {
+                    Route::Offer(peer, hosted.raw_id.clone())
+                }
+                Turns::Acp(_) => {
+                    self.prompt_or_queue(&mut state, session_id, text);
                     return Ok(());
                 }
-                hosted.taken_prompts.push(pid.clone());
-                if hosted.taken_prompts.len() > 64 {
-                    hosted.taken_prompts.remove(0);
+                // Decided and queued under the lock, so that of two prompts
+                // sent at once only one takes the session for idle, and omp
+                // reads them in the order decided. omp reads
+                // `streamingBehavior` only during a turn.
+                Turns::Omp(turns) => {
+                    let (id, answer) = peer.expect_answer();
+                    let starts_turn = !turns.working();
+                    let frame = json!({
+                        "type": "prompt",
+                        "message": &text,
+                        "streamingBehavior": match delivery {
+                            DeliveryMode::Steer => "steer",
+                            DeliveryMode::FollowUp | DeliveryMode::Aside => "followUp",
+                        },
+                    });
+                    match peer.send_numbered(id, frame) {
+                        Ok(()) => {
+                            if starts_turn {
+                                // The session works from now, before omp
+                                // says its turn has started.
+                                turns.admitting.push(id);
+                            }
+                            Route::Omp {
+                                peer,
+                                id,
+                                answer,
+                                starts_turn,
+                            }
+                        }
+                        Err(err) => Route::Refused(err.message()),
+                    }
                 }
-            }
-            if !(hosted.working && hosted.supports_steering) {
-                self.prompt_or_queue(&mut state, session_id, text);
-                return Ok(());
+            };
+            if matches!(
+                route,
+                Route::Omp {
+                    starts_turn: true,
+                    ..
+                }
+            ) {
+                self.publish(&state);
+                // The graph shows a turn from its start.
+                self.changed.notify_one();
             }
             route
         };
@@ -1497,9 +1576,15 @@ impl AcpHub {
             self.publish(&state);
             (turn.0, turn.1, withdrawn)
         };
-        let cancelled = peer
-            .notify("session/cancel", json!({ "sessionId": raw_id }))
-            .await;
+        let sent = match peer.protocol {
+            Protocol::Acp => peer
+                .notify("session/cancel", json!({ "sessionId": raw_id }))
+                .map(|()| None),
+            Protocol::OmpRpc => peer
+                .send_command(json!({ "type": "abort_and_restore_queue" }))
+                .map(Some)
+                .map_err(RpcError::message),
+        };
         // The protocol has a client that cancels a turn answer every request
         // of that turn that still waits. Left alone, the request stayed on
         // the page as a card for a turn that was over.
@@ -1583,8 +1668,156 @@ impl AcpHub {
         Ok(())
     }
 
-    async fn spawn_peer(
-        self: &Arc<Self>,
+    /// Has a hosted session carry out `control`. A control sent again under
+    /// the id of one that was carried out, or may have been, is not carried
+    /// out again.
+    pub async fn control(
+        &self,
+        session_id: &str,
+        control: &Control,
+        id: Option<&str>,
+    ) -> Result<(), PromptError> {
+        let (harness, peer) = {
+            let mut state = self.lock();
+            let hosted = state.sessions.get_mut(session_id).ok_or_else(not_hosted)?;
+            if let Some(id) = id
+                && !take_id(hosted, id)
+            {
+                return Ok(());
+            }
+            (hosted.harness, Arc::clone(&hosted.peer))
+        };
+        let done = match peer.protocol {
+            Protocol::Acp => Err(PromptError::Refused(format!(
+                "{harness:?} sessions do not take {} from Switchboard",
+                control.label()
+            ))),
+            Protocol::OmpRpc => self.control_omp(peer, control).await,
+        };
+        if let (Err(PromptError::Refused(_)), Some(id)) = (&done, id) {
+            self.release_id(session_id, id);
+        }
+        done
+    }
+
+    async fn control_omp(&self, peer: Arc<RpcPeer>, control: &Control) -> Result<(), PromptError> {
+        let frame = match control {
+            Control::Compact { instructions } => {
+                let mut frame = json!({ "type": "compact" });
+                if let Some(focus) = instructions {
+                    frame["customInstructions"] = json!(focus);
+                }
+                return self.compact(&peer, frame).await;
+            }
+            Control::SetModel { model } => {
+                if let Some(role) = model.strip_prefix('@') {
+                    let (provider, model_id) = role_model(&peer, model, role).await?;
+                    json!({
+                        "type": "set_model",
+                        "provider": provider,
+                        "modelId": model_id,
+                        "role": role,
+                    })
+                } else {
+                    let (provider, model_id) = match model.split_once('/') {
+                        Some((provider, model_id)) => (provider.to_owned(), model_id.to_owned()),
+                        None => (provider_of(&peer, model).await?, model.clone()),
+                    };
+                    json!({ "type": "set_model", "provider": provider, "modelId": model_id })
+                }
+            }
+            Control::SetThinking { level } => {
+                json!({ "type": "set_thinking_level", "level": level.as_str() })
+            }
+            Control::Mode(change) => match change {
+                ModeChange::GoalEnter { objective } => {
+                    json!({ "type": "goal", "op": "create", "objective": objective })
+                }
+                ModeChange::GoalPause => json!({ "type": "goal", "op": "pause" }),
+                ModeChange::GoalResume => json!({ "type": "goal", "op": "resume" }),
+                ModeChange::GoalDrop => json!({ "type": "goal", "op": "drop" }),
+                ModeChange::PlanEnter | ModeChange::PlanExit => {
+                    return Err(PromptError::Refused(
+                        "only a terminal session has plan mode".into(),
+                    ));
+                }
+            },
+            Control::Paste { .. } => {
+                return Err(PromptError::Refused(
+                    "only a terminal session has a composer to paste into".into(),
+                ));
+            }
+        };
+        // omp reports the model and thinking level it switches to as events.
+        peer.command(frame, SESSION_RPC_TIMEOUT)
+            .await
+            .map(drop)
+            .map_err(PromptError::from)
+    }
+
+    /// Has omp compact, and says how it ended. omp refuses a compaction it
+    /// cannot start in its answer to `compact`, which it gives once the
+    /// compaction is over. Its `manual_compaction_end` says the same, and
+    /// can come first. Its `manual_compaction_start` comes before omp has
+    /// checked that there is anything to compact, so it says nothing.
+    async fn compact(&self, peer: &RpcPeer, frame: Value) -> Result<(), PromptError> {
+        let (end_tx, mut ended) = oneshot::channel();
+        // Before the command is sent, so that its end is not missed.
+        peer.compaction_ends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(end_tx);
+        let (id, mut answer) = peer.send_command(frame)?;
+        let outcome = tokio::select! {
+            answered = &mut answer => match answered {
+                Ok(answered) => answered.map(drop).map_err(PromptError::from),
+                Err(_) => Err(PromptError::Refused(peer.exited().message())),
+            },
+            end = &mut ended => match end {
+                Ok(end) => compaction_outcome(&end),
+                Err(_) => Err(PromptError::Refused(peer.exited().message())),
+            },
+            () = tokio::time::sleep(self.ack_timeout) => Err(PromptError::Unanswered),
+        };
+        // An answer that comes later is not waited for.
+        peer.forget(id);
+        drop(ended);
+        peer.compaction_ends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|waiter| !waiter.is_closed());
+        outcome
+    }
+
+    /// The slash commands a hosted session offers; `None` when it is not hosted.
+    pub fn commands(&self, session_id: &str) -> Option<Vec<CommandInfo>> {
+        self.lock().sessions.get(session_id).map(|hosted| {
+            hosted
+                .peer
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
+    /// Whether a hosted session offers the slash command `name`.
+    pub fn knows_command(&self, session_id: &str, name: &str) -> bool {
+        self.lock().sessions.get(session_id).is_some_and(|hosted| {
+            hosted
+                .peer
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|command| command.answers_to(name))
+        })
+    }
+
+    /// Starts the agent of `harness` in `cwd` with `extra` arguments, in a
+    /// process group of its own, and returns it with its output.
+    fn spawn_agent(
+        &self,
         harness: HarnessKind,
         cwd: &WorkDir,
         extra: &[&str],
@@ -2746,6 +2979,532 @@ done
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_new_omp_session_is_hosted_under_the_id_omp_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let log = dir.path().join("omp.log");
+        let omp = omp_rpc(dir.path(), &log, "rpc-new-1", "");
+        let hub = hub_with(omp, nowhere("agy"));
+
+        let sid = hub
+            .create_session(HarnessKind::Omp, &cwd, None)
+            .await
+            .unwrap();
+        assert_eq!(sid, "rpc-new-1");
+        let view = hub.snapshot();
+        let hosted = &view.sessions[0];
+        assert_eq!(
+            (
+                hosted.session.as_str(),
+                hosted.model.as_deref(),
+                hosted.thinking
+            ),
+            (
+                "rpc-new-1",
+                Some("anthropic/claude-x"),
+                Some(ThinkingLevel::High)
+            )
+        );
+        let logged = read(&log);
+        assert!(logged.starts_with("args --mode rpc\n"), "{logged}");
+        assert!(logged.contains(r#""messageUpdates":"delta""#), "{logged}");
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resuming_refuses_a_session_omp_opened_in_place_of_the_one_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let log = dir.path().join("omp.log");
+        let omp = omp_rpc(dir.path(), &log, "s1-other", "");
+        let hub = hub_with(omp, nowhere("agy"));
+
+        let err = hub
+            .resume_session(HarnessKind::Omp, "s1", &cwd)
+            .await
+            .unwrap_err();
+        match err {
+            ResumeError::Failed(why) => assert!(why.contains("s1-other"), "{why}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(!hub.is_hosted("s1") && !hub.is_hosted("s1-other"));
+        assert!(
+            read(&log).starts_with("args --mode rpc --resume s1\n"),
+            "{}",
+            read(&log)
+        );
+    }
+
+    #[tokio::test]
+    async fn every_message_says_which_queue_it_joins_should_a_turn_be_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"prompt"'*)
+    reply "$id" prompt '{}'
+    case "$line" in
+    *'"message":"first"'*) printf '{"type":"agent_start"}\n' ;;
+    *) printf '{"type":"queue_update","steering":["use staging"],"followUp":["then docs"]}\n' ;;
+    esac ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+
+        for (text, delivery) in [
+            ("first", DeliveryMode::FollowUp),
+            ("use staging", DeliveryMode::Steer),
+            ("then docs", DeliveryMode::Aside),
+        ] {
+            hub.prompt(&sid, text.to_owned(), None, delivery)
+                .await
+                .unwrap();
+        }
+        let logged = read(&log);
+        let sent = |text: &str| {
+            let needle = format!(r#""message":"{text}""#);
+            logged
+                .lines()
+                .find(|line| line.contains(&needle))
+                .unwrap()
+                .to_owned()
+        };
+        // omp reads it only during a turn, so the first, sent while idle,
+        // carries it too.
+        assert!(
+            sent("first").contains(r#""streamingBehavior":"followUp""#),
+            "{logged}"
+        );
+        assert!(
+            sent("use staging").contains(r#""streamingBehavior":"steer""#),
+            "{logged}"
+        );
+        assert!(
+            sent("then docs").contains(r#""streamingBehavior":"followUp""#),
+            "{logged}"
+        );
+        until("omp's queue on the page", || {
+            hub.snapshot().sessions[0].queued == ["use staging", "then docs"]
+        })
+        .await;
+        assert!(hub.snapshot().sessions[0].working);
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_omp_does_not_acknowledge_in_time_is_not_sent_again_under_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"prompt"'*) : ;;"#,
+            Duration::from_millis(200),
+        )
+        .await;
+
+        let send = || {
+            hub.prompt(
+                &sid,
+                "hold".into(),
+                Some("m-1".into()),
+                DeliveryMode::FollowUp,
+            )
+        };
+        assert_eq!(send().await, Err(PromptError::Unanswered));
+        // It may still be taken, so a retry under its id delivers nothing.
+        assert_eq!(send().await, Ok(()));
+        assert_eq!(read(&log).matches(r#""message":"hold""#).count(), 1);
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_compaction_is_taken_when_it_ends_with_a_result_and_refused_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"compact"'*)
+    case "$line" in
+    *'"customInstructions":"at once"'*) printf '{"id":"%s","type":"response","command":"compact","success":false,"error":"No model selected"}\n' "$id" ;;
+    *'"customInstructions":"nothing"'*)
+      printf '{"type":"manual_compaction_start"}\n'
+      printf '{"id":"%s","type":"response","command":"compact","success":false,"error":"Nothing to compact"}\n' "$id" ;;
+    *)
+      printf '{"type":"manual_compaction_start"}\n'
+      printf '{"type":"manual_compaction_end","aborted":false,"result":{"summary":"kept the parser","tokensBefore":48210}}\n'
+      sleep 2
+      reply "$id" compact '{}' ;;
+    esac ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+        let compact = |focus: &str| Control::Compact {
+            instructions: Some(focus.to_owned()),
+        };
+
+        assert_eq!(
+            hub.control(&sid, &compact("at once"), None).await,
+            Err(PromptError::Refused("No model selected".into()))
+        );
+        // omp says it starts before it looks for anything to compact.
+        assert_eq!(
+            hub.control(&sid, &compact("nothing"), None).await,
+            Err(PromptError::Refused("Nothing to compact".into()))
+        );
+        // Its end says how it went, before omp answers the command.
+        let asked = std::time::Instant::now();
+        hub.control(&sid, &compact("keep the parser"), None)
+            .await
+            .unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(1500));
+        assert!(read(&log).contains(r#""customInstructions":"keep the parser""#));
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_control_sent_again_under_its_id_is_carried_out_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"goal"'*) reply "$id" goal '{"goal":null,"state":null}' ;;
+  *'"type":"set_thinking_level"'*) reply "$id" set_thinking_level '{}' ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+
+        let goal = Control::Mode(ModeChange::GoalEnter {
+            objective: "ship the parser".into(),
+        });
+        hub.control(&sid, &goal, None).await.unwrap();
+        let logged = read(&log);
+        let created = logged
+            .lines()
+            .find(|line| line.contains(r#""type":"goal""#))
+            .unwrap();
+        assert!(
+            created.contains(r#""op":"create""#)
+                && created.contains(r#""objective":"ship the parser""#),
+            "{created}"
+        );
+
+        let think = Control::SetThinking {
+            level: ThinkingLevel::High,
+        };
+        for _ in 0..2 {
+            hub.control(&sid, &think, Some("c-1")).await.unwrap();
+        }
+        assert_eq!(read(&log).matches("set_thinking_level").count(), 1);
+        // A refused one was not carried out, so its id may be used again.
+        for _ in 0..2 {
+            assert_eq!(
+                hub.control(&sid, &Control::Mode(ModeChange::PlanEnter), Some("c-2"))
+                    .await,
+                Err(PromptError::Refused(
+                    "only a terminal session has plan mode".into()
+                ))
+            );
+        }
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dialogs_the_page_cannot_show_are_dismissed_and_a_confirm_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"prompt"'*)
+    reply "$id" prompt '{}'
+    printf '{"type":"agent_start"}\n'
+    printf '{"type":"extension_ui_request","id":"ui-e","method":"editor","title":"Edit the plan"}\n'
+    printf '{"type":"extension_ui_request","id":"ui-f","method":"form","html":"<form></form>"}\n'
+    printf '{"type":"extension_ui_request","id":"ui-c","method":"confirm","title":"Delete the build?","message":"rm -rf build"}\n' ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+        hub.prompt(&sid, "tidy up".into(), None, DeliveryMode::FollowUp)
+            .await
+            .unwrap();
+
+        until("the card", || !hub.snapshot().permissions.is_empty()).await;
+        let asked = hub.snapshot().permissions[0].clone();
+        assert_eq!(asked.title, "Delete the build?: rm -rf build");
+        let options: Vec<(&str, &str)> = asked
+            .options
+            .iter()
+            .map(|o| (o.option_id.as_str(), o.name.as_str()))
+            .collect();
+        assert_eq!(options, [("yes", "Yes"), ("no", "No")]);
+        let answer_to = |ui_id: &str| {
+            read(&log)
+                .lines()
+                .find(|line| {
+                    line.contains("extension_ui_response")
+                        && line.contains(&format!(r#""id":"{ui_id}""#))
+                })
+                .map(str::to_owned)
+        };
+        until("the dismissals", || {
+            answer_to("ui-e").is_some() && answer_to("ui-f").is_some()
+        })
+        .await;
+        for ui_id in ["ui-e", "ui-f"] {
+            assert!(answer_to(ui_id).unwrap().contains(r#""cancelled":true"#));
+        }
+        hub.resolve_permission(&sid, &asked.request_id, "yes")
+            .await
+            .unwrap();
+        until("the answer", || answer_to("ui-c").is_some()).await;
+        assert!(answer_to("ui-c").unwrap().contains(r#""confirmed":true"#));
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_takes_omps_queue_back_and_withdraws_its_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"prompt"'*)
+    reply "$id" prompt '{}'
+    printf '{"type":"agent_start"}\n'
+    printf '{"type":"extension_ui_request","id":"ui-1","method":"select","title":"Run the tests?","options":["Approve","Deny"]}\n' ;;
+  *'"type":"abort_and_restore_queue"'*) reply "$id" abort_and_restore_queue '{"steering":["later"],"followUp":[]}' ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+        hub.prompt(&sid, "run them".into(), None, DeliveryMode::FollowUp)
+            .await
+            .unwrap();
+        until("the card", || !hub.snapshot().permissions.is_empty()).await;
+
+        hub.cancel(&sid).await.unwrap();
+        assert!(hub.snapshot().permissions.is_empty());
+        let withdrawn = |log: &str| {
+            log.lines()
+                .any(|line| line.contains(r#""id":"ui-1""#) && line.contains(r#""cancelled":true"#))
+        };
+        until("the withdrawal", || withdrawn(&read(&log))).await;
+        let logged = read(&log);
+        assert!(
+            logged.contains(r#""type":"abort_and_restore_queue""#),
+            "{logged}"
+        );
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_omp_that_cannot_start_says_why_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let omp = write_script(
+            dir.path(),
+            "omp",
+            r#"#!/bin/sh
+case "$*" in
+*lease*) printf '{"held":[],"unknown":[]}\n'; exit 0 ;;
+esac
+echo 'Error: Session "s9" not found.' >&2
+exit 1
+"#,
+        );
+        let hub = hub_with(omp, nowhere("agy"));
+        match hub.resume_session(HarnessKind::Omp, "s9", &cwd).await {
+            Err(ResumeError::Failed(why)) => {
+                assert!(why.contains(r#"Error: Session "s9" not found."#), "{why}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_select_dialog_is_a_permission_whose_answer_goes_back_as_its_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let log = dir.path().join("omp.log");
+        let omp = omp_rpc(
+            dir.path(),
+            &log,
+            "rpc-new-1",
+            r#"  *'"type":"prompt"'*)
+    reply "$id" prompt '{}'
+    printf '{"type":"agent_start"}\n'
+    printf '{"type":"extension_ui_request","id":"ui-1","method":"select","title":"Run the tests?","options":["Approve","Deny"]}\n' ;;"#,
+        );
+        let hub = hub_with(omp, nowhere("agy"));
+        let sid = hub
+            .create_session(HarnessKind::Omp, &cwd, None)
+            .await
+            .unwrap();
+        hub.prompt(&sid, "run them".into(), None, DeliveryMode::FollowUp)
+            .await
+            .unwrap();
+
+        until("the card", || !hub.snapshot().permissions.is_empty()).await;
+        let asked = hub.snapshot().permissions[0].clone();
+        assert_eq!(
+            (asked.session.as_str(), asked.title.as_str()),
+            ("rpc-new-1", "Run the tests?")
+        );
+        let options: Vec<(&str, &str, &str)> = asked
+            .options
+            .iter()
+            .map(|o| (o.option_id.as_str(), o.name.as_str(), o.kind.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [("0", "Approve", "allow_once"), ("1", "Deny", "reject_once")]
+        );
+        assert_eq!(
+            hub.resolve_permission(&sid, &asked.request_id, "2").await,
+            Err("the agent did not offer that answer".to_owned())
+        );
+        hub.resolve_permission(&sid, &asked.request_id, "0")
+            .await
+            .unwrap();
+
+        until("the answer", || {
+            read(&log).contains("extension_ui_response")
+        })
+        .await;
+        let logged = read(&log);
+        let answer = logged
+            .lines()
+            .find(|line| line.contains("extension_ui_response"))
+            .unwrap();
+        assert!(
+            answer.contains(r#""id":"ui-1""#) && answer.contains(r#""value":"Approve""#),
+            "{answer}"
+        );
+        assert!(hub.snapshot().permissions.is_empty());
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_page_is_shown_what_omp_printed_last_for_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, _log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"prompt"'*)
+    printf '{"type":"command_output","text":"Compacting…"}\n'
+    reply "$id" prompt '{"agentInvoked":false}'
+    printf '{"type":"command_output","text":"Nothing to compact"}\n' ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+        assert_eq!(hub.snapshot().sessions[0].command_output, None);
+
+        hub.prompt(&sid, "/compact".into(), None, DeliveryMode::FollowUp)
+            .await
+            .unwrap();
+        let last = CommandOutput {
+            seq: 2,
+            text: "Nothing to compact".into(),
+        };
+        until("the second output", || {
+            hub.snapshot().sessions[0].command_output.as_ref() == Some(&last)
+        })
+        .await;
+        let view = serde_json::to_value(&hub.snapshot().sessions[0]).unwrap();
+        assert_eq!(
+            view["commandOutput"],
+            json!({ "seq": 2, "text": "Nothing to compact" })
+        );
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_commands_omp_lists_later_replace_those_it_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let log = dir.path().join("omp.log");
+        let omp = omp_rpc(
+            dir.path(),
+            &log,
+            "rpc-new-1",
+            r#"  *'"type":"prompt"'*)
+    reply "$id" prompt '{"agentInvoked":false}'
+    printf '{"type":"available_commands_update","commands":[{"name":"handoff","description":"Hand the session on","input":{"hint":"[focus]"},"source":"builtin"}]}\n' ;;"#,
+        );
+        let hub = hub_with(omp, nowhere("agy"));
+        let sid = hub
+            .create_session(HarnessKind::Omp, &cwd, None)
+            .await
+            .unwrap();
+        let names = || -> Vec<String> {
+            hub.commands(&sid)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect()
+        };
+        assert_eq!(names(), ["compact"]);
+
+        // A command that finishes without a turn leaves the session idle.
+        hub.prompt(&sid, "/reload-plugins".into(), None, DeliveryMode::FollowUp)
+            .await
+            .unwrap();
+        assert!(!hub.snapshot().sessions[0].working);
+        until("the new list", || names() == ["handoff"]).await;
+        let handoff = &hub.commands(&sid).unwrap()[0];
+        assert_eq!(
+            (handoff.hint.as_deref(), handoff.source.as_str()),
+            (Some("[focus]"), "builtin")
+        );
+        assert_eq!(hub.commands("not-hosted"), None);
+        hub.close_session(&sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_named_by_id_or_role_is_found_among_omps_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sid, log) = omp_session(
+            dir.path(),
+            r#"  *'"type":"get_available_models"'*) reply "$id" get_available_models '{"models":[{"provider":"openai","id":"gpt-9"},{"provider":"anthropic","id":"claude-x"},{"provider":"bedrock","id":"claude-x"}]}' ;;
+  *'"type":"get_model_picker"'*) reply "$id" get_model_picker '{"rows":[{"role":"slow","provider":"anthropic","id":"claude-opus-5-5","name":"Claude Opus 5.5"}],"recent":0,"total":1}' ;;
+  *'"type":"set_model"'*) reply "$id" set_model '{}' ;;"#,
+            PROMPT_ACK_TIMEOUT,
+        )
+        .await;
+        let set = |model: &str| Control::SetModel {
+            model: model.to_owned(),
+        };
+        let switches = || -> Vec<String> {
+            read(&log)
+                .lines()
+                .filter(|line| line.contains(r#""type":"set_model""#))
+                .map(str::to_owned)
+                .collect()
+        };
+
+        hub.control(&sid, &set("gpt-9"), None).await.unwrap();
+        let by_id = &switches()[0];
+        assert!(
+            by_id.contains(r#""provider":"openai""#) && by_id.contains(r#""modelId":"gpt-9""#),
+            "{by_id}"
+        );
+        hub.control(&sid, &set("@slow"), None).await.unwrap();
+        let by_role = &switches()[1];
+        assert!(
+            by_role.contains(r#""provider":"anthropic""#)
+                && by_role.contains(r#""modelId":"claude-opus-5-5""#)
+                && by_role.contains(r#""role":"slow""#),
+            "{by_role}"
+        );
+        let refused = |why: &str| Err(PromptError::Refused(why.to_owned()));
+        let ambiguous = hub.control(&sid, &set("claude-x"), None).await;
+        assert!(
+            matches!(&ambiguous, Err(PromptError::Refused(why)) if why.contains("anthropic, bedrock")),
+            "{ambiguous:?}"
+        );
+        assert_eq!(
+            hub.control(&sid, &set("gpt-0"), None).await,
+            refused("omp has no model gpt-0")
+        );
+        assert_eq!(
+            hub.control(&sid, &set("@plan"), None).await,
+            refused("omp has no model for the role plan")
+        );
+        assert_eq!(switches().len(), 2);
+        hub.close_session(&sid).await.unwrap();
     }
 
     #[tokio::test]

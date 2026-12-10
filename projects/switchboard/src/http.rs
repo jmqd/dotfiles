@@ -30,6 +30,8 @@ use crate::acp::{AcpHub, AutoFork, DeliveryMode, PromptError, ResumeError, WorkD
 use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
+use crate::catalog::{CommandProbe, ProbeFailed};
+use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
 use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, Reading};
@@ -1103,8 +1105,217 @@ async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Res
     command(&shared, &id, Order::Abort).await
 }
 
-async fn command(shared: &Shared, id: &str, action: Action) -> Response {
-    match command_checked(shared, id, action).await {
+/// Has a running session compact, switch model or thinking level, change
+/// mode, or (in a terminal) take text into its composer. An `id` beside the
+/// control names it, so that a retry after an unknown outcome acts once.
+async fn session_control(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let control_id = match body.get("id") {
+        None => None,
+        Some(serde_json::Value::String(given)) if links::valid_id(given) => Some(given.clone()),
+        Some(_) => return failure(StatusCode::BAD_REQUEST, "malformed control id"),
+    };
+    match serde_json::from_value::<Control>(body) {
+        Ok(control) => {
+            let order = Order::Control {
+                control,
+                id: control_id,
+            };
+            command(&shared, &id, order).await
+        }
+        Err(why) => failure(StatusCode::BAD_REQUEST, &why.to_string()),
+    }
+}
+
+/// The slash commands a session offers, and who runs each.
+async fn session_commands(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    let commands: Vec<CommandView> = if let Some(commands) = shared.acp.commands(&id) {
+        commands
+            .into_iter()
+            .map(|info| CommandView {
+                info,
+                runs: Runs::Agent,
+            })
+            .collect()
+    } else if shared.links.is_connected(&id) {
+        terminal_commands(&shared, &id).await.commands
+    } else {
+        Vec::new()
+    };
+    Json(json!({ "commands": commands })).into_response()
+}
+
+/// The user's magic words, as the magic-words extension last told a
+/// terminal session; omp sessions are the ones that expand them.
+async fn magic_words(State(shared): State<Arc<Shared>>) -> Response {
+    Json(json!({ "magicWords": shared.links.magic_words() })).into_response()
+}
+
+/// The commands a terminal session offers.
+struct TerminalCommands {
+    /// Switchboard's own first (with omp's aliases for them), then omp's for
+    /// the session's directory, then the ones its extension listed.
+    commands: Vec<CommandView>,
+    /// Whether omp said which commands it has. Without that, any `/word`
+    /// may be one of its built-ins.
+    complete: bool,
+}
+
+async fn terminal_commands(shared: &Shared, session: &str) -> TerminalCommands {
+    let cwd = shared
+        .live()
+        .graph
+        .sessions
+        .iter()
+        .find(|view| view.id == session)
+        .map(|view| view.cwd.clone());
+    let probed = match cwd {
+        Some(cwd) => shared.command_probe.commands(&cwd).await,
+        None => Err(ProbeFailed),
+    };
+    let listed = shared.links.listed_commands(session);
+    let from_omp = probed.as_deref().unwrap_or_default();
+    let mut commands: Vec<CommandView> = control::typed_commands()
+        .map(|info| CommandView {
+            info,
+            runs: Runs::Switchboard,
+        })
+        .collect();
+    let mut seen: HashSet<String> = commands.iter().map(|c| c.info.name.clone()).collect();
+    for info in from_omp.iter().chain(listed.as_deref().unwrap_or_default()) {
+        if seen.insert(info.name.clone()) {
+            commands.push(CommandView {
+                info: info.clone(),
+                runs: Runs::Terminal,
+            });
+        } else if let Some(typed) = commands
+            .iter_mut()
+            .find(|known| known.runs == Runs::Switchboard && known.info.name == info.name)
+        {
+            // omp's `/models` is its `/model`: what Switchboard carries out
+            // answers to the same names.
+            typed.info.aliases.extend(info.aliases.iter().cloned());
+        }
+    }
+    TerminalCommands {
+        commands,
+        complete: probed.is_ok(),
+    }
+}
+
+/// What a slash command typed for a terminal session comes to. omp's
+/// extension API sends text without running commands, so a command the
+/// session knows would reach the model as plain text.
+enum TerminalSlash {
+    /// Switchboard carries it out.
+    Control(Control),
+    /// A command Switchboard carries out, missing what it needs.
+    Malformed(String),
+    /// A command only the terminal can run, or one that may be.
+    TerminalOnly(TerminalOnly),
+}
+
+/// A `/word` sent nowhere, since only the session's terminal can run it.
+struct TerminalOnly {
+    command: String,
+    /// The session listed it. When omp could not say which commands it
+    /// has, any `/word` may be one of its built-ins.
+    known: bool,
+}
+
+/// Reads `typed`, the message as the user wrote it, as a slash command for
+/// a terminal session; `None` when it is an ordinary message.
+async fn terminal_slash(shared: &Shared, session: &str, typed: &str) -> Option<TerminalSlash> {
+    let command = control::slash_command(typed)?;
+    let terminal_only = |known| {
+        Some(TerminalSlash::TerminalOnly(TerminalOnly {
+            command: command.name.to_owned(),
+            known,
+        }))
+    };
+    let canonical = if control::is_typed(command.name) {
+        command.name.to_owned()
+    } else {
+        // The extension's own list answers without asking omp.
+        let listed = shared
+            .links
+            .listed_commands(session)
+            .is_some_and(|listed| listed.iter().any(|info| info.answers_to(command.name)));
+        if listed {
+            return terminal_only(true);
+        }
+        let terminal = terminal_commands(shared, session).await;
+        match terminal
+            .commands
+            .into_iter()
+            .find(|known| known.info.answers_to(command.name))
+        {
+            Some(known) if known.runs == Runs::Switchboard => known.info.name,
+            Some(_) => return terminal_only(true),
+            None if terminal.complete => return None,
+            None => return terminal_only(false),
+        }
+    };
+    let plan_active = shared.links.plan_active(session);
+    Some(
+        match control::typed_control(&canonical, command.args, plan_active)? {
+            TypedOutcome::Control(control) => TerminalSlash::Control(control),
+            TypedOutcome::Malformed(why) => TerminalSlash::Malformed(why),
+            TypedOutcome::TerminalOnly => {
+                return terminal_only(true);
+            }
+        },
+    )
+}
+
+/// A message as the user typed it, and with its @-mentions expanded.
+struct Message {
+    typed: String,
+    /// `None` when nothing was expanded: the message goes as typed.
+    expanded: Option<String>,
+}
+
+impl Message {
+    /// A message with nothing to expand.
+    fn plain(text: String) -> Message {
+        Message {
+            typed: text,
+            expanded: None,
+        }
+    }
+
+    /// The text sent to a session the daemon runs. A command the session
+    /// knows goes as typed: @-mention context appended to it would become
+    /// its arguments.
+    fn for_hosted(self, shared: &Shared, session: &str) -> String {
+        let known = control::slash_command(&self.typed)
+            .is_some_and(|command| shared.acp.knows_command(session, command.name));
+        match self.expanded {
+            Some(expanded) if !known => expanded,
+            Some(_) | None => self.typed,
+        }
+    }
+
+    /// The text sent as an ordinary message.
+    fn expanded(&self) -> &str {
+        self.expanded.as_deref().unwrap_or(&self.typed)
+    }
+}
+
+/// What the page asks of a running session other than a message.
+enum Order {
+    Abort,
+    Control {
+        control: Control,
+        id: Option<String>,
+    },
+}
+
+async fn command(shared: &Shared, id: &str, order: Order) -> Response {
+    match command_checked(shared, id, order).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(resp) => resp,
     }
@@ -2762,6 +2973,34 @@ async fn dispatch_action(
             };
             let expanded = transform::expand_mentions(&text, &live, batch_session).await;
             let mode = deliver_as.unwrap_or_default();
+            // Each session at once: one that waits on a long compaction
+            // before taking the message must not hold up the rest.
+            let mut sending = tokio::task::JoinSet::new();
+            for (index, sid) in sessions.iter().enumerate() {
+                let shared = Arc::clone(&shared);
+                let sid = sid.clone();
+                let message = Message {
+                    typed: text.clone(),
+                    expanded: Some(expanded.text.clone()),
+                };
+                sending.spawn(async move {
+                    let recipient = standing_for(&shared, sid).await;
+                    let sent =
+                        deliver_prompt(&shared, recipient, message, None, mode, WhenHeld::Fork)
+                            .await;
+                    (index, sent)
+                });
+            }
+            let mut outcomes: Vec<Option<Result<Delivered, Undelivered>>> =
+                std::iter::repeat_with(|| None)
+                    .take(sessions.len())
+                    .collect();
+            while let Some(joined) = sending.join_next().await {
+                // A delivery that panicked is a bug, and the slot stays empty.
+                if let Ok((index, sent)) = joined {
+                    outcomes[index] = Some(sent);
+                }
+            }
             let mut results = Vec::with_capacity(sessions.len());
             let mut batch_pins = Vec::new();
             for (sid, outcome) in sessions.into_iter().zip(outcomes) {

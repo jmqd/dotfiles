@@ -1916,6 +1916,175 @@ fn what_is_typed_on_the_page_reaches_the_session_only_through_its_extension() {
 }
 
 #[test]
+fn slash_commands_typed_for_a_terminal_session_become_controls_or_are_refused() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    let server = world.serve();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false,
+                         "modes": {"plan": "active", "goal": "inactive"}}));
+    extension.say(json!({"type": "catalog",
+                         "commands": [{"name": "suggest", "source": "prompt"}],
+                         "magicWords": [{"word": "ultrathink", "hue": [0, 330]}]}));
+    let mut events = server.events();
+    events.next("links", |links| links[0]["modes"]["plan"] == "active");
+    let say = |text: &str| {
+        let bearer = format!("Bearer {}", server.token);
+        let body = json!({"type": "sessionPrompt", "session": "s1", "text": text});
+        let reply = server.send(
+            "POST",
+            "/api/actions",
+            &[("Authorization", bearer.as_str())],
+            &body.to_string(),
+        );
+        let body: Value = serde_json::from_str(&reply.body).unwrap_or_default();
+        (reply.status, body)
+    };
+
+    std::thread::scope(|scope| {
+        // omp's extension API would send `/compact` to the model as text, so
+        // Switchboard has the terminal compact, focused on the words typed.
+        let sent = scope.spawn(|| say("/compact keep the API notes"));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(command["action"], "control");
+        assert_eq!(
+            command["control"],
+            json!({"kind": "compact", "instructions": "keep the API notes"})
+        );
+        assert_eq!(sent.join().unwrap().0, 200);
+
+        // Plan mode is on, so `/plan` turns it off.
+        let sent = scope.spawn(|| say("/plan"));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            command["control"],
+            json!({"kind": "mode", "mode": "plan", "op": "exit"})
+        );
+        assert_eq!(sent.join().unwrap().0, 200);
+
+        // A message that starts with a path is a message.
+        let sent = scope.spawn(|| say("/etc/hosts is wrong"));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(command["action"], "prompt");
+        assert_eq!(command["text"], "/etc/hosts is wrong");
+        assert_eq!(sent.join().unwrap().0, 200);
+    });
+
+    // A command the session knows that only its terminal can run is not
+    // sent: the page is told so, and offers to paste it there.
+    let (status, body) = say("/suggest pr");
+    assert_eq!(status, 409);
+    assert_eq!(body["code"], "terminalOnly");
+    assert_eq!(body["command"], "suggest");
+    // This world's omp cannot list its commands, so any other `/word` may
+    // be one of its built-ins, and is not sent to the model as text either.
+    let (status, body) = say("/context");
+    assert_eq!((status, &body["code"]), (409, &json!("terminalOnly")));
+    // A command Switchboard carries out, missing what it needs, or in a
+    // form only the terminal offers (a picker, a compaction method).
+    assert_eq!(say("/effort huge").0, 400);
+    assert_eq!(say("/effort").0, 409);
+    assert_eq!(say("/compact soft").0, 409);
+
+    // The page learns who runs each command, and the user's magic words.
+    let catalog = server.get("/api/sessions/s1/commands");
+    let runs = |name: &str| {
+        catalog["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == name)
+            .map(|command| command["runs"].clone())
+    };
+    assert_eq!(runs("compact"), Some(json!("switchboard")));
+    assert_eq!(runs("suggest"), Some(json!("terminal")));
+    let words = server.get("/api/magic-words");
+    assert_eq!(words["magicWords"][0]["word"], "ultrathink");
+
+    // Pasting goes to the terminal's composer as a control, under the id the
+    // page gave it, so a retry after an unknown outcome pastes once.
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| {
+            server.post(
+                "/api/sessions/s1/control",
+                json!({"kind": "paste", "text": "/suggest pr", "id": "paste-1"}),
+            )
+        });
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            command["control"],
+            json!({"kind": "paste", "text": "/suggest pr"})
+        );
+        assert_eq!(command["promptId"], "paste-1");
+        assert_eq!(sent.join().unwrap().0, 204);
+    });
+    let malformed = server.post("/api/sessions/s1/control", json!({"kind": "reboot"}));
+    assert_eq!(malformed.0, 400);
+}
+
+#[test]
+fn a_terminal_session_runs_omps_commands_by_their_aliases_and_sends_other_words_as_text() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    // This omp lists its commands when asked in RPC mode.
+    let listed = json!({"type": "response", "id": "switchboard-commands", "success": true,
+    "data": {"commands": [
+        {"name": "model", "aliases": ["models"], "source": "builtin"},
+        {"name": "context", "source": "builtin"},
+    ]}});
+    world.program(
+        "omp",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*lease*) exec cat '{}' ;;\n*'--mode rpc'*) cat >/dev/null; printf '%s\\n' '{listed}' ;;\n*) exit 3 ;;\nesac\n",
+            world.path("lease.json").display()
+        ),
+    );
+    let server = world.serve();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    let mut events = server.events();
+    events.next("links", |links| links[0]["session"] == "s1");
+    let prompt = |text: &str| server.post("/api/sessions/s1/prompt", json!({"text": text}));
+
+    std::thread::scope(|scope| {
+        // omp's `/models` is its `/model`, which Switchboard carries out.
+        let sent = scope.spawn(|| prompt("/models anthropic/claude-opus-5"));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(
+            command["control"],
+            json!({"kind": "setModel", "model": "anthropic/claude-opus-5"})
+        );
+        assert_eq!(sent.join().unwrap().0, 204);
+
+        // omp listed its commands, so a word it does not have is a message.
+        let sent = scope.spawn(|| prompt("/notacommand look at this"));
+        let command = extension.answer(json!({"ok": true}));
+        assert_eq!(command["action"], "prompt");
+        assert_eq!(command["text"], "/notacommand look at this");
+        assert_eq!(sent.join().unwrap().0, 204);
+    });
+
+    // One of omp's own runs only in the terminal.
+    let (status, why) = prompt("/context");
+    assert_eq!(status, 409);
+    assert_eq!(why, "/context runs only in the session's terminal");
+
+    let catalog = server.get("/api/sessions/s1/commands");
+    let model = catalog["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "model")
+        .unwrap();
+    assert_eq!(
+        (&model["runs"], &model["aliases"]),
+        (&json!("switchboard"), &json!(["models"]))
+    );
+}
+
+#[test]
 fn a_session_shows_its_unfinished_text_and_says_when_its_transcript_changed() {
     let world = World::new();
     let path = world.session("s1", "One", &[user("u1", "hi")]);
@@ -4134,11 +4303,8 @@ fn an_agent_starts_only_in_a_directory_named_in_full() {
         String::from_utf8_lossy(&output.stderr)
     );
     let full = fs::canonicalize(world.path("proj")).unwrap();
-    let log = logged(&agent.log, r#""method":"session/new""#);
-    assert!(
-        log.contains(&format!(r#""cwd":"{}""#, full.display())),
-        "{log}"
-    );
+    let log = logged(&agent.log, "started");
+    assert!(log.contains(&format!(" in {}\n", full.display())), "{log}");
 }
 
 #[test]
