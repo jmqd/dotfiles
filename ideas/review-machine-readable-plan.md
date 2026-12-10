@@ -36,7 +36,7 @@ Rationale:
 ```xml
 <review-plan scope="uncommitted" target="src/foo.rs">
   <strategy>
-    <summary>Stabilize behavior first, then update tests, then perform naming and refactor cleanup.</summary>
+    <summary>Add regression tests first, then fix behavior, then perform naming and refactor cleanup.</summary>
   </strategy>
 
   <conflicts>
