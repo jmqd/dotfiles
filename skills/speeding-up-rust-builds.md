@@ -269,7 +269,7 @@ let x = match foo() {
 };
 ```
 
-Only worth doing for hot paths identified by `cargo llvm-lines`.
+Only worth doing for functions near the top of the `cargo llvm-lines` output.
 
 ---
 
