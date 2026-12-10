@@ -313,7 +313,7 @@ Do not strengthen them and do not drop them.
 | ♪ / ！ / ★ | decoration; leave out |
 | 家具はCGです / インテリアはCGです | the furniture / interior styling is computer-generated |
 | 室内のイメージは一部異なる場合がございます | parts of the actual interior may differ from the image |
-| お気軽にお問い合わせください | sales boilerplate; keep it once per brochure at most, in italics as a note |
+| お気軽にお問い合わせください | sales boilerplate; keep it once per brochure at most, as a `note` |
 
 ## Names
 
