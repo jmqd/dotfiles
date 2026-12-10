@@ -916,10 +916,11 @@ offers three unforced choices:
      bidirectional node linking on `SPC g l`.
    - **Direct GitHub PR discovery**: `github::resolve_batch` batches
      `is:pr is:open author:@me` and `is:pr is:open review-requested:@me` alongside
-     regular object lookups (every 3 minutes) so open authored PRs and review
-     requests surface immediately even before any local session mentions them,
-     with `+ Drive in Session` / `+ Review in Session` spawning a backlinked
-     local session on the PR's worktree/branch.
+     regular object lookups (discovery runs every 3 minutes) so open
+     authored PRs and review requests surface immediately even before any
+     local session mentions them, with `+ Drive in Session` /
+     `+ Review in Session` spawning a backlinked local session on the PR's
+     worktree/branch.
    - **Unified bidirectional graph & re-topological focus view (`web/graph.js`)**:
      `Graph.edges` exposes typed bidirectional relationships across every
      cataloged node (`Session`, `Object`, `Worktree`, `Artifact`, `Workstream`),
