@@ -1,0 +1,125 @@
+use std::{fs, path::Path, process::Command};
+
+const OLD_VIOLATION: &str = "fn old() {
+    if a {
+        b();
+    }
+    c();
+}
+";
+
+const SPACED: &str = "fn spaced() {
+    if a {
+        b();
+    }
+
+    c();
+}
+";
+
+const NEW_VIOLATION: &str = "fn new() {
+    match x {
+        _ => {}
+    }
+    d();
+}
+";
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// A repository whose committed `lib.rs` holds an old violation and a spaced
+/// function; the working tree then removes that blank line, appends a new
+/// violation, and adds an untracked file with another.
+fn repo_with_changes() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path();
+    git(repo, &["init", "--quiet", "--initial-branch=main"]);
+    fs::create_dir(repo.join("src")).expect("mkdir");
+    fs::write(
+        repo.join("src/lib.rs"),
+        format!("{OLD_VIOLATION}\n{SPACED}"),
+    )
+    .expect("write");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "--quiet", "-m", "base"]);
+
+    let edited = format!(
+        "{OLD_VIOLATION}\n{}\n{NEW_VIOLATION}",
+        SPACED.replace("}\n\n", "}\n")
+    );
+    fs::write(repo.join("src/lib.rs"), edited).expect("write");
+    fs::write(repo.join("src/untracked.rs"), OLD_VIOLATION).expect("write");
+    dir
+}
+
+fn run(repo: &Path, args: &[&str]) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_blankline-fmt"))
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("binary runs");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    (output.status.code().expect("exit code"), stdout)
+}
+
+#[test]
+fn base_mode_reports_only_changed_lines_and_untracked_files() {
+    let dir = repo_with_changes();
+    let (code, stdout) = run(dir.path(), &["--check", "--base", "HEAD"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
+        "src/lib.rs:11: missing blank line after block\n\
+         src/lib.rs:18: missing blank line after block\n\
+         src/untracked.rs:4: missing blank line after block\n"
+    );
+}
+
+#[test]
+fn whole_project_mode_reports_every_file() {
+    let dir = repo_with_changes();
+    let (code, stdout) = run(dir.path(), &["--check"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
+        "src/lib.rs:4: missing blank line after block\n\
+         src/lib.rs:11: missing blank line after block\n\
+         src/lib.rs:18: missing blank line after block\n\
+         src/untracked.rs:4: missing blank line after block\n"
+    );
+}
+
+#[test]
+fn base_mode_fix_leaves_unchanged_lines_alone() {
+    let dir = repo_with_changes();
+    let (code, _) = run(dir.path(), &["--base", "HEAD"]);
+    assert_eq!(code, 0);
+    let fixed = fs::read_to_string(dir.path().join("src/lib.rs")).expect("read");
+    let new_fixed = NEW_VIOLATION.replace("    }\n    d", "    }\n\n    d");
+    assert_eq!(fixed, format!("{OLD_VIOLATION}\n{SPACED}\n{new_fixed}"));
+
+    let (code, stdout) = run(dir.path(), &["--check", "--base", "HEAD"]);
+    assert_eq!((code, stdout.as_str()), (0, ""));
+}
+
+#[test]
+fn base_mode_rejects_unknown_revision() {
+    let dir = repo_with_changes();
+    let (code, _) = run(dir.path(), &["--check", "--base", "no-such-branch"]);
+    assert_eq!(code, 2);
+}

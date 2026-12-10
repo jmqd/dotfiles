@@ -1,0 +1,268 @@
+use blankline_fmt::{find_gaps, insert_blank_lines};
+use proptest::prelude::*;
+
+fn fix(source: &str) -> String {
+    let gaps = find_gaps(source).expect("test input parses");
+    insert_blank_lines(source, &gaps)
+}
+
+#[test]
+fn early_return_before_tail_expression_gets_blank_line() {
+    let input = r#"/// Fails if the statement is compiled for a role that is not a superuser,
+/// which may not create a relation named `name` in its schema.
+pub(crate) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
+    if !resolver.role_is_not_superuser {
+        return Ok(());
+    }
+    Err(permission_denied(create_in_schema_denial(name)))
+}
+"#;
+    let expected = r#"/// Fails if the statement is compiled for a role that is not a superuser,
+/// which may not create a relation named `name` in its schema.
+pub(crate) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
+    if !resolver.role_is_not_superuser {
+        return Ok(());
+    }
+
+    Err(permission_denied(create_in_schema_denial(name)))
+}
+"#;
+    assert_eq!(fix(input), expected);
+}
+
+#[test]
+fn every_block_construct_gets_blank_line_before_next_statement() {
+    let input = "fn f() {
+    if a {
+        b();
+    } else {
+        c();
+    }
+    match x {
+        _ => {}
+    }
+    for i in 0..3 {
+        d(i);
+    }
+    while e() {
+        f();
+    }
+    'outer: loop {
+        break 'outer;
+    }
+    let Some(y) = z else {
+        return;
+    };
+    unsafe {
+        g();
+    }
+    let x = match y {
+        _ => 1,
+    };
+    h();
+}
+";
+    let expected = "fn f() {
+    if a {
+        b();
+    } else {
+        c();
+    }
+
+    match x {
+        _ => {}
+    }
+
+    for i in 0..3 {
+        d(i);
+    }
+
+    while e() {
+        f();
+    }
+
+    'outer: loop {
+        break 'outer;
+    }
+
+    let Some(y) = z else {
+        return;
+    };
+
+    unsafe {
+        g();
+    }
+
+    let x = match y {
+        _ => 1,
+    };
+    h();
+}
+";
+    assert_eq!(fix(input), expected);
+}
+
+#[test]
+fn blank_line_goes_above_comment_that_follows_block() {
+    let input = "fn f() {
+    if a {
+        b();
+    } // trailing note stays on the brace line
+    // explains the next call
+    c();
+}
+";
+    let expected = "fn f() {
+    if a {
+        b();
+    } // trailing note stays on the brace line
+
+    // explains the next call
+    c();
+}
+";
+    assert_eq!(fix(input), expected);
+}
+
+#[test]
+fn blank_line_goes_above_nested_item_and_its_doc_comment() {
+    let input = "fn f() {
+    if a {
+        b();
+    }
+    /// helper
+    fn g() {}
+}
+";
+    let expected = "fn f() {
+    if a {
+        b();
+    }
+
+    /// helper
+    fn g() {}
+}
+";
+    assert_eq!(fix(input), expected);
+}
+
+#[test]
+fn already_spaced_code_and_single_line_blocks_are_left_alone() {
+    let input = "fn f() {
+    let Some(a) = x else { return };
+    let Some(b) = y else { return };
+    if a { b() } else { c() };
+    d();
+    if a {
+        b();
+    }
+
+    e();
+    match x {
+        _ => {}
+    }
+}
+";
+    assert_eq!(fix(input), input);
+}
+
+#[test]
+fn statements_inside_macro_invocations_are_left_alone() {
+    let input = "fn f() {
+    tokio::select! {
+        _ = a => {
+            if x {
+                y();
+            }
+            z();
+        }
+    }
+}
+
+macro_rules! m {
+    () => {
+        if x {
+            y();
+        }
+        z();
+    };
+}
+";
+    assert_eq!(fix(input), input);
+}
+
+#[test]
+fn crlf_files_keep_crlf_line_endings() {
+    let input = "fn f() {\r\n    if a {\r\n        b();\r\n    }\r\n    c();\r\n}\r\n";
+    let expected = "fn f() {\r\n    if a {\r\n        b();\r\n    }\r\n\r\n    c();\r\n}\r\n";
+    assert_eq!(fix(input), expected);
+}
+
+#[test]
+fn source_with_syntax_errors_is_refused() {
+    let err = find_gaps("fn f() {\n    if a {\n}\n").expect_err("unbalanced braces");
+    assert!(err.line >= 1);
+}
+
+/// Statements a generated function body is built from. Each is a complete,
+/// rustfmt-shaped statement at four spaces of indent.
+const STATEMENTS: &[&str] = &[
+    "    a();",
+    "    let x = 1;",
+    "    // note",
+    "    if a {\n        b();\n    }",
+    "    if a {\n        b();\n    } else {\n        c();\n    }",
+    "    match x {\n        _ => {}\n    }",
+    "    for i in 0..3 {\n        d(i);\n    }",
+    "    while e() {\n        f();\n    }",
+    "    loop {\n        break;\n    }",
+    "    let Some(y) = z else {\n        return;\n    };",
+    "    let Some(y) = z else { return };",
+    "    unsafe {\n        g();\n    }",
+    "    m! {\n        if a {\n            b();\n        }\n        c();\n    }",
+];
+
+fn function_body() -> impl Strategy<Value = String> {
+    prop::collection::vec((0..STATEMENTS.len(), any::<bool>()), 0..12).prop_map(|parts| {
+        let mut body = String::from("fn f() {\n");
+        for (index, blank_before) in parts {
+            if blank_before {
+                body.push('\n');
+            }
+
+            body.push_str(STATEMENTS[index]);
+            body.push('\n');
+        }
+
+        body.push_str("}\n");
+        body
+    })
+}
+
+fn without_blank_lines(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, rng_seed: proptest::test_runner::RngSeed::Fixed(0x626c_616e_6b6c), ..ProptestConfig::default() })]
+
+    #[test]
+    fn fixing_twice_changes_nothing_more(source in function_body()) {
+        let once = fix(&source);
+        prop_assert_eq!(fix(&once), once);
+    }
+
+    #[test]
+    fn fixing_only_adds_blank_lines(source in function_body()) {
+        let fixed = fix(&source);
+        prop_assert_eq!(without_blank_lines(&fixed), without_blank_lines(&source));
+        prop_assert_eq!(
+            fixed.lines().count(),
+            source.lines().count() + find_gaps(&source).expect("parses").len()
+        );
+    }
+}
