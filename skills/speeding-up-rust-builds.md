@@ -388,7 +388,7 @@ env:
   RUSTFLAGS: "-D warnings"
 ```
 
-Avoid `#![deny(warnings)]` in source — it causes cache invalidation when the warning set changes between compiler versions.
+Avoid `#![deny(warnings)]` in source — you must repeat it in every crate, it gets in the way of local development, and a compiler upgrade that adds a warning breaks your users' builds ([matklad][1]).
 
 ### Separate compile from test execution
 
