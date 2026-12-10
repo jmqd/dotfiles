@@ -20,8 +20,8 @@ full metadata and original data.
 to it, and serves an embedded page at `http://switchboard.localhost:8788`. It
 calls `omp -p` for the few judgments that need a model. Home Manager installs
 it from a Nix derivation and starts it at login. A small omp extension in each
-session is the one part that is not Rust: it is the only way to type into a
-running session.
+session runs inside omp rather than the daemon: it is the only way to type
+into a running session.
 
 Reasons for a daemon, in order of weight:
 
