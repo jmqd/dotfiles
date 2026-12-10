@@ -209,7 +209,7 @@ Keep the Japanese for all of these.
 | 仲介 / 媒介 | brokerage |
 | 専任媒介 / 専属専任媒介 / 一般媒介 | exclusive / fully exclusive / non-exclusive brokerage mandate |
 | 免許番号 | real estate licence number |
-| 東京都知事（3）第…号 | Governor of Tokyo (3) No. …; the bracketed number counts licence renewals |
+| 東京都知事（3）第…号 | Governor of Tokyo (3) No. …; the bracketed number is 1 for a new licence and rises by one at each renewal |
 | 国土交通大臣（…） | Minister of Land, Infrastructure, Transport and Tourism (…) |
 | 宅地建物取引士 / 宅建 | licensed real estate transaction agent |
 | 告知事項あり | there is a matter to disclose (ask what it is) |
