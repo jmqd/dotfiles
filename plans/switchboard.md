@@ -1,6 +1,6 @@
 # Switchboard Design
 
-Status: **v0.1–v0.3 built through Phase 5 (2026-12-05); see [v0.2 & v0.3 Design](#v02-design) below.**
+Status: **v0.1–v0.3 built through Phase 9; see [v0.2 & v0.3 Design](#v02-design) below.**
 
 The code is in [`projects/switchboard`](../projects/switchboard). The first
 half of this document records the v0.1 build as it runs today; the second half
