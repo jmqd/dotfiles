@@ -25,7 +25,7 @@ Related files: [performance-rules.md](performance-rules.md) covers one program o
   - `RECOVER`: restart, recovery and operator tools
   - `DRILL`: testing for failure
   - `LEARN`: incidents and postmortems
-- **Order of work.** `FAULT` applies to everything. For a review, follow one request: its deadline and retries (`TIMEOUT`, `RETRY`, `IDEM`), what happens when there are too many (`SHED`), what it depends on (`DEPEND`, `HEALTH`), how far a failure spreads (`ISOLATE`) and where its state lives (`QUORUM`, `DURABLE`). Then ask how the system changes and recovers (`ROLLOUT`, `RECOVER`) and how you would know (`SLO`, `DRILL`, `LEARN`).
+- **Order of work.** `FAULT` applies to everything. For a review, follow one request: its deadline and retries (`TIMEOUT`, `RETRY`, `IDEM`), what happens when too many requests arrive (`SHED`), what it depends on (`DEPEND`, `HEALTH`), how far a failure spreads (`ISOLATE`) and where its state lives (`QUORUM`, `DURABLE`). Then ask how the system changes and recovers (`ROLLOUT`, `RECOVER`) and how you would know (`SLO`, `DRILL`, `LEARN`).
 - **A finding names the fault.** State the trigger (a fault or a load), what the system does, how far the damage spreads, and the test that would show the fix works. A rule that you cannot tie to a fault in this system is not a finding.
 - **Three kinds of evidence.** Studies measure a sample of bugs or incidents. Operator guidance reports practice without data. Postmortems each describe one incident. The rule text shows which kind it rests on.
 - **Vendor terms.** Some rules name an AWS, Google, Kubernetes, gRPC, Envoy or Raft mechanism as an example. The rule is the general statement; the mechanism shows one way to meet it.
