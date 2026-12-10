@@ -95,6 +95,7 @@
         "claude-code"
         "codex-desktop"
         "gemini"
+        "hex-cli"
         "orbstack"
         "raycast"
         "spotify"
@@ -183,6 +184,9 @@
           codex-desktop = unfreePkgs.callPackage ./pkgs/codex-desktop { };
 
           wispr-flow = unfreePkgs.callPackage ./pkgs/wispr-flow { };
+
+          # Manually pinned Hex CLI; nixpkgs does not package it.
+          hex-cli = unfreePkgs.callPackage ./pkgs/hex-cli { };
 
           # Darwin apps whose pins in pins/ override nixpkgs; packaged so
           # `flow pin bump` can build them. xcodes is MIT-licensed and uses the
@@ -827,6 +831,7 @@
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
             codex-desktop = codexDesktopPkg;
             gemini = local.gemini;
+            hex-cli = local.hex-cli;
             spotify = local.spotify;
             whatsapp = local.whatsapp;
             wispr-flow = wisprFlowPkg;

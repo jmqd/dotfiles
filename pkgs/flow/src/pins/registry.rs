@@ -166,6 +166,18 @@ pub const PINS: &[Pin] = &[
         }),
     },
     Pin {
+        name: "hex-cli",
+        kind: Kind::Managed(Managed {
+            upstream: Upstream::GithubRelease {
+                repo: "hex-inc/hex-cli",
+                tag_prefix: "v",
+                assets: &[("aarch64-darwin", "hex-aarch64-apple-darwin.tar.xz")],
+            },
+            artifact: Artifact::File,
+            flake_attr: Some("hex-cli"),
+        }),
+    },
+    Pin {
         name: "omp",
         kind: Kind::Managed(Managed {
             upstream: Upstream::GithubRelease {

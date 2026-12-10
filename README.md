@@ -767,7 +767,7 @@ flow pin bump
 ```
 
 Managed pins: Antigravity CLI, Claude Code, Codex desktop, Gemini, Gemini CLI,
-OMP, Spotify, Tailscale, WhatsApp, Wispr Flow and xcodes. Gemini's and
+Hex CLI, OMP, Spotify, Tailscale, WhatsApp, Wispr Flow and xcodes. Gemini's and
 Spotify's URLs are unversioned, so checking them downloads the DMG and reads
 the version from its `Info.plist`. A release whose artifact changes without a
 new version fails instead of moving the pin. `notion-cli`, `oracle`, and

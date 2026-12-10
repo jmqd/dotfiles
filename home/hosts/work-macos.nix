@@ -1,4 +1,9 @@
-{ lib, localPkgs, ... }:
+{
+  lib,
+  pkgs,
+  localPkgs,
+  ...
+}:
 {
   # Corporate TLS inspection CAs often live only in the keychain or in
   # /etc/ssl/cert.pem; a pinned bundle would break CLI and Nix fetches.
@@ -14,5 +19,19 @@
   # Google tooling (client libraries, Terraform, gemini-cli).
   home.sessionVariables.GOOGLE_CLOUD_PROJECT = lib.mkForce null;
 
-  home.packages = [ localPkgs.turso-merge-pr ];
+  home.packages = [
+    localPkgs.hex-cli
+    localPkgs.turso-merge-pr
+  ];
+
+  # hex's update prompt defaults to yes and pipes an unpinned install script
+  # into bash; pins/hex-cli.json is the only version source. The setting
+  # lives in a config file that `hex auth login` also writes, so Home Manager
+  # cannot own the file.
+  home.activation.disableHexUpdateCheck = lib.hm.dag.entryAfter [ "installPackages" ] ''
+    hex=${lib.getExe localPkgs.hex-cli}
+    if [[ "$("$hex" --json config get update_check </dev/null | ${lib.getExe pkgs.jq} -r .update_check)" != false ]]; then
+      run "$hex" --quiet config set update_check false </dev/null
+    fi
+  '';
 }
