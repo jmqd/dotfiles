@@ -2,7 +2,7 @@
 
 Rules for finding and removing AWS spend that buys nothing: paid add-on features that nobody reads, the same data collected twice, data kept forever, and resources left running after their consumer is gone. Each rule cites its source. Prices are list prices for US Regions as the cited page printed them on 2026-11-30; re-check a price before you rely on it. Idle thresholds are a tool's or an author's defaults, not laws.
 
-This first pass goes deepest on value-added services that can usually be turned off or narrowed without touching a production workload: CloudTrail, CloudWatch, AWS Config and the security services. Network paths, retention, idle resources and version surcharges are covered at the level of their most common findings. Rightsizing and commitment discounts appear in the taxonomy but have no rules yet.
+This first pass goes deepest on paid add-on services that can usually be turned off or narrowed without touching a production workload: CloudTrail, CloudWatch, AWS Config and the security services. Network paths, retention, idle resources and version surcharges are covered at the level of their most common findings. Rightsizing and commitment discounts have finding classes (`oversize`, `rate`), but only `IDLE-6` covers either.
 
 Sibling files: [gcp-cost-rules.md](gcp-cost-rules.md) covers Google Cloud and [cloudflare-cost-rules.md](cloudflare-cost-rules.md) covers Cloudflare, with the same finding classes. The method families here (`SPEND`, `PROOF`, `CUT`) are provider-neutral, and the siblings refer to them.
 
