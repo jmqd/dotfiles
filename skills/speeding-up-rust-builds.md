@@ -1,6 +1,6 @@
 # Speeding Up Rust Builds
 
-A practical, actionable guide for reducing Rust compile times. Intended for use by humans and AI agents alike — each section is self-contained and can be tackled independently.
+How to cut Rust compile times. Each section is self-contained, so you can apply any one on its own.
 
 Sources: [matklad][1], [corrode][2], [nnethercote perf book][3], [Feldera][4], [Bevy][5], [Rust blog][6].
 
