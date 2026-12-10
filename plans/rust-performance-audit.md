@@ -2,7 +2,7 @@
 
 This audit checked the repo's two Rust crates, `pkgs/flow` (CLI) and `projects/omp-phone` (service), against [skills/rust-performance-rules.md](../skills/rust-performance-rules.md). The 114 rules were split across 13 read-only audit agents of about 9 rules each. Their 27 raw findings are deduplicated below into 14 candidate changes.
 
-Nothing here has been measured. Under `PRIN-1`, every item stays a candidate until a benchmark confirms it, so item P1 (a benchmark script) comes first.
+Nothing here has been measured. Under `PRIN-1`, every item stays a candidate until a benchmark confirms it, so item P1 (a benchmark script) comes first. Some items have landed since the audit, and the paths and line numbers below describe the code as it was then; check the code before starting an item.
 
 ## Summary
 
