@@ -119,7 +119,7 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
   sandbox repository of six changed files and five sessions.
   `anthropic/claude-opus-5-5:low` suggested in 2.9 s (median of 5) and
   `anthropic/claude-haiku-5-5:off` in 2.1 s. 3 of Haiku's 111 replies were
-  not JSON, so that nothing was suggested, against none of Opus's 19. Read
+  not JSON, so nothing was suggested, against none of Opus's 19. Read
   by hand, 3 of Haiku's 57 suggestions had a plan that differed from their
   words, against 1 of Opus's 30. With thinking on, Haiku was no quicker:
   3.4 s for 5.5 at `low`, about 14 s for 4.5 at `minimal`. So suggestions are
