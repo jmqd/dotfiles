@@ -23,7 +23,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
   - `HARDEN`: compiler flags and runtime mitigations
   - `SECRET`: secret handling, constant time and randomness
   - `VERIFY`: fuzzing, sanitizers, review and patching
-- **Language scope.** A rule applies to any language unless it starts with a tag: *(C/C++)*, *(C++)*, *(Rust)* or *(GCC/Clang)*. Many C rules also apply to Rust `unsafe` code and to FFI; the rule says so where the source does.
+- **Language scope.** A rule applies to any language unless it starts with a tag: *(C)*, *(C/C++)*, *(C++)*, *(Rust)* or *(GCC/Clang)*. Many C rules also apply to Rust `unsafe` code and to FFI; the rule says so where the source does.
 - **Order of defense.** Prevent the bug (`LANG`, `SPATIAL` through `FFI`), then contain it (`ARCH`), then make it hard to exploit (`HARDEN`), then find what is left (`VERIFY`). Later layers do not replace earlier ones (`THREAT-12`).
 
 ## Sources
