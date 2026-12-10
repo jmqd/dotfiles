@@ -124,7 +124,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
 
 ## 4. Heap allocation
 
-Allocation is "moderately expensive": a global lock, data-structure bookkeeping, sometimes a syscall. Small allocations are not necessarily cheaper than large ones [1 §Heap Allocations]. In rustc, cutting about 10 allocations per million instructions gave roughly 1% [1 §Heap Allocations].
+Allocation is "moderately expensive": depending on the allocator, it typically takes a global lock, does data-structure bookkeeping and sometimes makes a syscall. Small allocations are not necessarily cheaper than large ones [1 §Heap Allocations]. In rustc, cutting about 10 allocations per million instructions gave roughly 1% [1 §Heap Allocations].
 
 1. **ALLOC-1** **Find hot allocation sites with DHAT** before changing code [1 §Heap Allocations].
 2. **ALLOC-2** **Pre-size collections.** Use `Vec::with_capacity`, `reserve` and `String::with_capacity`. Implement `size_hint` or `ExactSizeIterator` on your own iterators so that `collect`/`extend` can pre-size [1 §Heap Allocations, §Iterators].
