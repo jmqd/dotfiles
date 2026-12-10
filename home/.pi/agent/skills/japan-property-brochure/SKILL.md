@@ -172,7 +172,7 @@ row names; clear the warning by adding the row or by listing the label in
 
 Then look at every page image in `DIR/pages/`. Check:
 
-- the cover: title, six facts and source line are right against
+- the cover: title, key facts and source line are right against
   `listing.json`;
 - no photo is missing, stretched or cropped through its subject (set
   `"fit": "contain"` for a plan, map or document);
