@@ -31,7 +31,7 @@ Smallest experiment: record and replay a deterministic `flow` test or another sm
 
 - [ ] Compare Stateright, TLA+/TLC, and Apalache for distributed-system design work.
 
-Make distributed protocols ship with executable invariants before implementation. Semaphore, consensus, retry, failover, and OpenRaft-related designs could exhaustively explore crashes, partitions, stale leaders, and unlucky interleavings that conventional tests are unlikely to cover.
+Make distributed protocols ship with executable invariants before implementation. Model-checking semaphore, consensus, retry, failover, and OpenRaft-related designs could exhaustively explore crashes, partitions, stale leaders, and unlucky interleavings that conventional tests are unlikely to cover.
 
 Smallest experiment: model one bounded semaphore or lease protocol, encode its safety invariants, and add the model check as a focused flake check.
 
