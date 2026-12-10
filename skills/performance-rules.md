@@ -265,7 +265,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 
 ## 10. Parallelism and synchronization
 
-1. **PAR-1** **Speed up the critical path.** Improving a thread that is not on it does not reduce latency. A hotspot profile does not show which code that is; a causal profiler estimates it [11 §13-2, §13-7].
+1. **PAR-1** **Speed up the critical path.** Improving a thread that is not on it does not reduce latency. A hotspot profile does not show which code is on the critical path; a causal profiler estimates it [11 §13-2, §13-7].
 2. **PAR-2** **Parallelize in batches, and check for spare capacity.** Batch items "to avoid paying the cost of running something in parallel per item". If CPUs or memory bandwidth are already saturated, parallelism "may not help, or may even hurt" [13 §Exploit parallelism].
 3. **PAR-3** **Run tiny work items inline.** Below a size threshold, handing work to another thread costs more than the work [13 §Reduce frequency of context switches].
 4. **PAR-4** **Keep critical sections short.** Do no I/O or remote calls under a lock, watch for expensive destructors, and touch few cache lines [13 §Keep critical sections short].
