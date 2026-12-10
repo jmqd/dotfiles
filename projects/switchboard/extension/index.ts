@@ -21,7 +21,30 @@ const MAX_PROMPT = 192_000;
 const MAX_LINE = 256_000;
 /** Maximum UTF-8 bytes of a `/link` pin target (`MAX_URL_LEN` in src/actions.rs). */
 const MAX_PIN_TARGET = 4096;
+/** Most commands one catalog lists (`MAX_COMMANDS` in src/control.rs). */
+const MAX_COMMANDS = 512;
+/** Longest command name the daemon keeps (`MAX_NAME` in src/control.rs). */
+const MAX_COMMAND_NAME = 64;
+/** UTF-16 units of a command description sent; the page shows one line of it. */
+const MAX_DESCRIPTION = 300;
+/** Most magic words one catalog lists (`MAX_MAGIC_WORDS` in src/control.rs). */
+const MAX_MAGIC_WORDS = 128;
+/** Milliseconds between readings of the command list, which changes only when omp loads commands. */
+const CATALOG_EVERY = 5000;
+/** UTF-8 bytes one catalog frame may take, well under the daemon's 256 KiB line (`LINE_BYTES` in src/links.rs). */
+const CATALOG_BYTES = 192 * 1024;
+const THINKING_LEVELS: Record<string, true> = {
+  off: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true, auto: true,
+};
+const MAGIC_WORD = /^[a-z0-9]{1,64}$/;
 const GITHUB_SHORTHAND = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#0*[1-9]\d*$/;
+
+type MagicWord = { word: string; hue: [number, number]; lightness?: [number, number] };
+
+type ModeRequest =
+  | { mode: "plan"; action: "enter" | "exit" }
+  | { mode: "goal"; action: "enter"; objective: string }
+  | { mode: "goal"; action: "pause" | "resume" | "drop" };
 
 function isValidPinTarget(target: string): boolean {
   if (!target || Buffer.byteLength(target, "utf8") > MAX_PIN_TARGET) return false;
@@ -71,6 +94,52 @@ function listed(text: string): string {
   return text.trim().slice(0, 120).toWellFormed();
 }
 
+/** Text the daemon sent in a control: `what` names it in the error. */
+function required(value: unknown, what: string): string {
+  if (typeof value !== "string" || !value.trim() || value.length > MAX_PROMPT) {
+    throw new Error(`${what} holds 1 to ${MAX_PROMPT} characters`);
+  }
+  return value;
+}
+
+function modeRequest(control: Record<string, unknown>): ModeRequest {
+  const { mode, op } = control;
+  if (mode === "plan" && (op === "enter" || op === "exit")) return { mode, action: op };
+  if (mode === "goal" && op === "enter") {
+    return { mode, action: op, objective: required(control.objective, "A goal objective").trim() };
+  }
+  if (mode === "goal" && (op === "pause" || op === "resume" || op === "drop")) return { mode, action: op };
+  throw new Error("Unknown mode change");
+}
+
+function pair(value: unknown): [number, number] | undefined {
+  return Array.isArray(value) && value.length === 2 && value.every(Number.isFinite)
+    ? [value[0] as number, value[1] as number]
+    : undefined;
+}
+
+/**
+ * The magic words the magic-words extension announced, or undefined when
+ * `value` is not a list. Entries the daemon would refuse are left out.
+ */
+function magicWordsFrom(value: unknown): MagicWord[] | undefined {
+  if (!Array.isArray(value)) return;
+  const words: MagicWord[] = [];
+  for (const item of value) {
+    if (words.length === MAX_MAGIC_WORDS) break;
+    const entry = record(item);
+    const hue = pair(entry?.hue);
+    if (typeof entry?.word !== "string" || !MAGIC_WORD.test(entry.word) || !hue) continue;
+    if (entry.lightness === undefined) {
+      words.push({ word: entry.word, hue });
+      continue;
+    }
+    const lightness = pair(entry.lightness);
+    if (lightness) words.push({ word: entry.word, hue, lightness });
+  }
+  return words;
+}
+
 export default function switchboard(pi: ExtensionAPI): void {
   const xdgState = process.env.XDG_STATE_HOME?.trim();
   const stateDir = process.env.SWITCHBOARD_STATE_DIR?.trim() || join(
@@ -89,13 +158,21 @@ export default function switchboard(pi: ExtensionAPI): void {
   let queued: string[] = [];
   let partial = "";
   let changed = false;
+  let magicWords: MagicWord[] = [];
+  let catalog = "";
+  let nextCatalog = 0;
   // What the daemon was last told over the current connection.
   let toldHello = "";
   let toldPartial = "";
+  let toldCatalog = "";
   let lastError = "the switchboard daemon is not running";
   // Ids of the latest messages taken from the page. The page sends a message
   // again under the same id when it could not learn whether it arrived.
   const taken: string[] = [];
+  // Controls still being carried out, by the id the page gave them.
+  const controlling = new Map<string, Promise<void>>();
+  // Compactions started from the page that have not yet been seen to start.
+  const compactionWatchers = new Set<() => void>();
 
   function safeWrite(target: Socket, payload: string): boolean {
     if (target.readyState !== "open") return false;
@@ -123,6 +200,17 @@ export default function switchboard(pi: ExtensionAPI): void {
       };
       if (activeTool) helloPayload.activeTool = activeTool;
       if (queued.length > 0) helloPayload.queued = queued;
+      // Read on every flush: the terminal user switches models and modes
+      // without an event this extension hears.
+      const model = ctx.model;
+      if (model) helloPayload.model = `${model.provider}/${model.id}`;
+      const thinking = pi.getThinkingLevel();
+      if (thinking) helloPayload.thinking = thinking;
+      // omp gives each mode as `{status, ...}`; the daemon takes the status.
+      const modes = ctx.sessionModes?.getState();
+      const plan = modes?.plan?.status;
+      const goal = modes?.goal?.status;
+      if (typeof plan === "string" && typeof goal === "string") helloPayload.modes = { plan, goal };
       const hello = JSON.stringify(helloPayload);
       if (hello !== toldHello) {
         if (!safeWrite(socket, hello + "\n")) return;
@@ -136,9 +224,47 @@ export default function switchboard(pi: ExtensionAPI): void {
         if (!safeWrite(socket, '{"type":"changed"}\n')) return;
         changed = false;
       }
+      // Last: reading the command list may throw, and the frames above must
+      // still go out.
+      if (Date.now() >= nextCatalog) {
+        nextCatalog = Date.now() + CATALOG_EVERY;
+        catalog = catalogFrame();
+      }
+      if (catalog && catalog !== toldCatalog) {
+        if (!safeWrite(socket, catalog + "\n")) return;
+        toldCatalog = catalog;
+      }
     } catch (error) {
       report(error);
     }
+  }
+
+  /**
+   * The commands omp lists besides its built-ins, and the magic words, as one
+   * frame. The daemon hangs up on a longer line and this frame is resent on
+   * every reconnection, so it stays within `CATALOG_BYTES`: commands that do
+   * not fit are left out.
+   */
+  function catalogFrame(): string {
+    const commands: { name: string; description?: string; source: string }[] = [];
+    let bytes = Buffer.byteLength(JSON.stringify({ type: "catalog", commands, magicWords }));
+    for (const command of pi.getCommands()) {
+      if (commands.length === MAX_COMMANDS) break;
+      const { name, description, source } = command;
+      if (typeof name !== "string" || !name || name.length > MAX_COMMAND_NAME) continue;
+      const entry: (typeof commands)[number] = {
+        name: name.toWellFormed(),
+        source: typeof source === "string" ? source.slice(0, MAX_COMMAND_NAME).toWellFormed() : "unknown",
+      };
+      if (typeof description === "string" && description.trim()) {
+        entry.description = description.slice(0, MAX_DESCRIPTION).toWellFormed();
+      }
+      // One more byte for the comma before it.
+      bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (bytes > CATALOG_BYTES) break;
+      commands.push(entry);
+    }
+    return JSON.stringify({ type: "catalog", commands, magicWords });
   }
 
   function report(error: unknown): void {
@@ -180,12 +306,101 @@ export default function switchboard(pi: ExtensionAPI): void {
         }
       } else if (message.action === "abort") {
         await ctx.abort();
+      } else if (message.action === "control") {
+        const promptId = typeof message.promptId === "string" ? message.promptId : undefined;
+        // A retried control must not act twice: a second `/compact` would
+        // compact again and a second `/plan` would toggle back. A retry that
+        // arrives while the first is still running shares its outcome.
+        if (promptId === undefined || !taken.includes(promptId)) {
+          const running = promptId === undefined ? undefined : controlling.get(promptId);
+          if (running) {
+            await running;
+          } else {
+            const applied = control(ctx, record(message.control));
+            if (promptId !== undefined) controlling.set(promptId, applied);
+            try {
+              await applied;
+            } finally {
+              if (promptId !== undefined) controlling.delete(promptId);
+            }
+            if (promptId !== undefined && taken.push(promptId) > 64) taken.shift();
+            flush();
+          }
+        }
       } else {
         throw new Error("Unknown command");
       }
       answer({ ok: true });
     } catch (error) {
       answer({ ok: false, error: error instanceof Error ? error.message : "The command failed" });
+    }
+  }
+
+  // Never put prompt or pasted text in an error: errors reach the page and
+  // `/switchboard`.
+  async function control(context: ExtensionContext, control: Record<string, unknown> | undefined): Promise<void> {
+    switch (control?.kind) {
+      case "compact": {
+        const focus = control.instructions === undefined || control.instructions === ""
+          ? undefined
+          : required(control.instructions, "A compaction focus").trim();
+        // omp asks extensions `session_before_compact` only once its checks
+        // pass (something to compact, none already running, a method that
+        // can run): that question is the sign the compaction started, and a
+        // failure after it shows in the terminal. The terminal's
+        // `ctx.compact` reports a refusal there and resolves, so ending
+        // before that question means omp refused. Until one of these comes,
+        // the page has no answer, and after 10 s the daemon calls the
+        // outcome unknown.
+        const started = Promise.withResolvers<void>();
+        compactionWatchers.add(started.resolve);
+        try {
+          const compaction = Promise.resolve(context.compact(focus));
+          const first = await Promise.race([
+            compaction.then(() => "ended" as const),
+            started.promise.then(() => "started" as const),
+          ]);
+          if (first === "ended") {
+            throw new Error(
+              "omp did not start the compaction: there may be nothing to compact, or one is already running; the terminal says why",
+            );
+          }
+          compaction.catch(report);
+        } finally {
+          compactionWatchers.delete(started.resolve);
+        }
+        return;
+      }
+      case "setModel": {
+        const spec = required(control.model, "A model name").trim();
+        const model = context.models.resolve(spec);
+        if (!model) throw new Error(`No model matches ${spec}`);
+        if (!await pi.setModel(model)) throw new Error(`No credentials for ${model.provider}/${model.id}`);
+        return;
+      }
+      case "setThinking": {
+        const level = control.level;
+        if (typeof level !== "string" || !Object.hasOwn(THINKING_LEVELS, level)) {
+          throw new Error("Unknown thinking level");
+        }
+        pi.setThinkingLevel(level as Parameters<typeof pi.setThinkingLevel>[0]);
+        return;
+      }
+      case "mode": {
+        const request = modeRequest(control);
+        if (!context.sessionModes) throw new Error("Mode control needs the omp terminal UI");
+        const result = await context.sessionModes.set(request);
+        if (!result.ok) throw new Error(result.message);
+        return;
+      }
+      case "paste": {
+        const text = required(control.text, "Pasted text");
+        if (context.ui.supportsEditor !== true) throw new Error("This terminal has no composer to paste into");
+        context.ui.pasteToEditor(text);
+        return;
+      }
+      default:
+        throw new Error("Unknown control");
     }
   }
 
@@ -206,6 +421,7 @@ export default function switchboard(pi: ExtensionAPI): void {
           lastError = "";
           toldHello = "";
           toldPartial = "";
+          toldCatalog = "";
           flush();
         } catch (error) { report(error); client.destroy(); }
       });
@@ -269,7 +485,24 @@ export default function switchboard(pi: ExtensionAPI): void {
         }
       }, 250);
     }
+    nextCatalog = 0;
+    // The magic-words extension may have announced its words before this
+    // one loaded; asking again works in either load order.
+    pi.events.emit("magic-words:request", undefined);
     connect();
+  });
+  pi.events.on("magic-words:catalog", data => {
+    const words = magicWordsFrom(data);
+    if (!words) return;
+    magicWords = words;
+    nextCatalog = 0;
+    flush();
+  });
+  // Registered once: omp has no way to remove a handler. It lets every
+  // compaction go ahead unchanged.
+  pi.on("session_before_compact", () => {
+    for (const started of compactionWatchers) started();
+    compactionWatchers.clear();
   });
   const sessionChanged = (_event: unknown, context: ExtensionContext): void => {
     if (stopped) return;
@@ -280,6 +513,7 @@ export default function switchboard(pi: ExtensionAPI): void {
     queued = [];
     partial = "";
     changed = true;
+    nextCatalog = 0;
     flush();
   };
   pi.on("session_switch", sessionChanged);
@@ -290,6 +524,11 @@ export default function switchboard(pi: ExtensionAPI): void {
     if (stopped) return;
     ctx = context;
     working = true;
+    flush();
+  });
+  pi.on("mode_changed", (_event, context) => {
+    if (stopped) return;
+    ctx = context;
     flush();
   });
   pi.on("agent_end", (event, context) => {
