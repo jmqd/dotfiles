@@ -819,8 +819,7 @@ offers three unforced choices:
     under a box names the keys that do something now.
   - **Built-in default keymap (`hjkl`)**: `h` left/fold, `j` down, `k` up, `l`
     right/unfold, `i` enter `INSERT`, `I` steer/insert at start, `K` hover card,
-    `o` / `gx` `OpenUrl` daemon action, `m` mark, `Tab` fold, `/` filter, and
-    `SPC w h/j/k/l` slot focus.
+    `o` / `gx` `OpenUrl` daemon action, `m` mark, `Tab` fold, and `/` filter.
   - **Configurable keymap**: the daemon serves the active keymap from flags /
     config (`--keymap hjkl|ijkl` plus per-binding overrides), exposed as typed
     options in `services.switchboard` (`home-module.nix`).
