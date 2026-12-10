@@ -126,9 +126,10 @@ replace the default column headings.
 
 `columns` is 1, 2 (default) or 3. `label` is the listing's category for the
 photo; `caption` is the listing's caption; `note` is for a remark of yours or
-for sales boilerplate you keep. Photos are cropped to 4:3 unless the image is
-portrait or very wide; set `fit` to `contain` to show a whole image (maps,
-diagrams, documents) or `cover` to force the crop.
+for sales boilerplate you keep. Photos are cropped to their frame (16:10, or
+4:3 in three columns) unless the image is portrait or very wide; set `fit` to
+`contain` to show a whole image (maps, diagrams, documents) or `cover` to
+force the crop.
 
 ### `plan`: a floor plan or lot plan with its labels
 
