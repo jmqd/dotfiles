@@ -793,7 +793,7 @@ offers three unforced choices:
   - Modes: `NORMAL` (`Esc` from anywhere, including composer, keeping drafts),
     `INSERT` (typing in any text box), `LEADER` (`SPC` with
     `which-key` hints: `SPC s s` sessions, `SPC s n` a new session, `SPC p`
-    PRs/objects, `SPC g` group/consolidate/pin, `SPC w` slots/splits/board,
+    PRs, `SPC o` objects, `SPC g` group/consolidate/pin, `SPC w` workstreams,
     `SPC TAB` last buffer), and `PICKER` (`Orderless`-style space-separated
     token narrowing with live slot preview).
   - **Chords (`web/keys.js`)**: a key that only begins chords opens what can
