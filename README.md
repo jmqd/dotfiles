@@ -799,8 +799,8 @@ nothing else selects.
 
 Then it runs `docker`/`podman image prune` for images no container uses that
 were created before the threshold and `docker builder prune` for build cache
-unused for it; containers, networks, and volumes stay, since a stopped
-container can hold state. When a nightly toolchain is already installed,
+unused within the threshold; containers, networks, and volumes stay, since a
+stopped container can hold state. When a nightly toolchain is already installed,
 `cargo +nightly -Zgc clean gc` removes the extracted crate sources and git
 checkouts that cargo's usage log shows unused for the threshold; both rebuild
 offline. It never installs the nightly, and cargo's own GC still handles
