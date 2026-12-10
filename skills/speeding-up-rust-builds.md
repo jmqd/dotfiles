@@ -481,7 +481,7 @@ cargo install cargo-add-dynamic
 cargo add-dynamic <dep>
 ```
 
-Bevy uses this pattern — it's the single most impactful change for projects with one dominant dependency.
+Bevy ships the same idea as its `dynamic_linking` feature and calls it "the most impactful compilation time decrease" for Bevy projects ([Bevy][5]).
 
 ### In-memory build directory
 
