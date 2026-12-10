@@ -30,7 +30,7 @@ Example — "Why React component re-render?"
 "New object ref each render. Inline object prop = new ref = re-render. Wrap in `useMemo`."
 
 Example — "Explain database connection pooling."
-- full: "Pool reuse open DB connections. No new connection per request. Skip handshake overhead."
+"Pool reuse open DB connections. No new connection per request. Skip handshake overhead."
 
 ## Auto-Clarity
 
@@ -45,4 +45,4 @@ Example — destructive op:
 
 ## Boundaries
 
-Code/commits/PRs: write normal. "stop caveman" or "normal mode": revert. Level persist until changed or session end.
+Code/commits/PRs: write normal. "stop caveman" or "normal mode": revert. Mode persist until stopped or session end.
