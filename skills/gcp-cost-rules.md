@@ -24,7 +24,7 @@ Sibling files: [aws-cost-rules.md](aws-cost-rules.md) and [cloudflare-cost-rules
   - `VERSION`: extended-support surcharges
 - **Method and catalog.** `THRIFT`, `SKU`, `EVIDENCE` and `RETIRE` are the method and apply to every finding. The other families are a catalog of specific findings. Each catalog rule starts with its finding class in italics.
 - **A catalog rule names a candidate, not a finding.** It becomes a finding when you have a dollar figure from the bill (`SKU`), evidence that nothing depends on it (`EVIDENCE`) and an owner who agrees.
-- **Audit commands only read.** Every command in an Audit commands block is a `list`, `describe`, `read`, `search` or `query` call. None changes a resource. Commands that change state appear only inside rule text. None of the commands has been run against a live project; flags and field names were checked against the Google Cloud CLI's own help and API definitions.
+- **Audit commands only read.** Every command in an Audit commands block is a `list`, `describe`, `get`, `read`, `search` or `query` call. None changes a resource. Commands that change state appear only inside rule text. None of the commands has been run against a live project; flags and field names were checked against the Google Cloud CLI's own help and API definitions.
 - **Security wins ties.** See `LOG-6`, `LOG-9` and `LOG-10` in [high-level-security-rules.md](high-level-security-rules.md).
 
 ## Finding classes
