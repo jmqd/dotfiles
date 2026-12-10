@@ -9,7 +9,7 @@ Selected identity provider: **Kanidm**, not Pocket ID or authentik.
 
 Enroll three YubiKeys once with a central identity provider and use any of them
 interchangeably to sign in to OMP and other OIDC-enabled services over the tailnet.
-Replace OMP's manually handled machine-token pairing with browser SSO. Keep device
+Replace OMP's interim service-specific WebAuthn login with browser SSO. Keep device
 inventory and deployment configuration in this repository.
 
 This plan authorizes no service deployment, hardware provisioning, credential
