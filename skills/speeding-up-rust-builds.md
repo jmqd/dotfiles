@@ -488,7 +488,7 @@ Bevy ships the same idea as its `dynamic_linking` feature and calls it "the most
 On Linux, mount a `tmpfs` for `target/`:
 
 ```sh
-mount -t tmpfs -o size=4G tmpfs ./target
+sudo mount -t tmpfs -o size=4G tmpfs ./target
 ```
 
 Eliminates disk I/O as a bottleneck. Not persistent across reboots — treat as ephemeral.
