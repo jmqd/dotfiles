@@ -66,7 +66,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 6. **DESIGN-6** **Put cross-cutting controls in a shared framework or choke point, not in each handler.** A framework can ensure "authentication, authorization, and logging for every RPC method according to a policy that's defined centrally" [2 ch. 6]. "Choke points allow for policies to be consistently enforced across services" [16].
 7. **DESIGN-7** **Remove defect classes by design, and enforce the safe path with tooling.** Give developers safe building blocks "to ensure that a single developer error does not compromise the data of millions of users" [29 Directory Traversal]. Prefer compile-time rejection of risky APIs: "compiler errors provide immediate and actionable feedback" [2 ch. 12].
 8. **DESIGN-8** **Keep the trusted computing base small, and minimize what tenants share.** Exclude "any components that aren't actually involved in upholding the security policy" [2 ch. 6]. Every shared mechanism "represents a potential information path between users" [1].
-9. **DESIGN-9** **Design so that one stolen secret cannot unlock everything.** Identity systems should be built "in such a way that substantially reduces the risk of complete system-level compromise" [28 Rec. 6]. In the 2023 intrusion, one consumer signing key gave access to enterprise mailboxes.
+9. **DESIGN-9** **Design so that one stolen secret cannot unlock everything.** Identity systems should be built "in such a way that substantially reduces the risk of complete system-level compromise" [28 Rec. 6]. In the 2023 Microsoft Exchange Online intrusion, one consumer signing key gave access to enterprise mailboxes.
 
 ### Attackers and assumptions
 
