@@ -608,8 +608,8 @@ store; import the CA there by hand. The homelab repo owns the CA; copy
 `nixos/homelab-ca.crt` here if it is ever reissued.
 
 Home Manager (`home/tls.nix`) also exports `SSL_CERT_FILE`,
-`NIX_SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`,
-`PIP_CERT`, `AWS_CA_BUNDLE`, `HTTPLIB2_CA_CERTS` and
+`NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
+`REQUESTS_CA_BUNDLE`, `PIP_CERT`, `AWS_CA_BUNDLE`, `HTTPLIB2_CA_CERTS` and
 `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` so tools with embedded roots use one store.
 OMP's Bun runtime, botocore and httplib2 ignore the system store without them;
 gRPC ships its own roots file. On NixOS the variables point at
