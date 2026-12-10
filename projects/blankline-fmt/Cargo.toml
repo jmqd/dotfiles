@@ -1,0 +1,21 @@
+[package]
+name = "blankline-fmt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Insert a blank line after multi-line block statements in Rust code"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+ignore = "0.4.35"
+ra_ap_syntax = "=0.0.370"
+tempfile = "3.27.0"
+
+[dev-dependencies]
+proptest = "1.12.0"
+
+[lints.clippy]
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
