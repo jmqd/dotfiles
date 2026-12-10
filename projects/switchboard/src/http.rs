@@ -4,7 +4,7 @@
 //! to the loopback origin, made by the page itself, and signed in with the
 //! token from the state directory.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
-use crate::acp::{AcpHub, AutoFork, DeliveryMode, ResumeError, WorkDir};
+use crate::acp::{AcpHub, AutoFork, DeliveryMode, PromptError, ResumeError, WorkDir};
 use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
@@ -191,8 +191,11 @@ pub struct Shared {
     pub cookie: String,
     /// Connections from the sessions themselves.
     pub links: Arc<Links>,
-    /// Sessions hosted directly by Switchboard over ACP.
+    /// Sessions hosted directly by Switchboard: omp over its RPC mode, other
+    /// agents over ACP.
     pub acp: Arc<AcpHub>,
+    /// omp's commands by directory, for terminal sessions.
+    pub command_probe: CommandProbe,
     pub open_bin: std::path::PathBuf,
     pub editor_bin: std::path::PathBuf,
     /// Asked which commits are a session's and what in them needs review.
@@ -398,6 +401,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         )
         .route("/api/sessions/{id}/prompt", post(prompt))
         .route("/api/sessions/{id}/abort", post(abort))
+        .route("/api/sessions/{id}/control", post(session_control))
+        .route("/api/sessions/{id}/commands", get(session_commands))
+        .route("/api/magic-words", get(magic_words))
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
         .route("/api/worktrees/{id}/diff", get(worktree_diff))
@@ -1038,7 +1044,8 @@ struct Prompt {
     deliver_as: Option<DeliveryMode>,
 }
 
-/// Types `text` into an open or ACP-resumable session as its user.
+/// Types `text` into an open or resumable session as its user. Unlike a
+/// reply from the page, it never forks a session a terminal holds.
 async fn prompt(
     State(shared): State<Arc<Shared>>,
     Path(id): Path<String>,
@@ -1055,16 +1062,18 @@ async fn prompt(
     }
     let live = shared.live();
     let expanded = transform::expand_mentions(&body.text, &live, Some(&id)).await;
-    let action = Action::Prompt {
-        text: expanded.text,
-        id: body.id,
-        deliver_as: body.deliver_as.unwrap_or_default(),
+    let message = Message {
+        typed: body.text,
+        expanded: Some(expanded.text),
     };
-    let resp = command(&shared, &id, action).await;
-    if resp.status().is_success() {
-        auto_pin_mentions(&shared, &id, &expanded.pin_targets).await;
+    let deliver_as = body.deliver_as.unwrap_or_default();
+    match deliver_prompt(&shared, id, message, body.id, deliver_as, WhenHeld::Refuse).await {
+        Ok(delivered) => {
+            auto_pin_mentions(&shared, &delivered.session, &expanded.pin_targets).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(why) => why.response(),
     }
-    resp
 }
 
 async fn auto_pin_mentions(shared: &Shared, session: &str, targets: &[String]) {
@@ -1091,7 +1100,7 @@ async fn auto_pin_mentions_batch(shared: &Shared, pins: Vec<(String, String, Opt
 
 /// Stops the turn an open session is in.
 async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    command(&shared, &id, Action::Abort).await
+    command(&shared, &id, Order::Abort).await
 }
 
 async fn command(shared: &Shared, id: &str, action: Action) -> Response {
@@ -1171,56 +1180,40 @@ async fn lookup_session_meta(
     .await
 }
 
-async fn command_checked(shared: &Shared, id: &str, action: Action) -> Result<(), Response> {
+async fn command_checked(shared: &Shared, id: &str, order: Order) -> Result<(), Response> {
     if shared.acp.is_hosted(id) {
-        let outcome = match action {
-            Action::Prompt {
-                text,
-                id: pid,
-                deliver_as,
-            } => shared.acp.prompt(id, text, pid, deliver_as).await,
-            Action::Abort => shared.acp.cancel(id).await,
+        let outcome = match &order {
+            Order::Abort => shared.acp.cancel(id).await.map_err(PromptError::Refused),
+            Order::Control {
+                control,
+                id: control_id,
+            } => shared.acp.control(id, control, control_id.as_deref()).await,
         };
-        return outcome.map_err(|why| failure(StatusCode::BAD_GATEWAY, &why));
+        return outcome.map_err(|why| Undelivered::from(why).response());
     }
     if shared.live().transcripts.contains_key(id) {
+        let action = match order {
+            Order::Abort => Action::Abort,
+            Order::Control { control, id } => Action::Control { control, id },
+        };
         return match shared.links.command(id, action).await {
             Ok(()) => Ok(()),
             Err(CommandError::NotConnected) => Err(failure(
                 StatusCode::CONFLICT,
                 "the session is not connected to switchboard",
             )),
-            // Sending again could deliver the message twice, so the caller is
-            // told the outcome is unknown rather than that it failed.
-            Err(CommandError::Unanswered) => Err(failure(
-                StatusCode::GATEWAY_TIMEOUT,
-                "the session did not answer; it may or may not have acted",
-            )),
+            Err(CommandError::Unanswered) => Err(Undelivered::Unanswered.response()),
             Err(CommandError::Refused(why)) => Err(failure(StatusCode::BAD_GATEWAY, &why)),
         };
     }
-    // Lazy wake: replying to a closed `ResumableViaAcp` session resumes it over ACP.
-    if let Action::Prompt {
-        text,
-        id: pid,
-        deliver_as,
-    } = action
-        && let Some((harness, cwd, ControlMode::ResumableViaAcp)) =
-            lookup_session_meta(shared, id).await
-    {
-        let cwd = WorkDir::parse(&cwd).map_err(|why| failure(StatusCode::BAD_REQUEST, &why))?;
-        let resumed = shared
-            .acp
-            .resume_session(harness, id, &cwd)
-            .await
-            .map_err(resume_failure)?;
-        return shared
-            .acp
-            .prompt(&resumed, text, pid, deliver_as)
-            .await
-            .map_err(|why| failure(StatusCode::BAD_GATEWAY, &why));
-    }
-    Err(failure(StatusCode::NOT_FOUND, "unknown session"))
+    let what = match &order {
+        Order::Abort => "stopping a turn",
+        Order::Control { control, .. } => control.label(),
+    };
+    Err(failure(
+        StatusCode::CONFLICT,
+        &format!("{what} needs a session running in a terminal or under Switchboard"),
+    ))
 }
 
 /// A message that reached a session.
@@ -1260,58 +1253,112 @@ enum Undelivered {
     /// Sending again could deliver the message twice, so the caller is told
     /// the outcome is unknown rather than that it failed.
     Unanswered,
+    /// A slash command only the session's terminal can run. The page offers
+    /// to paste it there.
+    TerminalOnly(TerminalOnly),
 }
 
-impl Undelivered {
-    fn response(self) -> Response {
-        match self {
-            Undelivered::Refused(status, why) => failure(status, &why),
-            Undelivered::Unanswered => failure(
-                StatusCode::GATEWAY_TIMEOUT,
-                "the session did not answer; it may or may not have acted",
-            ),
+impl From<PromptError> for Undelivered {
+    fn from(error: PromptError) -> Undelivered {
+        match error {
+            PromptError::Refused(why) => Undelivered::Refused(StatusCode::BAD_GATEWAY, why),
+            PromptError::Unanswered => Undelivered::Unanswered,
         }
     }
 }
 
-/// Delivers a prompt through the session's active channel, automatically
-/// resuming unlocked sessions via ACP or forking-and-superseding an external
-/// live TUI whose file lock is held by another terminal process.
+impl Undelivered {
+    fn reason(&self) -> String {
+        match self {
+            Undelivered::Refused(_, why) => why.clone(),
+            Undelivered::Unanswered => {
+                "the session did not answer; it may or may not have acted".to_owned()
+            }
+            Undelivered::TerminalOnly(only) if only.known => {
+                format!("/{} runs only in the session's terminal", only.command)
+            }
+            Undelivered::TerminalOnly(only) => format!(
+                "omp could not say which commands it has, so /{} may be one only the session's terminal can run",
+                only.command
+            ),
+        }
+    }
+
+    fn response(self) -> Response {
+        let why = self.reason();
+        match self {
+            Undelivered::Refused(status, _) => failure(status, &why),
+            Undelivered::Unanswered => failure(StatusCode::GATEWAY_TIMEOUT, &why),
+            Undelivered::TerminalOnly(only) => (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": why, "code": "terminalOnly", "command": only.command })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// What to do with a session a terminal holds without the extension.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhenHeld {
+    /// Continue it in a fork that takes the message, and mark the terminal's
+    /// copy superseded.
+    Fork,
+    /// Refuse: the caller asked for that session and no other.
+    Refuse,
+}
+
+/// Delivers a prompt through the session's active channel, resuming a
+/// closed session, and continuing one a terminal holds without the
+/// extension in a fork when `when_held` allows.
 async fn deliver_prompt(
     shared: &Shared,
     session: String,
-    text: String,
+    message: Message,
     id: Option<String>,
     deliver_as: DeliveryMode,
+    when_held: WhenHeld,
 ) -> Result<Delivered, Undelivered> {
     let gateway = |why: String| Undelivered::Refused(StatusCode::BAD_GATEWAY, why);
+    let unconnected = || {
+        Undelivered::Refused(
+            StatusCode::CONFLICT,
+            "the session is not connected to switchboard".to_owned(),
+        )
+    };
     // A session the daemon is resuming is neither hosted yet nor closed any
     // more. Its state is known once the resume is over.
     shared.acp.settle(&session).await;
     if shared.acp.is_hosted(&session) {
-        shared
-            .acp
-            .prompt(&session, text, id, deliver_as)
-            .await
-            .map_err(gateway)?;
+        to_hosted(shared, &session, message, id, deliver_as).await?;
         return Ok(Delivered::to(session));
     }
     if shared.links.is_connected(&session) {
-        match shared
-            .links
-            .command(
-                &session,
-                Action::Prompt {
-                    text: text.clone(),
-                    id: id.clone(),
-                    deliver_as,
-                },
-            )
-            .await
-        {
+        let action = match terminal_slash(shared, &session, &message.typed).await {
+            Some(TerminalSlash::Control(control)) => Action::Control {
+                control,
+                id: id.clone(),
+            },
+            Some(TerminalSlash::Malformed(why)) => {
+                return Err(Undelivered::Refused(StatusCode::BAD_REQUEST, why));
+            }
+            Some(TerminalSlash::TerminalOnly(only)) => {
+                return Err(Undelivered::TerminalOnly(only));
+            }
+            None => Action::Prompt {
+                text: message.expanded().to_owned(),
+                id: id.clone(),
+                deliver_as,
+            },
+        };
+        // A control belongs to this terminal's session; a fork made below
+        // would carry it out somewhere else.
+        let control = matches!(action, Action::Control { .. });
+        match shared.links.command(&session, action).await {
             Ok(()) => return Ok(Delivered::to(session)),
             Err(CommandError::Unanswered) => return Err(Undelivered::Unanswered),
             Err(CommandError::Refused(why)) => return Err(gateway(why)),
+            Err(CommandError::NotConnected) if control => return Err(unconnected()),
             Err(CommandError::NotConnected) => {}
         }
     }
@@ -1322,10 +1369,7 @@ async fn deliver_prompt(
         ));
     };
     if !harness.supports_acp_resume() {
-        return Err(Undelivered::Refused(
-            StatusCode::CONFLICT,
-            "the session is not connected to switchboard".to_owned(),
-        ));
+        return Err(unconnected());
     }
     let cwd = WorkDir::parse(&cwd_raw)
         .map_err(|why| Undelivered::Refused(StatusCode::BAD_REQUEST, why))?;
@@ -1349,16 +1393,15 @@ async fn deliver_prompt(
         }
     };
     if let Some(resumed) = resumed {
-        shared
-            .acp
-            .prompt(&resumed, text, id, deliver_as)
-            .await
-            .map_err(gateway)?;
+        to_hosted(shared, &resumed, message, id, deliver_as).await?;
         return Ok(Delivered {
             session: resumed,
             superseded: None,
             resumed: true,
         });
+    }
+    if when_held == WhenHeld::Refuse {
+        return Err(unconnected());
     }
     let auto_fork = shared
         .acp
@@ -1369,11 +1412,7 @@ async fn deliver_prompt(
         AutoFork::Created(sid) => (sid, true),
         AutoFork::Reused(sid) => (sid, false),
     };
-    shared
-        .acp
-        .prompt(&forked, text, id, deliver_as)
-        .await
-        .map_err(gateway)?;
+    to_hosted(shared, &forked, message, id, deliver_as).await?;
     if created_fork {
         let (reply, answer) = oneshot::channel();
         if shared
@@ -1398,6 +1437,49 @@ async fn deliver_prompt(
     })
 }
 
+/// Delivers a message to a session the daemon runs. omp runs a slash
+/// command it gets as text by itself and says how it went only on a side
+/// channel, so the commands Switchboard carries out go as controls, whose
+/// outcome omp answers; the forms only omp offers go to it as text.
+async fn to_hosted(
+    shared: &Shared,
+    session: &str,
+    message: Message,
+    id: Option<String>,
+    deliver_as: DeliveryMode,
+) -> Result<(), Undelivered> {
+    if let Some(command) = control::slash_command(&message.typed)
+        && shared.acp.runs_omp(session)
+        && let Some(name) = hosted_typed_name(shared, session, command.name)
+    {
+        match control::typed_control(&name, command.args, false) {
+            Some(TypedOutcome::Control(control)) => {
+                return Ok(shared.acp.control(session, &control, id.as_deref()).await?);
+            }
+            Some(TypedOutcome::Malformed(why)) => {
+                return Err(Undelivered::Refused(StatusCode::BAD_REQUEST, why));
+            }
+            Some(TypedOutcome::TerminalOnly) | None => {}
+        }
+    }
+    let text = message.for_hosted(shared, session);
+    Ok(shared.acp.prompt(session, text, id, deliver_as).await?)
+}
+
+/// The name of the command Switchboard carries out that `name` stands for
+/// in a session the daemon runs, alias or not.
+fn hosted_typed_name(shared: &Shared, session: &str, name: &str) -> Option<String> {
+    if control::is_typed(name) {
+        return Some(name.to_owned());
+    }
+    shared
+        .acp
+        .commands(session)?
+        .into_iter()
+        .find(|info| info.answers_to(name) && control::is_typed(&info.name))
+        .map(|info| info.name)
+}
+
 /// Says why a session was not resumed. One that another omp holds is a
 /// conflict the caller can settle by forking; anything else went wrong at
 /// the agent.
@@ -1419,7 +1501,11 @@ async fn dispatch_session_prompt(
     let target = standing_for(shared, session).await;
     let live = shared.live();
     let expanded = transform::expand_mentions(&text, &live, Some(&target)).await;
-    match deliver_prompt(shared, target, expanded.text, id, deliver_as).await {
+    let message = Message {
+        typed: text,
+        expanded: Some(expanded.text),
+    };
+    match deliver_prompt(shared, target, message, id, deliver_as, WhenHeld::Fork).await {
         Ok(delivered) => {
             auto_pin_mentions(shared, &delivered.session, &expanded.pin_targets).await;
             Json(delivered.body()).into_response()
@@ -1440,15 +1526,16 @@ pub async fn deliver_watch_prompt(
     match deliver_prompt(
         shared,
         recipient,
-        text,
+        Message::plain(text),
         Some(prompt_id),
         DeliveryMode::FollowUp,
+        WhenHeld::Fork,
     )
     .await
     {
         Ok(delivered) => Ok(delivered.session),
-        Err(Undelivered::Refused(_, why)) => Err(why),
         Err(Undelivered::Unanswered) => Err("session did not answer".into()),
+        Err(why) => Err(why.reason()),
     }
 }
 
@@ -1911,9 +1998,10 @@ async fn tell_owner(
             let sent = deliver_prompt(
                 shared,
                 recipient.clone(),
-                text.clone(),
+                Message::plain(text.clone()),
                 id.clone(),
                 deliver_as,
+                WhenHeld::Fork,
             )
             .await;
             match sent {
@@ -1921,14 +2009,14 @@ async fn tell_owner(
                     session_id: delivered.session,
                     superseded_session_id: delivered.superseded,
                 },
-                Err(Undelivered::Refused(_, reason)) => Feedback::Undelivered {
+                Err(Undelivered::Unanswered) => Feedback::Unknown {
                     session_id: recipient,
-                    reason,
                     text,
                     id,
                 },
-                Err(Undelivered::Unanswered) => Feedback::Unknown {
+                Err(why) => Feedback::Undelivered {
                     session_id: recipient,
+                    reason: why.reason(),
                     text,
                     id,
                 },
@@ -2254,7 +2342,7 @@ async fn dispatch_action(
                 .await
         }
         DaemonAction::SessionAbort { session } => {
-            match command_checked(&shared, &session, Action::Abort).await {
+            match command_checked(&shared, &session, Order::Abort).await {
                 Ok(()) => Json(actions::ok_session_response(session, None)).into_response(),
                 Err(resp) => resp,
             }
@@ -2676,10 +2764,9 @@ async fn dispatch_action(
             let mode = deliver_as.unwrap_or_default();
             let mut results = Vec::with_capacity(sessions.len());
             let mut batch_pins = Vec::new();
-            for sid in sessions {
-                let recipient = standing_for(&shared, sid.clone()).await;
-                match deliver_prompt(&shared, recipient, expanded.text.clone(), None, mode).await {
-                    Ok(delivered) => {
+            for (sid, outcome) in sessions.into_iter().zip(outcomes) {
+                match outcome {
+                    Some(Ok(delivered)) => {
                         for target in &expanded.pin_targets {
                             if actions::parse_pin_target(target).is_ok() {
                                 batch_pins.push((
@@ -2695,18 +2782,18 @@ async fn dispatch_action(
                             "deliveredSession": delivered.session,
                         }));
                     }
-                    Err(Undelivered::Refused(_, why)) => {
-                        results.push(json!({
-                            "session": sid,
-                            "ok": false,
-                            "error": why,
-                        }));
-                    }
-                    Err(Undelivered::Unanswered) => {
+                    Some(Err(Undelivered::Unanswered)) | None => {
                         results.push(json!({
                             "session": sid,
                             "ok": false,
                             "error": "session did not answer",
+                        }));
+                    }
+                    Some(Err(why)) => {
+                        results.push(json!({
+                            "session": sid,
+                            "ok": false,
+                            "error": why.reason(),
                         }));
                     }
                 }

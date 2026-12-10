@@ -3676,23 +3676,25 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
     assert_eq!(focus_status, 501);
 }
 
-/// How the stand-in agent that `World::acp_agent` installs behaves.
+/// How the stand-in agents that `World::acp_agent` and `World::agy_agent`
+/// install behave.
 #[derive(Clone, Copy, Default)]
 struct AcpAgent {
-    /// Says that it takes messages during a turn, the way omp says it.
+    /// Says that it takes messages during a turn, as omp's ACP server did.
+    /// Only the ACP agent says so: omp in RPC mode always takes them.
     steering: bool,
-    /// Answers `session/new` with an error and keeps running.
+    /// Refuses to make a session and keeps running.
     refuses_sessions: bool,
-    /// Takes a moment to answer `initialize`.
+    /// Takes a moment to start.
     slow_start: bool,
     /// Holds a session it resumes, as the lease query then says, and takes
-    /// a second to say that it has resumed it.
+    /// a second to say that it is ready. Only omp says who holds a session.
     holds_resumed: bool,
 }
 
 /// What the stand-in agents write.
 struct AcpFiles {
-    /// Every line an agent was sent.
+    /// Every line an agent was sent, and how each omp was started.
     log: PathBuf,
     /// The process id of each agent started, one to a line.
     pids: PathBuf,
@@ -3701,10 +3703,88 @@ struct AcpFiles {
     looks: PathBuf,
 }
 
-/// A POSIX sh agent: one request to a line in, one answer to a line out.
-const ACP_AGENT: &str = r#"#!/bin/sh
+/// A POSIX sh omp: the lease query, and RPC mode with one frame to a line
+/// in and out. It reads a line only when no turn is running, and while a
+/// turn waits for the answer to its question.
+const OMP_RPC_AGENT: &str = r#"#!/bin/sh
 case "$*" in
 *lease*) echo look >>'@LOOKS@'; exec cat '@LEASE@' ;;
+*'--mode rpc'*) ;;
+*) exit 3 ;;
+esac
+echo $$ >>'@PIDS@'
+printf 'started %s in %s\n' "$*" "$(pwd -P)" >>'@LOG@'
+sid=acp-new-1
+for arg; do last=$arg; done
+case "$*" in
+*--resume*)
+  sid=$last
+  @RESUMED@
+  ;;
+*--fork*) sid=acp-fork-1 ;;
+esac
+@START@
+reply() { printf '{"id":"%s","type":"response","command":"%s","success":true,"data":%s}\n' "$1" "$2" "$3"; }
+refuse() { printf '{"id":"%s","type":"response","command":"%s","success":false,"error":"%s"}\n' "$1" "$2" "$3"; }
+number() { printf '%s\n' "$1" | sed -n 's/.*"id":"\(sb-[0-9]*\)".*/\1/p'; }
+say() { printf '{"type":"message_update","messageId":"m-1","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"%s"}}\n' "$1"; }
+printf '{"type":"ready","protocolVersion":1}\n'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >>'@LOG@'
+  id=$(number "$line")
+  case "$line" in
+  *'"type":"set_event_filter"'*) reply "$id" set_event_filter '{}' ;;
+  *'"type":"get_state"'*) @STATE@ ;;
+  *'"type":"get_available_commands"'*) reply "$id" get_available_commands '{"commands":[{"name":"compact","source":"builtin"},{"name":"context","source":"builtin"}]}' ;;
+  *'"type":"compact"'*)
+    printf '{"type":"manual_compaction_end","aborted":false,"result":{"summary":"kept"}}\n'
+    reply "$id" compact '{}'
+    ;;
+  *'"type":"abort_and_restore_queue"'*) reply "$id" abort_and_restore_queue '{"steering":[],"followUp":[]}' ;;
+  *'"type":"prompt"'*)
+    reply "$id" prompt '{}'
+    printf '{"type":"agent_start"}\n'
+    status=completed
+    case "$line" in
+    *'"need-perm"'*)
+      say 'Checking permission...'
+      printf '{"type":"extension_ui_request","id":"ui-1","method":"select","title":"Run test suite","options":["Approve","Deny"]}\n'
+      # The turn waits for the answer; other lines may come before it.
+      while IFS= read -r during; do
+        printf '%s\n' "$during" >>'@LOG@'
+        case "$during" in
+        *'"id":"ui-1"'*) break ;;
+        *'"refuse this"'*) refuse "$(number "$during")" prompt 'the queue is full' ;;
+        *'"type":"prompt"'*) reply "$(number "$during")" prompt '{}' ;;
+        *'"type":"abort_and_restore_queue"'*) reply "$(number "$during")" abort_and_restore_queue '{"steering":[],"followUp":[]}' ;;
+        esac
+      done
+      case "$during" in
+      *'"cancelled":true'*) status=aborted ;;
+      *'"value":"Approve"'*) say ' Approved!' ;;
+      esac
+      ;;
+    *'"think"'*)
+      n=0
+      while [ "$n" -lt 40 ]; do
+        printf '{"type":"message_update","messageId":"m-1","message":{"role":"assistant"},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hm"}}\n'
+        sleep 0.02
+        n=$((n + 1))
+      done
+      ;;
+    esac
+    printf '{"type":"message_end","messageId":"m-1","message":{"role":"assistant","content":[]}}\n'
+    printf '{"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}\n'
+    printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"%s","sessionSettled":true}\n' "$id" "$status"
+    ;;
+  esac
+done
+printf 'closed %s\n' "$sid" >>'@LOG@'
+"#;
+
+/// A POSIX sh ACP agent: one request to a line in, one answer to a line out.
+const ACP_AGENT: &str = r#"#!/bin/sh
+case "$*" in
 *acp*) ;;
 *) exit 3 ;;
 esac
@@ -3722,9 +3802,7 @@ while IFS= read -r line; do
     reply "$id" '@INIT@'
     ;;
   *'"method":"session/new"'*) @NEW@ ;;
-  *'"method":"session/resume"'*)
-    @RESUME@
-    ;;
+  *'"method":"session/resume"'*) reply "$id" '{}' ;;
   *'"method":"session/fork"'*) reply "$id" '{"sessionId":"acp-fork-1"}' ;;
   # This loop reads a line only when no turn is running.
   *'"method":"_session/steering"'*) reply "$id" '{"outcome":"promptRequired"}' ;;
@@ -3748,14 +3826,6 @@ while IFS= read -r line; do
       *'"optionId":"allow_once"'*) say ' Approved!' ;;
       esac
       ;;
-    *'"think"'*)
-      n=0
-      while [ "$n" -lt 40 ]; do
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hm"}}}}\n' "$sid"
-        sleep 0.02
-        n=$((n + 1))
-      done
-      ;;
     esac
     reply "$id" "{\"stopReason\":\"$stop\"}"
     ;;
@@ -3765,11 +3835,42 @@ done
 "#;
 
 impl World {
-    /// Replaces omp by a stand-in that is also an agent when run as `omp acp`.
+    /// Replaces omp by a stand-in that is also an agent when run as
+    /// `omp --mode rpc`.
     fn acp_agent(&self, agent: AcpAgent) -> AcpFiles {
         let files = AcpFiles {
             log: self.path("acp.log"),
             pids: self.path("acp.pids"),
+            looks: self.path("omp.looks"),
+        };
+        let state = if agent.refuses_sessions {
+            r#"refuse "$id" get_state 'no credentials'"#
+        } else {
+            r#"reply "$id" get_state "{\"sessionId\":\"$sid\",\"isStreaming\":false}""#
+        };
+        let resumed = if agent.holds_resumed {
+            "printf '{\"held\":[\"%s\"],\"unknown\":[]}' \"$sid\" >'@LEASE@.new'\n  \
+             mv '@LEASE@.new' '@LEASE@'\n  sleep 1"
+        } else {
+            ":"
+        };
+        let script = OMP_RPC_AGENT
+            .replace("@RESUMED@", resumed)
+            .replace("@LEASE@", &self.path("lease.json").display().to_string())
+            .replace("@LOOKS@", &files.looks.display().to_string())
+            .replace("@LOG@", &files.log.display().to_string())
+            .replace("@PIDS@", &files.pids.display().to_string())
+            .replace("@START@", if agent.slow_start { "sleep 0.3" } else { ":" })
+            .replace("@STATE@", state);
+        self.program("omp", &script);
+        files
+    }
+
+    /// Installs a stand-in ACP agent as agy, an agent when run as `agy acp`.
+    fn agy_agent(&self, agent: AcpAgent) -> AcpFiles {
+        let files = AcpFiles {
+            log: self.path("agy.log"),
+            pids: self.path("agy.pids"),
             looks: self.path("omp.looks"),
         };
         let new = if agent.refuses_sessions {
@@ -3777,29 +3878,81 @@ impl World {
         } else {
             r#"reply "$id" '{"sessionId":"acp-new-1"}'"#
         };
-        // omp says so beside its capabilities, not among them.
+        // omp's ACP server said so beside its capabilities, not among them.
         let initialized = if agent.steering {
             r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"_meta":{"steering":{"supported":true}}}"#
         } else {
             r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#
         };
-        let resume = if agent.holds_resumed {
-            "printf '{\"held\":[\"%s\"],\"unknown\":[]}' \"$sid\" >'@LEASE@.new'\n    \
-             mv '@LEASE@.new' '@LEASE@'\n    sleep 1\n    reply \"$id\" '{}'"
-        } else {
-            "reply \"$id\" '{}'"
-        };
         let script = ACP_AGENT
-            .replace("@RESUME@", resume)
-            .replace("@LEASE@", &self.path("lease.json").display().to_string())
-            .replace("@LOOKS@", &files.looks.display().to_string())
             .replace("@LOG@", &files.log.display().to_string())
             .replace("@PIDS@", &files.pids.display().to_string())
             .replace("@START@", if agent.slow_start { "sleep 0.3" } else { ":" })
             .replace("@INIT@", initialized)
             .replace("@NEW@", new);
-        self.program("omp", &script);
+        self.program("agy", &script);
         files
+    }
+
+    /// Serves a daemon that starts agy sessions with `bin/agy`.
+    fn serve_with_agy(&self) -> Server {
+        let agy = self.path("bin/agy");
+        self.serve_with(&["--agy-bin", agy.to_str().unwrap()])
+    }
+}
+
+/// The stand-in a test runs its session on, and how that agent's protocol
+/// shows in what it is sent.
+#[derive(Clone, Copy)]
+struct StandIn {
+    harness: &'static str,
+    /// The id the daemon lists the stand-in's new session under.
+    session: &'static str,
+    /// The options of its permission request that approve and reject.
+    approve: &'static str,
+    reject: &'static str,
+    /// What the agent is sent for those answers.
+    approved: &'static str,
+    rejected: &'static str,
+    /// What the agent is sent when its turn is cancelled, and when its
+    /// question is withdrawn.
+    cancel: &'static str,
+    withdrawn: &'static str,
+}
+
+/// omp in RPC mode, which asks by a `select` dialog.
+const OMP: StandIn = StandIn {
+    harness: "omp",
+    session: "acp-new-1",
+    approve: "0",
+    reject: "1",
+    approved: r#""value":"Approve""#,
+    rejected: r#""value":"Deny""#,
+    cancel: r#""type":"abort_and_restore_queue""#,
+    withdrawn: r#""cancelled":true"#,
+};
+
+/// agy, an ACP agent.
+const AGY: StandIn = StandIn {
+    harness: "agy",
+    session: "agy:acp-new-1",
+    approve: "allow_once",
+    reject: "reject_once",
+    approved: r#""optionId":"allow_once""#,
+    rejected: r#""optionId":"reject_once""#,
+    cancel: r#""method":"session/cancel""#,
+    withdrawn: r#""outcome":"cancelled""#,
+};
+
+impl StandIn {
+    /// Installs the stand-in, behaving as `agent`, and serves a daemon that
+    /// runs it.
+    fn serve(self, world: &World, agent: AcpAgent) -> (AcpFiles, Server) {
+        if self.harness == "omp" {
+            (world.acp_agent(agent), world.serve())
+        } else {
+            (world.agy_agent(agent), world.serve_with_agy())
+        }
     }
 }
 
@@ -3848,12 +4001,11 @@ fn logged_once(path: &Path, ready: impl Fn(&str) -> bool) -> String {
     }
 }
 
-/// Starts the session `acp-new-1` on a stand-in agent and waits for it to
-/// be listed.
-fn start_agent_session(world: &World, server: &Server) {
+/// Starts the stand-in's new session and waits for it to be listed.
+fn start_agent_session(world: &World, server: &Server, agent: StandIn) {
     let (status, why) = server.post(
         "/api/actions",
-        json!({"type": "acpSpawn", "harness": "omp", "cwd": world.path("proj")}),
+        json!({"type": "acpSpawn", "harness": agent.harness, "cwd": world.path("proj")}),
     );
     assert_eq!(status, 200, "{why}");
     server.wait_for(|graph| {
@@ -3861,7 +4013,7 @@ fn start_agent_session(world: &World, server: &Server) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|listed| listed["id"] == "acp-new-1")
+            .any(|listed| listed["id"] == agent.session)
     });
 }
 
@@ -3872,7 +4024,7 @@ fn an_agent_that_thinks_does_not_make_the_daemon_look_at_every_session_again() {
     world.session("s1", "One", &[user("u1", "hi")]);
     let agent = world.acp_agent(AcpAgent::default());
     let server = world.serve();
-    start_agent_session(&world, &server);
+    start_agent_session(&world, &server, OMP);
     let looks = || {
         fs::read_to_string(&agent.looks)
             .unwrap_or_default()
@@ -3899,7 +4051,7 @@ fn a_session_that_has_said_nothing_yet_has_an_empty_conversation() {
     let world = World::new();
     let _agent = world.acp_agent(AcpAgent::default());
     let server = world.serve();
-    start_agent_session(&world, &server);
+    start_agent_session(&world, &server, OMP);
 
     // The daemon lists a session from the moment it starts one, and the
     // agent writes nothing down until something is said. That is not a
@@ -3936,7 +4088,7 @@ fn the_page_is_told_which_harnesses_a_session_can_be_started_on() {
     assert_eq!(
         server.get("/api/config")["harnesses"],
         json!([
-            {"harness": "omp", "program": format!("{} acp", omp.display()), "missing": null},
+            {"harness": "omp", "program": format!("{} --mode rpc", omp.display()), "missing": null},
             {"harness": "claude", "program": "no-such-claude-adapter",
              "missing": "no-such-claude-adapter is not on the daemon's PATH"},
             {"harness": "gemini", "program": format!("{} --acp", gemini.display()),
@@ -4031,9 +4183,9 @@ fn a_session_that_a_terminal_took_is_not_resumed_into_a_hidden_fork() {
         (&told["sessionId"], &told["supersededSessionId"]),
         (&json!("acp-fork-1"), &json!("s-closed"))
     );
-    let log = logged(&agent.log, r#""method":"session/prompt""#);
-    assert!(log.contains(r#""method":"session/fork""#), "{log}");
-    assert!(!log.contains(r#""method":"session/resume""#), "{log}");
+    let log = logged(&agent.log, r#""message":"continue""#);
+    assert!(log.contains("started --mode rpc --fork s-closed"), "{log}");
+    assert!(!log.contains("--resume"), "{log}");
 }
 
 /// Whether a permission request waits for the user.
@@ -4043,13 +4195,13 @@ fn asked(graph: &Value) -> bool {
         .is_some_and(|asked| !asked.is_empty())
 }
 
-/// Sends `text` to the stand-in's session, to be delivered as `deliver_as`.
-fn tell(server: &Server, text: &str, deliver_as: &str) {
+/// Sends `text` to `session`, to be delivered as `deliver_as`.
+fn tell(server: &Server, session: &str, text: &str, deliver_as: &str) {
     let (status, why) = server.post(
         "/api/actions",
         json!({
             "type": "sessionPrompt",
-            "session": "acp-new-1",
+            "session": session,
             "text": text,
             "deliverAs": deliver_as
         }),
@@ -4057,15 +4209,15 @@ fn tell(server: &Server, text: &str, deliver_as: &str) {
     assert_eq!(status, 200, "{why}");
 }
 
-/// Answers the one waiting permission request with `allow_once`.
-fn allow(server: &Server, waiting: &Value) {
+/// Approves the one waiting permission request of the stand-in's session.
+fn allow(server: &Server, agent: StandIn, waiting: &Value) {
     let (status, why) = server.post(
         "/api/actions",
         json!({
             "type": "resolvePermission",
-            "session": "acp-new-1",
+            "session": agent.session,
             "requestId": waiting["pendingPermissions"][0]["requestId"],
-            "optionId": "allow_once"
+            "optionId": agent.approve
         }),
     );
     assert_eq!(status, 200, "{why}");
@@ -4078,18 +4230,17 @@ fn prompts(log: &str) -> usize {
 #[test]
 fn a_message_sent_during_a_turn_waits_for_the_turn_to_end() {
     let world = World::new();
-    let agent = world.acp_agent(AcpAgent::default());
-    let server = world.serve();
-    start_agent_session(&world, &server);
+    let (agent, server) = AGY.serve(&world, AcpAgent::default());
+    start_agent_session(&world, &server, AGY);
 
-    tell(&server, "need-perm", "followUp");
+    tell(&server, AGY.session, "need-perm", "followUp");
     let waiting = server.wait_for(asked);
     // The agent is in the middle of a turn and has not said that it takes
-    // messages there. A second prompt for a session in a turn is refused at
-    // best; omp cancels the turn it is in.
-    tell(&server, "and then the docs", "followUp");
-    tell(&server, "use the staging database", "steer");
-    allow(&server, &waiting);
+    // messages there. A second prompt for a session in a turn is refused by
+    // some agents and cancels the turn in others.
+    tell(&server, AGY.session, "and then the docs", "followUp");
+    tell(&server, AGY.session, "use the staging database", "steer");
+    allow(&server, AGY, &waiting);
 
     // Each becomes a turn of its own, in the order sent, after the turn
     // that was running.
@@ -4106,23 +4257,91 @@ fn a_message_sent_during_a_turn_waits_for_the_turn_to_end() {
 }
 
 #[test]
+fn omp_is_given_a_message_sent_during_a_turn_for_the_queue_it_was_sent_to() {
+    let world = World::new();
+    let (agent, server) = OMP.serve(&world, AcpAgent::default());
+    start_agent_session(&world, &server, OMP);
+
+    tell(&server, OMP.session, "need-perm", "followUp");
+    server.wait_for(asked);
+    tell(&server, OMP.session, "and then the docs", "followUp");
+    tell(&server, OMP.session, "use the staging database", "steer");
+
+    // omp queues each itself, in the queue it was sent for.
+    let log = logged(&agent.log, "use the staging database");
+    let sent = |text: &str| log.lines().find(|line| line.contains(text)).unwrap();
+    let follow_up = sent("and then the docs");
+    assert!(
+        follow_up.contains(r#""streamingBehavior":"followUp""#),
+        "{follow_up}"
+    );
+    let steer = sent("use the staging database");
+    assert!(steer.contains(r#""streamingBehavior":"steer""#), "{steer}");
+}
+
+#[test]
+fn a_command_typed_for_a_hosted_omp_session_takes_its_arguments_as_typed() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    let (agent, server) = OMP.serve(&world, AcpAgent::default());
+    start_agent_session(&world, &server, OMP);
+
+    // A mention in a command is the command's own text, so it is not
+    // expanded into the session's context.
+    let (status, why) = server.post(
+        "/api/sessions/acp-new-1/prompt",
+        json!({"text": "/compact keep @session:s1"}),
+    );
+    assert_eq!(status, 204, "{why}");
+    let log = logged(&agent.log, r#""type":"compact""#);
+    let compacted = log
+        .lines()
+        .find(|line| line.contains(r#""type":"compact""#))
+        .unwrap();
+    assert!(
+        compacted.contains(r#""customInstructions":"keep @session:s1","#),
+        "{compacted}"
+    );
+}
+
+#[test]
+fn a_command_only_omp_runs_reaches_a_hosted_omp_session_as_typed() {
+    let world = World::new();
+    world.session("s1", "One", &[user("u1", "hi")]);
+    let (agent, server) = OMP.serve(&world, AcpAgent::default());
+    start_agent_session(&world, &server, OMP);
+
+    // omp knows `/context` and runs it itself, mention and all.
+    let (status, why) = server.post(
+        "/api/sessions/acp-new-1/prompt",
+        json!({"text": "/context @session:s1"}),
+    );
+    assert_eq!(status, 204, "{why}");
+    let log = logged(&agent.log, "/context");
+    assert!(
+        log.contains(r#""message":"/context @session:s1","#),
+        "{log}"
+    );
+}
+
+#[test]
 fn an_agent_that_takes_messages_during_a_turn_is_given_them_at_once() {
     let world = World::new();
-    let agent = world.acp_agent(AcpAgent {
+    let steering = AcpAgent {
         steering: true,
         ..AcpAgent::default()
-    });
-    let server = world.serve();
-    start_agent_session(&world, &server);
+    };
+    let (agent, server) = AGY.serve(&world, steering);
+    start_agent_session(&world, &server, AGY);
 
-    tell(&server, "need-perm", "followUp");
+    tell(&server, AGY.session, "need-perm", "followUp");
     server.wait_for(asked);
-    tell(&server, "and then the docs", "followUp");
-    tell(&server, "use the staging database", "steer");
+    tell(&server, AGY.session, "and then the docs", "followUp");
+    tell(&server, AGY.session, "use the staging database", "steer");
 
-    // Both go to the turn in progress by omp's method for that, each to the
-    // queue it was sent for. Neither is a prompt, which would cancel the
-    // turn.
+    // Both go to the turn in progress by the agent's method for that, each
+    // to the queue it was sent for. Neither is a prompt, which would cancel
+    // the turn.
     let log = logged(&agent.log, "use the staging database");
     let sent = |text: &str| log.lines().find(|line| line.contains(text)).unwrap();
     let follow_up = sent("and then the docs");
@@ -4141,49 +4360,51 @@ fn an_agent_that_takes_messages_during_a_turn_is_given_them_at_once() {
 
 #[test]
 fn a_message_the_agent_refused_can_be_sent_again() {
-    let world = World::new();
-    let agent = world.acp_agent(AcpAgent {
-        steering: true,
-        ..AcpAgent::default()
-    });
-    let server = world.serve();
-    start_agent_session(&world, &server);
-    tell(&server, "need-perm", "followUp");
-    server.wait_for(asked);
+    for stand_in in [OMP, AGY] {
+        let world = World::new();
+        let steering = AcpAgent {
+            steering: true,
+            ..AcpAgent::default()
+        };
+        let (agent, server) = stand_in.serve(&world, steering);
+        start_agent_session(&world, &server, stand_in);
+        tell(&server, stand_in.session, "need-perm", "followUp");
+        server.wait_for(asked);
 
-    // The page sends a second try under the id of the first, so that a
-    // message that did arrive is not delivered twice. This one did not.
-    let send = || {
-        server.post(
-            "/api/actions",
-            json!({
-                "type": "sessionPrompt",
-                "session": "acp-new-1",
-                "text": "refuse this",
-                "id": "m-1"
-            }),
-        )
-    };
-    assert_eq!(send(), (502, "the queue is full".to_owned()));
-    assert_eq!(send(), (502, "the queue is full".to_owned()));
-    let log = logged(&agent.log, "refuse this");
-    assert_eq!(log.matches("refuse this").count(), 2, "{log}");
+        // The page sends a second try under the id of the first, so that a
+        // message that did arrive is not delivered twice. This one did not.
+        let send = || {
+            server.post(
+                "/api/actions",
+                json!({
+                    "type": "sessionPrompt",
+                    "session": stand_in.session,
+                    "text": "refuse this",
+                    "id": "m-1"
+                }),
+            )
+        };
+        assert_eq!(send(), (502, "the queue is full".to_owned()));
+        assert_eq!(send(), (502, "the queue is full".to_owned()));
+        let log = logged(&agent.log, "refuse this");
+        assert_eq!(log.matches("refuse this").count(), 2, "{log}");
+    }
 }
 
 #[test]
 fn a_message_that_reaches_the_agent_after_its_turn_starts_the_next_turn() {
     let world = World::new();
-    let agent = world.acp_agent(AcpAgent {
+    let steering = AcpAgent {
         steering: true,
         ..AcpAgent::default()
-    });
-    let server = world.serve();
-    start_agent_session(&world, &server);
+    };
+    let (agent, server) = AGY.serve(&world, steering);
+    start_agent_session(&world, &server, AGY);
 
     // The stand-in reads nothing while it thinks, so the message that is
     // sent during this turn reaches it when the turn is over.
-    tell(&server, "think", "followUp");
-    tell(&server, "then tidy up", "followUp");
+    tell(&server, AGY.session, "think", "followUp");
+    tell(&server, AGY.session, "then tidy up", "followUp");
 
     // The agent says that there is no turn to take the message into, and
     // the message becomes a turn of its own.
@@ -4203,78 +4424,83 @@ fn a_message_that_reaches_the_agent_after_its_turn_starts_the_next_turn() {
 
 #[test]
 fn aborting_a_turn_withdraws_the_permission_it_waited_for() {
-    let world = World::new();
-    let agent = world.acp_agent(AcpAgent::default());
-    let server = world.serve();
-    start_agent_session(&world, &server);
+    for stand_in in [OMP, AGY] {
+        let world = World::new();
+        let (agent, server) = stand_in.serve(&world, AcpAgent::default());
+        start_agent_session(&world, &server, stand_in);
 
-    let prompt = json!({"type": "sessionPrompt", "session": "acp-new-1", "text": "need-perm"});
-    assert_eq!(server.post("/api/actions", prompt).0, 200);
-    let waiting = server.wait_for(asked);
-    assert_eq!(session(&waiting, "acp-new-1")["activity"], "waitingOnUser");
+        tell(&server, stand_in.session, "need-perm", "followUp");
+        let waiting = server.wait_for(asked);
+        assert_eq!(
+            session(&waiting, stand_in.session)["activity"],
+            "waitingOnUser"
+        );
 
-    let abort = json!({"type": "sessionAbort", "session": "acp-new-1"});
-    assert_eq!(server.post("/api/actions", abort).0, 200);
-    // A client that cancels a turn must tell the agent that the turn's
-    // requests will not be answered.
-    let log = logged(&agent.log, r#""outcome":"cancelled""#);
-    assert!(log.contains(r#""method":"session/cancel""#), "{log}");
-    // The card is gone, and the session is the user's again.
-    let after = server.wait_for(|graph| !asked(graph));
-    assert_eq!(session(&after, "acp-new-1")["activity"], "idle");
+        let abort = json!({"type": "sessionAbort", "session": stand_in.session});
+        assert_eq!(server.post("/api/actions", abort).0, 200);
+        // A client that cancels a turn must tell the agent that the turn's
+        // requests will not be answered.
+        let log = logged(&agent.log, stand_in.withdrawn);
+        assert!(log.contains(stand_in.cancel), "{log}");
+        // The card is gone, and the session is the user's again.
+        let after = server.wait_for(|graph| !asked(graph));
+        assert_eq!(session(&after, stand_in.session)["activity"], "idle");
+    }
 }
 
 #[test]
 fn a_permission_is_answered_only_with_an_option_the_agent_offered() {
-    let world = World::new();
-    let agent = world.acp_agent(AcpAgent::default());
-    let server = world.serve();
-    start_agent_session(&world, &server);
-    let prompt = json!({"type": "sessionPrompt", "session": "acp-new-1", "text": "need-perm"});
-    assert_eq!(server.post("/api/actions", prompt).0, 200);
-    let waiting = server.wait_for(asked);
-    let request = waiting["pendingPermissions"][0]["requestId"]
-        .as_str()
-        .unwrap();
-    let answer = |option: &str| {
-        server.post(
-            "/api/actions",
-            json!({
-                "type": "resolvePermission",
-                "session": "acp-new-1",
-                "requestId": request,
-                "optionId": option
-            }),
-        )
-    };
+    for stand_in in [OMP, AGY] {
+        let world = World::new();
+        let (agent, server) = stand_in.serve(&world, AcpAgent::default());
+        start_agent_session(&world, &server, stand_in);
+        tell(&server, stand_in.session, "need-perm", "followUp");
+        let waiting = server.wait_for(asked);
+        let request = waiting["pendingPermissions"][0]["requestId"]
+            .as_str()
+            .unwrap();
+        let answer = |option: &str| {
+            server.post(
+                "/api/actions",
+                json!({
+                    "type": "resolvePermission",
+                    "session": stand_in.session,
+                    "requestId": request,
+                    "optionId": option
+                }),
+            )
+        };
 
-    // The agent asked whether to allow or reject this once. An answer that
-    // allows it always is not one the user was shown.
-    assert_eq!(answer("allow_always").0, 400);
-    // The request still waits, and an answer it offered is passed on.
-    assert!(asked(&server.get("/api/graph")));
-    assert_eq!(answer("reject_once").0, 200);
-    let log = logged(&agent.log, r#""optionId":"reject_once""#);
-    assert!(!log.contains("allow_always"), "{log}");
+        // The agent asked to approve or reject this once. An answer that
+        // allows it always is not one the user was shown.
+        assert_eq!(answer("allow_always").0, 400);
+        // The request still waits, and an answer it offered is passed on.
+        assert!(asked(&server.get("/api/graph")));
+        assert_eq!(answer(stand_in.reject).0, 200);
+        let log = logged(&agent.log, stand_in.rejected);
+        assert!(!log.contains("allow_always"), "{log}");
+    }
 }
 
 #[test]
 fn an_agent_that_cannot_make_a_session_is_not_left_running() {
-    let world = World::new();
-    let agent = world.acp_agent(AcpAgent {
-        refuses_sessions: true,
-        ..AcpAgent::default()
-    });
-    let server = world.serve();
+    for stand_in in [OMP, AGY] {
+        let world = World::new();
+        let refuses = AcpAgent {
+            refuses_sessions: true,
+            ..AcpAgent::default()
+        };
+        let (agent, server) = stand_in.serve(&world, refuses);
 
-    let (status, why) = server.post(
-        "/api/actions",
-        json!({"type": "acpSpawn", "harness": "omp", "cwd": world.path("proj")}),
-    );
-    assert_eq!((status, why.as_str()), (502, "no credentials"));
-    // The agent waits for its next request. Nothing lists it, so nothing
-    // would ever end it, and each new try would add another.
-    assert_eq!(settled(&written(&agent.pids), 0), 0);
+        let (status, why) = server.post(
+            "/api/actions",
+            json!({"type": "acpSpawn", "harness": stand_in.harness, "cwd": world.path("proj")}),
+        );
+        assert_eq!((status, why.as_str()), (502, "no credentials"));
+        // The agent waits for its next request. Nothing lists it, so nothing
+        // would ever end it, and each new try would add another.
+        assert_eq!(settled(&written(&agent.pids), 0), 0);
+    }
 }
 
 #[test]
@@ -4349,8 +4575,8 @@ fn a_reply_waits_for_a_resume_under_way_instead_of_forking() {
         );
         assert_eq!(resumed.join().unwrap().0, 200);
     });
-    let log = logged(&agent.log, r#""method":"session/prompt""#);
-    assert!(!log.contains(r#""method":"session/fork""#), "{log}");
+    let log = logged(&agent.log, r#""message":"continue""#);
+    assert!(!log.contains("--fork"), "{log}");
     assert_eq!(settled(&written(&agent.pids), 1), 1);
 }
 
@@ -4360,15 +4586,12 @@ fn acp_drives_spawn_streaming_permissions_fork_and_lazy_resume() {
     // Closed session `s-closed` sits on disk without an active terminal lease.
     world.session("s-closed", "Closed work", &[user("u1", "start")]);
     world.hold(&[]);
-    let agent = world.acp_agent(AcpAgent {
-        steering: true,
-        ..AcpAgent::default()
-    });
+    let agent = world.acp_agent(AcpAgent::default());
 
     let server = world.serve();
     let mut events = server.events();
 
-    // 1. Spawn a fresh ACP session and verify it appears live with `acpHosted`.
+    // 1. Spawn a fresh omp session and verify it appears live with `acpHosted`.
     let proj = world.path("proj");
     let spawn_reply = server.send(
         "POST",
@@ -4430,7 +4653,7 @@ fn acp_drives_spawn_streaming_permissions_fork_and_lazy_resume() {
             "type": "resolvePermission",
             "session": "acp-new-1",
             "requestId": req_id,
-            "optionId": "allow_once"
+            "optionId": OMP.approve
         }),
     );
     assert_eq!(perm_status, 200);
@@ -4451,7 +4674,7 @@ fn acp_drives_spawn_streaming_permissions_fork_and_lazy_resume() {
     });
     assert_eq!(session(&woken, "s-closed")["liveness"], "live");
 
-    // 4. Fork `s-closed` over ACP and close `acp-new-1`.
+    // 4. Fork `s-closed` and close `acp-new-1`.
     let (fork_status, _) = server.post(
         "/api/actions",
         json!({"type": "acpFork", "session": "s-closed", "prompt": "explore alternative"}),
@@ -4471,8 +4694,8 @@ fn acp_drives_spawn_streaming_permissions_fork_and_lazy_resume() {
     );
     assert_eq!(close_status, 200);
 
-    let log = logged(&agent.log, r#""method":"session/close""#);
-    assert!(log.contains("\"optionId\":\"allow_once\""), "{log}");
+    let log = logged(&agent.log, "closed acp-new-1");
+    assert!(log.contains(OMP.approved), "{log}");
 }
 
 #[test]
@@ -8181,7 +8404,7 @@ fn concurrent_prompts_to_external_live_tui_spawn_only_one_fork() {
     let world = World::new();
     world.session("s-ext", "External terminal", &[user("u1", "start")]);
     world.hold(&["s-ext"]);
-    // `slow_start` delays `initialize` so two concurrent prompts overlap while
+    // `slow_start` delays omp's start so two concurrent prompts overlap while
     // the first auto-fork is still in flight.
     let agent = world.acp_agent(AcpAgent {
         slow_start: true,
@@ -8225,9 +8448,9 @@ fn concurrent_prompts_to_external_live_tui_spawn_only_one_fork() {
         log.contains("first prompt") && log.contains("second prompt")
     });
     assert_eq!(
-        log.matches(r#""method":"session/fork""#).count(),
+        log.matches("--fork s-ext").count(),
         1,
-        "expected a single session/fork call: {log}"
+        "expected a single fork: {log}"
     );
     let pids = fs::read_to_string(&agent.pids).unwrap();
     assert_eq!(
@@ -8301,7 +8524,7 @@ fn spawn_worktree_session_validates_harness_and_rolls_back_on_acp_failure() {
         "branch must not exist: {branches}"
     );
 
-    // 2. Failing ACP `session/new` rolls back the created worktree AND newly-created branch.
+    // 2. An agent that cannot make a session rolls back the created worktree AND newly-created branch.
     let rollback_wt = world.path("wt-rollback");
     let (status, body) = server.post(
         "/api/actions",
@@ -8324,7 +8547,7 @@ fn spawn_worktree_session_validates_harness_and_rolls_back_on_acp_failure() {
         "newly created branch should be deleted on rollback: {branches}"
     );
 
-    // 3. Failing ACP `session/new` on a pre-existing branch removes the worktree
+    // 3. An agent that cannot make a session on a pre-existing branch removes the worktree
     // but preserves the pre-existing branch.
     let preexisting_wt = world.path("wt-preexisting");
     let (status, body) = server.post(

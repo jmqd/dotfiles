@@ -5,6 +5,8 @@ mod acp;
 mod actions;
 mod artifact;
 mod auth;
+mod catalog;
+mod control;
 mod conversation;
 mod discover;
 mod engine;
@@ -1534,6 +1536,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         gemini: cfg.gemini.clone(),
         claude_acp: cfg.claude_acp.clone(),
     };
+    let command_probe = catalog::CommandProbe::new(cfg.omp.clone());
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
     // After the engine: holding the database is what makes this the one
     // daemon of the state directory, and so the owner of its socket.
@@ -1572,6 +1575,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         cookie: format!("switchboard-{port}"),
         links: Arc::clone(&links),
         acp: Arc::clone(&acp),
+        command_probe,
         open_bin,
         editor_bin,
         git_bin,

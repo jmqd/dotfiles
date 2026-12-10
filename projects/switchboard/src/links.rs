@@ -7,9 +7,11 @@
 //! without one can be read on the page but not answered.
 //!
 //! Frames are JSON, one a line. From the session:
-//! `hello {session, working}`, `partial {text}`, `changed`,
-//! `result {requestId, ok, error}`, `pong`. To the session:
-//! `command {requestId, session, action, text}`, `ping`.
+//! `hello {session, working, activeTool, queued, model, thinking, modes}`,
+//! `catalog {commands, magicWords}`, `partial {text}`, `changed`,
+//! `pin {target}`, `result {requestId, ok, error}`, `pong`. To the session:
+//! `command {requestId, session, action, text}` (`action` is `prompt`,
+//! `abort`, or `control` with a `control` object), `ping`.
 
 use std::collections::HashMap;
 use std::io;
@@ -50,6 +52,14 @@ pub struct LinkView {
     /// Follow-up messages queued behind the active turn.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<String>,
+    /// The session's model, `provider/id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingLevel>,
+    /// omp's plan and goal modes, when the terminal reports them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modes: Option<Modes>,
 }
 
 /// The text a session's assistant has written so far in an unfinished message.
@@ -69,6 +79,11 @@ pub enum Action {
     },
     /// Stop the turn under way.
     Abort,
+    /// Carry out `control`; once only under one `id`, as a prompt.
+    Control {
+        control: Control,
+        id: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,13 +114,15 @@ struct State {
     sessions: HashMap<String, Link>,
     /// Commands sent and not yet answered, by request id.
     pending: HashMap<String, Pending>,
+    /// The magic words a session last reported. They are the user's, not a
+    /// session's, so they outlive the session that told them.
+    magic_words: Vec<MagicWord>,
 }
 
 struct Link {
     connection: u64,
-    working: bool,
-    active_tool: Option<String>,
-    queued: Vec<String>,
+    view: LinkView,
+    listed: Arc<[CommandInfo]>,
     commands: mpsc::Sender<String>,
 }
 
@@ -114,6 +131,8 @@ struct Pending {
     answer: oneshot::Sender<Result<(), String>>,
 }
 
+// Optional parts are read loosely: a frame that does not parse ends the
+// connection, and a newer extension may send more than this daemon knows.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Frame {
@@ -125,6 +144,19 @@ enum Frame {
         active_tool: Option<String>,
         #[serde(default)]
         queued: Vec<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        thinking: Option<String>,
+        #[serde(default)]
+        modes: Option<serde_json::Value>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Catalog {
+        #[serde(default)]
+        commands: Vec<serde_json::Value>,
+        #[serde(default)]
+        magic_words: Vec<serde_json::Value>,
     },
     Partial {
         text: String,
@@ -140,6 +172,9 @@ enum Frame {
         error: Option<String>,
     },
     Pong,
+    /// A frame a newer extension sends that this daemon does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Links {
@@ -210,6 +245,30 @@ impl Links {
         self.lock().sessions.contains_key(session)
     }
 
+    /// Whether a connected session said its plan mode is on.
+    pub fn plan_active(&self, session: &str) -> bool {
+        self.lock().sessions.get(session).is_some_and(|link| {
+            link.view
+                .modes
+                .as_ref()
+                .is_some_and(|modes| modes.plan == ModeState::Active)
+        })
+    }
+
+    /// The commands a connected session's extension listed: its extension,
+    /// prompt and skill commands, not omp's built-ins.
+    pub fn listed_commands(&self, session: &str) -> Option<Arc<[CommandInfo]>> {
+        self.lock()
+            .sessions
+            .get(session)
+            .map(|link| Arc::clone(&link.listed))
+    }
+
+    /// The magic words a session last reported, empty until one has.
+    pub fn magic_words(&self) -> Vec<MagicWord> {
+        self.lock().magic_words.clone()
+    }
+
     /// Has the session do `action`, and waits for it to say it did.
     pub async fn command(&self, session: &str, action: Action) -> Result<(), CommandError> {
         let (request, commands, answered) = {
@@ -251,6 +310,10 @@ impl Links {
                 "type": "command", "requestId": request, "session": session,
                 "action": "abort", "text": null, "promptId": null,
             }),
+            Action::Control { control, id } => json!({
+                "type": "command", "requestId": request, "session": session,
+                "action": "control", "control": control, "promptId": id,
+            }),
         };
         let send_and_wait = async {
             if commands.send(frame.to_string()).await.is_err() {
@@ -282,13 +345,8 @@ impl Links {
     fn publish(&self, state: &State) {
         let mut views: Vec<LinkView> = state
             .sessions
-            .iter()
-            .map(|(session, link)| LinkView {
-                session: session.clone(),
-                working: link.working,
-                active_tool: link.active_tool.clone(),
-                queued: link.queued.clone(),
-            })
+            .values()
+            .map(|link| link.view.clone())
             .collect();
         views.sort_by(|a, b| a.session.cmp(&b.session));
         self.views.send_if_modified(|held| {
@@ -313,6 +371,8 @@ impl Links {
         let (commands, mut outgoing) = mpsc::channel::<String>(16);
         // The session this connection speaks for, once it has said.
         let mut session: Option<String> = None;
+        // What the extension last listed; it outlasts a switch of session.
+        let mut listed: Arc<[CommandInfo]> = Arc::from([]);
         let mut heard = Instant::now();
         let mut pings = tokio::time::interval(PING);
         loop {
@@ -320,7 +380,7 @@ impl Links {
                 frame = received.recv() => {
                     let Some(frame) = frame else { break };
                     heard = Instant::now();
-                    if !self.take(connection, &mut session, &commands, frame) {
+                    if !self.take(connection, &mut session, &mut listed, &commands, frame) {
                         break;
                     }
                     continue;
@@ -367,6 +427,7 @@ impl Links {
         &self,
         connection: u64,
         bound: &mut Option<String>,
+        listed: &mut Arc<[CommandInfo]>,
         commands: &mpsc::Sender<String>,
         frame: Frame,
     ) -> bool {
@@ -376,6 +437,9 @@ impl Links {
                 working,
                 active_tool,
                 queued,
+                model,
+                thinking,
+                modes,
             } => {
                 if !valid_id(&session) {
                     return false;
@@ -392,22 +456,47 @@ impl Links {
                 {
                     state.sessions.remove(&left);
                 }
+                let view = LinkView {
+                    session: session.clone(),
+                    working,
+                    active_tool: short(active_tool, 128),
+                    queued: queued
+                        .into_iter()
+                        .filter(|q| !q.is_empty())
+                        .take(16)
+                        .collect(),
+                    model: short(model, 200),
+                    thinking: thinking.as_deref().and_then(ThinkingLevel::parse),
+                    modes: modes.and_then(|m| serde_json::from_value::<Modes>(m).ok()),
+                };
                 state.sessions.insert(
                     session.clone(),
                     Link {
                         connection,
-                        working,
-                        active_tool: active_tool.filter(|t| !t.is_empty() && t.len() <= 128),
-                        queued: queued
-                            .into_iter()
-                            .filter(|q| !q.is_empty())
-                            .take(16)
-                            .collect(),
+                        view,
+                        listed: Arc::clone(listed),
                         commands: commands.clone(),
                     },
                 );
                 *bound = Some(session);
                 self.publish(&state);
+            }
+            Frame::Catalog {
+                commands: entries,
+                magic_words,
+            } => {
+                *listed = Arc::from(commands_from(&entries, CommandInfo::from_omp));
+                let magic_words = read_magic_words(magic_words);
+                let mut state = self.lock();
+                if !magic_words.is_empty() {
+                    state.magic_words = magic_words;
+                }
+                if let Some(session) = bound.as_deref()
+                    && let Some(link) = state.sessions.get_mut(session)
+                    && link.connection == connection
+                {
+                    link.listed = Arc::clone(listed);
+                }
             }
             Frame::Partial { text } => {
                 if let Some(session) = bound.clone() {
@@ -458,7 +547,7 @@ impl Links {
                     drop(pending.answer.send(outcome));
                 }
             }
-            Frame::Pong => {}
+            Frame::Pong | Frame::Unknown => {}
         }
         true
     }
@@ -473,7 +562,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// Forwards each frame read from a session; ends, closing `frames`, at the
-/// first line that is too long or is not a frame.
+/// first line that is too long or is not a frame, and says which in the log.
 async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
@@ -482,7 +571,11 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
         let mut limited = (&mut reader).take(LINE_BYTES as u64 + 1);
         match limited.read_until(b'\n', &mut line).await {
             Ok(read) if read > 0 && line.ends_with(b"\n") => {}
-            // The end of the stream, an error, or a line past the limit.
+            Ok(read) if read > LINE_BYTES => {
+                eprintln!("a session's extension sent a line over {LINE_BYTES} bytes; hanging up");
+                return;
+            }
+            // The end of the stream, or an error reading it.
             Ok(_) | Err(_) => return,
         }
         let Ok(frame) = serde_json::from_slice::<Frame>(&line) else {
