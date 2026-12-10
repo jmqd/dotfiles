@@ -6,7 +6,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 
 ## How to use this file
 
-- **Rule IDs are stable.** Cite a rule as `INT-1` or `FFI-3` in reviews, findings and commit messages. When you add a rule, append it to its section with the next number. Never renumber existing rules. Family names differ from those in [performance-rules.md](performance-rules.md) and [rust-performance-rules.md](rust-performance-rules.md), so an ID identifies its file.
+- **Rule IDs are stable.** Cite a rule as `INT-1` or `FFI-3` in reviews, findings and commit messages. When you add a rule, append it to its section with the next number. Never renumber existing rules. Family names differ from those in the other rule files in this directory, so an ID identifies its file.
 - **Families:**
   - `THREAT`: threat model and principles
   - `ARCH`: architecture, privilege and trust boundaries
