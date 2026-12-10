@@ -718,11 +718,13 @@ and fixtures. Unrelated edits can reuse those check results. When a test gains a
 helper or fixture, add it to that check's `checkSource` list. Secret scanning
 intentionally covers the entire tracked repository and is not narrowed.
 
-Dependency auditing uses tools from `flake.lock` and checks both local Cargo
-lockfiles. New advisories fail the audit rather than being automatically
-allowlisted. The phone companion signs VAPID tokens with P-256 and encrypts push
-payloads with ECE directly, without a general-purpose JWT/RSA dependency chain.
-Existing VAPID keys and browser subscriptions remain compatible.
+Dependency auditing uses tools from `flake.lock` and checks the Cargo lockfiles
+of `pkgs/flow`, `pkgs/voxtype`, `projects/omp-phone`, `projects/spotify-export`,
+and the pinned googleworkspace CLI and trueflow sources. New advisories fail
+the audit rather than being automatically allowlisted. The phone companion
+signs VAPID tokens with P-256 and encrypts push payloads with ECE directly,
+without a general-purpose JWT/RSA dependency chain. Existing VAPID keys and
+browser subscriptions remain compatible.
 
 Agent writing guidance is defined once in [`home/writing-style.nix`](home/writing-style.nix).
 Home Manager substitutes it verbatim for `@writingStyle@` in `.in` templates,
