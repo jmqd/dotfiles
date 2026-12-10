@@ -190,7 +190,7 @@ Proc macros (`#[derive(...)]`, `#[async_trait]`, `sqlx::query!()`, etc.) are exp
 
 1. They must compile fully before any dependent crate can start.
 2. They generate code that the compiler then has to process.
-3. They break pipellined compilation — `rustc` can't compute metadata until the macro runs.
+3. They break pipelined compilation — `rustc` can't compute metadata until the macro runs.
 
 ### Measure macro cost
 
