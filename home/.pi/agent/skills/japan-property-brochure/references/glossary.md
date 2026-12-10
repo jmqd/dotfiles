@@ -1,9 +1,10 @@
 # Glossary: Japanese listing terms and the English to use
 
 Use these renderings so every brochure reads the same. Where a term has legal
-weight (zoning, tenure, restrictions), keep the Japanese in brackets after
-the English the first time it appears, because the buyer will need it to look
-the rule up or ask an agent.
+weight (zoning, tenure, restrictions), keep the Japanese beside the English
+the first time it appears: in a table, in the row's `ja`; elsewhere, in
+brackets after the English. The buyer will need it to look the rule up or ask
+an agent.
 
 ## Property and listing types
 
@@ -123,7 +124,7 @@ the rule up or ask an agent.
 
 ## Zoning (用途地域) and planning
 
-Keep the Japanese in brackets for all of these.
+Keep the Japanese for all of these.
 
 | Japanese | English |
 |---|---|
