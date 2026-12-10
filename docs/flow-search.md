@@ -131,7 +131,7 @@ Current environment overrides:
 
 - `FLOW_SEARCH_ROOTS`: search roots for repo discovery (colon-separated, like `PATH`)
 - `FLOW_SEARCH_STATE_DIR`: state directory for indexes/metadata/status files
-- `FLOW_SEARCH_ZOEKT_LISTEN`: `zoekt-webserver` endpoint that code searches query and `flow search status` probes
+- `FLOW_SEARCH_ZOEKT_LISTEN`: `zoekt-webserver` endpoint; code searches query it and `flow search status` probes it
 - `FLOW_SEARCH_GIT_BIN`: git executable to use
 - `FLOW_SEARCH_ZOEKT_BIN`: zoekt CLI executable for code searches the webserver cannot answer
 - `FLOW_SEARCH_ZOEKT_GIT_INDEX_BIN`: zoekt-git-index executable to use for reindexing
