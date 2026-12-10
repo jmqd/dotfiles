@@ -215,7 +215,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 5. **MEM-5** **Interleave across pipeline stages.** Overlap the CPU-bound top levels of one batch with the memory-bound bottom levels of another (29 → 24 ns) [23].
 6. **MEM-6** **Use hugepages for large, randomly accessed structures.** For THP, size allocations as a multiple of 2 MB and make them at least about 32 MB [23]. jemalloc can enable THP through `MALLOC_CONF` [1 §Build Configuration].
 7. **MEM-7** **Avoid integer division in hot paths.** Interpolation search lost because "integer division is just very slow" [24].
-8. **MEM-8** **Check where multithreading stops scaling.** Memory-bound work saturates RAM bandwidth (6 threads: 27 → 7 ns; 8 threads: only about 4×) [23][24].
+8. **MEM-8** **Check where multithreading stops scaling.** Memory-bound work saturates RAM bandwidth: one search went from 27 to 7 ns per query on 6 threads, under 4× [23], and another sped up only about 4× on 8 threads [24].
 9. **MEM-9** **Use the fastest primitive that answers the question.** Vectorized substring search beats any regex engine by "at least one order of magnitude" [19]. Fast candidate detection (SIMD `memchr`) matters more than how far a Boyer-Moore search can skip [18].
 
 ## 10. Hashing and standard-library choices
