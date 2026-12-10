@@ -421,7 +421,7 @@ In VS Code `settings.json`:
 
 One user reported a build dropping from 30 s to 3.8 s ([corrode][2]).
 
-### macOS: disable Gatekeeper for dev tools
+### macOS: exempt your terminal from Gatekeeper
 
 ```sh
 sudo spctl developer-mode enable-terminal
