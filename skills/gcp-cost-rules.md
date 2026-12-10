@@ -405,7 +405,7 @@ gcloud sql instances list --project="$PROJECT" --format='table(name, databaseVer
 4. Pull the idle recommendations for every project and location, and record each one's criterion and window (`SKU-5`, `EVIDENCE-1`).
 5. For each candidate, find who created it in the Admin Activity log (`EVIDENCE-3`) and whether anything still depends on it (`EVIDENCE-2`, `EVIDENCE-4`).
 6. Write each finding in the report shape, with cost, evidence, owner, undo and what is lost.
-7. Remove in the reversible order (`RETIRE-4`), clear what the deletion leaves behind (`RETIRE-5`), and confirm the charge stopped (`RETIRE-6`).
+7. Remove in the reversible order (`CUT-1`, `RETIRE-4`), clear what the deletion leaves behind (`RETIRE-5`), and confirm the charge stopped (`RETIRE-6`).
 8. Put limits on the meters that can run away: maximum instances, query quotas, budgets as alarms (`THRIFT-2`, `THRIFT-4`, `QUERY-2`).
 
 ---
