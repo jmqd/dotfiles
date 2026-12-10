@@ -916,7 +916,6 @@ CLI. There is no separate `tailscaled` service or Nix-store GUI installation.
 Home Manager retains the pinned package in its activation closure and installs
 it automatically when the app is absent or its version differs from the pin.
 A matching standalone installation needs no installer run or sudo prompt.
-There is no separate installer command to run: use the normal `hm-switch`.
 When installation is needed, activation checks package signing/notarization and
 invokes Apple's installer via sudo. Run the switch from an interactive terminal
 so sudo can request your administrator password.
