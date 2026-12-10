@@ -802,8 +802,8 @@ offers three unforced choices:
     runs at once and leaves the menu open on what can follow: `SPC t` shows
     the watches and offers `w`, a new watch. Any other key closes that menu
     and is an ordinary key, so nothing waits on a timer to tell the two
-    apart. The sessions are not bound that way: `n` would then start a
-    session right after `SPC s` and be the next review block otherwise.
+    apart. `SPC s` is not bound that way: `n` would then start a session
+    right after `SPC s` but move to the next review block at any other time.
   - **One text box (`web/textbox.js`)**: every place where something is
     typed is the same box, so the keys are the same everywhere: `Enter` does
     what the box is for, `Ctrl+Enter` its second thing (transform a reply,
