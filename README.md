@@ -732,7 +732,8 @@ then installs the normal filenames without `.in`. This covers global instruction
 for OMP, Pi, Claude, and Codex; commit and review prompts; and Git's commit
 template. OMP's `PERSONALITY.md` uses the same string without replacing its tool
 or workflow instructions. Edit the Nix string to change the shared wording, then
-apply it with `bin/hm-switch.sh`. Caveman mode requires an explicit request.
+apply it with `bin/hm-switch.sh`. The terse `caveman` skill
+(`home/.pi/agent/skills/caveman.md`) turns on only when explicitly requested.
 
 ## Pinned binaries
 
