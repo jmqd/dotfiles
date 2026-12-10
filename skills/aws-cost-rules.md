@@ -510,7 +510,7 @@ aws ec2 describe-volumes --filters Name=volume-type,Values=gp2 \
 
 1. Pull last month's cost by service. Keep every service above your action threshold (`SPEND-3`, `SPEND-4`, `HUNT-1`).
 2. Break CloudTrail, CloudWatch, AWS Config and each security service down by usage type, and match the usage types to rules (`HUNT-2`). Read each security service's own usage report (section 7).
-3. Work the classes in order: `add-on`, `duplicate` and `overscope` first, because nothing in production depends on them.
+3. Work the classes in order: `add-on`, `duplicate` and `overscope` first, because they carry the least risk to a running workload.
 4. For each candidate, find who turned it on (`SPEND-9`) and whether anything consumes its output (`PROOF-5`).
 5. For storage, set expiry where the default is forever: log groups, multipart uploads, noncurrent versions, snapshots (`WATCH-1`, `KEEP-1`, `KEEP-2`, `KEEP-4`).
 6. Pull the free idle recommendations and check the resource types they skip (`HUNT-8`, `HUNT-9`, section 10). Prove non-use over a full business cycle (`PROOF-1`, `PROOF-10`).
