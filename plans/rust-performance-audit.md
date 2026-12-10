@@ -43,7 +43,7 @@ Suggested order: P1 first, then the cheap and safe changes (F5, F1, O1, B1a, P2)
   - `--include-dirty`
   - a back-to-back `flow search reindex` pair (cold, then warm)
 
-  Keep it out of CI, because it depends on the local `~/src`. `hyperfine` is already installed (`home/common.nix:166`).
+  Keep it out of CI, because it depends on the local `~/src`. `hyperfine` is already installed (`home/common.nix:194`).
 - **Why first:** nothing below has been measured. This script ranks the other items and confirms each one.
 
 ### P2. Clippy perf lints — `STD-8`
