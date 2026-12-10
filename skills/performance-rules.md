@@ -213,7 +213,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 2. **DATA-2** **Remove padding and oversized fields.** Order fields by alignment and use the smallest types that fit. One change to 32-bit sizes "saves ~8TiB of memory in Spanner" [13 §Memory layout][11 §8-2].
 3. **DATA-3** **Group fields by how they are used.** Put fields that are read together next to each other, and move cold fields behind a pointer or into a separate array. Keep hot read-only fields away from hot mutable fields, so writes do not evict them [13 §Memory layout][11 §8-2].
 4. **DATA-4** **Choose array-of-structures or structure-of-arrays by what the hot loop touches.** If it reads a few fields across many objects, split the fields into arrays, which also enables vectorization. If it uses every field of one object, keep them together, so one miss brings in the whole record [11 §8-0][22 /cpu-cache/aos-soa/].
-5. **DATA-5** **Use indices instead of pointers.** A 32-bit index into an array halves the reference and keeps the elements contiguous [13 §Indices instead of pointers].
+5. **DATA-5** **Use indices instead of pointers.** A 32-bit index is half the size of a 64-bit pointer and keeps the elements contiguous [13 §Indices instead of pointers].
 6. **DATA-6** **Prefer flat containers to node-per-element containers.** "By default, stay away from data structures that rely on pointers, e.g. linked lists or trees" [11 §8-2]. Replacing a tree set with a vector-backed heap took an operation from 771 ns to 281 ns [13 §Batched storage].
 
 ### Access patterns
