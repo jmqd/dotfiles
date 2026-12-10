@@ -418,10 +418,11 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   left out. Works for every session, open or not.
 - **Replying.** omp has no way to put a message into a running session from
   outside. The extension connects each interactive session to a Unix socket
-  in the state directory and speaks JSON lines: `hello {session, working}`,
-  `partial {text}`, `changed`, and `result` one way; `command` (prompt or
-  abort) and `ping` the other. A message sent during a turn is queued as a
-  follow-up.
+  in the state directory and speaks JSON lines: `hello {session, working,
+  model, thinking, modes}`, `catalog {commands, magicWords}`,
+  `partial {text}`, `changed`, and `result` one way; `command` (prompt,
+  abort, or a control: see Phase 10) and `ping` the other. A message sent
+  during a turn is queued as a follow-up.
 - **Outcomes.** The daemon waits 10 s for the session's answer: 204 done,
   409 no terminal connected and nothing sent, 502 the session refused and
   why, 504 unknown. Unknown covers a command that was sent and never
@@ -980,6 +981,116 @@ offers three unforced choices:
    - **Page (`web/leverage.js`)**: a session's Review tab shows the
      reading above trueflow's blocks, and `n`/`p` move over flags and
      blocks alike. `SPC s q` opens the next session in the queue.
+10. **Phase 10 — omp's own commands and words from the page (2026-12-10)**:
+   - **Two transports for omp**: a session in a terminal keeps the
+     extension (`extension.sock`); a session the daemon runs moves from
+     `omp acp` to omp's RPC mode (`omp --mode rpc`, `--resume <id>`,
+     `--fork <id>`). ACP stays for agy, gemini and claude. RPC runs the
+     whole prompt pipeline (built-in, extension, file and skill commands,
+     prompt templates, magic words), queues steers and follow-ups itself
+     (every prompt carries `streamingBehavior`, which omp reads only while
+     streaming, so a turn omp starts by itself cannot refuse it), reports
+     its queue (`queue_update`), model and thinking level (`get_state`),
+     and lists its commands (`get_available_commands`,
+     `available_commands_update`). **Stop** is omp's Esc
+     (`abort_and_restore_queue`): what waited is dropped, as for ACP
+     agents. A prompt omp has not acknowledged in time is an unknown
+     outcome (504), and its id stays taken so a resend delivers nothing
+     twice. omp's stderr tail goes into start failures and the log, as do
+     its `notice` errors and `extension_error` frames. Its dialogs become
+     cards: `select` and `confirm` are answered from the page; `input`,
+     `editor`, `form` and `ask` are cancelled at once, since the page
+     cannot render them yet, so a tool that asks fails instead of waiting
+     on nobody.
+   - **One set of controls (`src/control.rs`)**: compact, switch model,
+     set the thinking level, plan mode on or off, goal start/pause/resume/
+     drop, and paste into the terminal's composer
+     (`POST /api/sessions/{id}/control`, with an optional `id` that makes
+     a retry act once). The extension carries them out with `ctx.compact`,
+     `ctx.models.resolve` + `pi.setModel`, `pi.setThinkingLevel`,
+     `ctx.sessionModes.set` and `ctx.ui.pasteToEditor`; RPC with
+     `compact`, `set_model` (`@role` through `get_model_picker`),
+     `set_thinking_level` and `goal`. A compaction in a terminal is
+     answered once omp asks extensions `session_before_compact`, which it
+     does only after its own checks; one that ends before that was refused
+     (nothing to compact, one already running), and the terminal says why,
+     since omp's `ctx.compact()` resolves either way. Over RPC omp's
+     `manual_compaction_start` comes before those checks, so a session the
+     daemon runs is answered when omp says how the compaction ended (the
+     `compact` response or `manual_compaction_end`). Each transport refuses
+     what it cannot carry: plan mode and paste need a terminal, and ACP
+     agents take none.
+   - **Slash commands typed for a terminal session**: the extension API's
+     `pi.sendUserMessage` skips command expansion, so `/compact` would reach
+     the model as text. The daemon reads the message as typed, before
+     `@`-mention expansion, by its name or one of omp's aliases
+     (`/models` is `/model`): `/compact [focus]`, `/model <spec>`,
+     `/effort <level>`, `/plan` and `/goal <objective> | set … | pause |
+     resume | drop` become controls; the forms only the terminal offers
+     (a bare `/model` or `/effort` picker, `/goal show` and `budget`,
+     `/compact <method>`) and any other command the session knows answer
+     409 `terminalOnly`, and the page offers to paste them into the
+     terminal. When omp could not list its commands, every `/word` gets
+     that answer, since it may be a built-in. Anything else, including a
+     message that starts with a path such as `/etc/hosts`, is a message.
+     A session the daemon runs gets a command it knows as typed, since
+     mention context appended to it would become its arguments. omp runs
+     such a command itself and reports only on a side channel
+     (`command_output`, with no request id), so for an omp session the
+     commands Switchboard carries out go as controls, whose outcome omp
+     answers, and the latest output of the rest shows under the
+     conversation (`commandOutput` in the `acp` event).
+     `POST /api/sessions/{id}/prompt` goes the same way as a reply from
+     the page, except that it never forks a session a terminal holds.
+   - **The command list (`GET /api/sessions/{id}/commands`)**: for a
+     terminal session, Switchboard's own commands, then omp's for the
+     session's directory (a short `omp --mode rpc --no-session
+     --no-extensions`, asked once per directory every five minutes and
+     each directory on its own, `src/catalog.rs`), then the extension's
+     `pi.getCommands()`; for a session the daemon runs, its agent's list.
+     Each says who runs it: the agent, Switchboard, or only the terminal.
+     The page asks for it only once a draft starts with `/`.
+   - **Magic words (`GET /api/magic-words`)**: the magic-words extension
+     publishes its list (omp's built-in words and the custom ones, with
+     their hues) on omp's event bus (`magic-words:catalog`, answered again
+     on `magic-words:request`, so either extension may load first). The
+     Switchboard extension passes it to the daemon in its `catalog` frame
+     (kept under 192 KiB; the daemon ignores frame types it does not
+     know), and the page draws the words an omp session's draft holds, as
+     omp matches them.
+   - **Limits**: omp's TUI-only built-ins (`/settings`, `/tree`, …) are not
+     in RPC's list, so typed on the page for a terminal session they reach
+     the model as text. Closing that gap needs omp to let an extension
+     submit text as the composer does; see
+     [Upstream: submitting input from an extension](#upstream-submitting-input-from-an-extension).
+
+### Upstream: submitting input from an extension
+
+Switchboard can type into a terminal session only through
+`pi.sendUserMessage`, which bypasses slash commands and prompt templates
+(`omp://extensions.md`, "submits text/images without slash-command or
+prompt-template expansion"). The proposal to omp, not yet filed:
+
+```markdown
+## Let an extension submit input through the composer's pipeline
+
+`pi.sendUserMessage(content, { deliverAs })` skips slash-command and
+prompt-template expansion, so a bridge that relays what a user typed
+elsewhere (a web page, a phone) cannot run `/compact`, `/model`, a file
+command or a skill: the text reaches the model verbatim.
+
+Proposal: an `ExtensionAPI` method that submits text exactly as Enter in
+the composer does, built-in commands included, for example
+`pi.submitInput(text, { deliverAs })`, resolving with what happened:
+`{ kind: "command", name }` when a command consumed it (no turn), or
+`{ kind: "prompt" }` when it was sent or queued. TUI-only built-ins that
+open a picker would open it in the terminal, as typing them does.
+
+Today the only workarounds are re-implementing commands one by one with
+`ctx.compact`, `pi.setModel`, `ctx.sessionModes`, or pasting into the
+composer with `ctx.ui.pasteToEditor` and asking the user to press Enter.
+```
+
 
 ## Completed follow-ups
 

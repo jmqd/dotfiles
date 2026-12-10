@@ -469,13 +469,27 @@ started before the extension was installed has no connection until it
 restarts (`omp --resume <id>`); `/switchboard` in a session shows whether it
 is connected. A reply to an unconnected session that is open in a terminal
 does not reach that terminal, because omp gives a session one owner. The
-daemon forks the session over ACP, sends the reply to the fork, and marks
-the terminal's copy superseded. A closed session, and one started from the
-page, runs under the daemon over ACP (`omp acp`, `agy acp`, `gemini --acp`).
-Claude Code, Antigravity, Gemini and Codex sessions are listed and read
-from their own transcripts. Driving a Claude session needs the
-`claude-code-acp` adapter (`services.switchboard.claudeAcpBin`), which
-nothing here installs.
+daemon forks the session, sends the reply to the fork, and marks the
+terminal's copy superseded. A closed session, and one started from the
+page, runs under the daemon: omp in its RPC mode (`omp --mode rpc`), the
+others over ACP (`agy acp`, `gemini --acp`). Claude Code, Antigravity,
+Gemini and Codex sessions are listed and read from their own transcripts.
+Driving a Claude session needs the `claude-code-acp` adapter
+(`services.switchboard.claudeAcpBin`), which nothing here installs.
+
+Typing `/` in the reply box lists the session's slash commands, and the
+magic words in an omp session's draft (`ultrathink`, `workflowz`, the ones
+in [`MAGIC_WORDS.md`](home/.omp/MAGIC_WORDS.md)) show below it. A session
+the daemon runs takes any command omp offers. A session in a terminal is
+different: omp's extension API sends text without running commands, so
+Switchboard carries out `/compact [focus]`, `/model <provider/id | @role>`,
+`/effort <level>`, `/plan` and `/goal <objective | pause | resume | drop>`
+itself, also under omp's aliases such as `/models`. Any other command the
+session knows, and the forms only the terminal offers (a bare `/model`
+picker, `/compact soft`), are refused with an offer to paste them into the
+terminal's composer, where Enter runs them; while omp cannot say which
+commands it has, every `/word` is. omp's terminal-only commands such as
+`/settings` are not in its list and reach the model as plain text.
 
 The page can read transcripts and type into agents, so it requires a
 sign-in. `switchboard open` opens it signed in: in a Chromium app window
