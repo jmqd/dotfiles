@@ -159,7 +159,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 1. **INLINE-1** **Without `#[inline]`, non-generic functions are not inlined across crates (unless you use LTO).** Generic functions are always inlinable [8].
 2. **INLINE-2** **Applications:** don't sprinkle `#[inline]`. Use LTO, and add attributes only when profiling points to a small hot function [8].
 3. **INLINE-3** **Libraries:** proactively mark small, non-generic public functions `#[inline]`, especially trivial trait impls such as `Deref` and `AsRef`. Inlining is not transitive: if a public function calls a private helper, both need the attribute [8][1 §Inlining].
-4. **INLINE-4** **Hot call site, cold others:** split the function into an `#[inline(always)]` body and an `#[inline(never)]` wrapper for the cold callers [1 §Inlining].
+4. **INLINE-4** **Hot call site, cold others:** split the function into an `#[inline(always)]` body, called directly from the hot site, and an `#[inline(never)]` wrapper for the cold callers [1 §Inlining].
 5. **INLINE-5** **Outline cold paths:**
    - Move rare code into `#[cold]` functions [1 §Inlining].
    - The pattern is "generic, inline hotpath; concrete, outline coldpath" [12].
