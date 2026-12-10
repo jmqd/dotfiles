@@ -101,7 +101,7 @@ linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 ```
 
-If `mold` isn't available, `lld` is a good fallback. On modern `x86_64-unknown-linux-gnu` stable toolchains, Rust already defaults to `lld`, so switching to `lld` may do nothing. Benchmark against `mold` only if your timings still show link time dominating.
+If `mold` isn't available, `lld` is a good fallback. Since Rust 1.90, `x86_64-unknown-linux-gnu` defaults to `lld`, so switching to `lld` may do nothing. Benchmark against `mold` only if your timings still show link time dominating.
 
 ### macOS: keep the default linker unless measurement says otherwise
 
