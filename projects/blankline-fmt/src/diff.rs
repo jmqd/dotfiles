@@ -36,13 +36,14 @@ impl std::error::Error for GitError {}
 
 /// Files changed between the merge base of `base` and `HEAD` and the working
 /// tree, plus untracked files, keyed by absolute path. Deleted files are
-/// left out. `pathspecs` limits the result; empty means the whole repository.
+/// left out. `pathspecs` limits the result; empty means every Rust file in
+/// the repository.
 pub fn changed_since(
     base: &str,
     pathspecs: &[PathBuf],
 ) -> Result<BTreeMap<PathBuf, ChangedLines>, GitError> {
     let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"], &[])?.trim_end());
-    let whole_repo = [PathBuf::from(":/")];
+    let whole_repo = [PathBuf::from(":(top,glob)**/*.rs")];
     let pathspecs = if pathspecs.is_empty() {
         &whole_repo[..]
     } else {
@@ -107,8 +108,9 @@ fn git(args: &[&str], pathspecs: &[PathBuf]) -> Result<String, GitError> {
         )));
     }
 
-    String::from_utf8(output.stdout)
-        .map_err(|_| GitError(format!("git {} printed non-UTF-8 output", args.join(" "))))
+    // Changed files may hold any bytes. The patch parser reads only headers
+    // and the first byte of body lines, so replacement characters are safe.
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Parses `git diff --unified=0` output into new-file line ranges per path.

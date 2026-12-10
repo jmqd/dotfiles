@@ -53,6 +53,7 @@ fn repo_with_changes() -> tempfile::TempDir {
         format!("{OLD_VIOLATION}\n{SPACED}"),
     )
     .expect("write");
+    fs::write(repo.join("latin1.txt"), b"caf\xe9\n").expect("write");
     git(repo, &["add", "."]);
     git(repo, &["commit", "--quiet", "-m", "base"]);
 
@@ -62,6 +63,7 @@ fn repo_with_changes() -> tempfile::TempDir {
     );
     fs::write(repo.join("src/lib.rs"), edited).expect("write");
     fs::write(repo.join("src/untracked.rs"), OLD_VIOLATION).expect("write");
+    fs::write(repo.join("latin1.txt"), b"caf\xe9s\n").expect("write");
     dir
 }
 
@@ -122,4 +124,20 @@ fn base_mode_rejects_unknown_revision() {
     let dir = repo_with_changes();
     let (code, _) = run(dir.path(), &["--check", "--base", "no-such-branch"]);
     assert_eq!(code, 2);
+}
+
+#[test]
+fn base_mode_tolerates_non_utf8_files_in_the_diff() {
+    let dir = repo_with_changes();
+    let (code, stdout) = run(dir.path(), &["--check", "--base", "HEAD", "."]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout.lines().count(), 3);
+}
+
+#[test]
+fn overlapping_paths_report_each_file_once() {
+    let dir = repo_with_changes();
+    let (code, stdout) = run(dir.path(), &["--check", "src", "src/untracked.rs"]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout.lines().count(), 4);
 }

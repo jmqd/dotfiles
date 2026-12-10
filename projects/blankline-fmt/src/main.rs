@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -83,7 +84,7 @@ fn main() -> ExitCode {
 
 /// Rust files to process and the lines each may change, in path order.
 fn collect_targets(cli: &Cli) -> Result<Vec<(PathBuf, ChangedLines)>, String> {
-    let mut targets: Vec<(PathBuf, ChangedLines)> = match &cli.base {
+    let targets: Vec<(PathBuf, ChangedLines)> = match &cli.base {
         Some(base) => diff::changed_since(base, &cli.paths)
             .map_err(|err| err.to_string())?
             .into_iter()
@@ -94,19 +95,18 @@ fn collect_targets(cli: &Cli) -> Result<Vec<(PathBuf, ChangedLines)>, String> {
             .map(|path| (path, ChangedLines::All))
             .collect(),
     };
-    targets.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(targets)
 }
 
 /// Rust files under `paths`, skipping anything git or `.ignore` files ignore.
-fn walk(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
     let current = [PathBuf::from(".")];
     let paths = if paths.is_empty() {
         &current[..]
     } else {
         paths
     };
-    let mut files = Vec::new();
+    let mut files = BTreeSet::new();
     for root in paths {
         if !root.exists() {
             return Err(format!("{}: no such file or directory", root.display()));
@@ -116,12 +116,11 @@ fn walk(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             let entry = entry.map_err(|err| err.to_string())?;
             let path = entry.path();
             if path.is_file() && is_rust(path) {
-                files.push(fs::canonicalize(path).map_err(|err| err.to_string())?);
+                files.insert(fs::canonicalize(path).map_err(|err| err.to_string())?);
             }
         }
     }
 
-    files.dedup();
     Ok(files)
 }
 
