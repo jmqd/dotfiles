@@ -152,6 +152,29 @@ const PRTRIAGE_NOTICE = [
 	"Stay read-only: never comment, review, resolve, rerun, push, merge, or change labels or draft state unless the user explicitly asks in this message.",
 ].join("\n");
 
+const PERSONAREVIEW_NOTICE = [
+	"The user invoked the `personareview` keyword for a multi-agent persona review of a change, merged into one ordered, coherent set of suggested changes.",
+	"",
+	"Scope: a PR link or number the user gave (`gh pr view` and `gh pr diff`; read the description and verify its claims), else any path, commit, or range they named, else the local work in progress. On a feature branch that is everything since its merge base with the default branch (`origin/HEAD`, else `main` or `master`), plus uncommitted and untracked files. On the default branch it is unpushed commits plus uncommitted work, else the last commit. Use the refs you have; do not fetch. State the scope and file count.",
+	"",
+	"1. Review: launch one read-only subagent per persona, all in one parallel batch. Give each the scope, how to read it, and its lens. Each reads the diff and the surrounding code (callers, data shapes, tests), stays in its lens, and returns findings with `file:line`, the problem, a concrete fix, severity, and high or medium confidence, or says it found nothing. No edits.",
+	"   - Linus Torvalds: good taste, special cases removed by better data structures, regressions, never breaking users.",
+	"   - Jeff Dean: system design at scale, back-of-envelope costs, latency and tail behavior, batching, fan-out.",
+	"   - Sanjay Ghemawat: small, precise interfaces, durability and concurrency correctness, code that reads like the design.",
+	"   - Rob Pike: simplicity and clarity, data over code, abstractions that do not earn their keep.",
+	"   - Russ Cox: API and compatibility contracts, dependencies and supply chain, worst-case algorithmic behavior.",
+	"   - Bryan Cantrill: failure modes, debuggability and observability, errors that preserve root cause, production operability.",
+	"   - D. Richard Hipp: test rigor (branch coverage, fuzzing, invariants, assertions), long-term maintenance, stable formats, minimal dependencies.",
+	"   - A Rust expert: ownership, lifetimes, `unsafe` soundness, error types, the Rust API Guidelines, clippy. With no Rust in scope, review the change's main language idioms instead and say so.",
+	"   - A performance expert: hot paths, allocations and copies, complexity, data layout and cache behavior, I/O, measured before and after.",
+	"   - Mike Burrows: concurrency and distributed correctness, races, ordering and consistency, locking, edge cases in core algorithms.",
+	"2. Merge: check every finding against the code yourself before keeping it. Drop what you cannot confirm, nits, and style preferences the repository's conventions contradict. Collapse duplicates and record which personas raised each. Keep a single-persona finding only if you confirm it; agreement across personas raises confidence but is not proof.",
+	"3. Synthesize in a second pass: treat the findings as constraints on one design, not a list of patches. Where personas pull against each other (performance versus simplicity, compatibility versus cleanup), pick the approach that satisfies the most concerns and name the trade-off. Fold overlapping fixes into one change, drop fixes a deeper change makes moot, and order the result so each change builds on the ones before it.",
+	"4. Report: the scope and any persona whose review failed; then an ordered list of high-confidence changes, most important first, each with what to change, where (`file:line`), why, the concerns it resolves, and the personas behind it; then the tensions you resolved and how; then, briefly, medium-confidence or disputed findings you left out and why.",
+	"",
+	"Stay review-only: do not edit, commit, or post to GitHub unless the user asks. Offer to apply the changes in the reported order.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -257,6 +280,16 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		summary: "Rank open/draft PRs by mergeability: CI, reviews, next steps",
 		example: "prtriage tursodatabase org",
 		notice: PRTRIAGE_NOTICE,
+	},
+	{
+		id: "personareview",
+		word: "personareview",
+		// Violet -> magenta -> amber: many voices, one verdict.
+		hue: [270, 390],
+		lightness: [58, 46],
+		summary: "Ten-persona parallel review merged into one ordered plan",
+		example: "personareview <pr-url>",
+		notice: PERSONAREVIEW_NOTICE,
 	},
 ];
 

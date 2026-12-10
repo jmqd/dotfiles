@@ -14,6 +14,7 @@ Standalone prose keywords recognized by the [`magic-words`](../.pi/agent/extensi
 | `testrigor` | Add behavioral/fuzz/gap tests or cut low-value tests | `testrigor src/parser` |
 | `tokenburn` | Autonomous sweep for high-confidence bugs, perf, cleanups | `tokenburn workflowz` |
 | `prtriage` | Rank open/draft PRs by mergeability: CI, reviews, next steps | `prtriage tursodatabase org` |
+| `personareview` | Ten-persona parallel review merged into one ordered plan | `personareview <pr-url>` |
 
 Notes:
 - Words compose with each other and built-in `omp` keywords (for example, `flakenosis prvet <url>` or `perfhunt src/solver workflowz`).

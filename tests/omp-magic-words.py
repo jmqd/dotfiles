@@ -40,6 +40,7 @@ CUSTOM_WORDS = [
     "testrigor",
     "tokenburn",
     "prtriage",
+    "personareview",
 ]
 
 
