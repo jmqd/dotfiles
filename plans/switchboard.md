@@ -973,9 +973,9 @@ offers three unforced choices:
      is to change, or a comment. The answer is kept with the reading, and
      the note of a rejection or a comment goes to the session that wrote
      the flagged file, as a block's does. A later reading holds what was
-     answered before and its editor is told, so that a flag is not raised
-     twice. A reading that comes to no report does not take the place of
-     one that did.
+     answered before and the reader that merges is told, so that a flag is
+     not raised twice. A reading that comes to no report does not take the
+     place of one that did.
    - **Page (`web/leverage.js`)**: a session's Review tab shows the
      reading above trueflow's blocks, and `n`/`p` move over flags and
      blocks alike. `SPC s q` opens the next session in the queue.
