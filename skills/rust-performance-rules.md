@@ -119,7 +119,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
    - `cargo flamegraph`
 
    For causal "what if this were faster" questions, use Coz [1 §Profiling].
-4. **PROF-4** **Ad hoc profiling.** When you know *what* is hot but not *why*, add `eprintln!("TAG {}", value)` lines, then run `grep TAG log | counts` (add `-w`/`-i` to weight by value). Prefix every line with a tag. Read the raw log too: a run of increasing numbers exposed quadratic behavior. The code is temporary, so crude is fine [3].
+4. **PROF-4** **Ad hoc profiling.** When you know *what* is hot but not *why*, add `eprintln!("TAG {}", value)` lines, then run `grep TAG log | counts` (add `-i` or `-f` to weight each line by its last number). Prefix every line with a tag. Read the raw log too: a run of increasing numbers exposed quadratic behavior. The code is temporary, so crude is fine [3].
 5. **PROF-5** **Read the machine code for small hot kernels.** Use Compiler Explorer or `cargo-show-asm`. Put `#[inline(never)]` on the target function so it shows up as its own symbol [1 §Machine Code][20]. To see whether a function was inlined in Cachegrind output, check its first and last lines: inlined functions have no counts there [1 §Inlining].
 
 ## 4. Heap allocation
