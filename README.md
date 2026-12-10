@@ -991,7 +991,7 @@ it from source with an uncached Swift toolchain. Bump it with
 
 ## home manager backup mode
 
-This wrapper is only for standalone Home Manager, not NixOS hosts like `jmws`.
+`bin/hm-switch.sh` is only for standalone Home Manager, not NixOS hosts like `jmws`.
 
 ```bash
 # Default path: auto-detects this machine and backs up conflicting files with
