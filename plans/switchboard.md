@@ -465,8 +465,9 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   the SVG is escaped by the server, and links come only from the extractor.
 - The page returns transcript text, which can hold secrets, and can type into
   sessions that run tools without asking. Being a process on this machine is
-  therefore not enough: every request but the page's own three files must
-  show a 256-bit token kept in the state directory (mode 0600).
+  therefore not enough: every request but the page, its static files and the
+  sign-in request must show a 256-bit token kept in the state directory
+  (mode 0600).
   `switchboard login-url` prints an address with the token in its fragment;
   the page trades it for an `HttpOnly`, `SameSite=Strict` cookie named after
   the port, and removes it from the address. A bearer header also works.
