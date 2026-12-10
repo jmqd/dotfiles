@@ -211,7 +211,7 @@ RUSTFLAGS="-Zmacro-stats" cargo +nightly build
   serde = ["dep:serde", "serde/derive"]
   ```
 
-- **Optimize proc macro compilation** with `[profile.dev.build-override] opt-level = 3`.
+- **Make proc macros run faster** with `[profile.dev.build-override] opt-level = 3`.
 - **Consider `watt`** for ahead-of-time proc macro compilation to Wasm (experimental).
 - **Watch for feature flags** that sneakily enable proc macros downstream.
 
