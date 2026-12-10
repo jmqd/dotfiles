@@ -148,7 +148,7 @@ Allocation is "moderately expensive": depending on the allocator, it typically t
 4. **LAYOUT-4** **Pin hot type sizes with a static assertion,** gated by `cfg(target_arch)` [1 §Type Sizes].
 5. **LAYOUT-5** **Prefer `u32` indices into arrays over pointers, `Box` trees or `Rc` graphs.** A `u32` index is 4 bytes smaller than a pointer on 64-bit targets, and the savings add up across every structure. Use newtype indices so an index can't be used with the wrong array. Represent a child list as `(start, count)` into shared storage [15][11]. matklad would "default to indexes for code where speed matters" even before profiling [15].
 6. **LAYOUT-6** **Keep hot data inline.** A plain struct of fields is "completely transparent" to the optimizer, while data behind a `Box` is harder to reason about. The compiler cannot change a layout for you, because every function shares it [10].
-7. **LAYOUT-7** **Use every byte of the cache lines you fetch.** Binary search and Eytzinger use one value per 64-byte line. An S+ tree node of `#[repr(align(64))] [u32; 16]` uses all of it [23].
+7. **LAYOUT-7** **Use every byte of the cache lines you fetch.** Binary search and Eytzinger use one value per 64-byte line. An S+ tree node, a `#[repr(align(64))]` struct holding `[u32; 16]`, uses all of it [23].
 8. **LAYOUT-8** **Iterate the whole dense array instead of an active-index list.** Doing constant work over every slot, with no-op neutral entries, "is much easier for a compiler to vectorize, and for a CPU Cache to prefetch" than chasing an active-index list [16].
 9. **LAYOUT-9** **Group values that are always accessed together under one wrapper.** For example, use one `Arc<Mutex<(A, B)>>` rather than two separate `Arc<Mutex<_>>`s [1 §Wrapper Types].
 
