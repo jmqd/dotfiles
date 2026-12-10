@@ -331,7 +331,7 @@ mod mod_b;
 
 ### Use `cargo-nextest`
 
-Parallel test execution (not compilation), but significantly faster overall:
+Runs tests faster than `cargo test`; it does not speed up compilation:
 
 ```sh
 cargo install cargo-nextest
