@@ -419,7 +419,7 @@ In VS Code `settings.json`:
 }
 ```
 
-Reported up to 9x improvement in some cases.
+One user reported a build dropping from 30 s to 3.8 s ([corrode][2]).
 
 ### macOS: disable Gatekeeper for dev tools
 
