@@ -416,6 +416,16 @@ same sessions, with no headings, legend or grouping, and was hard to read.
   An assistant turn is everything up to the next user message; its latest
   60 steps are sent, tool calls with the start of their output. Thinking is
   left out. Works for every session, open or not.
+- **Memory.** The reader indexes the transcript backwards a megabyte at a
+  time, keeping only each entry's id, parent and role, and parses in full
+  only the entries on the path it returns; an entry over 8 MiB is shown by
+  its size. Reading a 50 MB transcript whole used to cost about 120 MB per
+  request, and 32 requests at once peaked at 2.7 GB; now they stay under
+  30 MB together. At most four transcript reads run at once, since a read
+  the page has given up on still runs to its end, and the page aborts its
+  request when another session is opened. Every transcript line, agent
+  frame and subprocess output has a length limit (32 MiB, 64 MiB and
+  64 MiB).
 - **Replying.** omp has no way to put a message into a running session from
   outside. The extension connects each interactive session to a Unix socket
   in the state directory and speaks JSON lines: `hello {session, working,
