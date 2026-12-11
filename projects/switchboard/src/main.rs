@@ -1587,6 +1587,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         suggested: http::Suggested::default(),
         state_dir: state_dir.clone(),
         stopped: stopped.clone(),
+        reads: http::Reads::default(),
     });
 
     let app = http::router(Arc::clone(&shared));

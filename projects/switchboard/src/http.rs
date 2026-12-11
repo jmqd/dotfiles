@@ -22,7 +22,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
@@ -215,6 +215,44 @@ pub struct Shared {
     pub state_dir: std::path::PathBuf,
     /// Flips to `true` on daemon shutdown so open `/api/events` SSE streams end cleanly.
     pub stopped: watch::Receiver<bool>,
+    /// Transcript reads the page asked for.
+    pub reads: Reads,
+}
+
+/// Transcript reads that run at once. A read the page has given up on still
+/// runs to its end, and each one holds an index of the transcript and the
+/// entries it shows; without a bound, a page that asks faster than reads
+/// finish multiplies that.
+const READS_AT_ONCE: usize = 4;
+
+pub struct Reads(Arc<Semaphore>);
+
+impl Default for Reads {
+    fn default() -> Reads {
+        Reads(Arc::new(Semaphore::new(READS_AT_ONCE)))
+    }
+}
+
+impl Reads {
+    /// Runs `read` on a blocking thread once one of the slots is free, and
+    /// holds the slot until `read` returns, whether or not the caller still
+    /// waits for it.
+    async fn run<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let permit = Arc::clone(&self.0)
+            .acquire_owned()
+            .await
+            .map_err(|err| err.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let value = read();
+            drop(permit);
+            value
+        })
+        .await
+        .map_err(|err| err.to_string())
+    }
 }
 
 /// Questions whose suggestions are kept; the oldest goes first.
@@ -659,10 +697,10 @@ async fn conversation(
         return failure(StatusCode::NOT_FOUND, "unknown session");
     };
     let limit = query.limit.unwrap_or(TURNS).clamp(1, TURNS_MAX);
-    let read = tokio::task::spawn_blocking(move || {
-        harness::read_conversation(harness, &path, limit, query.before.as_deref())
-    })
-    .await;
+    let read = shared
+        .reads
+        .run(move || harness::read_conversation(harness, &path, limit, query.before.as_deref()))
+        .await;
     match read {
         Ok(Ok(conversation)) => Json(conversation).into_response(),
         // A session the daemon hosts is listed from the moment it starts,
@@ -676,7 +714,7 @@ async fn conversation(
             .into_response()
         }
         Ok(Err(err)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err),
     }
 }
 
@@ -701,16 +739,17 @@ async fn session_entry(
     else {
         return failure(StatusCode::NOT_FOUND, "unknown session");
     };
-    let read =
-        tokio::task::spawn_blocking(move || harness::read_entry_by_id(harness, &path, &entry_id))
-            .await;
+    let read = shared
+        .reads
+        .run(move || harness::read_entry_by_id(harness, &path, &entry_id))
+        .await;
     match read {
         Ok(Ok(entry)) => Json(entry).into_response(),
         Ok(Err(EvidenceError::Unavailable)) => failure(StatusCode::NOT_FOUND, "unknown entry"),
         Ok(Err(EvidenceError::Io(err))) => {
             failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
         }
-        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err),
     }
 }
 
@@ -988,8 +1027,10 @@ async fn sighting(
         place.sighting.clone(),
     );
     let needle = wanted.needle.clone();
-    let read =
-        tokio::task::spawn_blocking(move || harness::read_entry(harness, &path, &wanted)).await;
+    let read = shared
+        .reads
+        .run(move || harness::read_entry(harness, &path, &wanted))
+        .await;
     match read {
         Ok(Ok(entry)) => {
             let (text, partial) = if query.full {
@@ -1010,7 +1051,7 @@ async fn sighting(
         Ok(Err(EvidenceError::Io(err))) => {
             failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
         }
-        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err),
     }
 }
 
