@@ -2,7 +2,7 @@
 
 Language-agnostic rules for finding and fixing performance problems. Each rule cites its source. Numbers are what the authors measured on their own hardware, so treat them as orders of magnitude, not promises. Thresholds such as "above 10%" are the authors' rules of thumb.
 
-Companion to [rust-performance-rules.md](rust-performance-rules.md), which covers Rust-specific techniques. Start here for method and measurement, then go there for Rust code patterns.
+Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here for method and measurement, then go there for Rust code patterns.
 
 ## How to use this file
 
@@ -19,8 +19,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
   - `HEAP`: allocation and copying
   - `CPU`: pipeline, branches, vectorization and code layout
   - `PAR`: parallelism and synchronization
-- **Applying a rule to code needs evidence.** `GEN`, `METHOD` and `BENCH` apply to every other rule: a finding is a candidate until a profile or benchmark shows the code matters.
-- **Code audits:** `GEN`, `METHOD`, `BENCH`, `TAIL` and `OBS` describe process. The other families point to concrete code patterns.
+- **Process and patterns.** `GEN`, `METHOD`, `BENCH`, `TAIL` and `OBS` describe process; the other families point to concrete code patterns. `GEN`, `METHOD` and `BENCH` apply to every other rule: a finding is a candidate until a profile or benchmark shows the code matters.
 - **Scope:** one program on one machine. The sources do not cover distributed systems; `TAIL` covers measuring a service's latency, not designing one.
 
 ## Sources
@@ -37,7 +36,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 
 | Source | Author | Focus |
 |---|---|---|
-| *Algorithms for Modern Hardware* [22] | Sergey Slotin | Technique, benchmark, and mechanism for branches, caches and search structures. The book is unfinished (about 75% of Part I as of March 2022), so only existing chapters are cited. All numbers come from one AMD Zen 2 laptop. |
+| *Algorithms for Modern Hardware* [22] | Sergey Slotin | Technique, benchmark, and mechanism for branches, caches and search structures. The book is unfinished (about 75% of Part I as of March 2022). All numbers come from one AMD Zen 2 laptop. |
 | "Producing Wrong Data Without Doing Anything Obviously Wrong!" [23] | Mytkowicz, Diwan, Hauswirth, Sweeney | Measurement bias from memory layout. |
 | "Rigorous Benchmarking in Reasonable Time" [24] | Kalibera and Jones | Where to repeat, how often, and how to report a speedup. |
 | "How NOT to Measure Latency" slides and related READMEs [25–29] | Gil Tene | Coordinated omission, percentiles, and why averages mislead for latency. |
@@ -49,7 +48,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 1. **GEN-1** **Think about performance while you write the code.** Choose the faster of two options when it costs no readability. If you neglect performance everywhere, "you will end up with a flat profile where there are no obvious hotspots because performance is lost all over the place" [13 §The importance of thinking about performance].
 2. **GEN-2** **Scale the effort to where the code runs.** For test code, care about asymptotic complexity. For application code, ask whether it is setup or a hot path. For widely used library code, apply cheap local techniques by default, because "it is hard to tell how sensitive it might become" [13 §Estimation].
 3. **GEN-3** **Remove work before you speed it up.** Consider the options in this order: "Don't do it / Do it, but don't do it again / Do it less / Do it later / Do it when they're not looking / Do it concurrently / Do it cheaper" [1 §Performance Mantras].
-4. **GEN-4** **Fix algorithms and data structures before machine-level tuning.** "If a piece of code has a high-level performance inefficiency, you shouldn't apply machine-specific optimizations to it" [11 §8-0]. The largest wins come from lowering complexity [13 §Algorithmic improvements].
+4. **GEN-4** **Fix algorithms and data structures before machine-level tuning.** "If a piece of code has a high-level performance inefficiency, you shouldn't apply machine-specific optimizations to it" [11 §8-0].
 5. **GEN-5** **Predict cost from the hardware, not from operation counts.** On modern CPUs, counting operations "isn't just slightly wrong but is off by several orders of magnitude" [22 /complexity/hardware/]. Pipelining, out-of-order execution, SIMD and caches decide the running time.
 6. **GEN-6** **Treat every result as guilty until you can explain it.** "Performance measurements should be considered guilty until proven innocent" [11 §2-7]. One claimed "up to 30% speedup" came from test instability and different memory modules, and fell to "within 1%" on a single machine [11 §2-7]. Scrutinize unexpectedly good results most of all [18].
 7. **GEN-7** **Confirm a cause by changing only that cause.** Counters can point at an explanation; only an intervention confirms it. Change the suspected factor, re-measure, and check the effect moves as predicted [23 §7.2].
@@ -203,7 +202,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 4. **API-4** **Let callers pass scratch space or values they already have,** such as a buffer or the current time, so the callee does not allocate or recompute [13 §Pre-allocated/pre-computed arguments].
 5. **API-5** **Make general-purpose types safe for external synchronization, not internally locked.** "This way callers who do not need thread-safety don't pay for it." Put the lock inside only when nearly every use needs one [13 §Thread-compatible vs. Thread-safe types].
 6. **API-6** **Do not use a wire format as an in-memory data structure.** Summing 1000 points was 20× faster with plain structs than with protobuf messages, and in-memory messages are often 5× the wire size [13 §Protocol Buffer advice].
-7. **API-7** **Keep rich error types off hot routines that rarely fail.** They cost something on success too. Removing one from a hot path "eliminated a 14% CPU regression" [13 §C++-Specific advice]. The example is C++.
+7. **API-7** **Keep rich error types off hot routines that rarely fail.** They cost something on success too. Removing one from a hot path "eliminated a 14% CPU regression" [13 §C++-Specific advice].
 
 ## 7. Data layout and the memory hierarchy
 
@@ -282,7 +281,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md), which cover
 1. State the problem as latency or run time, and ask what changed (`METHOD-1`). Estimate the best-case gain before starting (`METHOD-13`).
 2. Check every resource for errors, saturation and utilization (`METHOD-4`). Break thread time into states (`METHOD-7`).
 3. Profile both on-CPU and off-CPU time with working stacks (`OBS-1`, `OBS-6`). Explain everything above 1% (`OBS-8`).
-4. Build a benchmark you have validated while it runs (`BENCH-6`, `BENCH-7`), on a quiet machine (`BENCH-12`).
+4. Build a benchmark, run it on a quiet machine (`BENCH-12`), and validate it while it runs (`BENCH-6`, `BENCH-7`).
 5. For each hot spot, ask in order: can the work be removed, cached, reduced or deferred (`GEN-3`, §5)? Is the data laid out for the cache (§7)? Only then tune the CPU path (§9).
 6. Change one thing. Compare distributions against the baseline and report an interval (`BENCH-21`). Explain the result (`GEN-6`, `GEN-7`).
 7. Confirm at a more realistic level (`BENCH-3`). For services, check the tail, not the mean (§3).

@@ -22,8 +22,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
   - `IO`: I/O and text
   - `CONC`: concurrency
   - `COMPILE`: compile times
-- **Applying a rule to code needs evidence.** `PRIN-1` and `MEAS-*` apply to every other rule: a finding is a candidate until a profile or benchmark shows the code is hot.
-- **Code audits:** `PRIN`, `MEAS` and `PROF` describe process. The other families point to concrete code patterns.
+- **Process and patterns.** `PRIN`, `MEAS` and `PROF` describe process; the other families point to concrete code patterns. `PRIN-1` and `MEAS-*` apply to every other rule: a finding is a candidate until a profile or benchmark shows the code is hot.
 
 ## Sources
 
@@ -31,42 +30,42 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
 
 | Source | Author | Why it matters |
 |---|---|---|
-| *The Rust Performance Book* [1] and the "How to speed up the Rust compiler" blog series [2–7] | Nicholas Nethercote | The standard reference. Terse, practical, and each technique links to a real rustc PR. Nethercote wrote Cachegrind and DHAT, and by 2020 he judged rustc "at least 2-3x faster than it was a few years ago in many cases" [2]. |
+| *The Rust Performance Book* [1] and the "How to speed up the Rust compiler" blog series [2–7] | Nicholas Nethercote | The standard reference. Terse, practical, and many techniques link to a PR that applied them to a real program. Nethercote wrote Cachegrind and DHAT, and by 2020 he judged rustc "at least 2-3x faster than it was a few years ago in many cases" [2]. |
 | matklad.github.io [8–17] | Alex Kladov (matklad) | Author of rust-analyzer, now at TigerBeetle. Explains *why* the compiler does or doesn't optimize: inlining, separate compilation, vectorization, layout. Also covers build times and allocation strategy. |
-| burntsushi.net [18, 19] | Andrew Gallant (BurntSushi) | Author of ripgrep, `regex`, `memchr` and `aho-corasick`. Shows algorithm-level performance work end to end, with very careful benchmark methodology. |
+| burntsushi.net [18, 19] | Andrew Gallant (BurntSushi) | Author of ripgrep, `regex`, `memchr` and `aho-corasick`. Shows algorithm-level performance work end to end, with careful benchmark methodology. |
 
-### Additional (excellent, more specialized)
+### Additional (more specialized)
 
 | Source | Author | Focus |
 |---|---|---|
 | Bounds-check article [20], cookbook repo [21], "State of SIMD in Rust in 2025" [22] | Sergey "Shnatsel" Davidoff | Removing bounds checks safely; choosing a SIMD strategy. Reproducible with `cargo asm` and `hyperfine`. |
-| curiouscoding.nl [23, 24] | Ragnar Groot Koerkamp (with František Kmječ) | Memory-hierarchy-aware algorithm design in Rust. Took a sorted search from 1150 ns to 27 ns per query. |
-| *Rust Atomics and Locks* (free online) [25–28] | Mara Bos | What concurrent code costs at the hardware level: cache lines, CAS, orderings on x86 vs ARM, lock design. A book rather than a blog, but its hardware chapter is unmatched. |
+| curiouscoding.nl [23, 24] | Ragnar Groot Koerkamp (with František Kmječ) | Memory-hierarchy-aware algorithm design in Rust. Took a sorted search on 4 GB of input from 1150 ns to 27 ns per query. |
+| *Rust Atomics and Locks* (free online) [25–28] | Mara Bos | What concurrent code costs at the hardware level: cache lines, CAS, orderings on x86 vs ARM, lock design. |
 
 ---
 
 ## 0. Core principles
 
 1. **PRIN-1** **Measure first, optimize only hot code.** Optimized code is more complex and harder to maintain, so the effort is only worth it where profiles show time is spent [1 §General Tips].
-2. **PRIN-2** **Algorithms and data structures beat micro-tuning.** The biggest wins usually come from those changes [1 §General Tips]. ripgrep beats grep because of *what it searches for* (literals, rare bytes), not tighter loops [18].
+2. **PRIN-2** **Algorithms and data structures beat micro-tuning** [1 §General Tips]. ripgrep beats grep because of *what it searches for* (literals, rare bytes), not tighter loops [18].
 3. **PRIN-3** **For a hot function, either make it faster or call it less** [1 §General Tips][2].
 4. **PRIN-4** **Removing silly slowdowns is easier than inventing clever speedups.** "*not doing unclever things* is often as important as *doing clever things*" [4]. One example: a logging function that did work even when logging was off cost up to 15% [4].
 5. **PRIN-5** **Small wins compound.** "It's rare that a single micro-optimization is a big deal, but dozens and dozens of them are. Persistence is key" [2].
 6. **PRIN-6** **Explain a result before you believe it.** The popular explanation is often wrong. Inlining slowdowns get blamed on the i-cache, but matklad traced one to extra register saves and an extra `cmp` in the hot loop [9]. Cross-check one tool against another [9].
-7. **PRIN-7** **Expect most attempts to fail, and revert the ones that don't pay.** Nethercote "had more failures than successes" in 2022 [6]. Drop changes whose gain does not justify the extra code [6]. A change that wins on benchmarks but regresses real users gets reverted [5].
+7. **PRIN-7** **Expect most attempts to fail, and revert the ones that don't pay.** Nethercote "had more failures than successes" in 2022 [6]. A change that wins on benchmarks but regresses real users gets reverted [5].
 8. **PRIN-8** **Write comments that cite measurements.** Optimized code has a non-obvious shape. A comment like "99% of the time this vector has 0 or 1 elements" explains it [1 §General Tips].
 
 ## 1. Measurement and benchmarking
 
 1. **MEAS-1** **Benchmark the user's actual problem with realistic workloads.** Microbenchmarks are fine in moderation. Mediocre benchmarking is far better than none [1 §Benchmarking].
-2. **MEAS-2** **To compare two nearly identical builds, use instruction counts.** Instruction counts are much less noisy than wall time ("±0.1% vs ±3%"), and instruction-count changes rarely disagree with wall time in that setting. Don't use instruction counts to compare unrelated programs [2].
+2. **MEAS-2** **To compare two nearly identical builds, use instruction counts.** They are much less noisy than wall time ("±0.1% vs ±3%") and rarely disagree with it in that setting. Don't use instruction counts to compare unrelated programs [2].
 3. **MEAS-3** **Keep an untouched baseline next to your change** (two clones or two binaries) and compare them on many benchmarks [4]. Judge results per benchmark, not by one aggregate, because many wins show up only on a few inputs [2][4]. If you must aggregate, use the geometric mean, which is "very crude", and show per-benchmark diffs as well [19].
 4. **MEAS-4** **Keep the compiler from deleting the work.** Make inputs runtime-overridable (from CLI or stdin) and print a hash or other summary of the outputs. This beats sprinkling `black_box`, and the hash also catches wrong results [17][20].
 5. **MEAS-5** **Make runs reproducible.** Pin the CPU frequency, disable SMT if you can, take 5 runs and report the median plus spread [23]. Alternatively, warm the cache with 3 runs, then report mean ± stddev over 10 [18].
-6. **MEAS-6** **Sweep input sizes from L1 up to RAM, and avoid only testing powers of two.** Power-of-two sizes cause cache-associativity sawtooth artifacts. Sample sizes like 2^i, 1.25·2^i, 1.5·2^i and 1.75·2^i [24][23].
+6. **MEAS-6** **Sweep input sizes from L1 up to RAM, and don't test only powers of two.** Power-of-two sizes cause cache-associativity sawtooth artifacts. Sample sizes like 2^i, 1.25·2^i, 1.5·2^i and 1.75·2^i [24][23].
 7. **MEAS-7** **Make the tools you compare do the same visible work** (line counting, Unicode mode). Isolate one variable at a time, e.g. `rg` vs `rg --mmap`. Check sensitivity to the environment: a VM penalized mmap [18].
 8. **MEAS-8** **Use the right harness.** Options include Criterion, Divan, hyperfine for whole binaries, Bencher for CI, and Gungraun for instruction counts [1 §Benchmarking].
-9. **MEAS-9** **Guard against regressions continuously.** Weekly triage of merged changes cost Nethercote about 45 minutes a week [2–5]. Use `dhat-rs` heap tests to pin allocation counts [1 §Heap Allocations], and static size assertions on hot types (§5).
+9. **MEAS-9** **Guard against regressions continuously.** Nethercote spent about 45 minutes a week triaging merged changes [2–5]. Use `dhat-rs` heap tests to pin allocation counts [1 §Heap Allocations], and static size assertions on hot types (`LAYOUT-4`).
 
 ## 2. Build configuration
 
@@ -96,7 +95,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
    - On nightly, try `-Zthreads=8` or the Cranelift backend.
 
    [1 §Build Configuration]
-7. **BUILD-7** If unsure, use `cargo-wizard`. Profile settings only take effect in the workspace root [1 §Build Configuration].
+7. **BUILD-7** **To choose build settings, try `cargo-wizard`.** Cargo reads profile settings only from the workspace root's `Cargo.toml` [1 §Build Configuration].
 
 ## 3. Profiling workflow
 
@@ -106,7 +105,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
    3. ad hoc counts
    4. memory (DHAT/Massif)
    5. LLVM IR lines (`cargo llvm-lines`)
-   6. memcpy
+   6. memcpy calls (DHAT)
    7. cycles (perf)
 
    [2]
@@ -119,7 +118,7 @@ Companion to [performance-rules.md](performance-rules.md), which covers language
    - `cargo flamegraph`
 
    For causal "what if this were faster" questions, use Coz [1 §Profiling].
-4. **PROF-4** **Ad hoc profiling.** When you know *what* is hot but not *why*, add `eprintln!("TAG {}", value)` lines, then run `grep TAG log | counts` (add `-i` or `-f` to weight each line by its last number). Prefix every line with a tag. Read the raw log too: a run of increasing numbers exposed quadratic behavior. The code is temporary, so crude is fine [3].
+4. **PROF-4** **Ad hoc profiling.** When you know *what* is hot but not *why*, add `eprintln!("TAG {}", value)` lines, then tally them with Nethercote's `counts` tool: `grep TAG log | counts` (add `-i` or `-f` to weight each line by its last number). Prefix every line with a tag. Read the raw log too: a run of increasing numbers exposed quadratic behavior. The code is temporary, so crude is fine [3].
 5. **PROF-5** **Read the machine code for small hot kernels.** Use Compiler Explorer or `cargo-show-asm`. Put `#[inline(never)]` on the target function so it shows up as its own symbol [1 §Machine Code][20]. To see whether a function was inlined in Cachegrind output, check its first and last lines: inlined functions have no counts there [1 §Inlining].
 
 ## 4. Heap allocation
@@ -137,8 +136,8 @@ Allocation is "moderately expensive": depending on the allocator, it typically t
 6. **ALLOC-6** **Don't collect an iterator just to iterate it again.** Return `impl Iterator` instead, and use `extend` rather than collect-then-append [1 §Iterators].
 7. **ALLOC-7** **Allocate in bulk.** Use bump or arena allocation for objects with the same lifetime. Count first, then allocate exactly, then fill. Build structures of unknown size in scratch space and copy them once [11]. For servers and databases, consider allocating everything at startup with fixed capacity limits [16].
 8. **ALLOC-8** **Intern repeated strings** into one buffer and pass `u32` IDs. But "allocators are pretty fast", and a cleverer trie interner turned out "slower, larger and way more complex" [14].
-9. **ALLOC-9** **`Rc`/`Arc` on rarely shared values adds allocations.** `make_mut` gives clone-on-write semantics [1 §Heap Allocations, §Standard Library Types].
-10. **ALLOC-10** **Try an alternative allocator** before rewriting code. Large wins have been seen in practice, and results vary by platform [1 §Build Configuration].
+9. **ALLOC-9** **Don't put rarely shared values in `Rc`/`Arc`:** that heap-allocates values that might otherwise stay off the heap. `make_mut` gives clone-on-write semantics [1 §Heap Allocations, §Standard Library Types].
+10. **ALLOC-10** **Try an alternative allocator (`BUILD-2`)** before rewriting code. Wins can be large, and results vary by platform [1 §Build Configuration].
 
 ## 5. Data layout and type sizes
 
@@ -146,9 +145,9 @@ Allocation is "moderately expensive": depending on the allocator, it typically t
 2. **LAYOUT-2** **Inspect layouts** with `RUSTFLAGS=-Zprint-type-sizes cargo +nightly build --release` or `top-type-sizes` [1 §Type Sizes].
 3. **LAYOUT-3** **Box the rare, oversized enum variant.** Use `u32`/`u16` indices instead of `usize`. Use `Box<[T]>` (2 words) for vectors that won't change, or `ThinVec` (1 word) for vectors that are usually empty [1 §Type Sizes].
 4. **LAYOUT-4** **Pin hot type sizes with a static assertion,** gated by `cfg(target_arch)` [1 §Type Sizes].
-5. **LAYOUT-5** **Prefer `u32` indices into arrays over pointers, `Box` trees or `Rc` graphs.** A `u32` index is 4 bytes smaller than a pointer on 64-bit targets, and the savings add up across every structure. Use newtype indices so an index can't be used with the wrong array. Represent a child list as `(start, count)` into shared storage [15][11]. matklad would "default to indexes for code where speed matters" even before profiling [15].
+5. **LAYOUT-5** **Prefer `u32` indices into arrays over pointers, `Box` trees or `Rc` graphs.** A `u32` index is 4 bytes smaller than a pointer on 64-bit targets. Use newtype indices so an index can't be used with the wrong array. Represent a child list as `(start, count)` into shared storage [15][11]. matklad would "default to indexes for code where speed matters" even before profiling [15].
 6. **LAYOUT-6** **Keep hot data inline.** A plain struct of fields is "completely transparent" to the optimizer, while data behind a `Box` is harder to reason about. The compiler cannot change a layout for you, because every function shares it [10].
-7. **LAYOUT-7** **Use every byte of the cache lines you fetch.** Binary search and Eytzinger use one value per 64-byte line. An S+ tree node, a `#[repr(align(64))]` struct holding `[u32; 16]`, uses all of it [23].
+7. **LAYOUT-7** **Use every byte of the cache lines you fetch.** Binary search, plain or in Eytzinger (breadth-first) order, uses one value per 64-byte line. An S+ tree node, a `#[repr(align(64))]` struct holding `[u32; 16]`, uses all of it [23].
 8. **LAYOUT-8** **Iterate the whole dense array instead of an active-index list.** Doing constant work over every slot, with no-op neutral entries, "is much easier for a compiler to vectorize, and for a CPU Cache to prefetch" than chasing an active-index list [16].
 9. **LAYOUT-9** **Group values that are always accessed together under one wrapper.** For example, use one `Arc<Mutex<(A, B)>>` rather than two separate `Arc<Mutex<_>>`s [1 §Wrapper Types].
 
@@ -158,7 +157,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 
 1. **INLINE-1** **Without `#[inline]`, non-generic functions are not inlined across crates (unless you use LTO).** Generic functions are always inlinable [8].
 2. **INLINE-2** **Applications:** don't sprinkle `#[inline]`. Use LTO, and add attributes only when profiling points to a small hot function [8].
-3. **INLINE-3** **Libraries:** proactively mark small, non-generic public functions `#[inline]`, especially trivial trait impls such as `Deref` and `AsRef`. Inlining is not transitive: if a public function calls a private helper, both need the attribute [8][1 §Inlining].
+3. **INLINE-3** **Libraries:** mark small, non-generic public functions `#[inline]`, especially trivial trait impls such as `Deref` and `AsRef`. Inlining is not transitive: if a public function calls a private helper, both need the attribute [8][1 §Inlining].
 4. **INLINE-4** **Hot call site, cold others:** split the function into an `#[inline(always)]` body, called directly from the hot site, and an `#[inline(never)]` wrapper for the cold callers [1 §Inlining].
 5. **INLINE-5** **Outline cold paths:**
    - Move rare code into `#[cold]` functions [1 §Inlining].
@@ -185,7 +184,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 5. **BOUNDS-5** **Inline small helpers that index**, so the caller's length facts carry over [20].
 6. **BOUNDS-6** **For untrusted hot indices, try a power-of-two table size with `i % SIZE`.** This compiles to an AND and can't go out of bounds. The trade-offs are more memory and silently wrong results instead of panics [20][21].
 7. **BOUNDS-7** **Use `chunks_exact` plus `remainder()` instead of `chunks`** [1 §Iterators].
-8. **BOUNDS-8** **`get_unchecked` is a last resort.** Use it only after the asm still shows `panic_bounds_check` in a hot loop, and never for constant indices into fixed-size arrays (the compiler already removes those checks) [1 §Bounds Checks][20]. High-performance search kernels do use it once proven necessary [24].
+8. **BOUNDS-8** **`get_unchecked` is a last resort.** Use it only after the asm still shows `panic_bounds_check` in a hot loop, and never for constant indices into fixed-size arrays (the compiler already removes those checks) [1 §Bounds Checks][20].
 9. **BOUNDS-9** **Verify with asm:** search for `panic_bounds_check`, and remember panic paths are moved out of line [20].
 
 ## 8. SIMD and vectorization
@@ -201,7 +200,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 4. **SIMD-4** **Choosing explicit SIMD** [22]:
    - `std::simd` if nightly is acceptable.
    - `wide` if you don't need runtime dispatch.
-   - `pulp` or `macerator` for multiversioning. Note `pulp` only supports native widths (NEON, AVX2, AVX-512), and only about 75% of the systems in Firefox's hardware survey have AVX2.
+   - `pulp` or `macerator` for multiversioning. `pulp` supports only native widths (NEON, AVX2, AVX-512), and only about 75% of the systems in Firefox's hardware survey have AVX2.
    - Raw `core::arch` intrinsics for C ports or specific hardware. Most are safe to call since Rust 1.87 ⏳.
    - Cache the result of `is_x86_feature_detected!`, because it "is somewhat slow".
 5. **SIMD-5** **Squeeze instructions in the innermost kernel.** "Each single instruction that we remove gives a small but consistent improvement" [23]. Pre-multiply strides into byte offsets so the compiler can drop shifts and masks [23].
@@ -211,9 +210,9 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 1. **MEM-1** **Think in cache lines and memory-level parallelism, not comparison counts.** A random RAM access costs about 80 ns, but a core can have 10–12 misses in flight [23].
 2. **MEM-2** **Batch independent queries** and advance them all one step at a time. This keeps many misses in flight. "batching is essentially free performance and if you can, you should always do it" [24]. Gains level off around 12–16 queries in flight [23].
 3. **MEM-3** **Prefetch addresses you already know.** In Eytzinger layout, prefetch 4 levels ahead (index `16*i`). In batched tree walks, prefetch each child right after computing its index [23][24].
-4. **MEM-4** **Remove unpredictable branches.** Use a fixed iteration count plus a conditional move (`select_unpredictable`, or code the compiler turns into cmov). Note that cmov removes *speculative* loads, so add explicit prefetches to make up for it [24].
+4. **MEM-4** **Remove unpredictable branches.** Use a fixed iteration count plus a conditional move (`select_unpredictable`, or code the compiler turns into cmov). But cmov removes *speculative* loads, so add explicit prefetches to make up for it [24].
 5. **MEM-5** **Interleave across pipeline stages.** Overlap the CPU-bound top levels of one batch with the memory-bound bottom levels of another (29 → 24 ns) [23].
-6. **MEM-6** **Use hugepages for large, randomly accessed structures.** For THP, size allocations as a multiple of 2 MB and make them at least about 32 MB [23]. jemalloc can enable THP through `MALLOC_CONF` [1 §Build Configuration].
+6. **MEM-6** **Use hugepages for large, randomly accessed structures.** For transparent huge pages (THP), size allocations as a multiple of 2 MB and make them at least about 32 MB [23]. jemalloc can enable THP through `MALLOC_CONF` [1 §Build Configuration].
 7. **MEM-7** **Avoid integer division in hot paths.** Interpolation search lost because "integer division is just very slow" [24].
 8. **MEM-8** **Check where multithreading stops scaling.** Memory-bound work saturates RAM bandwidth: one search went from 27 to 7 ns per query on 6 threads, under 4× [23], and another sped up only about 4× on 8 threads [24].
 9. **MEM-9** **Use the fastest primitive that answers the question.** Vectorized substring search beats any regex engine by "at least one order of magnitude" [19]. Fast candidate detection (SIMD `memchr`) matters more than how far a Boyer-Moore search can skip [18].
@@ -258,7 +257,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 5. **CONC-5** **Use `compare_exchange_weak` in loops** (on ARM, strong CAS adds a nested loop). Keep the instructions between load and CAS minimal [25].
 6. **CONC-6** **Ordering cost is architecture-specific:**
    - On x86-64, Acquire, Release and Relaxed loads and stores compile to the same instructions. A SeqCst store becomes `xchg`, and a SeqCst fence becomes `mfence`.
-   - On ARM64, Relaxed is genuinely cheaper.
+   - On ARM64, Relaxed is cheaper.
    - Relaxed is "cheapest", not "free": cross-thread traffic costs regardless of ordering.
    - Test ordering-sensitive code on ARM (e.g. Apple M1). Bugs that are invisible on x86 show up there.
 
@@ -272,7 +271,7 @@ Inlining is "the mother of all other optimizations": it gives the compiler the c
 
 1. **COMPILE-1** **Find the critical path with `cargo build --timings`.** Make the crate graph wide rather than a chain [1 §Compile Times][12].
 2. **COMPILE-2** **Keep proc macros and serde in leaf crates.** They block pipelining, and feature unification can pull `syn` into core crates. Measure macro output with `-Zmacro-stats`; removing heavy macros cut one project's compile times by about 20% [7][12].
-3. **COMPILE-3** **Reduce monomorphization.** Use non-generic `inner` functions and `&dyn Fn` for cold closures. Check with `cargo llvm-lines` [1 §Compile Times][12].
+3. **COMPILE-3** **Reduce monomorphization** with non-generic `inner` functions (`INLINE-8`) and `&dyn Fn` for cold closures [1 §Compile Times][12].
 4. **COMPILE-4** **Don't sprinkle `#[inline]` everywhere.** Inline functions are compiled again in every codegen unit that uses them [8].
 5. **COMPILE-5** **Have fewer test binaries.** Linking cost scales with the number of binaries [12].
 6. **COMPILE-6** **In CI:**
