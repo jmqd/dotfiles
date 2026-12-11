@@ -10,8 +10,8 @@
 //!
 //! `blanklines-before` also separates a block's tail expression, the value
 //! it returns, from the statement before it when either spans several lines,
-//! and puts a blank line above every function that follows other code, above
-//! its first attribute or doc comment.
+//! and puts a blank line above every function definition that follows other
+//! code, above its first attribute or doc comment.
 
 use std::borrow::Cow;
 
@@ -69,7 +69,13 @@ pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, Rul
     }
 
     if let Side::Before = side {
-        for function in root.descendants().filter_map(ast::Fn::cast) {
+        // Only definitions: runs of body-less signatures in traits and
+        // `extern` blocks read as one list.
+        for function in root
+            .descendants()
+            .filter_map(ast::Fn::cast)
+            .filter(|function| function.body().is_some())
+        {
             let function = function.syntax();
 
             // No previous node: the function opens its file or item list.

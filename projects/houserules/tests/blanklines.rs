@@ -374,6 +374,32 @@ fn top() {}
     assert_eq!(fix_before(input), expected);
 }
 
+#[test]
+fn body_less_signatures_stay_together_but_definitions_after_them_are_spaced() {
+    let input = "trait T {
+    fn a(&self);
+    fn b(&self);
+    fn c(&self) {}
+}
+extern \"C\" {
+    fn x();
+    fn y();
+}
+";
+    let expected = "trait T {
+    fn a(&self);
+    fn b(&self);
+
+    fn c(&self) {}
+}
+extern \"C\" {
+    fn x();
+    fn y();
+}
+";
+    assert_eq!(fix_before(input), expected);
+}
+
 /// Statements a generated function body is built from. Each is a complete,
 /// rustfmt-shaped statement at four spaces of indent.
 const STATEMENTS: &[&str] = &[
