@@ -4609,9 +4609,11 @@ fn aborting_a_turn_withdraws_the_permission_it_waited_for() {
         // requests will not be answered.
         let log = logged(&agent.log, stand_in.withdrawn);
         assert!(log.contains(stand_in.cancel), "{log}");
-        // The card is gone, and the session is the user's again.
-        let after = server.wait_for(|graph| !asked(graph));
-        assert_eq!(session(&after, stand_in.session)["activity"], "idle");
+        // The card is gone, and the session is the user's again. The card
+        // can go a refresh before the agent reports its turn over.
+        server.wait_for(|graph| {
+            !asked(graph) && session(graph, stand_in.session)["activity"] == "idle"
+        });
     }
 }
 
