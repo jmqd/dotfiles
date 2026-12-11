@@ -867,7 +867,6 @@ pub(crate) struct RawEntry {
     #[serde(rename = "type")]
     pub(crate) kind: String,
     pub(crate) id: Option<String>,
-    pub(crate) parent_id: Option<String>,
     pub(crate) timestamp: Option<String>,
     version: Option<u32>,
     cwd: Option<String>,

@@ -2,22 +2,30 @@
 //!
 //! A transcript is a tree: each entry names its parent, and the conversation
 //! is the path from the last entry back to the root. Entries off that path
-//! are abandoned branches and are not shown. The file is read from its end,
-//! so a long session costs only as much as the turns asked for.
+//! are abandoned branches and are not shown. The file is indexed backwards
+//! from its end, keeping only each entry's id, parent and role, until the
+//! path holds the turns asked for; only the entries on that path are then
+//! read in full. A long session costs memory for its index, not its text.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, BufReader, Read};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::transcript::{RawContent, RawEntry, clip};
+use crate::transcript::{RawContent, clip};
 
-/// Bytes read from the end of the file at first, doubled until enough turns
-/// are found.
+/// Bytes indexed per step backwards from the end of the file.
 const CHUNK: u64 = 1 << 20;
+/// Longest line kept in memory while indexing. A longer line that straddles
+/// a chunk boundary is indexed by streaming it from the file instead.
+const CARRY_BYTES: usize = 1 << 20;
+/// Longest entry parsed in full for display. A longer one (a tool result of
+/// many megabytes) is shown by its size.
+const ENTRY_BYTES: u64 = 8 << 20;
 /// Characters of a message, a tool's input and a tool's output that are sent.
 pub(crate) const TEXT_CHARS: usize = 16_000;
 const DETAIL_CHARS: usize = 600;
@@ -90,120 +98,418 @@ pub struct Conversation {
 /// with id `before`.
 pub fn read(path: &Path, limit: usize, before: Option<&str>) -> io::Result<Conversation> {
     let file = File::open(path)?;
-    let mut len = file.metadata()?.len();
-    let mut start = len.saturating_sub(CHUNK);
-    loop {
-        let entries = match load(&file, start, len) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                // File shrank between metadata() and read_exact_at(); re-measure once.
-                let fresh_len = file.metadata()?.len();
-                if fresh_len == len {
-                    return Err(err);
-                }
-                len = fresh_len;
-                start = start.min(len);
-                load(&file, start, len)?
+    let len = file.metadata()?.len();
+    match read_until(&file, len, limit, before) {
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            // The file shrank while it was read, so it was rewritten: read it
+            // once more as it is now.
+            let fresh = file.metadata()?.len();
+            if fresh == len {
+                return Err(err);
             }
-            Err(err) => return Err(err),
-        };
-        match walk(&entries, limit, before, start > 0) {
-            Some(conversation) => return Ok(conversation),
-            // The path leaves what was read (or a single trailing line exceeded
-            // the chunk): read twice as far back.
-            None if start > 0 => start = start.saturating_sub((len - start).max(CHUNK)),
-            // The whole file is read and the path still breaks, so the file
-            // lost entries. Nothing further back can be shown.
-            None => {
-                return Ok(Conversation {
-                    turns: Vec::new(),
-                    earlier: None,
-                });
-            }
+            read_until(&file, fresh, limit, before)
         }
+        other => other,
     }
 }
 
-/// The entries in `[start, len)` that take part in the tree, in file order.
-fn load(file: &File, start: u64, len: u64) -> io::Result<Vec<RawEntry>> {
-    let mut bytes = vec![0_u8; (len - start) as usize];
-    file.read_exact_at(&mut bytes, start)?;
-    let mut lines = bytes.split(|byte| *byte == b'\n');
-    if start > 0 {
-        // The first line is cut off by where the read began.
-        lines.next();
+/// Reads the conversation of the file's first `len` bytes.
+fn read_until(
+    file: &File,
+    len: u64,
+    limit: usize,
+    before: Option<&str>,
+) -> io::Result<Conversation> {
+    let mut index = Index::new(len);
+    while !index.covers(limit, before) && index.extend(file)? {}
+    // A path that breaks inside the whole file means the file lost entries:
+    // nothing further back can be shown.
+    Ok(walk(file, &index, limit, before)?.unwrap_or(Conversation {
+        turns: Vec::new(),
+        earlier: None,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+    ToolResult,
+    Other,
+}
+
+/// What the walk needs of an entry before reading it in full.
+struct Indexed {
+    id: Box<str>,
+    parent_id: Option<Box<str>>,
+    /// The record of a model call made on the side (`model_usage`).
+    side_record: bool,
+    /// `None` when the entry carries no message.
+    role: Option<Role>,
+    /// Where the entry's line starts, and its length without the newline.
+    start: u64,
+    len: u64,
+}
+
+/// The entry fields read while indexing, borrowed from the line when they
+/// hold no escapes.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Skeleton<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    parent_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<SkeletonMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SkeletonMessage<'a> {
+    #[serde(borrow)]
+    role: Cow<'a, str>,
+}
+
+/// The end of a line whose start lies before the indexed part of the file.
+enum Carry {
+    /// The line's bytes from the indexed part's start.
+    Bytes(Vec<u8>),
+    /// The line is too long to keep; it ends at this offset.
+    Long { end: u64 },
+}
+
+/// The entries of the file's last bytes, `[start, len)`, newest first.
+struct Index {
+    entries: Vec<Indexed>,
+    start: u64,
+    carry: Carry,
+}
+
+impl Index {
+    fn new(len: u64) -> Index {
+        Index {
+            entries: Vec::new(),
+            start: len,
+            // The bytes after the file's last newline are a line too: it
+            // ends the file, finished or still being written.
+            carry: Carry::Bytes(Vec::new()),
+        }
     }
-    Ok(lines
-        .filter_map(|line| serde_json::from_slice::<RawEntry>(line).ok())
+
+    /// Indexes one more chunk further back. `false` once the whole file is
+    /// indexed.
+    fn extend(&mut self, file: &File) -> io::Result<bool> {
+        if self.start == 0 {
+            return Ok(false);
+        }
+        let from = self.start.saturating_sub(CHUNK);
+        let mut buf = vec![0_u8; (self.start - from) as usize];
+        file.read_exact_at(&mut buf, from)?;
+        let mut head = match std::mem::replace(&mut self.carry, Carry::Bytes(Vec::new())) {
+            Carry::Bytes(tail) => {
+                buf.extend_from_slice(&tail);
+                self.index_lines(&buf, from)
+            }
+            Carry::Long { end } => match buf.iter().rposition(|&byte| byte == b'\n') {
+                Some(newline) => {
+                    self.index_streamed(file, from + newline as u64 + 1, end);
+                    self.index_lines(&buf[..newline], from)
+                }
+                None if from == 0 => {
+                    self.index_streamed(file, 0, end);
+                    0
+                }
+                None => {
+                    self.carry = Carry::Long { end };
+                    self.start = from;
+                    return Ok(true);
+                }
+            },
+        };
+        if from == 0 {
+            self.index_line(&buf[..head], 0);
+            head = 0;
+        }
+        self.carry = if head > CARRY_BYTES {
+            Carry::Long {
+                end: from + head as u64,
+            }
+        } else {
+            buf.truncate(head);
+            Carry::Bytes(buf)
+        };
+        self.start = from;
+        Ok(true)
+    }
+
+    /// Indexes every line of `buf` that follows a newline, newest first, and
+    /// returns the length of the part before its first newline.
+    fn index_lines(&mut self, buf: &[u8], from: u64) -> usize {
+        let mut end = buf.len();
+        while let Some(newline) = buf[..end].iter().rposition(|&byte| byte == b'\n') {
+            self.index_line(&buf[newline + 1..end], from + newline as u64 + 1);
+            end = newline;
+        }
+        end
+    }
+
+    fn index_line(&mut self, line: &[u8], start: u64) {
+        if let Ok(skeleton) = serde_json::from_slice::<Skeleton>(line) {
+            self.push(skeleton, start, line.len() as u64);
+        }
+    }
+
+    /// Indexes the line `[start, end)` without holding it in memory.
+    fn index_streamed(&mut self, file: &File, start: u64, end: u64) {
+        let mut de = serde_json::Deserializer::from_reader(section(file, start, end));
+        if let Ok(skeleton) = Skeleton::deserialize(&mut de)
+            && de.end().is_ok()
+        {
+            self.push(skeleton, start, end - start);
+        }
+    }
+
+    fn push(&mut self, skeleton: Skeleton<'_>, start: u64, len: u64) {
         // The title slot and the header are not entries; the header's `id`
         // is the session's.
-        .filter(|entry| entry.id.is_some() && entry.kind != "session" && entry.kind != "title")
-        .collect())
+        let Some(id) = skeleton.id else { return };
+        if skeleton.kind == "session" || skeleton.kind == "title" {
+            return;
+        }
+        self.entries.push(Indexed {
+            id: id.into(),
+            parent_id: skeleton.parent_id.map(Into::into),
+            side_record: skeleton.kind == "model_usage",
+            role: skeleton.message.map(|message| match message.role.as_ref() {
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                "toolResult" => Role::ToolResult,
+                _ => Role::Other,
+            }),
+            start,
+            len,
+        });
+    }
+
+    /// Each indexed entry by id; a later entry with the same id wins.
+    fn by_id(&self) -> HashMap<&str, &Indexed> {
+        let mut by_id = HashMap::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            by_id.entry(&*entry.id).or_insert(entry);
+        }
+        by_id
+    }
+
+    /// The entry the conversation ends at. omp appends each entry to that
+    /// end and moves the end to it, with one exception: the record of a
+    /// model call made on the side (a title, a task label) is appended to the
+    /// entry that started the call, which may be several turns back by then,
+    /// and the end stays where it was. So the last line of the file is not
+    /// always the end.
+    fn leaf(&self) -> Option<&str> {
+        let mut leaf: Option<&Indexed> = None;
+        for entry in self.entries.iter().rev() {
+            let extends = leaf.is_none_or(|leaf| entry.parent_id.as_deref() == Some(&*leaf.id));
+            // Ignore detached side records (e.g. a trailing `custom` entry
+            // without `parentId`) once a conversation leaf is already known.
+            let detached_non_message =
+                leaf.is_some() && entry.parent_id.is_none() && entry.role.is_none();
+            if !detached_non_message && (extends || !entry.side_record) {
+                leaf = Some(entry);
+            }
+        }
+        leaf.map(|entry| &*entry.id)
+    }
+
+    /// Whether the path [`walk`] follows stays inside the index until it has
+    /// `limit` turns or reaches the root. Mirrors how `walk` counts turns.
+    fn covers(&self, limit: usize, before: Option<&str>) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let by_id = self.by_id();
+        let mut next = match before {
+            Some(id) => match by_id.get(id) {
+                Some(entry) => entry.parent_id.as_deref(),
+                None => return false,
+            },
+            None => self.leaf(),
+        };
+        let mut turns = 0;
+        let mut run = false;
+        for _ in 0..=self.entries.len() {
+            let Some(id) = next else { return true };
+            let Some(entry) = by_id.get(id) else {
+                return false;
+            };
+            match entry.role {
+                Some(Role::User) => {
+                    if run {
+                        run = false;
+                        turns += 1;
+                        if turns == limit {
+                            return true;
+                        }
+                    }
+                    turns += 1;
+                    if turns == limit {
+                        return true;
+                    }
+                }
+                Some(Role::Assistant) => run = true,
+                Some(Role::ToolResult | Role::Other) | None => {}
+            }
+            next = entry.parent_id.as_deref();
+        }
+        true
+    }
 }
 
-/// The entry the conversation ends at. omp appends each entry to that end
-/// and moves the end to it, with one exception: the record of a model call
-/// made on the side (a title, a task label) is appended to the entry that
-/// started the call, which may be several turns back by then, and the end
-/// stays where it was. So the last line of the file is not always the end.
-fn leaf(entries: &[RawEntry]) -> Option<&str> {
-    let mut leaf: Option<&RawEntry> = None;
-    for entry in entries {
-        let extends = leaf.is_none_or(|leaf| entry.parent_id == leaf.id);
-        // Ignore detached side records (e.g. a trailing `custom` entry without
-        // `parentId`) once a conversation leaf is already known.
-        let detached_non_message =
-            leaf.is_some() && entry.parent_id.is_none() && entry.message.is_none();
-        if !detached_non_message && (extends || entry.kind != "model_usage") {
-            leaf = Some(entry);
+/// The bytes `[start, end)` of `file`, read in order.
+fn section(file: &File, start: u64, end: u64) -> BufReader<Section<'_>> {
+    BufReader::with_capacity(
+        1 << 16,
+        Section {
+            file,
+            at: start,
+            end,
+        },
+    )
+}
+
+struct Section<'f> {
+    file: &'f File,
+    at: u64,
+    end: u64,
+}
+
+impl Read for Section<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = buf.len().min((self.end - self.at) as usize);
+        if want == 0 {
+            return Ok(0);
         }
+        let read = self.file.read_at(&mut buf[..want], self.at)?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.at += read as u64;
+        Ok(read)
     }
-    leaf.and_then(|entry| entry.id.as_deref())
+}
+
+/// The fields of an entry on the conversation's path.
+#[derive(Deserialize)]
+struct PathEntry {
+    timestamp: Option<String>,
+    message: Option<PathMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathMessage {
+    #[serde(default)]
+    content: RawContent,
+    tool_call_id: Option<String>,
+    stop_reason: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+/// An entry too long to parse in full: everything but its content.
+#[derive(Deserialize)]
+struct PathHead {
+    timestamp: Option<String>,
+    message: Option<PathMessageHead>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathMessageHead {
+    tool_call_id: Option<String>,
+    stop_reason: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+/// Reads one indexed entry in full, or, past [`ENTRY_BYTES`], everything but
+/// its content, which is then a note of its size. `None` when the line no
+/// longer parses.
+fn load(file: &File, entry: &Indexed) -> io::Result<Option<PathEntry>> {
+    if entry.len <= ENTRY_BYTES {
+        let mut line = vec![0_u8; entry.len as usize];
+        file.read_exact_at(&mut line, entry.start)?;
+        return Ok(serde_json::from_slice(&line).ok());
+    }
+    let mut de =
+        serde_json::Deserializer::from_reader(section(file, entry.start, entry.start + entry.len));
+    let Ok(head) = PathHead::deserialize(&mut de) else {
+        return Ok(None);
+    };
+    let note = format!("[{} MiB entry not shown]", entry.len >> 20);
+    Ok(Some(PathEntry {
+        timestamp: head.timestamp,
+        message: head.message.map(|message| PathMessage {
+            content: RawContent::Text(note),
+            tool_call_id: message.tool_call_id,
+            stop_reason: message.stop_reason,
+            is_error: message.is_error,
+        }),
+    }))
 }
 
 /// Follows parents from the end of the conversation. `None` means the path
-/// leaves `entries` before `limit` turns are found.
+/// leaves the index before `limit` turns are found.
 fn walk(
-    entries: &[RawEntry],
+    file: &File,
+    index: &Index,
     limit: usize,
     before: Option<&str>,
-    partial_window: bool,
-) -> Option<Conversation> {
-    if entries.is_empty() && partial_window {
-        return None;
-    }
-    let by_id: HashMap<&str, &RawEntry> = entries
-        .iter()
-        .filter_map(|entry| Some((entry.id.as_deref()?, entry)))
-        .collect();
+) -> io::Result<Option<Conversation>> {
+    let by_id = index.by_id();
     let mut next = match before {
-        Some(id) => by_id.get(id)?.parent_id.as_deref(),
-        None => leaf(entries),
+        Some(id) => match by_id.get(id) {
+            Some(entry) => entry.parent_id.as_deref(),
+            None => return Ok(None),
+        },
+        None => index.leaf(),
     };
     let mut turns = Vec::new();
     // Tool output is met before the call it answers when walking backwards.
-    let mut results: HashMap<&str, (String, bool)> = HashMap::new();
+    let mut results: HashMap<String, (String, bool)> = HashMap::new();
     // The assistant turn being gathered, newest step first.
     let mut run: Option<Run<'_>> = None;
     let mut earlier = None;
     // A corrupt file could name a parent in a cycle; no path is longer than
     // the entries it runs through.
-    for _ in 0..=entries.len() {
+    for _ in 0..=index.entries.len() {
         let Some(id) = next else { break };
-        let entry = by_id.get(id)?;
-        let Some(message) = &entry.message else {
-            next = entry.parent_id.as_deref();
-            continue;
+        let Some(indexed) = by_id.get(id) else {
+            return Ok(None);
         };
-        match message.role.as_str() {
-            "toolResult" => {
+        next = indexed.parent_id.as_deref();
+        let Some(role) = indexed.role else { continue };
+        if role == Role::Other {
+            continue;
+        }
+        let Some(PathEntry {
+            timestamp,
+            message: Some(message),
+        }) = load(file, indexed)?
+        else {
+            return Ok(None);
+        };
+        match role {
+            Role::ToolResult => {
                 let output = message.content.texts().collect::<Vec<_>>().join("\n");
                 results.insert(
-                    message.tool_call_id.as_deref().unwrap_or_default(),
+                    message.tool_call_id.unwrap_or_default(),
                     (clip(output.trim(), RESULT_CHARS), message.is_error),
                 );
             }
-            "user" => {
+            Role::User => {
                 if let Some(run) = run.take() {
                     turns.push(run.finish());
                     // The user message is left for the next page.
@@ -216,16 +522,16 @@ fn walk(
                 let text = clip(whole.trim(), TEXT_CHARS);
                 turns.push(Turn::User {
                     id: id.to_owned(),
-                    at: entry.timestamp.clone(),
+                    at: timestamp,
                     truncated: text.len() < whole.trim().len(),
                     text,
                 });
                 if turns.len() == limit {
-                    earlier = entry.parent_id.as_ref().map(|_| id.to_owned());
+                    earlier = indexed.parent_id.as_ref().map(|_| id.to_owned());
                     break;
                 }
             }
-            "assistant" => {
+            Role::Assistant => {
                 let run = run.get_or_insert_with(|| Run {
                     id,
                     at: None,
@@ -237,7 +543,7 @@ fn walk(
                         .filter(|reason| reason != "stop" && reason != "toolUse"),
                 });
                 run.id = id;
-                run.at = entry.timestamp.as_deref();
+                run.at = timestamp;
                 let blocks = match &message.content {
                     RawContent::Blocks(blocks) => blocks.as_slice(),
                     RawContent::Empty | RawContent::Text(_) => &[],
@@ -267,9 +573,8 @@ fn walk(
                     }
                 }
             }
-            _ => {}
+            Role::Other => {}
         }
-        next = entry.parent_id.as_deref();
     }
     if earlier.is_none()
         && let Some(run) = run
@@ -277,14 +582,14 @@ fn walk(
         turns.push(run.finish());
     }
     turns.reverse();
-    Some(Conversation { turns, earlier })
+    Ok(Some(Conversation { turns, earlier }))
 }
 
 /// An assistant turn while it is gathered from its newest entry backwards.
 struct Run<'a> {
     /// The oldest entry met so far.
     id: &'a str,
-    at: Option<&'a str>,
+    at: Option<String>,
     /// Newest first.
     steps: Vec<Step>,
     earlier_steps: usize,
@@ -296,7 +601,7 @@ impl Run<'_> {
         self.steps.reverse();
         Turn::Assistant {
             id: self.id.to_owned(),
-            at: self.at.map(str::to_owned),
+            at: self.at,
             steps: self.steps,
             earlier_steps: self.earlier_steps,
             stop_reason: self.stop_reason,
@@ -639,5 +944,64 @@ mod tests {
         assert_eq!(page.turns.len(), 2);
         assert!(matches!(&page.turns[0], Turn::User { id, .. } if id == "u1"));
         assert!(matches!(&page.turns[1], Turn::Assistant { id, .. } if id == "a1"));
+    }
+
+    #[test]
+    fn an_entry_longer_than_a_chunk_inside_the_conversation_is_kept() {
+        // Longer than what indexing holds in memory, and not at either end.
+        let long = "b".repeat(3 * CARRY_BYTES);
+        let (_dir, path) = write(&[
+            user("u1", None, "first"),
+            says("a1", Some("u1"), &long),
+            user("u2", Some("a1"), "second"),
+            says("a2", Some("u2"), "done"),
+        ]);
+        let page = read(&path, 10, None).unwrap();
+        let ids: Vec<&str> = page
+            .turns
+            .iter()
+            .map(|turn| match turn {
+                Turn::User { id, .. } | Turn::Assistant { id, .. } => id.as_str(),
+            })
+            .collect();
+        assert_eq!(ids, ["u1", "a1", "u2", "a2"]);
+        assert!(matches!(
+            &page.turns[1],
+            Turn::Assistant { steps, .. }
+                if matches!(&steps[0], Step::Text { truncated: true, .. })
+        ));
+    }
+
+    #[test]
+    fn an_entry_too_long_to_read_is_shown_by_its_size() {
+        let output = "c".repeat(ENTRY_BYTES as usize + 1);
+        let (_dir, path) = write(&[
+            user("u1", None, "dump it"),
+            entry(
+                "a1",
+                Some("u1"),
+                json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                    {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "cat big"}}]}),
+            ),
+            entry(
+                "r1",
+                Some("a1"),
+                json!({"role": "toolResult", "toolCallId": "c1", "isError": true, "content": [{"type": "text", "text": output}]}),
+            ),
+            says("a2", Some("r1"), "Too big."),
+        ]);
+        let page = read(&path, 10, None).unwrap();
+        assert_eq!(
+            outline(&page),
+            ["user: dump it", "assistant: [bash] | Too big."]
+        );
+        let Turn::Assistant { steps, .. } = &page.turns[1] else {
+            panic!("expected the assistant turn");
+        };
+        assert!(matches!(
+            &steps[0],
+            Step::Tool(ToolUse { result: Some(result), failed: true, .. })
+                if result == "[8 MiB entry not shown]"
+        ));
     }
 }
