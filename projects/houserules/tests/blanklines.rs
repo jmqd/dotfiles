@@ -344,5 +344,14 @@ proptest! {
     fn fixing_only_adds_blank_lines(source in function_body()) {
         let fixed = fix_both(&source);
         prop_assert_eq!(without_blank_lines(&fixed), without_blank_lines(&source));
+        prop_assert!(fixed.lines().count() >= source.lines().count());
+    }
+
+    #[test]
+    fn one_fix_leaves_nothing_to_report(source in function_body()) {
+        let fixed = fix_both(&source);
+        let rules = [Rule::Blanklines, Rule::BlanklinesBefore];
+        let left = check(&fixed, &rules, &ChangedLines::All).expect("fixed output parses");
+        prop_assert!(left.is_empty(), "{left:?}");
     }
 }
