@@ -5,8 +5,8 @@ writes a first version from `listing.json` in which every string that still
 needs translating starts with `JA: `. You rewrite it; `brochure build` checks
 it and lays it out. The build adds no wording of its own.
 
-All text is plain text. A line break in a string becomes a line break on the
-page. There is no markup.
+Strings are plain text with no markup. A line break in a string becomes a
+line break on the page.
 
 ## Top level
 
@@ -89,8 +89,8 @@ page; otherwise only the first section after the cover does.
 }
 ```
 
-`ja_label` is the listing's label exactly as in `listing.json`; it is how the
-build knows the field is covered and is not printed. `ja` is printed small
+`ja_label` is not printed: it is the listing's label exactly as in
+`listing.json`, and tells the build the field is covered. `ja` is printed small
 under the value: use it for the original wording of anything legal or
 administrative. `note` is printed small and muted.
 
@@ -148,10 +148,7 @@ force the crop.
 }
 ```
 
-Open the plan image at full size and transcribe what is printed on it. For a
-floor plan, group the labels by floor (`"label": "1F"`). For a lot plan, give
-every road with its width and side, every dimension, the north arrow, and
-anything drawn on the lot (parking, garden, setback line).
+For a floor plan, group the labels by floor (`"label": "1F"`).
 
 ### `maps`: maps made by `brochure maps`
 
@@ -166,9 +163,6 @@ anything drawn on the lot (parking, garden, setback line).
   "notes": ["Coordinates from the listing page: 35.69819, 139.61510."]
 }
 ```
-
-Always say where the marker came from and how exact it is. Look at the aerial
-image and check the marker sits where the address says before you describe it.
 
 ### `cards`: small items with an optional photo
 
