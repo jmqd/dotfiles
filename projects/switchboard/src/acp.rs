@@ -18,7 +18,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -41,6 +41,12 @@ const STDERR_TAIL: usize = 8 * 1024;
 /// How long the end of an agent's stderr is waited for once its output has
 /// ended, so that what it said before it exited is read.
 const STDERR_DRAIN: Duration = Duration::from_millis(500);
+/// The longest line of an agent's output read; a longer one is passed over,
+/// so that no frame can grow the reader's buffer without bound.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+/// The most room the line buffer keeps between lines, so that one long
+/// frame does not hold its size for the agent's life.
+const LINE_KEPT: usize = 64 * 1024;
 /// The most queued messages the page is shown, and the most characters of
 /// each, as for a terminal session.
 const QUEUE_PREVIEWS: usize = 16;
@@ -2013,7 +2019,14 @@ impl AcpHub {
         true
     }
 
-    fn handle_incoming(self: &Arc<Self>, harness: HarnessKind, peer: &Arc<RpcPeer>, msg: Value) {
+    /// Takes one message an ACP agent wrote; `acp_message` leaves out of
+    /// graph-only `session/update` notifications what this passes over.
+    fn handle_incoming(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        peer: &Arc<RpcPeer>,
+        mut msg: Value,
+    ) {
         let method = msg.get("method").and_then(Value::as_str);
         let id = msg.get("id").cloned();
         match (method, id) {
@@ -2032,7 +2045,7 @@ impl AcpHub {
                         message: reason,
                     })
                 } else {
-                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                    Ok(msg.get_mut("result").map_or(Value::Null, Value::take))
                 };
                 peer.settle(num, outcome);
             }
@@ -2165,8 +2178,9 @@ impl AcpHub {
     }
 
     /// Takes one frame omp wrote. Kinds the daemon does not use, among them
-    /// kinds omp adds later, are passed over.
-    fn handle_omp_frame(self: &Arc<Self>, peer: &Arc<RpcPeer>, frame: Value) {
+    /// kinds omp adds later, are passed over. Frames of the kinds that carry
+    /// bulk arrive with only the fields `OmpBulkFrame` keeps.
+    fn handle_omp_frame(self: &Arc<Self>, peer: &Arc<RpcPeer>, mut frame: Value) {
         match frame["type"].as_str().unwrap_or_default() {
             "ready" => peer.settle(READY, Ok(frame)),
             "response" => {
@@ -2174,7 +2188,7 @@ impl AcpHub {
                     return;
                 };
                 let outcome = if frame["success"] == true {
-                    Ok(frame.get("data").cloned().unwrap_or(Value::Null))
+                    Ok(frame.get_mut("data").map_or(Value::Null, Value::take))
                 } else {
                     Err(RpcError::Refused {
                         code: None,
@@ -2831,20 +2845,197 @@ struct AgentOutput {
     stderr: JoinHandle<()>,
 }
 
+/// What `next_line` read.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    /// A line, without its newline, is in the buffer.
+    Read,
+    /// A line of this many bytes, over the limit, was passed over without
+    /// being kept.
+    TooLong(usize),
+    /// The output has ended or cannot be read.
+    End,
+}
+
+/// Reads the next line of `reader` into `line`, keeping at most `max`
+/// bytes of it. A line without a newline at the end of the output is read
+/// as a line.
+async fn next_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    max: usize,
+) -> Line {
+    line.clear();
+    // The length of a line found to be over `max`, counted so far.
+    let mut skipped: Option<usize> = None;
+    loop {
+        let Ok(available) = reader.fill_buf().await else {
+            return Line::End;
+        };
+        if available.is_empty() {
+            return match skipped {
+                Some(len) => Line::TooLong(len),
+                None if line.is_empty() => Line::End,
+                None => Line::Read,
+            };
+        }
+        let (used, ended) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => (newline + 1, true),
+            None => (available.len(), false),
+        };
+        let content = &available[..used - usize::from(ended)];
+        skipped = match skipped {
+            Some(len) => Some(len + content.len()),
+            None if line.len() + content.len() > max => {
+                let len = line.len() + content.len();
+                line.clear();
+                Some(len)
+            }
+            None => {
+                line.extend_from_slice(content);
+                None
+            }
+        };
+        reader.consume(used);
+        if ended {
+            return skipped.map_or(Line::Read, Line::TooLong);
+        }
+    }
+}
+
+/// Deserializes a field as present whatever its value, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(value).map(|_| true)
+}
+
+/// What `handle_incoming` reads of a `session/update` notification whose
+/// kind only tells whether the graph changed. Such updates carry tool
+/// calls with their input, output and diffs, and the conversation
+/// `session/load` replays; the rest of the frame is passed over unread.
+#[derive(Deserialize, Serialize)]
+struct AcpGraphUpdate {
+    /// Whether the frame has an id, which makes it a request.
+    #[serde(rename = "id", default, deserialize_with = "present", skip_serializing)]
+    has_id: bool,
+    method: String,
+    params: AcpUpdateParams,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpUpdateParams {
+    session_id: String,
+    update: AcpUpdateKind,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpUpdateKind {
+    session_update: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+/// Parses a message an ACP agent wrote, leaving out of graph-only
+/// `session/update` notifications what `handle_incoming` passes over.
+fn acp_message(line: &[u8]) -> Option<Value> {
+    if let Ok(update) = serde_json::from_slice::<AcpGraphUpdate>(line)
+        && !update.has_id
+        && update.method == "session/update"
+        && !matches!(
+            update.params.update.session_update.as_str(),
+            "agent_message_chunk" | "available_commands_update"
+        )
+    {
+        return serde_json::to_value(update).ok();
+    }
+    serde_json::from_slice(line).ok()
+}
+
+/// What `handle_omp_frame` reads of the frames that carry bulk it passes
+/// over: `agent_end` carries every message of the run, `message_update`
+/// the whole message so far, twice, `message_end` the whole message, and
+/// `tool_execution_end` the tool's result.
+#[derive(Deserialize, Serialize)]
+struct OmpBulkFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(
+        rename = "isTerminal",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    is_terminal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<OmpMessageRole>,
+    #[serde(
+        rename = "assistantMessageEvent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    event: Option<OmpMessageDelta>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OmpMessageRole {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OmpMessageDelta {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta: Option<String>,
+}
+
+/// Parses a frame omp wrote, leaving out of the kinds that carry bulk what
+/// `handle_omp_frame` passes over. A frame of those kinds that does not
+/// have the shape `OmpBulkFrame` expects is parsed whole.
+fn omp_frame(line: &[u8]) -> Option<Value> {
+    if let Ok(frame) = serde_json::from_slice::<OmpBulkFrame>(line)
+        && matches!(
+            frame.kind.as_str(),
+            "agent_end" | "message_update" | "message_end" | "tool_execution_end"
+        )
+    {
+        return serde_json::to_value(frame).ok();
+    }
+    serde_json::from_slice(line).ok()
+}
+
 async fn read_lines(
     hub: Arc<AcpHub>,
     harness: HarnessKind,
     peer: Arc<RpcPeer>,
     output: AgentOutput,
 ) {
-    let mut lines = BufReader::new(output.stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            match peer.protocol {
-                Protocol::Acp => hub.handle_incoming(harness, &peer, val),
-                Protocol::OmpRpc => hub.handle_omp_frame(&peer, val),
-            }
+    let mut stdout = BufReader::new(output.stdout);
+    let mut line = Vec::new();
+    // A line that is not JSON, invalid UTF-8 within it included, is passed
+    // over; the agent goes on being read.
+    loop {
+        match next_line(&mut stdout, &mut line, MAX_LINE).await {
+            Line::Read => match peer.protocol {
+                Protocol::Acp => {
+                    if let Some(msg) = acp_message(&line) {
+                        hub.handle_incoming(harness, &peer, msg);
+                    }
+                }
+                Protocol::OmpRpc => {
+                    if let Some(frame) = omp_frame(&line) {
+                        hub.handle_omp_frame(&peer, frame);
+                    }
+                }
+            },
+            Line::TooLong(len) => eprintln!(
+                "the agent of {} wrote a line of {len} bytes, over the limit of {MAX_LINE}; it was passed over",
+                hub.session_of(&peer)
+            ),
+            Line::End => break,
         }
+        line.shrink_to(LINE_KEPT);
     }
     // What the agent said as it exited explains the requests it leaves
     // unanswered. A process it left running may hold stderr open, so the
@@ -2889,6 +3080,73 @@ mod tests {
         assert!(!RpcError::Lost("ACP process exited".into()).is_method_unsupported());
         assert!(!refused(-32000, "session transcript corrupted").is_method_unsupported());
         assert!(!refused(-32602, "invalid params").is_method_unsupported());
+    }
+
+    #[tokio::test]
+    async fn next_line_passes_over_a_line_over_the_limit_and_reads_on() {
+        let output = format!("{{\"a\":1}}\n{}\n{{\"b\":2}}", "x".repeat(20));
+        let mut reader = BufReader::with_capacity(4, output.as_bytes());
+        let mut line = Vec::new();
+        let mut read = Vec::new();
+        loop {
+            let next = next_line(&mut reader, &mut line, 10).await;
+            assert!(line.len() <= 10);
+            if next == Line::End {
+                break;
+            }
+            read.push((next, String::from_utf8(line.clone()).unwrap()));
+        }
+        assert_eq!(
+            read,
+            vec![
+                (Line::Read, r#"{"a":1}"#.to_owned()),
+                (Line::TooLong(20), String::new()),
+                (Line::Read, r#"{"b":2}"#.to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bulky_frames_keep_only_what_the_handlers_read() {
+        let end = omp_frame(
+            br#"{"type":"agent_end","isTerminal":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(
+            end,
+            Some(json!({ "type": "agent_end", "isTerminal": false }))
+        );
+        let update = omp_frame(
+            br#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Hel"}]},"assistantMessageEvent":{"type":"text_delta","delta":"lo","partial":{"role":"assistant"}}}"#,
+        );
+        assert_eq!(
+            update,
+            Some(json!({
+                "type": "message_update",
+                "message": { "role": "assistant" },
+                "assistantMessageEvent": { "type": "text_delta", "delta": "lo" },
+            }))
+        );
+        // A frame the bulk shape does not fit is read whole.
+        let notice = omp_frame(br#"{"type":"notice","level":"error","message":"boom"}"#);
+        assert_eq!(
+            notice,
+            Some(json!({ "type": "notice", "level": "error", "message": "boom" }))
+        );
+        let tool = acp_message(
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"diff","newText":"x"}]}}}"#,
+        );
+        assert_eq!(
+            tool,
+            Some(json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": { "sessionUpdate": "tool_call_update", "status": "completed" },
+                },
+            }))
+        );
+        let chunk = br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#;
+        assert_eq!(acp_message(chunk), serde_json::from_slice(chunk).ok());
     }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
