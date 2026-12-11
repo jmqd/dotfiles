@@ -6,7 +6,7 @@ find ~ -name ".*" -maxdepth 1
 
 ## flow search
 
-User-facing documentation for the shipped `flow search` feature lives in
+`flow search` searches local code, paths and commit history; see
 [`docs/flow-search.md`](docs/flow-search.md).
 
 ## OMP phone
@@ -78,6 +78,11 @@ prefix before adding the target path. This leaves `/` and other paths available
 for sibling services. The companion redirects `/omp` to `/omp/`, and does not
 serve its UI or API at the hostname root.
 
+Serve manages TLS; enabling HTTPS certificates may require tailnet-admin approval.
+Confirm the proxy is tailnet-only, with no enabled `AllowFunnel` entry. Never add
+a WAN/LAN reverse proxy or port forward to the companion. This module does not
+change live Tailscale settings, grant capabilities, or enable certificates.
+
 The session cookie, installed-app identity and service worker are scoped to
 `/omp/`; notification clicks only reuse OMP tabs. Paths still share a browser
 origin, so only put trusted apps on the same HTTPS hostname and port.
@@ -85,15 +90,6 @@ origin, so only put trusted apps on the same HTTPS hostname and port.
 When upgrading a root-mounted installation, disable its notifications first,
 remove only its old OMP root mapping from Serve, then sign in and reinstall the
 OMP Home Screen app using the new URL. Do not reset unrelated Serve mappings.
-
-Open the OMP URL on your phone with Tailscale connected and choose **Sign in with
-security key**. Use your enrolled USB/NFC YubiKey and follow the browser's PIN and
-touch prompts. There is no machine token to copy or pairing URI to revisit.
-On iPhone, add the page to the Home Screen before enabling notifications.
-Serve manages TLS; enabling HTTPS certificates may require tailnet-admin approval.
-Confirm the proxy is tailnet-only, with no enabled `AllowFunnel` entry. Never add
-a WAN/LAN reverse proxy or port forward to the companion. This module does not
-change live Tailscale settings, grant capabilities, or enable certificates.
 
 The HTTP listener is fixed to `127.0.0.1`; extension control uses
 `extension.sock` (0600) inside the private state directory (0700), not HTTP or
@@ -104,10 +100,8 @@ session cookie. Local processes can impersonate the loopback proxy, so security-
 authentication is still required for API access. The host itself remains trusted.
 Only the same OS user/root can reach extension control or authorize enrollment.
 
-On macOS, Nix pins the official standalone Tailscale installer and supplies a CLI
-wrapper for its installed GUI. See [macOS migration](#tailscale-on-macos) before
-replacing an App Store installation. Home Manager switches install or update the
-app automatically; administrator authorization may be required.
+On macOS, Home Manager installs Tailscale (see [tailscale on macOS](#tailscale-on-macos)).
+[Migrate](#migrating-from-the-app-store) an App Store installation before switching.
 
 ### Enroll a security key
 
@@ -137,6 +131,11 @@ key. Removing a record and restarting revokes it and invalidates browser session
 An absent or empty inventory denies login; runtime enrollment files and saved
 counters cannot independently add trust.
 
+Open the OMP URL on your phone with Tailscale connected and choose **Sign in with
+security key**. Use your enrolled USB/NFC YubiKey and follow the browser's PIN and
+touch prompts. There is no machine token to copy or pairing URI to revisit.
+On iPhone, add the page to the Home Screen before enabling notifications.
+
 The companion requires user verification and rejects backup-eligible/synced
 credentials. WebAuthn challenges are single-use, expire after five minutes, and
 are bound to the initiating browser and Tailscale login. Credential counters are
@@ -164,8 +163,8 @@ image previews. Disconnected sessions disappear; stale replies are rejected.
 `/phone` reports the current terminal's connection status. Set
 `OMP_PHONE_DISABLED=1` before starting OMP to exclude a session. Runtime secrets
 and subscriptions live under `~/.local/state/omp-phone`, never in the Nix store.
-Restarting the companion requires signing in again with the security key; push
-subscriptions persist. Disable notifications before signing out to stop them.
+Push subscriptions survive a companion restart. Disable notifications before
+signing out to stop them.
 
 Every write request under `/api/` (sign-in, prompt, stop, sign-out, push
 subscription) is recorded as one line with the time, Tailscale login, method,
@@ -304,9 +303,9 @@ gog --account you@gmail.com --no-input calendar create primary \
   --json
 ```
 
-On versions supporting `--dry-run`, add that flag to preview the request without
-creating an event. Scripts should select the account and calendar explicitly,
-use `--no-input` to fail instead of prompting, and consume JSON output.
+Add `--dry-run` to preview the request without creating an event. Scripts should
+select the account and calendar explicitly, use `--no-input` to fail instead of
+prompting, and consume JSON output.
 After an uncertain network failure, inspect the calendar before retrying a
 create command to avoid duplicate events.
 
@@ -442,10 +441,10 @@ within the last 7 days load in a fold-down below the open ones.
 
 A model, reached through `omp -p` with no tools, fills four gaps. It names
 sessions omp has not titled and summarizes those whose recap predates the
-latest prompt. It groups open sessions into named initiatives. It says which
-of the objects a session links the session is about, so that a row, a header
-and a workstream show the pull request being worked on and not every one
-that was looked up; the rest stay listed under Details. It infers Slack
+latest prompt. It groups open sessions into named initiatives. Of the objects
+a session links, it picks the ones the session is about, so a row, a header
+and a workstream show the pull request being worked on, not every one that
+was looked up; the rest stay listed under Details. It infers Slack
 threads: a title for a pasted link from the message around it, and a thread
 with no link from chat text pasted into a prompt. A name, a group or a
 thread it produced is marked `inferred` on the page, and a reply of the
@@ -484,11 +483,11 @@ the daemon runs takes any command omp offers. A session in a terminal is
 different: omp's extension API sends text without running commands, so
 Switchboard carries out `/compact [focus]`, `/model <provider/id | @role>`,
 `/effort <level>`, `/plan` and `/goal <objective | pause | resume | drop>`
-itself, also under omp's aliases such as `/models`. Any other command the
-session knows, and the forms only the terminal offers (a bare `/model`
-picker, `/compact soft`), are refused with an offer to paste them into the
-terminal's composer, where Enter runs them; while omp cannot say which
-commands it has, every `/word` is. omp's terminal-only commands such as
+itself, also under omp's aliases such as `/models`. Switchboard refuses any
+other command the session knows, and the forms only the terminal offers (a
+bare `/model` picker, `/compact soft`), offering to paste them into the
+terminal's composer, where Enter runs them. When it cannot read omp's command
+list, it refuses every `/word` this way. omp's terminal-only commands such as
 `/settings` are not in its list and reach the model as plain text.
 
 The page can read transcripts and type into agents, so it requires a
@@ -541,8 +540,8 @@ Run the tests with
 `flow thermal` reads temperatures from the BMC (`ipmitool sdr`, where the board
 has one) and the OS (hwmon on Linux, SMC/HID sensors on macOS), and fan speeds
 from the BMC. A sampler appends one JSON line per run to a daily file and gzips
-each finished day (roughly a tenth of the size); nothing is deleted unless
-`flow thermal sample` is given `--keep-days N`:
+each finished day; nothing is deleted unless `flow thermal sample` is given
+`--keep-days N`:
 
 - **jmws:** the root `flow-thermal` systemd timer runs every 30 s, writing
   `/var/log/flow-thermal/` readable by every user, with `--limit VRM=85`
@@ -739,15 +738,14 @@ Validation sources are filtered in `flake.nix`: formatting checks include their
 listed scripts or all discovered Nix files; targeted tests include their helpers
 and fixtures. Unrelated edits can reuse those check results. When a test gains a
 helper or fixture, add it to that check's `checkSource` list. Secret scanning
-intentionally covers the entire tracked repository and is not narrowed.
+is not narrowed; it covers the whole tracked repository.
 
 Dependency auditing uses tools from `flake.lock` and checks the Cargo lockfiles
 of `pkgs/flow`, `pkgs/voxtype`, `projects/omp-phone`, `projects/spotify-export`,
 and the pinned googleworkspace CLI and trueflow sources. New advisories fail
 the audit rather than being automatically allowlisted. The phone companion
 signs VAPID tokens with P-256 and encrypts push payloads with ECE directly,
-without a general-purpose JWT/RSA dependency chain. Existing VAPID keys and
-browser subscriptions remain compatible.
+without a general-purpose JWT/RSA dependency chain.
 
 Agent writing guidance is defined once in [`home/writing-style.nix`](home/writing-style.nix).
 Home Manager substitutes it verbatim for `@writingStyle@` in `.in` templates,
@@ -889,11 +887,6 @@ Inspect project `rust-toolchain` files and `rustup override list` before using
 `rustup toolchain uninstall VERSION`; different selectors such as `1.93` and
 `1.93.0` are not interchangeable. `clean-stale` matches selectors exactly.
 
-Home Manager installs Rust only when the requested compiler is missing and adds
-missing components. An existing installation is not updated during a switch.
-Run `just rust-update` (or `bin/bootstrap-rust.sh --update stable`) to update it
-explicitly.
-
 Nix builds of `flow` and `omp-phone` do not use rustup or the Nixpkgs `rustc`.
 They use the newest stable toolchain in the locked `rust-overlay` input, so
 `nix flake update rust-overlay` advances their compiler.
@@ -924,10 +917,11 @@ nix run github:nix-community/home-manager -- switch --flake ~/src/dotfiles#linux
 nix run github:nix-community/home-manager -- switch --flake ~/src/dotfiles#linux-aarch64
 ```
 
-The Home Manager activation hook will try to bootstrap a default Rust toolchain
-via `rustup`. By default that step is best-effort so first activation can still
-finish offline; set `HM_STRICT_RUST_BOOTSTRAP=1` if you want bootstrap failure
-to abort the switch.
+Activation installs Rust through `rustup` only when the requested compiler is
+missing, and adds missing components; it never updates an existing toolchain.
+Run `just rust-update` (or `bin/bootstrap-rust.sh --update stable`) for that.
+If the bootstrap fails, activation only warns, so first activation can finish
+offline; set `HM_STRICT_RUST_BOOTSTRAP=1` to make failure abort the switch.
 
 ## tailscale on macOS
 
@@ -1026,5 +1020,5 @@ HM_BACKUP_EXT=pre-hm bash ~/src/dotfiles/bin/hm-switch.sh
 ```
 
 For standalone Home Manager, the backup behavior is a command-line flag
-(`-b <extension>`), not a persistent flake option. This wrapper makes it the
-default entrypoint for switching on this repo.
+(`-b <extension>`), not a persistent flake option, so `bin/hm-switch.sh` passes
+it on every switch.
