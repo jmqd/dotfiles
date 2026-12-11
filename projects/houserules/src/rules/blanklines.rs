@@ -1,55 +1,58 @@
-//! `blanklines`: a multi-line block statement must be followed by a blank
-//! line before the next line of code.
+//! `blanklines` and `blanklines-before`: a multi-line block statement must
+//! be separated by a blank line from the code after it and before it.
 //!
 //! A statement qualifies when it spans several lines and ends in a block:
 //! `if`, `match`, `for`, `while`, `loop`, `unsafe { }`, or `let … else { }`.
-//! The next sibling may be a statement or the block's tail expression.
-//! Statements inside macro invocations are token trees, not syntax, so they
-//! are never touched.
+//! The neighbour may be a statement or the block's tail expression. A block
+//! that opens its enclosing block needs no blank line before it. Statements
+//! inside macro invocations are token trees, not syntax, so they are never
+//! touched.
 
 use std::borrow::Cow;
 
 use ra_ap_syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken,
+    AstNode, SyntaxKind, SyntaxNode, SyntaxToken,
     ast::{self, Expr, Stmt},
 };
 
-use super::{Edit, Finding, LineStarts, Rule, RuleError};
+use super::{Edit, Finding, Rule, RuleError, Source};
 
-const MESSAGE: &str = "missing blank line after block";
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Side {
+    /// Blank line between the block and the code after it.
+    After,
+    /// Blank line between the code before the block and the block.
+    Before,
+}
 
-pub(super) fn check(source: &str) -> Result<Vec<Finding>, RuleError> {
-    let parse = SourceFile::parse(source, Edition::Edition2024);
-    let lines = LineStarts::new(source);
-    if let Some(error) = parse.errors().first() {
-        return Err(RuleError {
-            rule: Rule::Blanklines,
-            message: format!(
-                "syntax error at line {}: {error}",
-                lines.line_of(error.range().start().into())
-            ),
-        });
-    }
+pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, RuleError> {
+    let rule = match side {
+        Side::After => Rule::Blanklines,
+        Side::Before => Rule::BlanklinesBefore,
+    };
+    let root = source.rust(rule)?;
 
     let mut findings = Vec::new();
-    for list in parse
-        .tree()
-        .syntax()
-        .descendants()
-        .filter_map(ast::StmtList::cast)
-    {
+
+    for list in root.descendants().filter_map(ast::StmtList::cast) {
         let mut siblings = list
             .statements()
             .map(|stmt| stmt.syntax().clone())
             .chain(list.tail_expr().map(|expr| expr.syntax().clone()))
             .peekable();
+
         while let Some(current) = siblings.next() {
             let Some(next) = siblings.peek() else { break };
-            if !ends_in_multiline_block(&current) {
+            let block = match side {
+                Side::After => &current,
+                Side::Before => next,
+            };
+
+            if !is_multiline_block(block) {
                 continue;
             }
 
-            if let Some(finding) = missing_blank_line(&lines, &current, next) {
+            if let Some(finding) = missing_blank_line(source, side, &current, next) {
                 findings.push(finding);
             }
         }
@@ -58,18 +61,23 @@ pub(super) fn check(source: &str) -> Result<Vec<Finding>, RuleError> {
     Ok(findings)
 }
 
-fn ends_in_multiline_block(node: &SyntaxNode) -> bool {
+fn is_multiline_block(node: &SyntaxNode) -> bool {
     // One-line forms such as `let Some(x) = y else { return };` read as a
     // single statement; spacing out a run of them adds noise.
     if !node.text().contains_char('\n') {
         return false;
     }
 
-    match Stmt::cast(node.clone()) {
-        Some(Stmt::ExprStmt(stmt)) => stmt.expr().is_some_and(|expr| is_block_construct(&expr)),
-        Some(Stmt::LetStmt(stmt)) => stmt.let_else().is_some(),
-        Some(Stmt::Item(_)) | None => false,
+    if let Some(stmt) = Stmt::cast(node.clone()) {
+        return match stmt {
+            Stmt::ExprStmt(stmt) => stmt.expr().is_some_and(|expr| is_block_construct(&expr)),
+            Stmt::LetStmt(stmt) => stmt.let_else().is_some(),
+            Stmt::Item(_) => false,
+        };
     }
+
+    // A tail expression is an `Expr`, not a `Stmt`.
+    Expr::cast(node.clone()).is_some_and(|expr| is_block_construct(&expr))
 }
 
 fn is_block_construct(expr: &Expr) -> bool {
@@ -85,15 +93,18 @@ fn is_block_construct(expr: &Expr) -> bool {
 }
 
 /// Checks the first line break after `current`. Comments on the same line as
-/// the closing brace stay with it; a comment on its own line belongs to
-/// `next`, so the blank line goes above that comment.
+/// `current` stay with it; a comment on its own line belongs to `next`, so
+/// the blank line goes above that comment. Both sides use this gap, so the
+/// two rules agree on where a shared blank line goes.
 fn missing_blank_line(
-    lines: &LineStarts,
+    source: &Source<'_>,
+    side: Side,
     current: &SyntaxNode,
     next: &SyntaxNode,
 ) -> Option<Finding> {
     let code_start = first_code_token(next)?.text_range().start();
     let mut token = current.last_token()?.next_token();
+
     while let Some(tok) = token {
         if tok.text_range().start() >= code_start {
             return None;
@@ -111,12 +122,25 @@ fn missing_blank_line(
                 Some(_) => (token_start + newline - 1, "\r\n"),
                 None => (token_start + newline, "\n"),
             };
-            let block_end_line = lines.line_of(current.text_range().end().into());
+            let current_end = source.line_of(current.text_range().end().into());
+            let next_start = source.line_of(code_start.into());
+            let (rule, line, message) = match side {
+                Side::After => (
+                    Rule::Blanklines,
+                    current_end,
+                    "missing blank line after block",
+                ),
+                Side::Before => (
+                    Rule::BlanklinesBefore,
+                    next_start,
+                    "missing blank line before block",
+                ),
+            };
             return Some(Finding {
-                rule: Rule::Blanklines,
-                line: block_end_line,
-                lines: block_end_line..=lines.line_of(code_start.into()),
-                message: Cow::Borrowed(MESSAGE),
+                rule,
+                line,
+                lines: current_end..=next_start,
+                message: Cow::Borrowed(message),
                 edit: Some(Edit {
                     range: insert_at..insert_at,
                     replacement: Cow::Borrowed(line_ending),

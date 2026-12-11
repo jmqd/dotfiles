@@ -82,6 +82,7 @@ pub fn changed_since(
         ],
         pathspecs,
     )?;
+
     for path in untracked.split('\0').filter(|path| !path.is_empty()) {
         changed.insert(root.join(path), ChangedLines::All);
     }
@@ -93,6 +94,7 @@ pub fn changed_since(
 fn git(args: &[&str], pathspecs: &[PathBuf]) -> Result<String, GitError> {
     let mut command = Command::new("git");
     command.args(args);
+
     if !pathspecs.is_empty() {
         command.arg("--").args(pathspecs);
     }
@@ -100,6 +102,7 @@ fn git(args: &[&str], pathspecs: &[PathBuf]) -> Result<String, GitError> {
     let output = command
         .output()
         .map_err(|err| GitError(format!("cannot run git: {err}")))?;
+
     if !output.status.success() {
         return Err(GitError(format!(
             "git {} failed: {}",

@@ -21,10 +21,12 @@ pub fn check(
     rules: &[Rule],
     changed: &ChangedLines,
 ) -> Result<Vec<Finding>, RuleError> {
+    let source = rules::Source::new(source);
     let mut findings = Vec::new();
+
     for rule in rules {
         findings.extend(
-            rule.check(source)?
+            rule.check(&source)?
                 .into_iter()
                 .filter(|finding| changed.touches(*finding.lines.start(), *finding.lines.end())),
         );
@@ -35,14 +37,18 @@ pub fn check(
 }
 
 /// Applies the fixes in `findings`, which must come from [`check`] on the
-/// same `source`. All rules see the original source, so an edit that
-/// overlaps an earlier one is skipped; running again picks it up.
+/// same `source`. All rules see the original source, so identical edits
+/// from different rules (such as one blank line both `blanklines` rules
+/// want) apply once, and an edit that overlaps an earlier one is skipped;
+/// running again picks it up.
 pub fn apply_fixes(source: &str, findings: &[Finding]) -> String {
     let mut edits: Vec<&Edit> = findings.iter().filter_map(|f| f.edit.as_ref()).collect();
     edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
+    edits.dedup();
 
     let mut out = String::with_capacity(source.len());
     let mut copied = 0;
+
     for edit in edits {
         if edit.range.start < copied {
             continue;

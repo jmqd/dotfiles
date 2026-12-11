@@ -74,8 +74,10 @@ fn main() -> ExitCode {
     let mut reported = 0;
     let mut fixed = 0;
     let mut fixed_files = 0;
+
     for (path, changed) in &targets {
         let shown = path.strip_prefix(&cwd).unwrap_or(path).display();
+
         match process(path, changed, rules, mode) {
             Ok(outcome) => {
                 for finding in &outcome.unfixed {
@@ -134,6 +136,7 @@ fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
         paths
     };
     let mut files = BTreeSet::new();
+
     for root in paths {
         if !root.exists() {
             return Err(format!("{}: no such file or directory", root.display()));
@@ -142,6 +145,7 @@ fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
         for entry in ignore::WalkBuilder::new(root).build() {
             let entry = entry.map_err(|err| err.to_string())?;
             let path = entry.path();
+
             if path.is_file() && is_rust(path) {
                 files.insert(fs::canonicalize(path).map_err(|err| err.to_string())?);
             }
@@ -171,6 +175,7 @@ fn process(
     let source = fs::read_to_string(path).map_err(|err| err.to_string())?;
     let findings =
         houserules::check(&source, rules, changed).map_err(|err| format!("skipped, {err}"))?;
+
     match mode {
         Mode::Check => Ok(Outcome {
             unfixed: findings,
@@ -180,6 +185,7 @@ fn process(
             let (fixable, unfixed): (Vec<_>, Vec<_>) = findings
                 .into_iter()
                 .partition(|finding| finding.edit.is_some());
+
             if !fixable.is_empty() {
                 write_atomically(path, &houserules::apply_fixes(&source, &fixable))?;
             }

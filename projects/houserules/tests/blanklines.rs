@@ -208,6 +208,78 @@ fn source_with_syntax_errors_is_refused() {
     assert_eq!(err.rule, Rule::Blanklines);
 }
 
+fn fix_before(source: &str) -> String {
+    let findings =
+        check(source, &[Rule::BlanklinesBefore], &ChangedLines::All).expect("test input parses");
+    apply_fixes(source, &findings)
+}
+
+#[test]
+fn block_after_other_code_gets_blank_line_above_it_and_its_comment() {
+    let input = "fn f() -> u8 {
+    let x = a();
+    // decide
+    if x {
+        b();
+    }
+    c();
+    match x {
+        _ => 1,
+    }
+}
+";
+    let expected = "fn f() -> u8 {
+    let x = a();
+
+    // decide
+    if x {
+        b();
+    }
+    c();
+
+    match x {
+        _ => 1,
+    }
+}
+";
+    assert_eq!(fix_before(input), expected);
+}
+
+#[test]
+fn block_that_opens_its_enclosing_block_needs_no_blank_line_above() {
+    let input = "fn f() {
+    if a {
+        b();
+    }
+}
+";
+    assert_eq!(fix_before(input), input);
+}
+
+#[test]
+fn adjacent_blocks_get_one_shared_blank_line_from_both_rules() {
+    let input = "fn f() {
+    if a {
+        b();
+    }
+    for i in x {
+        c(i);
+    }
+}
+";
+    let expected = "fn f() {
+    if a {
+        b();
+    }
+
+    for i in x {
+        c(i);
+    }
+}
+";
+    assert_eq!(fix_both(input), expected);
+}
+
 /// Statements a generated function body is built from. Each is a complete,
 /// rustfmt-shaped statement at four spaces of indent.
 const STATEMENTS: &[&str] = &[
@@ -229,6 +301,7 @@ const STATEMENTS: &[&str] = &[
 fn function_body() -> impl Strategy<Value = String> {
     prop::collection::vec((0..STATEMENTS.len(), any::<bool>()), 0..12).prop_map(|parts| {
         let mut body = String::from("fn f() {\n");
+
         for (index, blank_before) in parts {
             if blank_before {
                 body.push('\n');
@@ -251,22 +324,25 @@ fn without_blank_lines(source: &str) -> String {
         .join("\n")
 }
 
+/// Fixes `source` with both blank-line rules.
+fn fix_both(source: &str) -> String {
+    let rules = [Rule::Blanklines, Rule::BlanklinesBefore];
+    let findings = check(source, &rules, &ChangedLines::All).expect("test input parses");
+    apply_fixes(source, &findings)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, rng_seed: proptest::test_runner::RngSeed::Fixed(0x626c_616e_6b6c), ..ProptestConfig::default() })]
 
     #[test]
     fn fixing_twice_changes_nothing_more(source in function_body()) {
-        let once = fix(&source);
-        prop_assert_eq!(fix(&once), once);
+        let once = fix_both(&source);
+        prop_assert_eq!(fix_both(&once), once);
     }
 
     #[test]
     fn fixing_only_adds_blank_lines(source in function_body()) {
-        let fixed = fix(&source);
+        let fixed = fix_both(&source);
         prop_assert_eq!(without_blank_lines(&fixed), without_blank_lines(&source));
-        prop_assert_eq!(
-            fixed.lines().count(),
-            source.lines().count() + findings(&source).len()
-        );
     }
 }

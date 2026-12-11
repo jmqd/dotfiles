@@ -1,26 +1,34 @@
-//! The set of rules houserules runs. Each rule lives in its own module and
-//! owns its parsing; this module only names them and dispatches to them.
+//! The set of rules houserules runs. Each rule lives in its own module; this
+//! module names them, dispatches to them, and gives them a shared view of
+//! the file so the source is parsed at most once.
 //!
 //! To add a rule: add a module, a [`Rule`] variant, and its arms in
 //! [`Rule::name`] and [`Rule::check`].
 
-use std::{borrow::Cow, fmt, ops::Range, ops::RangeInclusive};
+use std::{borrow::Cow, cell::OnceCell, fmt, ops::Range, ops::RangeInclusive};
+
+use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxNode};
 
 mod blanklines;
+mod comment_wrap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
     Blanklines,
+    BlanklinesBefore,
+    CommentWrap,
 }
 
 impl Rule {
     /// Every rule, in the order houserules runs them.
-    pub const ALL: &[Rule] = &[Rule::Blanklines];
+    pub const ALL: &[Rule] = &[Rule::Blanklines, Rule::BlanklinesBefore, Rule::CommentWrap];
 
     /// The name used on the command line and in reports.
     pub fn name(self) -> &'static str {
         match self {
             Rule::Blanklines => "blanklines",
+            Rule::BlanklinesBefore => "blanklines-before",
+            Rule::CommentWrap => "comment-wrap",
         }
     }
 
@@ -28,10 +36,12 @@ impl Rule {
         Rule::ALL.iter().copied().find(|rule| rule.name() == name)
     }
 
-    /// Runs this rule over one file's source.
-    pub fn check(self, source: &str) -> Result<Vec<Finding>, RuleError> {
+    /// Runs this rule over one file.
+    pub(crate) fn check(self, source: &Source<'_>) -> Result<Vec<Finding>, RuleError> {
         match self {
-            Rule::Blanklines => blanklines::check(source),
+            Rule::Blanklines => blanklines::check(source, blanklines::Side::After),
+            Rule::BlanklinesBefore => blanklines::check(source, blanklines::Side::Before),
+            Rule::CommentWrap => comment_wrap::check(source),
         }
     }
 }
@@ -78,6 +88,59 @@ impl fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
+/// One file as the rules see it.
+pub(crate) struct Source<'a> {
+    text: &'a str,
+    lines: LineStarts,
+    /// The syntax tree, or the first syntax error, built on first use.
+    syntax: OnceCell<Result<SyntaxNode, String>>,
+}
+
+impl<'a> Source<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Source {
+            text,
+            lines: LineStarts::new(text),
+            syntax: OnceCell::new(),
+        }
+    }
+
+    fn text(&self) -> &'a str {
+        self.text
+    }
+
+    fn line_of(&self, offset: usize) -> u32 {
+        self.lines.line_of(offset)
+    }
+
+    /// The Rust syntax tree. Rules refuse files that do not parse, since
+    /// rewriting them could corrupt them.
+    fn rust(&self, rule: Rule) -> Result<SyntaxNode, RuleError> {
+        let parsed = self.syntax.get_or_init(|| {
+            let parse = SourceFile::parse(self.text, Edition::Edition2024);
+
+            match parse.errors().first() {
+                Some(error) => Err(format!(
+                    "syntax error at line {}: {error}",
+                    self.line_of(error.range().start().into())
+                )),
+                None => Ok(parse.tree().syntax().clone()),
+            }
+        });
+        parsed
+            .clone()
+            .map_err(|message| RuleError { rule, message })
+    }
+
+    /// The line ending the file uses, judged by its first line break.
+    fn line_ending(&self) -> &'static str {
+        match self.text.find('\n') {
+            Some(i) if self.text[..i].ends_with('\r') => "\r\n",
+            _ => "\n",
+        }
+    }
+}
+
 /// Byte offsets of line starts, for turning offsets into 1-based lines.
 struct LineStarts(Vec<usize>);
 
@@ -92,5 +155,10 @@ impl LineStarts {
     fn line_of(&self, offset: usize) -> u32 {
         let index = self.0.partition_point(|&start| start <= offset);
         u32::try_from(index).expect("a source file larger than u32::MAX lines cannot parse")
+    }
+
+    /// Byte offset where 1-based `line` starts.
+    fn start_of(&self, line: u32) -> usize {
+        self.0[line as usize - 1]
     }
 }
