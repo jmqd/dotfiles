@@ -71,6 +71,7 @@ pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, Rul
     if let Side::Before = side {
         for function in root.descendants().filter_map(ast::Fn::cast) {
             let function = function.syntax();
+
             // No previous node: the function opens its file or item list.
             let Some(previous) = function.prev_sibling() else {
                 continue;

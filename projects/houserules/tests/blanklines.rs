@@ -211,6 +211,7 @@ fn source_with_syntax_errors_is_refused() {
 fn fix_before(source: &str) -> String {
     let findings =
         check(source, &[Rule::BlanklinesBefore], &ChangedLines::All).expect("test input parses");
+
     apply_fixes(source, &findings)
 }
 
@@ -402,6 +403,7 @@ const TAILS: &[&str] = &[
 fn function_body() -> impl Strategy<Value = String> {
     let parts = prop::collection::vec((0..STATEMENTS.len(), any::<bool>()), 0..12);
     let tail = prop::option::of((0..TAILS.len(), any::<bool>()));
+
     (parts, tail).prop_map(|(parts, tail)| {
         let mut body = String::from("fn f() {\n");
         let tail = tail.map(|(index, blank_before)| (TAILS[index], blank_before));
