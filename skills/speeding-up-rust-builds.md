@@ -23,19 +23,8 @@ Before changing anything, establish a baseline. Optimizing without data is guess
 Generates an HTML Gantt chart showing per-crate compile time, parallelism, and critical path. Look for:
 
 - **Long sequential chains** — crates that block everything behind them.
-- **Red/waiting segments** — crates idle because a dependency hasn't finished.
+- **A high blue "Inactive" line** — crates waiting for a dependency to finish.
 - **One dominant crate** — a single crate taking longer than everything else.
-
-### `cargo check`
-
-If you don't need a runnable binary yet, prefer `cargo check` while iterating:
-
-```sh
-cargo check
-cargo check --tests
-```
-
-It skips final codegen and linking, which usually makes edit/compile loops much faster than `cargo build`.
 
 ### `cargo llvm-lines`
 
@@ -78,9 +67,11 @@ Install `flamegraph` or `crox` from the same `rust-lang/measureme` repo if you w
 
 ## 1. Linker
 
-Linking is often the single biggest bottleneck. If your timings show link time dominating, switching linkers is usually a high-impact, low-effort change.
+If link time dominates your build (`-Ztime-passes` reports it as `link`), switching linkers is a low-effort change.
 
-### Linux: use `mold` if linking is still the bottleneck
+### Linux: try `mold` if linking still dominates
+
+Since Rust 1.90, `x86_64-unknown-linux-gnu` already links with `lld`.
 
 Add to your `flake.nix` devShell:
 
@@ -102,11 +93,11 @@ linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 ```
 
-If `mold` isn't available, `lld` is a good fallback. Since Rust 1.90, `x86_64-unknown-linux-gnu` defaults to `lld`, so switching to `lld` may do nothing. Benchmark against `mold` only if your timings still show link time dominating.
+On other Linux targets, `lld` is a good fallback if `mold` isn't available.
 
 ### macOS: keep the default linker unless measurement says otherwise
 
-Current macOS toolchains already use a fast system linker (`ld-prime`). Don't cargo-cult `lld`/`mold` here; first confirm that linking is actually your bottleneck with `cargo build --timings`.
+Current macOS toolchains already use a fast system linker (`ld-prime`).
 
 ### Windows: use `lld`
 
@@ -137,7 +128,7 @@ opt-level = 3          # Fully optimize dependencies (they rarely change)
 opt-level = 3          # Optimize proc macros and build scripts — they run at compile time
 ```
 
-On modern macOS Cargo versions, `split-debuginfo = "unpacked"` is already the default when debuginfo is enabled. Only set it explicitly if you need to support older toolchains or want the setting documented in-repo.
+Recent Cargo already defaults to `split-debuginfo = "unpacked"` on macOS when debuginfo is on. Set it only for older toolchains or to record the choice in the repo.
 
 ---
 
@@ -159,11 +150,11 @@ cargo shear
 cargo tree --duplicates
 ```
 
-Multiple versions of the same crate (e.g., two versions of `syn`) mean double the compile work. Consolidate with `cargo update` or version pinning in `[patch]`.
+Each extra version of a crate (e.g., a second `syn`) is compiled separately. Consolidate with `cargo update`, or update the dependents that need the older version.
 
 ### Disable default features
 
-Most dependencies ship with features you don't need. Always start with:
+Turn off default features and enable only what you use:
 
 ```toml
 some-dep = { version = "1", default-features = false, features = ["only-what-you-need"] }
@@ -177,7 +168,6 @@ some-dep = { version = "1", default-features = false, features = ["only-what-you
 | `reqwest` | `ureq` | Sync-only, much smaller dep tree |
 | `clap` (derive) | `lexopt`, `pico-args` | If you have simple CLI args |
 | `regex` | `memchr`, manual parsing | If you're matching simple patterns |
-| `chrono` | `time` | Smaller, no C dependency |
 
 ### Audit with `cargo build --timings`
 
@@ -189,9 +179,8 @@ Look at the HTML output. If a dependency you barely use is in the critical path,
 
 Proc macros (`#[derive(...)]`, `#[async_trait]`, `sqlx::query!()`, etc.) are expensive because:
 
-1. They must compile fully before any dependent crate can start.
+1. They must compile fully, not just to metadata, before any crate that uses them can start, so pipelined compilation cannot overlap them.
 2. They generate code that the compiler then has to process.
-3. They break pipelined compilation — `rustc` can't compute metadata until the macro runs.
 
 ### Measure macro cost
 
@@ -214,7 +203,7 @@ RUSTFLAGS="-Zmacro-stats" cargo +nightly build
 
 - **Make proc macros run faster** with `[profile.dev.build-override] opt-level = 3`.
 - **Consider `watt`** for ahead-of-time proc macro compilation to Wasm (experimental).
-- **Watch for feature flags** that sneakily enable proc macros downstream.
+- **Watch for feature flags** that enable proc macros downstream.
 
 ---
 
@@ -243,7 +232,7 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 
 The generic part is a trivial shim; the real work is monomorphized only once.
 
-### Fix: `dyn Trait` at crate boundaries
+### Fix: `dyn Trait` off the hot path
 
 Where performance isn't critical (startup code, config parsing, error paths), prefer dynamic dispatch:
 
@@ -257,7 +246,7 @@ fn log_error(handler: &dyn Fn(&str)) { ... }
 
 ### Fix: reduce combinator chains
 
-Replace highly-instantiated method chains like `Option::map`, `Result::map_err` with explicit `match`:
+For functions near the top of the `cargo llvm-lines` output, replace method chains like `Option::map` and `Result::map_err` with an explicit `match`:
 
 ```rust
 // This instantiates the closure type for map_err:
@@ -269,8 +258,6 @@ let x = match foo() {
     Err(e) => return Err(MyError::from(e)),
 };
 ```
-
-Only worth doing for functions near the top of the `cargo llvm-lines` output.
 
 ---
 
@@ -314,7 +301,7 @@ In some scenarios, this cuts consecutive build times by up to 50% ([corrode][2])
 
 ### Combine integration tests
 
-Each file in `tests/` produces a separate binary. Each binary links independently. With N test files, you pay the link cost N times.
+Each file in `tests/` builds and links its own binary, so N test files pay the link cost N times. Put them in one binary:
 
 ```
 tests/
@@ -357,7 +344,7 @@ fn slow_integration_test() {
 
 ### Disable incremental compilation
 
-Incremental adds tracking overhead. CI builds from scratch, so this is pure waste:
+CI builds usually start from scratch, so incremental tracking is overhead ([corrode][2]):
 
 ```yaml
 env:
@@ -369,7 +356,6 @@ env:
 ```yaml
 env:
   CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_DEV_STRIP: debuginfo
 ```
 
 ### Cache dependencies, not your code
@@ -380,7 +366,7 @@ Use [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache):
 - uses: Swatinem/rust-cache@v2
 ```
 
-Don't cache the entire `./target` — your own crates change every build, so caching them wastes upload/download time and can cause stale artifacts.
+The action caches dependencies but not your own crates, which change every build, and sets `CARGO_INCREMENTAL=0` for you.
 
 ### Deny warnings via env, not code
 
@@ -398,15 +384,26 @@ Avoid `#![deny(warnings)]` in source — you must repeat it in every crate, it g
 - run: cargo test
 ```
 
-Isolates where time is actually spent.
+The log then shows compile time and test time separately.
 
-### Consider whether `--all-features` is needed on every job
+### Don't build `--all-features` on every job
 
-If you have expensive optional features, run a feature matrix on a subset of CI jobs instead of `--all-features` on every job.
+If you have expensive optional features, run a feature matrix on a subset of CI jobs instead.
 
 ---
 
 ## 9. IDE & Local Environment
+
+### `cargo check`
+
+If you don't need a runnable binary yet, prefer `cargo check` while iterating:
+
+```sh
+cargo check
+cargo check --tests
+```
+
+It skips final codegen and linking, which usually makes edit/compile loops much faster than `cargo build`.
 
 ### Separate `rust-analyzer` target directory
 
@@ -424,11 +421,13 @@ One user reported a build dropping from 30 s to 3.8 s ([corrode][2]).
 
 ### macOS: exempt your terminal from Gatekeeper
 
+Exempting your terminal stops macOS from re-checking every binary on every build:
+
 ```sh
 sudo spctl developer-mode enable-terminal
 ```
 
-Then add your terminal to System Settings > Privacy & Security > Developer Tools. Prevents macOS from re-checking every binary on every build.
+Then add your terminal to System Settings > Privacy & Security > Developer Tools.
 
 ### Close unrelated projects
 
@@ -453,7 +452,7 @@ CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodegen-backe
 RUSTFLAGS="-Zunstable-options --jobs-frontend=8" cargo +nightly build
 ```
 
-Parallelizes the compiler frontend. Nightly turns it on with 2 threads since `nightly-2026-11-14`; stable still runs it on one thread. With 8 threads, the compiler team measured 28–44% less time to compile a single crate, about 15% for `cargo check` of the whole cargo crate graph, and 3–5% for incremental rebuilds ([parallel frontend][7]).
+Nightly turns it on with 2 threads since `nightly-2026-11-14`; stable still runs it on one thread. With 8 threads, the compiler team measured 28–44% less time to compile a single crate, about 15% for `cargo check` of the whole cargo crate graph, and 3–5% for incremental rebuilds ([parallel frontend][7]).
 
 ### `sccache` for multi-project environments
 
@@ -471,7 +470,7 @@ Then set:
 export RUSTC_WRAPPER=sccache
 ```
 
-Caches compiled crates across projects. Most useful if you work on multiple Rust projects sharing dependencies.
+Caches compiled crates so projects that share dependencies reuse them.
 
 ### Dynamic linking in dev
 
@@ -492,7 +491,7 @@ On Linux, mount a `tmpfs` for `target/`:
 sudo mount -t tmpfs -o size=4G tmpfs ./target
 ```
 
-Takes disk I/O out of the build, but `tmpfs` is capped by RAM plus swap, so a large `target/` can fill it ([corrode][2]). Not persistent across reboots — treat as ephemeral.
+Takes disk I/O out of the build, but `tmpfs` is capped by RAM plus swap, so a large `target/` can fill it ([corrode][2]). Its contents are lost on reboot.
 
 ---
 
