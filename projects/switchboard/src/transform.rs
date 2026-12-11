@@ -811,6 +811,7 @@ mod tests {
             transcripts: BTreeMap::new(),
             written: BTreeMap::new(),
             reviews: Arc::default(),
+            graph_json: std::sync::OnceLock::new(),
         };
 
         // Square-bracketed mentions (`[@pr#42]`, `[@issue#99]`, `[@artifact:art-1]`)

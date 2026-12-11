@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -588,6 +588,9 @@ pub struct Snapshot {
     pub written: BTreeMap<String, BTreeSet<String>>,
     /// The leverage readings kept and under way.
     pub reviews: Arc<review_queue::Published>,
+    /// `graph` as JSON, encoded the first time it is served and shared by
+    /// every request for this snapshot.
+    pub graph_json: OnceLock<Arc<[u8]>>,
 }
 
 struct CachedHead {
@@ -763,6 +766,21 @@ pub(crate) fn unix_seconds() -> i64 {
 fn unix_millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Feeds what is written to it into a SHA-256 digest, so that a value can
+/// be fingerprinted without its encoding being held.
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Engine {
@@ -1741,9 +1759,12 @@ impl Engine {
         snapshot.graph.lease_error = lease_error;
         snapshot.graph.history_count = history_count;
 
-        // A struct of strings, numbers and enums cannot fail to encode.
-        let encoded = serde_json::to_vec(&snapshot.graph).unwrap_or_default();
-        let fingerprint = hex(&Sha256::digest(&encoded));
+        // A struct of strings, numbers and enums cannot fail to encode, and
+        // the digest takes every byte written to it.
+        let mut digest = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut digest, &snapshot.graph)
+            .expect("a graph of strings, numbers and enums encodes");
+        let fingerprint = hex(&digest.0.finalize());
         if fingerprint != self.fingerprint {
             self.fingerprint = fingerprint;
             self.version += 1;
@@ -2587,6 +2608,7 @@ impl Engine {
             transcripts,
             written,
             reviews,
+            graph_json: OnceLock::new(),
         })
     }
 
@@ -4613,6 +4635,7 @@ mod tests {
             transcripts: BTreeMap::new(),
             written: BTreeMap::new(),
             reviews: Arc::default(),
+            graph_json: OnceLock::new(),
         }
     }
 

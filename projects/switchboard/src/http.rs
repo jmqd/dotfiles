@@ -9,6 +9,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN,
@@ -632,7 +633,23 @@ fn failure(status: StatusCode, what: &str) -> Response {
 }
 
 async fn graph(State(shared): State<Arc<Shared>>) -> Response {
-    Json(&shared.live().graph).into_response()
+    graph_json(&shared.live())
+}
+
+/// The snapshot's graph as JSON. A snapshot is served to every tab, and to
+/// the desktop window every few seconds, so it is encoded once and the bytes
+/// are shared.
+fn graph_json(snapshot: &Snapshot) -> Response {
+    let body = snapshot.graph_json.get_or_init(|| {
+        serde_json::to_vec(&snapshot.graph)
+            .expect("a graph of strings, numbers and enums encodes")
+            .into()
+    });
+    (
+        [(CONTENT_TYPE, "application/json")],
+        Bytes::from_owner(Arc::clone(body)),
+    )
+        .into_response()
 }
 
 fn weakest_drawn() -> EdgeKind {
@@ -665,7 +682,7 @@ async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQu
 /// Sessions that are not open and were written within the history window.
 async fn history(State(shared): State<Arc<Shared>>) -> Response {
     match ensure_history(&shared).await {
-        Ok(snapshot) => Json(&snapshot.graph).into_response(),
+        Ok(snapshot) => graph_json(&snapshot),
         Err(HistoryError::Failed(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
         Err(HistoryError::ShuttingDown) => {
             failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down")
