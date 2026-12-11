@@ -23,8 +23,8 @@ use crate::conversation::{
 use crate::object::hex;
 use crate::run::run;
 use crate::transcript::{
-    Context, EntryText, EvidenceError, Facts, Header, Last, Place, Sighting, cap_entry_text, clip,
-    full_cursor, scan_jsonl,
+    Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Last, Line, Place, Sighting,
+    cap_entry_text, clip, full_cursor, read_line, scan_jsonl,
 };
 
 const HEAD_LIMIT: u64 = 2 << 20;
@@ -2076,14 +2076,11 @@ pub fn read_entry_by_id(
             let mut reader = BufReader::with_capacity(1 << 16, &file);
             let mut line = Vec::new();
             let mut idx = 0usize;
-            loop {
-                line.clear();
-                let read = reader
-                    .read_until(b'\n', &mut line)
-                    .map_err(EvidenceError::Io)?;
-                if read == 0 {
-                    break;
-                }
+            // A line past the limit counts in the numbering but is not kept.
+            while !matches!(
+                read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)?,
+                Line::End
+            ) {
                 let current = idx;
                 idx += 1;
                 if let Some(wanted) = target_line {
@@ -2165,13 +2162,10 @@ fn read_line_at(file: &File, offset: u64) -> Result<Option<Value>, EvidenceError
         .seek(SeekFrom::Start(offset))
         .map_err(EvidenceError::Io)?;
     let mut line = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut line)
-        .map_err(EvidenceError::Io)?;
-    if read == 0 {
-        return Ok(None);
+    match read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)? {
+        Line::Ended(_) | Line::Unended => Ok(serde_json::from_slice::<Value>(&line).ok()),
+        Line::TooLong { .. } | Line::End => Ok(None),
     }
-    Ok(serde_json::from_slice::<Value>(&line).ok())
 }
 
 fn jsonl_entry_matches_at(
@@ -2286,12 +2280,10 @@ fn read_jsonl_entry(
     let mut line = Vec::new();
     let mut first_candidate: Option<EntryText> = None;
     loop {
-        line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(EvidenceError::Io)?;
-        if read == 0 {
-            break;
+        match read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)? {
+            Line::Ended(_) | Line::Unended => {}
+            Line::TooLong { .. } => continue,
+            Line::End => break,
         }
         let Ok(val) = serde_json::from_slice::<Value>(&line) else {
             continue;

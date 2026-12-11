@@ -39,6 +39,9 @@ const ASSISTANT_CHARS: usize = 1500;
 const MAX_CANDIDATES: usize = 50;
 /// Largest entry returned as evidence.
 pub const ENTRY_TEXT_MAX: usize = 256 * 1024;
+/// Longest transcript line read. The longest seen on this machine was 6 MB;
+/// a line past this is passed over rather than held, parsed and copied.
+pub(crate) const LINE_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
@@ -199,14 +202,18 @@ pub(crate) fn scan_jsonl(
     let mut offset = facts.cursor.offset;
     let mut line = Vec::new();
     loop {
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
-        // A line without its newline is still being written.
-        if read == 0 || line.last() != Some(&b'\n') {
-            break;
+        match read_line(&mut reader, &mut line, LINE_BYTES)? {
+            Line::Ended(read) => {
+                on_line(&mut facts, &line, offset);
+                offset += read as u64;
+            }
+            Line::TooLong { read, ended: true } => {
+                facts.skipped_lines += 1;
+                offset += read as u64;
+            }
+            // A line without its newline is still being written.
+            Line::Unended | Line::TooLong { ended: false, .. } | Line::End => break,
         }
-        on_line(&mut facts, &line, offset);
-        offset += read as u64;
     }
     facts.cursor.offset = offset;
     facts.cursor.tail_hash = tail_hash(&file, offset)?;
@@ -760,15 +767,19 @@ pub fn read_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evidenc
     let mut reader = BufReader::with_capacity(1 << 16, &file);
     let mut line = Vec::new();
     let parse_at = |reader: &mut BufReader<&File>, line: &mut Vec<u8>| {
-        line.clear();
-        let read = reader.read_until(b'\n', line).map_err(EvidenceError::Io)?;
-        if read == 0 {
-            return Ok(None);
+        match read_line(reader, line, LINE_BYTES).map_err(EvidenceError::Io)? {
+            Line::Ended(_) | Line::Unended => {}
+            Line::TooLong { .. } => return Ok(Some(None)),
+            Line::End => return Ok(None),
         }
-        let entry = serde_json::from_slice::<RawEntry>(line).ok();
-        Ok::<_, EvidenceError>(Some(
-            entry.filter(|e| e.id.as_deref() == Some(sighting.entry_id.as_str())),
-        ))
+        // Most lines are not the entry: tell by the id alone before parsing
+        // the whole line.
+        let wanted = serde_json::from_slice::<EntryId>(line)
+            .is_ok_and(|entry| entry.id.as_deref() == Some(sighting.entry_id.as_str()));
+        let entry = wanted
+            .then(|| serde_json::from_slice::<RawEntry>(line).ok())
+            .flatten();
+        Ok::<_, EvidenceError>(Some(entry))
     };
     reader
         .seek(SeekFrom::Start(sighting.offset))
@@ -783,6 +794,72 @@ pub fn read_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evidenc
         }
     }
     Err(EvidenceError::Unavailable)
+}
+
+/// The id of a transcript line, read without parsing the rest.
+#[derive(Deserialize)]
+struct EntryId<'a> {
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// What [`read_line`] read.
+pub(crate) enum Line {
+    /// The buffer holds a line and its newline, this many bytes.
+    Ended(usize),
+    /// The buffer holds the last bytes of the input, which have no newline.
+    Unended,
+    /// A line longer than the limit was read past and not kept; the buffer
+    /// is empty. `ended` says whether its newline was reached.
+    TooLong { read: usize, ended: bool },
+    /// Nothing is left to read.
+    End,
+}
+
+/// Reads the next line of `reader` into `line`, keeping at most `max`
+/// bytes of it, so that one long line cannot grow the buffer without bound.
+pub(crate) fn read_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<Line> {
+    line.clear();
+    let mut read = 0;
+    let mut too_long = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(match (read, too_long) {
+                (0, _) => Line::End,
+                (read, true) => Line::TooLong { read, ended: false },
+                (_, false) => Line::Unended,
+            });
+        }
+        let (used, ended) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => (newline + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long && line.len() + used > max {
+            too_long = true;
+            line.clear();
+        }
+        if !too_long {
+            line.extend_from_slice(&available[..used]);
+        }
+        reader.consume(used);
+        read += used;
+        if ended {
+            return Ok(if too_long {
+                Line::TooLong { read, ended: true }
+            } else {
+                Line::Ended(read)
+            });
+        }
+    }
 }
 
 fn render(entry: RawEntry) -> EntryText {
@@ -1078,6 +1155,40 @@ mod tests {
         let second = scan(&path, Some(first), &ctx).unwrap();
         let keys: Vec<String> = second.edges.iter().map(|e| e.key.canonical()).collect();
         assert_eq!(keys, ["a/b#2"]);
+    }
+
+    #[test]
+    fn a_line_past_the_limit_is_passed_over_and_what_follows_is_read() {
+        let ctx = Context {
+            default_repo: None,
+            human: true,
+            cwd: "/w",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let user = |id: &str, text: &str| {
+            json!({"type": "message", "id": id, "message": {"role": "user", "content": text}})
+                .to_string()
+        };
+        let huge = user(
+            "u1",
+            &format!("https://github.com/a/b/pull/1 {}", "x".repeat(LINE_BYTES)),
+        );
+        // While the long line is still being written, the scan waits for it.
+        std::fs::write(&path, &huge).unwrap();
+        let waiting = scan(&path, None, &ctx).unwrap();
+        assert_eq!((waiting.cursor.offset, waiting.skipped_lines), (0, 0));
+
+        std::fs::write(
+            &path,
+            format!("{huge}\n{}\n", user("u2", "https://github.com/a/b/pull/2")),
+        )
+        .unwrap();
+        let facts = scan(&path, Some(waiting), &ctx).unwrap();
+        let keys: Vec<String> = facts.edges.iter().map(|e| e.key.canonical()).collect();
+        assert_eq!(keys, ["a/b#2"]);
+        assert_eq!(facts.skipped_lines, 1);
+        assert_eq!(facts.cursor.offset, std::fs::metadata(&path).unwrap().len());
     }
 
     #[test]
