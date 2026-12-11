@@ -7,18 +7,20 @@ Draft text for me to paste elsewhere. Do not post, push, commit, or edit anythin
 
 Request: `$ARGUMENTS`
 
-The first word of the request picks the kind:
+The request starts with the kind:
 
 - `pr`: pull request title and description.
 - `ticket`, `linear`, `linear ticket`, or `issue`: Linear ticket.
 - `comment`: a comment on a PR, review, ticket, or thread.
 
-The rest of the request is context: what the text is about, plus any link or pasted text to respond to. If the kind is missing or unclear, ask which one. If context is thin, use the conversation and the repo state. For a PR, that means the current branch's diff against its base and its commit messages. Read the real source (diff, ticket, thread) before writing. Do not guess facts. If the text needs something you cannot find, leave a short `[TODO: ...]` placeholder.
+If the kind is missing or unclear, ask which one.
+
+The rest of the request is context: what the text is about, plus any link or pasted text to respond to. If context is thin, use the conversation and the repo state. For a PR, that means the current branch's diff against its base and its commit messages. Read the real source (diff, ticket, thread) before writing. Do not guess facts. If the text needs something you cannot find, leave a short `[TODO: ...]` placeholder.
 
 ## Rules for every kind
 
 - @writingStyle@
-- Use plain English: short sentences and common words. Use a technical term only when no plain word is exact, and explain it in a few words the first time. Keep names the reader must type or search for exactly as written, in backticks: functions, flags, files, crates.
+- Use short sentences and common words. Use a technical term only when no plain word is exact, and explain it in a few words the first time. Keep names the reader must type or search for exactly as written, in backticks: functions, flags, files, crates.
 - Keep a professional tone. No hype, filler, emojis, or claims you cannot back up.
 - Link only to sources that exist and the reader can open. Never invent links, numbers, or quotes.
 
@@ -50,7 +52,7 @@ Write a title, then a Markdown description.
 
 ## comment
 
-- 2-5 sentences. Short, crisp, and factual.
+- 2-5 sentences.
 - The first sentence is the point: the ask, the finding, or the answer.
 - Give the concrete reason or evidence: `file:line`, command output, or a link.
 - For a requested change, say what to do. Prefix optional suggestions with `nit:` or `optional:`.
