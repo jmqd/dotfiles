@@ -16,16 +16,12 @@ Focus on:
 
 Heuristics:
 - Prefer simple, common, concrete words over clever or abstract wording.
-- Functions should usually be verbs. Variables should usually be nouns.
 - Three or more underscore-separated parts is suspicious.
 - Even two underscore-separated parts can be suspicious if a simpler name would do.
 - Apply the same suspicion to three or more subwords in camelCase or PascalCase.
-- Treat these as heuristics, not automatic failures.
-- Do not flag standard, widely understood abbreviations.
-- Test names are allowed to be long and descriptive when that improves clarity and coverage-report usefulness. Do not flag test names for length or number of subwords alone.
+- Test names are allowed to be long and descriptive when that improves clarity and coverage-report usefulness. Do not flag test names for length or number of subwords alone; report one only when it is misleading, inconsistent, or hard to understand.
 
-Prefer only material simplification opportunities, not churn.
-- For test-name findings, only report them when they are actually misleading, inconsistent, or hard to understand.
+Report only material simplifications, not churn.
 
 For each finding, include:
 - severity

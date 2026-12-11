@@ -14,7 +14,7 @@ Focus on places where runtime visibility would materially improve debugging, ope
 - branches where the system skips work, falls back, auto-recovers, or makes an important decision silently
 - filler or narrative comments describing runtime steps where a real log or trace event would be more useful than the comment alone
 
-Severity guidance:
+Log levels:
 - INFO for status updates and major progress or state transitions
 - DEBUG for programmer-oriented diagnostics and detailed execution context
 - WARN for suspicious, degraded, partial, or potentially wrong conditions that may still recover
@@ -32,7 +32,7 @@ For each finding, include:
 - priority
 - location
 - missing or weak observability point
-- recommended level (INFO, DEBUG, WARN, or ERROR)
+- recommended log level
 - why the signal matters
 - concrete log or trace direction
 
