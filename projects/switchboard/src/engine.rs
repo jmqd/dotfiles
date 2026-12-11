@@ -1721,13 +1721,14 @@ impl Engine {
             .retain(|digest, _| self.replies.contains_key(digest));
         self.branch_prs
             .retain(|_, (at, _)| at.elapsed() < BRANCH_PR_TTL);
+        // Every session ever written is listed; only those a build can show
+        // keep their directories' lookups.
         let active_cwds: HashSet<&str> = sessions
             .iter()
+            .filter(|session| session.liveness == Liveness::Live || self.in_history(session))
             .map(|session| session.head.header.cwd.as_str())
             .collect();
         self.worktrees.prune(&active_cwds);
-        self.last_assembled_meta
-            .retain(|id, _| existing.contains(id.as_str()));
         Ok(())
     }
 
@@ -1768,6 +1769,7 @@ impl Engine {
             .await?;
         self.mark_replies().await?;
         self.prune(&sessions).await?;
+        self.forget_closed_sessions();
         Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
     }
 
@@ -1818,6 +1820,7 @@ impl Engine {
             )
             .await?;
         self.mark_replies().await?;
+        self.forget_closed_sessions();
         snapshot.graph.sessions.sort_by(|a, b| {
             (std::cmp::Reverse(a.modified), &a.id).cmp(&(std::cmp::Reverse(b.modified), &b.id))
         });
@@ -1833,6 +1836,29 @@ impl Engine {
             && SystemTime::now()
                 .duration_since(session.file.modified)
                 .is_ok_and(|age| age <= self.cfg.history)
+    }
+
+    /// Drops what builds keep of sessions that are not open: the facts of
+    /// their transcripts and their assembled metadata. The store keeps the
+    /// facts, and a history build reads them back; held in memory, they grew
+    /// with every session the history list showed.
+    fn forget_closed_sessions(&mut self) {
+        let Some((sessions, _)) = &self.last_discovered else {
+            return;
+        };
+        let open: Vec<&Discovered> = sessions
+            .iter()
+            .filter(|s| s.liveness == Liveness::Live)
+            .collect();
+        let ids: HashSet<&str> = open.iter().map(|s| s.head.header.id.as_str()).collect();
+        self.last_assembled_meta
+            .retain(|id, _| ids.contains(id.as_str()));
+        let mut paths: HashSet<&Path> = open.iter().map(|s| s.file.path.as_path()).collect();
+        for meta in self.last_assembled_meta.values() {
+            paths.extend(meta.subagents.iter().map(PathBuf::as_path));
+        }
+        self.transcripts
+            .retain(|path, _| paths.contains(path.as_path()));
     }
 
     /// Scans `participants`, relates them, and renders those marked in `shown`.
@@ -2645,8 +2671,7 @@ impl Engine {
         .unwrap_or_default();
         let present: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
         self.heads.retain(|path, _| present.contains(path));
-        self.transcripts
-            .retain(|path, _| present.contains(path) || path.exists());
+        // A transcript whose file is gone is dropped by `scan`.
 
         // Read any uncached or modified session headers off the Tokio worker thread.
         let mut to_read: Vec<(usize, HarnessKind, PathBuf, SystemTime, u64)> = Vec::new();
