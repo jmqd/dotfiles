@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::model::{self, Runner};
 use crate::object::hex;
 use crate::review::{Oid, Plan, Range, Scope, TreePath, Verdict};
-use crate::run::run;
+use crate::run::{run, run_measured};
 use crate::transcript::clip;
 
 /// Past this many bytes a change is too large to judge whole. The skill's
@@ -403,8 +403,25 @@ pub(crate) async fn git(bin: &Path, worktree: &str, args: &[&str]) -> Result<Str
     if output.success {
         Ok(output.stdout)
     } else {
-        let reason = output.stderr.trim().lines().last().unwrap_or_default();
-        Err(format!("git failed: {}", clip(reason, 200)))
+        Err(git_failed(&output.stderr))
+    }
+}
+
+fn git_failed(stderr: &str) -> String {
+    let reason = stderr.trim().lines().last().unwrap_or_default();
+    format!("git failed: {}", clip(reason, 200))
+}
+
+/// The diff git prints when asked `args` in `worktree`, kept while it is no
+/// larger than a reader is given, and its size in bytes.
+async fn git_diff(bin: &Path, worktree: &str, args: &[&str]) -> Result<(String, usize), String> {
+    let mut command = vec!["-C", worktree];
+    command.extend_from_slice(args);
+    let output = run_measured(bin, &command, None, None, GIT_LIMIT, CHANGE_BYTES).await?;
+    if output.success {
+        Ok((output.stdout, output.bytes))
+    } else {
+        Err(git_failed(&output.stderr))
     }
 }
 
@@ -463,14 +480,14 @@ async fn change(bin: &Path, subject: &Subject) -> Result<Change, Outcome> {
         "--",
     ];
     diff.extend_from_slice(&paths);
-    let (commits, diff) = tokio::join!(git(bin, worktree, &log), git(bin, worktree, &diff));
-    let (commits, diff) = (commits.map_err(failed)?, diff.map_err(failed)?);
+    let (commits, diff) = tokio::join!(git(bin, worktree, &log), git_diff(bin, worktree, &diff));
+    let (commits, (diff, bytes)) = (commits.map_err(failed)?, diff.map_err(failed)?);
     if diff.trim().is_empty() {
         return Err(Outcome::Empty);
     }
-    if diff.len() > CHANGE_BYTES {
+    if bytes > CHANGE_BYTES {
         return Err(Outcome::TooLarge {
-            bytes: diff.len(),
+            bytes,
             limit: CHANGE_BYTES,
         });
     }

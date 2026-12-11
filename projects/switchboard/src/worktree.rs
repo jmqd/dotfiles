@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::object::hex;
 use crate::refs;
-use crate::run::run;
+use crate::run::{End, run, run_prefix};
 use crate::transcript::clip;
 
 /// How long a sampled worktree status is reused across builds.
@@ -19,6 +19,14 @@ const STATUS_TTL: Duration = Duration::from_secs(30);
 const MAX_DIRTY_PATHS: usize = 500;
 const VIEW_DIRTY_PATHS: usize = 25;
 const MAX_DIFF_CHARS: usize = 128_000;
+/// The longest path of a file in a working tree: `PATH_MAX` on Linux, four
+/// times macOS's.
+const PATH_BYTES: usize = 4096;
+/// Bytes of `git status --porcelain=v2 --branch -z` that hold its branch
+/// headers and its first [`MAX_DIRTY_PATHS`] records, all that is parsed:
+/// besides its paths, a header or record is under 256 bytes, and a rename
+/// names two paths.
+const STATUS_BYTES: usize = 4 * (256 + PATH_BYTES) + MAX_DIRTY_PATHS * (256 + 2 * PATH_BYTES);
 
 pub fn worktree_id(root: &str) -> String {
     format!("wt-{}", hex(&Sha256::digest(root.as_bytes())[..6]))
@@ -269,23 +277,10 @@ impl Cache {
         {
             sample.clone()
         } else {
-            // Without the flag `git status` rewrites the index under
-            // `index.lock`, and a commit the session runs meanwhile fails.
-            let mut sample = git_out(
-                git,
-                &root,
-                &[
-                    "--no-optional-locks",
-                    "status",
-                    "--porcelain=v2",
-                    "--branch",
-                    "-uno",
-                    "-z",
-                ],
-            )
-            .await
-            .map(|out| parse_porcelain_v2(&out, &root))
-            .unwrap_or_default();
+            let mut sample = git_status(git, &root)
+                .await
+                .map(|out| parse_porcelain_v2(&out, &root))
+                .unwrap_or_default();
             if sample.branch.is_none() {
                 sample.branch = git_out(git, &root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
             }
@@ -310,6 +305,42 @@ async fn git_out(git: &Path, cwd: &str, args: &[&str]) -> Option<String> {
         .filter(|output| output.success)
         .map(|output| output.stdout.trim_end_matches(['\r', '\n']).to_owned())
         .filter(|text| !text.is_empty())
+}
+
+/// What `git status --porcelain=v2 --branch -uno -z` prints in `root`, up to
+/// [`STATUS_BYTES`], or `None` when it fails.
+async fn git_status(git: &Path, root: &str) -> Option<String> {
+    // Without `--no-optional-locks` git rewrites the index under
+    // `index.lock`, and a commit the session runs meanwhile fails.
+    let args = [
+        "-C",
+        root,
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-uno",
+        "-z",
+    ];
+    let prefix = run_prefix(
+        git,
+        &args,
+        None,
+        None,
+        Duration::from_secs(10),
+        STATUS_BYTES,
+    )
+    .await
+    .ok()?;
+    match prefix.end {
+        End::Exited { success } => success.then_some(prefix.stdout),
+        // The record the cut split is left out: its path would be wrong.
+        End::Cut => {
+            let mut out = prefix.stdout;
+            out.truncate(out.rfind('\0').map_or(0, |at| at + 1));
+            Some(out)
+        }
+    }
 }
 
 /// Parses `git status --porcelain=v2 --branch -uno -z` output relative to
@@ -406,7 +437,10 @@ pub async fn read_worktree_diff(
     git: &Path,
     node: &WorktreeNodeView,
 ) -> Result<WorktreeDiffView, String> {
-    let primary = run(
+    // Four bytes hold any character, so a prefix this long holds
+    // `MAX_DIFF_CHARS` of them unless the diff is shorter.
+    let keep = 4 * MAX_DIFF_CHARS;
+    let primary = run_prefix(
         git,
         &[
             "-C",
@@ -421,33 +455,42 @@ pub async fn read_worktree_diff(
         None,
         None,
         Duration::from_secs(15),
+        keep,
     )
     .await?;
-    let raw = if primary.success {
-        primary.stdout
-    } else {
-        let fallback = run(
-            git,
-            &[
-                "-C",
-                &node.path,
-                "-c",
-                "core.quotePath=false",
-                "--no-optional-locks",
-                "diff",
-                "--unified=3",
-            ],
-            None,
-            None,
-            Duration::from_secs(15),
-        )
-        .await?;
-        if !fallback.success {
-            return Err(format!("git diff failed: {}", fallback.stderr.trim()));
+    // A diff cut at `keep` bytes is past `MAX_DIFF_CHARS`; it was printed, so
+    // `HEAD` exists and the fallback is not needed.
+    let (raw, cut) = match primary.end {
+        End::Exited { success: true } => (primary.stdout, false),
+        End::Cut => (primary.stdout, true),
+        End::Exited { success: false } => {
+            let fallback = run_prefix(
+                git,
+                &[
+                    "-C",
+                    &node.path,
+                    "-c",
+                    "core.quotePath=false",
+                    "--no-optional-locks",
+                    "diff",
+                    "--unified=3",
+                ],
+                None,
+                None,
+                Duration::from_secs(15),
+                keep,
+            )
+            .await?;
+            match fallback.end {
+                End::Exited { success: true } => (fallback.stdout, false),
+                End::Cut => (fallback.stdout, true),
+                End::Exited { success: false } => {
+                    return Err(format!("git diff failed: {}", fallback.stderr.trim()));
+                }
+            }
         }
-        fallback.stdout
     };
-    let truncated = raw.chars().count() > MAX_DIFF_CHARS;
+    let truncated = cut || raw.chars().count() > MAX_DIFF_CHARS;
     let clipped = clip(&raw, MAX_DIFF_CHARS);
     let files = parse_unified_diff(&clipped, &node.file_writers);
     Ok(WorktreeDiffView {
