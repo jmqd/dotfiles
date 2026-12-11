@@ -1598,6 +1598,78 @@ test("chat and review fetches recover from failure, follow up mid-flight updates
   assert.ok(app.doc.querySelector("#slot-0 > .slot-body")!.textContent.includes("made no commit"));
 });
 
+test("leaving a session aborts its conversation read, and live refreshes cap held turns without breaking paging back", async () => {
+  const g = sampleGraph();
+  let s1Signal: AbortSignal | undefined;
+  const transcript = Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, role: "user", text: `turn ${i}` }));
+  const grow = (count: number) => {
+    for (let i = 0; i < count; i += 1) {
+      const n = transcript.length;
+      transcript.push({ id: `t${n}`, role: "user", text: `turn ${n}` });
+    }
+  };
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/api/sessions/s1/conversation")) {
+        const signal = init?.signal as AbortSignal;
+        s1Signal = signal;
+        return new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      }
+      if (url.includes("/api/sessions/s2/conversation")) {
+        const before = new URL(url, "http://switchboard").searchParams.get("before");
+        const end = before ? transcript.findIndex((t) => t.id === before) : transcript.length;
+        const start = Math.max(0, end - 30);
+        const page = { turns: transcript.slice(start, end), earlier: start > 0 ? transcript[start].id : null };
+        return { ok: true, status: 200, json: async () => page };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  const body = () => app.doc.querySelector("#slot-0 > .slot-body")!;
+  const held = (expr: string) => vm.runInContext(`paneChat.${expr}`, app.page);
+
+  assert.ok(s1Signal, "s1's conversation read is in flight");
+  assert.equal(s1Signal.aborted, false);
+  vm.runInContext('openTarget({ type: "session", id: "s2", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  assert.equal(s1Signal.aborted, true, "leaving s1 aborts its conversation read");
+  assert.equal(held("key"), "live:s2");
+  assert.equal(held("failed"), null);
+  assert.doesNotMatch(body().textContent, /Could not read the conversation/);
+  assert.equal(held("turns.length"), 30);
+
+  const s2 = g.sessions.find((s) => s.id === "s2")!;
+  const refresh = async (count: number) => {
+    grow(count);
+    s2.modified += 1000;
+    vm.runInContext("render()", app.page);
+    await app.flushMicrotasks();
+  };
+  for (let round = 0; round < 15; round += 1) {
+    await refresh(20);
+    assert.ok(held("turns.length") <= 200, "live refreshes keep at most PANE_TURNS_MAX turns");
+  }
+  assert.equal(held("turns.length"), 200);
+  assert.equal(held("turns[0].id"), "t130");
+  assert.equal(held("earlier"), "t130", "trimming points paging back at the first kept turn");
+
+  // Paging back resumes right before the first kept turn, and the next live refresh keeps what it loaded.
+  const earlierBtn = body().querySelectorAll("button").find((b) => b.textContent === "Show earlier turns");
+  assert.ok(earlierBtn, "trimmed pane offers earlier turns");
+  earlierBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(held("turns.length"), 230);
+  assert.equal(held("turns[0].id"), "t100");
+  assert.equal(held("earlier"), "t100");
+  await refresh(20);
+  assert.equal(held("turns.length"), 250);
+  assert.equal(held("turns[0].id"), "t100");
+});
+
 test("a run of calls to one tool folds into one row, with paths relative to the session", async () => {
   const { page } = await bootApp();
   const call = (detail: string) => ({ kind: "tool", name: "read_file", detail, result: "ok", failed: false });
@@ -1759,14 +1831,23 @@ test("entity panes avoid refetches on unrelated graph ticks, preserve mid-fetch 
   await app.flushMicrotasks();
   assert.equal(svgCalls, 1, "links/acp SSE events must not refetch /graph.svg when version & filters are unchanged");
 
-  // 4. fullEntries bounded LRU stays <= 32.
-  vm.runInContext(
-    'for (let i = 0; i < 40; i += 1) cacheSet(fullEntries, `k${i}`, `v${i}`, FULL_ENTRIES_MAX);',
-    app.page,
-  );
+  // 4. fullEntries bounded LRU stays <= 32 entries and <= FULL_ENTRIES_CHARS_MAX characters.
+  vm.runInContext("for (let i = 0; i < 40; i += 1) cacheFullEntry(`k${i}`, `v${i}`);", app.page);
   assert.equal(vm.runInContext("fullEntries.size", app.page), 32);
   assert.equal(vm.runInContext('fullEntries.has("k0")', app.page), false);
   assert.equal(vm.runInContext('fullEntries.has("k39")', app.page), true);
+  vm.runInContext(
+    'cacheFullEntry("big1", "x".repeat(FULL_ENTRIES_CHARS_MAX / 2)); cacheFullEntry("big2", "x".repeat(FULL_ENTRIES_CHARS_MAX / 2))',
+    app.page,
+  );
+  assert.equal(vm.runInContext('fullEntries.has("big1") && fullEntries.has("big2")', app.page), true);
+  assert.equal(vm.runInContext('fullEntries.has("k39")', app.page), false, "oldest entries go once the size bound is passed");
+  vm.runInContext('cacheFullEntry("huge", "x".repeat(FULL_ENTRIES_CHARS_MAX + 1))', app.page);
+  assert.equal(
+    vm.runInContext('[...fullEntries.keys()].join(",")', app.page),
+    "huge",
+    "an entry over the bound on its own is kept, alone",
+  );
 
   // 5. Watch rail row updates when repeat / condition / target session title change.
   vm.runInContext('setRailMode("watches")', app.page);

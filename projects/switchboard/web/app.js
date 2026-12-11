@@ -258,6 +258,12 @@ const state = {
 };
 
 const FULL_ENTRIES_MAX = 32;
+/** Total characters `fullEntries` holds: one full entry can run to megabytes. */
+const FULL_ENTRIES_CHARS_MAX = 8_000_000;
+/** Turns a conversation pane keeps as live refreshes append. */
+const PANE_TURNS_MAX = 200;
+/** Turns a conversation pane keeps once the user paged back in it. */
+const PANE_TURNS_PAGED_MAX = 1000;
 const ENTITY_CACHE_MAX = 32;
 const SIGHTING_CACHE_MAX = 64;
 
@@ -2390,6 +2396,9 @@ function renderMainPane(container) {
 
   const key = `${target.scope}:${session.id}`;
   if (paneChat?.key !== key) {
+    // The old pane's conversation reads are of no use now; the daemon would
+    // keep reading the transcript for them.
+    paneChat?.abort.abort();
     paneChat = {
       key,
       seen: null,
@@ -2400,6 +2409,8 @@ function renderMainPane(container) {
       drawn: null,
       loading: false,
       earlierLoading: false,
+      turnsMax: PANE_TURNS_MAX,
+      abort: new AbortController(),
     };
   }
   const chat = paneChat;
@@ -2649,6 +2660,22 @@ function patchSessionPermissions(permHost, session) {
 
 // --- Conversation & Full-Entry Loading ---
 
+/**
+ * Holds the full text of an entry in `fullEntries`, evicting the least
+ * recently used past either the count or the character bound. An entry over
+ * the character bound on its own is still kept: the user just asked for it.
+ */
+function cacheFullEntry(key, text) {
+  cacheSet(fullEntries, key, text, FULL_ENTRIES_MAX);
+  let chars = 0;
+  for (const held of fullEntries.values()) chars += held.length;
+  while (chars > FULL_ENTRIES_CHARS_MAX && fullEntries.size > 1) {
+    const [oldest, held] = fullEntries.entries().next().value;
+    fullEntries.delete(oldest);
+    chars -= held.length;
+  }
+}
+
 async function refreshPaneChat(target, session) {
   const current = paneChat;
   if (!current || current.loading || current.seen === session.modified) return;
@@ -2659,6 +2686,7 @@ async function refreshPaneChat(target, session) {
   try {
     response = await fetch(
       `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}`,
+      { signal: current.abort.signal },
     );
     page = response.ok ? await response.json() : null;
   } catch {
@@ -2666,13 +2694,18 @@ async function refreshPaneChat(target, session) {
   } finally {
     current.loading = false;
   }
+  // A pane is aborted only once replaced, so an aborted read ends here too.
   if (paneChat !== current) return;
   if (page) {
     current.seen = requestedModified;
     current.failed = null;
     const at = current.turns?.findIndex((t) => t.id === page.turns[0]?.id) ?? -1;
     if (at > 0) {
-      current.turns = [...current.turns.slice(0, at), ...page.turns];
+      // Appends drop the oldest held turns past the pane's cap; `earlier`
+      // then names the first kept turn, so paging back resumes from there.
+      const from = Math.max(0, at + page.turns.length - current.turnsMax);
+      current.turns = [...current.turns.slice(from, at), ...page.turns];
+      if (from > 0) current.earlier = current.turns[0].id;
     } else {
       current.turns = page.turns;
       current.earlier = page.earlier;
@@ -2704,6 +2737,7 @@ async function loadEarlierTurns(target, session) {
   try {
     const response = await fetch(
       `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}&before=${encodeURIComponent(before)}`,
+      { signal: current.abort.signal },
     );
     page = response.ok ? await response.json() : null;
   } catch {
@@ -2713,8 +2747,12 @@ async function loadEarlierTurns(target, session) {
   }
   if (paneChat !== current) return;
   if (page && current.earlier === before) {
+    // Turns the user asked for are never trimmed here, and paging back lifts
+    // this pane's cap so live refreshes keep them until it holds
+    // `PANE_TURNS_PAGED_MAX`.
     current.turns = [...page.turns, ...(current.turns ?? [])];
     current.earlier = page.earlier;
+    current.turnsMax = PANE_TURNS_PAGED_MAX;
     current.turnsVersion += 1;
   }
   const latestSession =
@@ -2845,7 +2883,7 @@ function renderTurnNode(session, scope, turn, running, rerender) {
           );
           if (resp.ok) {
             const entry = await resp.json();
-            cacheSet(fullEntries, fullKey, entry.text, FULL_ENTRIES_MAX);
+            cacheFullEntry(fullKey, entry.text);
             fullEntriesVersion += 1;
             rerender();
           }
