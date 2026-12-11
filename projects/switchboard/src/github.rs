@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -79,10 +80,12 @@ pub struct Source {
     pub record: Value,
 }
 
+/// Every build copies the resolutions of the objects it shows; a source,
+/// with the GraphQL node it came from, is shared rather than copied.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Resolution {
-    Resolved(Box<Source>),
+    Resolved(Arc<Source>),
     Unresolved { reason: String },
 }
 
@@ -297,7 +300,7 @@ pub async fn resolve_batch(
                         }
                     } else {
                         match source(&repository[alias]) {
-                            Some(src) => Resolution::Resolved(Box::new(src)),
+                            Some(src) => Resolution::Resolved(Arc::new(src)),
                             None => Resolution::Unresolved {
                                 reason: "not found".into(),
                             },

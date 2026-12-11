@@ -3253,7 +3253,7 @@ impl Engine {
                                 let stored = StoredResolution {
                                     key,
                                     fetched_at: now,
-                                    resolution: Resolution::Resolved(Box::new(source)),
+                                    resolution: Resolution::Resolved(Arc::new(source)),
                                 };
                                 self.store.put_resolution(&stored).await?;
                                 self.marked.objects.insert(stored.key.clone(), now);
@@ -3275,7 +3275,7 @@ impl Engine {
                             let stored = StoredResolution {
                                 key,
                                 fetched_at: now,
-                                resolution: Resolution::Resolved(Box::new(source)),
+                                resolution: Resolution::Resolved(Arc::new(source)),
                             };
                             self.store.put_resolution(&stored).await?;
                             self.marked.objects.insert(stored.key.clone(), now);
@@ -3288,7 +3288,7 @@ impl Engine {
                             let stored = StoredResolution {
                                 key,
                                 fetched_at: now,
-                                resolution: Resolution::Resolved(Box::new(source)),
+                                resolution: Resolution::Resolved(Arc::new(source)),
                             };
                             self.store.put_resolution(&stored).await?;
                             self.marked.objects.insert(stored.key.clone(), now);
