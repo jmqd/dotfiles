@@ -137,7 +137,10 @@ fn base_mode_tolerates_non_utf8_files_in_the_diff() {
 #[test]
 fn overlapping_paths_report_each_file_once() {
     let dir = repo_with_changes();
-    let (code, stdout) = run(dir.path(), &["--check", "src", "src/untracked.rs"]);
+    let (code, stdout) = run(
+        dir.path(),
+        &["--check", "src/lib.rs", "src/untracked.rs", "src/lib.rs"],
+    );
     assert_eq!(code, 1);
     assert_eq!(stdout.lines().count(), 4);
 }
