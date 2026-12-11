@@ -947,6 +947,19 @@ mod tests {
     }
 
     #[test]
+    fn turns_before_an_entry_the_file_does_not_hold_are_none() {
+        let (_dir, path) = write(&[user("u1", None, "first"), says("a1", Some("u1"), "answer")]);
+        let page = read(&path, 10, Some("gone")).unwrap();
+        assert_eq!(
+            page,
+            Conversation {
+                turns: Vec::new(),
+                earlier: None,
+            }
+        );
+    }
+
+    #[test]
     fn an_entry_longer_than_a_chunk_inside_the_conversation_is_kept() {
         // Longer than what indexing holds in memory, and not at either end.
         let long = "b".repeat(3 * CARRY_BYTES);
