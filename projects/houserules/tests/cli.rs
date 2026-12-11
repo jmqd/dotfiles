@@ -107,6 +107,20 @@ fn whole_project_mode_reports_every_file() {
 }
 
 #[test]
+fn whole_project_mode_skips_unreadable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = repo_with_changes();
+    let data = dir.path().join("pgdata");
+    fs::create_dir(&data).expect("mkdir");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let (code, stdout) = run(dir.path(), &["--check"]);
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(code, 1);
+    assert_eq!(stdout.lines().count(), 4);
+}
+
+#[test]
 fn base_mode_fix_leaves_unchanged_lines_alone() {
     let dir = repo_with_changes();
     let (code, _) = run(dir.path(), &["--base", "HEAD"]);

@@ -128,6 +128,8 @@ fn collect_targets(cli: &Cli) -> Result<Vec<(PathBuf, ChangedLines)>, String> {
 }
 
 /// Rust files under `paths`, skipping anything git or `.ignore` files ignore.
+/// Unreadable entries, such as a database's data directory, are skipped
+/// with a warning: houserules could not read or fix files there anyway.
 fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
     let current = [PathBuf::from(".")];
     let paths = if paths.is_empty() {
@@ -143,7 +145,14 @@ fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
         }
 
         for entry in ignore::WalkBuilder::new(root).build() {
-            let entry = entry.map_err(|err| err.to_string())?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if is_permission_denied(&err) => {
+                    eprintln!("houserules: skipped, {err}");
+                    continue;
+                }
+                Err(err) => return Err(err.to_string()),
+            };
             let path = entry.path();
 
             if path.is_file() && is_rust(path) {
@@ -153,6 +162,11 @@ fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
     }
 
     Ok(files)
+}
+
+fn is_permission_denied(err: &ignore::Error) -> bool {
+    err.io_error()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 fn is_rust(path: &Path) -> bool {

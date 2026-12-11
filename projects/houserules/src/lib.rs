@@ -5,8 +5,8 @@
 //! lines, and applies their fixes.
 //!
 //! Rules cover only personal style. General tools such as rustfmt and
-//! clippy stay out: each repository pins its own versions, so run them
-//! first with the repository's toolchain, then run houserules.
+//! clippy stay out: each repository pins its own versions. Run houserules
+//! first, then the repository's tools, so they have the final word.
 
 pub mod diff;
 pub mod rules;
