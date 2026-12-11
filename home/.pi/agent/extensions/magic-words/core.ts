@@ -67,9 +67,9 @@ export type MagicKeywordRuntime = {
 const FLAKENOSIS_NOTICE = [
 	"The user invoked the `flakenosis` keyword to triage a failing CI job (from any link or context in their message or conversation).",
 	"",
-	"Investigate the CI job failure and determine whether it is a flake or a real issue caused by this PR:",
-	"- If it is a flake: diagnose the issue, identify the root cause, and fix the flakiness.",
-	"- If it is a real issue caused by this PR: diagnose the issue, identify the root cause, and suggest a fix to address it.",
+	"Investigate the CI job failure, find its root cause, and decide whether it is a flake or a real issue caused by this PR:",
+	"- If it is a flake, fix the flakiness.",
+	"- If this PR caused it, suggest a fix.",
 ].join("\n");
 
 const PERFHUNT_NOTICE = [
@@ -96,16 +96,16 @@ const PRVET_NOTICE = [
 	"The user invoked the `prvet` keyword for a local-only PR code review and ship-readiness check (for the linked or numbered PR, or the current branch if none is named).",
 	"",
 	"- Inspect the real diff and surrounding code locally. Do not post, reply to, approve, or comment on GitHub.",
-	"- Check: (a) correctness, edge cases, and regressions (verify claims in the PR description); (b) clean, misuse-resistant abstractions and readability; (c) backwards compatibility or migration impact; (d) whether any failing CI jobs relate to this PR; and (e) whether it is ready to solicit for review or merge.",
+	"- Check: (a) correctness, edge cases, and regressions (verify claims in the PR description); (b) clean, misuse-resistant abstractions and readability; (c) backwards compatibility or migration impact; (d) whether any failing CI jobs relate to this PR; and (e) whether it is ready for review or merge.",
 	"- Report high-signal findings ordered by severity with concrete `file:line` references and fixes, plus a clear ship/hold verdict.",
 ].join("\n");
 
 const RETROAUDIT_NOTICE = [
 	"The user invoked the `retroaudit` keyword to audit recent commits (using any time window or rev range in their message, defaulting to the past 24 hours).",
 	"",
-	"- Inspect the commits in scope for correctness bugs, logic regressions, bad design choices, and high-confidence issues worth fixing.",
+	"- Inspect the commits in scope for correctness bugs, logic regressions, and bad design choices.",
 	"- Confirm each finding is still present in current `HEAD` before acting (skip issues already resolved by later commits).",
-	"- Focus on high-confidence, material issues rather than nits. Verify and commit each high-confidence fix cleanly as you go (unless the user asked for a report only).",
+	"- Focus on high-confidence, material issues rather than nits. Verify and commit each fix cleanly as you go (unless the user asked for a report only).",
 ].join("\n");
 
 const REPOMAID_NOTICE = [
@@ -134,7 +134,7 @@ const TESTRIGOR_NOTICE = [
 const TOKENBURN_NOTICE = [
 	"The user invoked the `tokenburn` keyword for a thorough autonomous sweep aimed at high-confidence, high-value improvements across this repository (or any focus area or budget the user gave).",
 	"",
-	"- Systematically inspect the codebase for concrete, high-confidence wins: correctness bugs, measurable performance improvements, structural simplifications, and missing high-value regression tests.",
+	"- Inspect the codebase for correctness bugs, measurable performance improvements, structural simplifications, and missing high-value regression tests.",
 	"- Prioritize strictly by impact and confidence; skip speculative refactors, churn, or low-signal nits.",
 	"- Verify every fix with the relevant tests and checks, and make one clean, focused commit per verified improvement as you go.",
 ].join("\n");
@@ -152,7 +152,7 @@ const PRTRIAGE_NOTICE = [
 	"   3. Small follow-ups: `BEHIND`, unresolved threads, changes requested, or a flaky or unrelated CI failure.",
 	"   4. Blocked: merge conflicts (`DIRTY`) or a CI failure caused by the PR.",
 	"   5. Drafts: rank them among themselves by the same rules.",
-	"4. Output one Markdown table: `#` (rank), `PR` (`[repo#number](url)` plus short title), `State` (draft or ready, merge state), `CI` (pass, fail with failing check names, pending, or none), `Reviews` (decision and reviewers), `Threads` (unresolved, owed by author), `Age` (days since update), and `Next action` (the one concrete step that moves it toward merge). Put mergeable PRs first. Follow the table with a short list of the highest-leverage actions across all PRs, pointing to `flakenosis <job-url>` for flaky failures and `prvet <pr-url>` for PRs worth a review pass.",
+	"4. Output one Markdown table: `#` (rank), `PR` (`[repo#number](url)` plus short title), `State` (draft or ready, merge state), `CI` (pass, fail with failing check names, pending, or none), `Reviews` (decision and reviewers), `Threads` (unresolved, owed by author), `Age` (days since update), and `Next action` (the one concrete step that moves it toward merge). Follow the table with a short list of the highest-leverage actions across all PRs, pointing to `flakenosis <job-url>` for flaky failures and `prvet <pr-url>` for PRs worth a review pass.",
 	"",
 	"Stay read-only: never comment, review, resolve, rerun, push, merge, or change labels or draft state unless the user explicitly asks in this message.",
 ].join("\n");

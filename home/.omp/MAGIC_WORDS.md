@@ -1,6 +1,6 @@
 # OMP custom magic words
 
-Standalone prose keywords recognized by the [`magic-words`](../.pi/agent/extensions/magic-words/core.ts) extension. Each word gets animated gradient highlighting in `omp`, skips code blocks and URLs, and injects a hidden notice before the turn (the same way `workflowz` works).
+Standalone prose keywords recognized by the [`magic-words`](../.pi/agent/extensions/magic-words/core.ts) extension. In `omp`, each word gets animated gradient highlighting and, like `workflowz`, injects a hidden notice before the turn. Words inside code, paths and URLs are ignored.
 
 | Word | What it does | Example |
 | :--- | :--- | :--- |
@@ -19,5 +19,5 @@ Standalone prose keywords recognized by the [`magic-words`](../.pi/agent/extensi
 
 Notes:
 - Words compose with each other and built-in `omp` keywords (for example, `flakenosis prvet <url>` or `perfhunt src/solver workflowz`).
-- Run `/magicwords` inside `omp` to print this table anytime (local only, zero tokens).
+- Run `/magicwords` inside `omp` to print this table (local only, zero tokens).
 - Works in interactive TUI, Switchboard live terminal prompts, `omp acp`, RPC, and `omp -p`.
