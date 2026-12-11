@@ -1,9 +1,9 @@
 [package]
-name = "blankline-fmt"
+name = "houserules"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Insert a blank line after multi-line block statements in Rust code"
+description = "Check and fix code against personal house rules"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

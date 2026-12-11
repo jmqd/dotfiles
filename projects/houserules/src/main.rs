@@ -6,18 +6,18 @@ use std::{
     process::ExitCode,
 };
 
-use blankline_fmt::{
-    diff::{self, ChangedLines},
-    find_gaps, insert_blank_lines,
-};
 use clap::Parser;
+use houserules::{
+    Finding, Rule,
+    diff::{self, ChangedLines},
+};
 
-/// Insert a blank line after multi-line `if`, `match`, loop, `unsafe`, and
-/// `let … else` statements that run straight into the next line of code.
+/// Check and fix code against house rules. Runs every rule unless --only
+/// picks some.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Report missing blank lines and exit 1 instead of fixing them.
+    /// Report findings and exit 1 instead of fixing them.
     #[arg(long)]
     check: bool,
 
@@ -27,17 +27,42 @@ struct Cli {
     #[arg(long, value_name = "REV")]
     base: Option<String>,
 
+    /// Run only this rule; repeat for several. Defaults to every rule.
+    #[arg(long = "only", value_name = "RULE", value_parser = parse_rule)]
+    only: Vec<Rule>,
+
     /// Files or directories. Defaults to the current directory, or to the
     /// whole repository with --base.
     paths: Vec<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Check,
+    Fix,
+}
+
+fn parse_rule(name: &str) -> Result<Rule, String> {
+    Rule::from_name(name).ok_or_else(|| {
+        let known: Vec<_> = Rule::ALL.iter().map(|rule| rule.name()).collect();
+        format!("unknown rule; known rules: {}", known.join(", "))
+    })
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.only.sort();
+    cli.only.dedup();
+    let mode = if cli.check { Mode::Check } else { Mode::Fix };
+    let rules = if cli.only.is_empty() {
+        Rule::ALL
+    } else {
+        &cli.only[..]
+    };
     let targets = match collect_targets(&cli) {
         Ok(targets) => targets,
         Err(message) => {
-            eprintln!("blankline-fmt: {message}");
+            eprintln!("houserules: {message}");
             return ExitCode::from(2);
         }
     };
@@ -46,36 +71,38 @@ fn main() -> ExitCode {
         .and_then(fs::canonicalize)
         .unwrap_or_default();
     let mut failed = false;
-    let mut gap_count = 0;
-    let mut file_count = 0;
+    let mut reported = 0;
+    let mut fixed = 0;
+    let mut fixed_files = 0;
     for (path, changed) in &targets {
         let shown = path.strip_prefix(&cwd).unwrap_or(path).display();
-        match process(path, changed, cli.check) {
-            Ok(lines) if lines.is_empty() => {}
-            Ok(lines) => {
-                if cli.check {
-                    for line in &lines {
-                        println!("{shown}:{line}: missing blank line after block");
-                    }
+        match process(path, changed, rules, mode) {
+            Ok(outcome) => {
+                for finding in &outcome.unfixed {
+                    println!(
+                        "{shown}:{}: {}: {}",
+                        finding.line, finding.rule, finding.message
+                    );
                 }
 
-                gap_count += lines.len();
-                file_count += 1;
+                reported += outcome.unfixed.len();
+                fixed += outcome.fixed;
+                fixed_files += usize::from(outcome.fixed > 0);
             }
             Err(message) => {
-                eprintln!("blankline-fmt: {shown}: {message}");
+                eprintln!("houserules: {shown}: {message}");
                 failed = true;
             }
         }
     }
 
-    if !cli.check && gap_count > 0 {
-        eprintln!("blankline-fmt: inserted {gap_count} blank lines in {file_count} files");
+    if fixed > 0 {
+        eprintln!("houserules: fixed {fixed} findings in {fixed_files} files");
     }
 
     if failed {
         ExitCode::from(2)
-    } else if cli.check && gap_count > 0 {
+    } else if reported > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -128,19 +155,41 @@ fn is_rust(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "rs")
 }
 
-/// Returns the line of each gap found; fixes them unless `check_only`.
-fn process(path: &Path, changed: &ChangedLines, check_only: bool) -> Result<Vec<u32>, String> {
-    let source = fs::read_to_string(path).map_err(|err| err.to_string())?;
-    let gaps: Vec<_> = find_gaps(&source)
-        .map_err(|err| format!("skipped, {err}"))?
-        .into_iter()
-        .filter(|gap| changed.touches(gap.block_end_line, gap.next_line))
-        .collect();
-    if !check_only && !gaps.is_empty() {
-        write_atomically(path, &insert_blank_lines(&source, &gaps))?;
-    }
+struct Outcome {
+    /// Findings left in the file: all of them in check mode, the ones
+    /// without a fix in fix mode.
+    unfixed: Vec<Finding>,
+    fixed: usize,
+}
 
-    Ok(gaps.iter().map(|gap| gap.block_end_line).collect())
+fn process(
+    path: &Path,
+    changed: &ChangedLines,
+    rules: &[Rule],
+    mode: Mode,
+) -> Result<Outcome, String> {
+    let source = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let findings =
+        houserules::check(&source, rules, changed).map_err(|err| format!("skipped, {err}"))?;
+    match mode {
+        Mode::Check => Ok(Outcome {
+            unfixed: findings,
+            fixed: 0,
+        }),
+        Mode::Fix => {
+            let (fixable, unfixed): (Vec<_>, Vec<_>) = findings
+                .into_iter()
+                .partition(|finding| finding.edit.is_some());
+            if !fixable.is_empty() {
+                write_atomically(path, &houserules::apply_fixes(&source, &fixable))?;
+            }
+
+            Ok(Outcome {
+                unfixed,
+                fixed: fixable.len(),
+            })
+        }
+    }
 }
 
 fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {

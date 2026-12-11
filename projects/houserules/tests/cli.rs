@@ -68,7 +68,7 @@ fn repo_with_changes() -> tempfile::TempDir {
 }
 
 fn run(repo: &Path, args: &[&str]) -> (i32, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_blankline-fmt"))
+    let output = Command::new(env!("CARGO_BIN_EXE_houserules"))
         .args(args)
         .current_dir(repo)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -86,9 +86,9 @@ fn base_mode_reports_only_changed_lines_and_untracked_files() {
     assert_eq!(code, 1);
     assert_eq!(
         stdout,
-        "src/lib.rs:11: missing blank line after block\n\
-         src/lib.rs:18: missing blank line after block\n\
-         src/untracked.rs:4: missing blank line after block\n"
+        "src/lib.rs:11: blanklines: missing blank line after block\n\
+         src/lib.rs:18: blanklines: missing blank line after block\n\
+         src/untracked.rs:4: blanklines: missing blank line after block\n"
     );
 }
 
@@ -99,10 +99,10 @@ fn whole_project_mode_reports_every_file() {
     assert_eq!(code, 1);
     assert_eq!(
         stdout,
-        "src/lib.rs:4: missing blank line after block\n\
-         src/lib.rs:11: missing blank line after block\n\
-         src/lib.rs:18: missing blank line after block\n\
-         src/untracked.rs:4: missing blank line after block\n"
+        "src/lib.rs:4: blanklines: missing blank line after block\n\
+         src/lib.rs:11: blanklines: missing blank line after block\n\
+         src/lib.rs:18: blanklines: missing blank line after block\n\
+         src/untracked.rs:4: blanklines: missing blank line after block\n"
     );
 }
 
@@ -143,4 +143,22 @@ fn overlapping_paths_report_each_file_once() {
     );
     assert_eq!(code, 1);
     assert_eq!(stdout.lines().count(), 4);
+}
+
+#[test]
+fn selecting_a_rule_runs_it_once() {
+    let dir = repo_with_changes();
+    let (code, stdout) = run(
+        dir.path(),
+        &["--check", "--only", "blanklines", "--only", "blanklines"],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(stdout.lines().count(), 4);
+}
+
+#[test]
+fn unknown_rule_is_rejected() {
+    let dir = repo_with_changes();
+    let (code, _) = run(dir.path(), &["--check", "--only", "no-such-rule"]);
+    assert_eq!(code, 2);
 }

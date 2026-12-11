@@ -203,7 +203,7 @@
 
           agent-feedback = pkgs.callPackage ./projects/agent-feedback { inherit rustPlatform; };
 
-          blankline-fmt = pkgs.callPackage ./projects/blankline-fmt { inherit rustPlatform; };
+          houserules = pkgs.callPackage ./projects/houserules { inherit rustPlatform; };
 
           omp-phone = pkgs.callPackage ./projects/omp-phone { inherit rustPlatform; };
 
@@ -308,10 +308,10 @@
             { home.packages = [ local.antigravity-cli ]; }
             (lib.mkIf config.jmq.packageSets.customCli.enable {
               home.packages = [
-                local.blankline-fmt
                 local.claude-code
                 local.flow
                 local.gemini-cli
+                local.houserules
                 pkgs.gws
                 local.notion-cli
                 local.oracle
@@ -806,13 +806,13 @@
           packages = {
             agent-feedback = local.agent-feedback;
             antigravity-cli = antigravityCliPkg;
-            blankline-fmt = local.blankline-fmt;
             claude-code = claudeCodePkg;
             flow = flowPkg;
             gemini-cli = geminiCliPkg;
             gogcli = pkgs.gogcli;
             googleworkspace-cli = pkgs.gws;
             home-manager = home-manager.packages.${system}.home-manager;
+            houserules = local.houserules;
             notion-cli = notionCliPkg;
             omp = piPkg;
             omp-phone = local.omp-phone;
@@ -841,7 +841,6 @@
           checks = {
             agent-feedback = local.agent-feedback;
             antigravity-cli = antigravityCliPkg;
-            blankline-fmt = local.blankline-fmt;
             bootstrap-rust-tests = bootstrapRustTests;
             claude-code = claudeCodePkg;
             clean-stale-tests = cleanStaleTests;
@@ -850,6 +849,7 @@
             googleworkspace-cli = pkgs.gws;
             git-clean-stale-tests = gitCleanStaleTests;
             hm-switch-tests = hmSwitchTests;
+            houserules = local.houserules;
             magic-words-tests = magicWordsTests;
             nixfmt = nixfmtCheck;
             notion-cli = notionCliPkg;

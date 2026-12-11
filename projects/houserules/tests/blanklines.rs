@@ -1,9 +1,12 @@
-use blankline_fmt::{find_gaps, insert_blank_lines};
+use houserules::{Rule, apply_fixes, check, diff::ChangedLines};
 use proptest::prelude::*;
 
+fn findings(source: &str) -> Vec<houserules::Finding> {
+    check(source, &[Rule::Blanklines], &ChangedLines::All).expect("test input parses")
+}
+
 fn fix(source: &str) -> String {
-    let gaps = find_gaps(source).expect("test input parses");
-    insert_blank_lines(source, &gaps)
+    apply_fixes(source, &findings(source))
 }
 
 #[test]
@@ -200,8 +203,9 @@ fn crlf_files_keep_crlf_line_endings() {
 
 #[test]
 fn source_with_syntax_errors_is_refused() {
-    let err = find_gaps("fn f() {\n    if a {\n}\n").expect_err("unbalanced braces");
-    assert!(err.line >= 1);
+    let err = check("fn f() {\n    if a {\n}\n", Rule::ALL, &ChangedLines::All)
+        .expect_err("unbalanced braces");
+    assert_eq!(err.rule, Rule::Blanklines);
 }
 
 /// Statements a generated function body is built from. Each is a complete,
@@ -262,7 +266,7 @@ proptest! {
         prop_assert_eq!(without_blank_lines(&fixed), without_blank_lines(&source));
         prop_assert_eq!(
             fixed.lines().count(),
-            source.lines().count() + find_gaps(&source).expect("parses").len()
+            source.lines().count() + findings(&source).len()
         );
     }
 }

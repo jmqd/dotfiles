@@ -4,7 +4,7 @@
   git,
 }:
 rustPlatform.buildRustPackage {
-  pname = "blankline-fmt";
+  pname = "houserules";
   version = "0.1.0";
 
   src = lib.fileset.toSource {
@@ -22,8 +22,8 @@ rustPlatform.buildRustPackage {
   nativeCheckInputs = [ git ];
 
   meta = {
-    description = "Insert a blank line after multi-line block statements in Rust code";
-    mainProgram = "blankline-fmt";
+    description = "Check and fix code against personal house rules";
+    mainProgram = "houserules";
     license = lib.licenses.mit;
     platforms = lib.platforms.unix;
   };
