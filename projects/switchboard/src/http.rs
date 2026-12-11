@@ -183,6 +183,9 @@ pub struct Shared {
     pub snapshot: RwLock<Arc<Snapshot>>,
     /// The history list as last built; object lookups in it refer to this.
     pub history: RwLock<Option<CachedHistory>>,
+    /// Held while the history list is built, so that callers who need it
+    /// at once wait for one build instead of queueing one each.
+    pub history_build: tokio::sync::Mutex<()>,
     pub version: watch::Sender<u64>,
     pub jobs: mpsc::Sender<Job>,
     /// `Host` header values that name this server.
@@ -305,6 +308,17 @@ impl Shared {
                 .as_ref()
                 .map(|cached| Arc::clone(&cached.snapshot)),
         }
+    }
+
+    /// The cached history list, when it was built at the live version.
+    fn current_history(&self) -> Option<Arc<Snapshot>> {
+        let live_version = self.live().graph.version;
+        self.history
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|cached| cached.version == Some(live_version))
+            .map(|cached| Arc::clone(&cached.snapshot))
     }
 
     /// Marks any cached history snapshot stale so the next lookup refreshes it
@@ -650,22 +664,12 @@ async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQu
 
 /// Sessions that are not open and were written within the history window.
 async fn history(State(shared): State<Arc<Shared>>) -> Response {
-    let live_version = shared.live().graph.version;
-    let (reply, answer) = oneshot::channel();
-    if shared.jobs.send(Job::History { reply }).await.is_err() {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
-    }
-    match answer.await {
-        Ok(Ok(snapshot)) => {
-            let body = Json(&snapshot.graph).into_response();
-            *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedHistory {
-                version: Some(live_version),
-                snapshot,
-            });
-            body
+    match ensure_history(&shared).await {
+        Ok(snapshot) => Json(&snapshot.graph).into_response(),
+        Err(HistoryError::Failed(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
+        Err(HistoryError::ShuttingDown) => {
+            failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down")
         }
-        Ok(Err(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
-        Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
     }
 }
 
@@ -1373,34 +1377,38 @@ async fn command(shared: &Shared, id: &str, order: Order) -> Response {
     }
 }
 
-async fn refresh_history(shared: &Shared) -> Option<Arc<Snapshot>> {
+enum HistoryError {
+    ShuttingDown,
+    Failed(String),
+}
+
+/// The history list at the live version: the cached one, else one built
+/// now. Each build holds every session of the history window, so one runs
+/// at a time, and whoever waited for it takes its result.
+async fn ensure_history(shared: &Shared) -> Result<Arc<Snapshot>, HistoryError> {
+    if let Some(cached) = shared.current_history() {
+        return Ok(cached);
+    }
+    let _building = shared.history_build.lock().await;
+    if let Some(cached) = shared.current_history() {
+        return Ok(cached);
+    }
     let live_version = shared.live().graph.version;
     let (reply, answer) = oneshot::channel();
-    shared.jobs.send(Job::History { reply }).await.ok()?;
-    let built = answer.await.ok()?.ok()?;
+    shared
+        .jobs
+        .send(Job::History { reply })
+        .await
+        .map_err(|_| HistoryError::ShuttingDown)?;
+    let built = answer
+        .await
+        .map_err(|_| HistoryError::ShuttingDown)?
+        .map_err(HistoryError::Failed)?;
     *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedHistory {
         version: Some(live_version),
         snapshot: Arc::clone(&built),
     });
-    Some(built)
-}
-
-/// Returns the cached history snapshot when it matches the current live
-/// version, rebuilding it otherwise. The boolean reports whether this call
-/// rebuilt history from the engine.
-async fn ensure_history(shared: &Shared) -> Option<(Arc<Snapshot>, bool)> {
-    let live_version = shared.live().graph.version;
-    if let Some(existing) = shared
-        .history
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|cached| cached.version == Some(live_version))
-        .map(|cached| Arc::clone(&cached.snapshot))
-    {
-        return Some((existing, false));
-    }
-    refresh_history(shared).await.map(|snap| (snap, true))
+    Ok(built)
 }
 
 fn infer_harness_from_id(id: &str) -> HarnessKind {
@@ -1422,15 +1430,8 @@ async fn with_session<T>(shared: &Shared, id: &str, read: impl Fn(&SessionView) 
     if let Some(view) = shared.live().graph.sessions.iter().find(|s| s.id == id) {
         return Some(read(view));
     }
-    let (hist, fresh) = ensure_history(shared).await?;
-    if let Some(view) = hist.graph.sessions.iter().find(|s| s.id == id) {
-        return Some(read(view));
-    }
-    if !fresh {
-        let hist = refresh_history(shared).await?;
-        return hist.graph.sessions.iter().find(|s| s.id == id).map(read);
-    }
-    None
+    let hist = ensure_history(shared).await.ok()?;
+    hist.graph.sessions.iter().find(|s| s.id == id).map(read)
 }
 
 async fn lookup_session_meta(
@@ -2118,20 +2119,12 @@ async fn snapshot_of(shared: &Shared, id: &str) -> Option<Arc<Snapshot>> {
     if live.graph.sessions.iter().any(|s| s.id == id) {
         return Some(live);
     }
-    let (hist, fresh) = ensure_history(shared).await?;
-    if hist.graph.sessions.iter().any(|s| s.id == id) {
-        return Some(hist);
-    }
-    if !fresh {
-        let hist = refresh_history(shared).await?;
-        return hist
-            .graph
-            .sessions
-            .iter()
-            .any(|s| s.id == id)
-            .then_some(hist);
-    }
-    None
+    let hist = ensure_history(shared).await.ok()?;
+    hist.graph
+        .sessions
+        .iter()
+        .any(|s| s.id == id)
+        .then_some(hist)
 }
 
 /// What became of the message a verdict sends the session that wrote the

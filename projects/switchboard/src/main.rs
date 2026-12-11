@@ -1565,6 +1565,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let shared = Arc::new(http::Shared {
         snapshot: RwLock::new(first),
         history: RwLock::new(None),
+        history_build: tokio::sync::Mutex::new(()),
         version,
         jobs,
         hosts: [HOST_NAME, "localhost", "127.0.0.1", "[::1]"]
