@@ -141,6 +141,23 @@ fn base_mode_rejects_unknown_revision() {
 }
 
 #[test]
+fn base_mode_before_first_commit_covers_every_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path();
+    git(repo, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(repo.join("staged.rs"), OLD_VIOLATION).expect("write");
+    fs::write(repo.join("untracked.rs"), NEW_VIOLATION).expect("write");
+    git(repo, &["add", "staged.rs"]);
+    let (code, stdout) = run(repo, &["--check", "--base", "HEAD"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
+        "staged.rs:4: blanklines: missing blank line after block\n\
+         untracked.rs:4: blanklines: missing blank line after block\n"
+    );
+}
+
+#[test]
 fn base_mode_tolerates_non_utf8_files_in_the_diff() {
     let dir = repo_with_changes();
     let (code, stdout) = run(dir.path(), &["--check", "--base", "HEAD", "."]);

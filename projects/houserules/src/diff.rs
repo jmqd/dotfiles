@@ -36,8 +36,9 @@ impl std::error::Error for GitError {}
 
 /// Files changed between the merge base of `base` and `HEAD` and the working
 /// tree, plus untracked files, keyed by absolute path. Deleted files are
-/// left out. `pathspecs` limits the result; empty means every Rust file in
-/// the repository.
+/// left out. Before the first commit every file is new, so every tracked
+/// and untracked file counts as wholly changed. `pathspecs` limits the
+/// result; empty means every Rust file in the repository.
 pub fn changed_since(
     base: &str,
     pathspecs: &[PathBuf],
@@ -49,6 +50,25 @@ pub fn changed_since(
     } else {
         pathspecs
     };
+
+    if !has_commits()? {
+        let files = git(
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+            ],
+            pathspecs,
+        )?;
+        return Ok(files
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| (root.join(path), ChangedLines::All))
+            .collect());
+    }
 
     let patch = git(
         &[
@@ -88,6 +108,17 @@ pub fn changed_since(
     }
 
     Ok(changed)
+}
+
+/// Whether `HEAD` names a commit; false on an unborn branch.
+fn has_commits() -> Result<bool, GitError> {
+    let status = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|err| GitError(format!("cannot run git: {err}")))?;
+
+    Ok(status.success())
 }
 
 /// Runs git with `pathspecs` after `--`; an empty slice passes neither.
