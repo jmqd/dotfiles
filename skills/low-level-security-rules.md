@@ -1,6 +1,6 @@
 # Low-Level Security Rules
 
-Rules for memory safety and other low-level security in systems code. Each rule cites its source. Statistics are dated and come from the authors' own products, so treat them as evidence of direction, not as constants. Compiler flags and version numbers change; check them against your toolchain.
+Rules for memory safety and other low-level security in systems code. Each rule cites its source. Statistics are dated, so treat them as evidence of direction, not as constants. Compiler flags and version numbers change; check them against your toolchain.
 
 This file covers one process and its trust boundaries with the kernel, other processes, and foreign code. Protocol design, authentication, web security and network-service hardening are in [high-level-security-rules.md](high-level-security-rules.md).
 
@@ -62,7 +62,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 10. **THREAT-10** **Trust a source only on cryptographic proof.** A trustworthy source is one you "can cryptographically prove" comes from an entity you trust. A common pattern delivers a hash over a trusted channel and the content over an untrusted one [4 §Verifying The Trustworthiness Of A Source].
 11. **THREAT-11** **Remove bug classes, not single bugs.** Attackers reuse known patterns. After Chrome deployed a use-after-free mitigation, "in 2023 there were no use-after-free vulnerabilities exploited in Chrome for the first time since we began seeing Chrome zero days in-the-wild" [25].
 12. **THREAT-12** **Mitigations raise cost; they do not fix the bug.** A useful mitigation makes attackers "chain additional vulnerabilities, or invent a novel bypass technique" [7 §Exploit Mitigations]. "Compiler options hardening is not a silver bullet" [16].
-13. **THREAT-13** **A defense ships only if it is cheap and has no false positives.** Techniques with overhead "larger than roughly 10% do not tend to gain wide adoption", and "causing faults in normal operation is unacceptable in production environments" [1 §IV]. Prefer defenses that are on by default and need no opt-in [17].
+13. **THREAT-13** **Defenses that are slow or break normal operation rarely ship.** Techniques with overhead "larger than roughly 10% do not tend to gain wide adoption", and "causing faults in normal operation is unacceptable in production environments" [1 §IV]. Prefer defenses that are on by default [17].
 14. **THREAT-14** *(Rust)* **Safe does not mean correct.** Safe Rust still allows deadlocks, race conditions, memory leaks and integer overflow [18 what-unsafe-does][19 guarantees]. Keep resource exhaustion and logic races in the threat model.
 
 ## 1. Architecture, privilege and trust boundaries
@@ -74,7 +74,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 3. **ARCH-3** **Normalize complex formats into a trivial one before they cross into higher privilege.** Decode an image in the sandbox and pass raw pixels and dimensions. Then a compromised sandbox can only feed "a simple, plausibly-safe parser" [4 §Normalization].
 4. **ARCH-4** **Keep parsers that run without user interaction out of the kernel.** A video-parameter overflow became remotely reachable when a kernel driver was used for "thumbnailing of incoming images in iMessage". The suggested fix was "removing the H.264 parameter parsing code from the kernel and running it in a lower-privileged context" [20 CVE-2022-22675].
 5. **ARCH-5** **Reduce the code an attacker can reach.** "The most fundamental defense against security exploits is to reduce the areas of the kernel that can be used to redirect execution" [17 §Attack Surface Reduction]. Filter entry points, and never let an unprivileged user load new code [17]. Keep the most privileged process small: "it has all the secrets" [14]. Do not add ad hoc message channels into it; each one "presents a risk of a sandbox escape" [15].
-6. **ARCH-6** **Know the limits of sandboxing.** "The process is the smallest unit of isolation, but processes are not cheap" [5]. Reusing a sandbox across requests weakens it [7]. Fix bugs at the source where you can.
+6. **ARCH-6** **Know the limits of sandboxing.** "The process is the smallest unit of isolation, but processes are not cheap" [5]. Reusing a sandbox across requests weakens it [7].
 
 ### Messages across a privilege boundary
 
@@ -93,7 +93,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 
 ## 2. Language choice and safe-coding strategy
 
-1. **LANG-1** **Only complete memory safety stops every exploit type.** "Enforcing Memory Safety stops all memory corruption exploits. For complete Memory Safety, both spatial and temporal errors must be prevented without false negatives" [1 §VI]. Every weaker policy leaves a named gap.
+1. **LANG-1** **Only complete memory safety stops every exploit type.** "Enforcing Memory Safety stops all memory corruption exploits. For complete Memory Safety, both spatial and temporal errors must be prevented without false negatives" [1 §VI].
 2. **LANG-2** **Write new code in a memory-safe language first.** Vulnerabilities concentrate in new code: "5-year-old code has a 3.4x (using lifetimes from the study) to 7.4x (using lifetimes observed in Android and Chromium) lower vulnerability density than new code". Memory-safety issues fell from 76% of Android vulnerabilities in 2019 to 24% in 2024 [6].
 3. **LANG-3** **Prefer interoperability to rewrites.** "We do not need to throw away or rewrite all our existing memory-unsafe code" [6]. Replace components one at a time, so that "security improvements are delivered continuously" [7].
 4. **LANG-4** **Make unsafe constructs an opt-in that the compiler enforces.** "Unsafe constructs should cause a compile-time error unless a portion of code is explicitly opted into the unsafe subset" [7 §Safe-by-default, unsafe-by-exception]. In Rust, put `#![forbid(unsafe_code)]` at the crate root unless `unsafe` is justified [19 LANG-UNSAFE][18 safe-unsafe-meaning].
@@ -150,7 +150,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 4. **INT-4** **Choose the overflow behavior on purpose: trap, saturate or wrap.** Use a checked cast that crashes on an out-of-range value for sizes and indices, and "do not perform manual conversions using the comparison operators" [11]. In Rust, plain operators wrap silently in release builds, so use `checked_*`, `saturating_*` or `wrapping_*` wherever overflow is possible [19 LANG-ARITH].
 5. **INT-5** *(Rust)* **Prefer checked conversions to `as`.** "If a cast triggers some subtle corner case no indication will be given that this occurred" [18 casts]. Debug overflow checks do not cover `as` casts [29 /docs/languages/rust/dynamic-analysis/].
 6. **INT-6** **Use explicitly sized integers across process and language boundaries.** "Across any process boundary, use explicitly sized integer types", and range-check values that cross languages [10].
-7. **INT-7** *(C/C++)* **Compute allocation sizes from the pointed-to type.** Use `sizeof *p`, not a hand-written type, and overflow-check the count [2 MEM35-C]. In Rust, `Layout::array` does both checks [18 vec/vec-alloc].
+7. **INT-7** **Compute allocation sizes from the pointed-to type.** Use `sizeof *p`, not a hand-written type, and overflow-check the count [2 MEM35-C]. In Rust, `Layout::array` does both checks [18 vec/vec-alloc].
 8. **INT-8** *(C/C++)* **Use unsigned bytes for binary data.** With a signed `char`, a length byte of 255 becomes -1, and the code performs "a (size_t)-1 memcpy into that buffer" [26 §Use unsigned bytes to represent binary data].
 9. **INT-9** **Guard division against zero and against the minimum value divided by -1** [2 INT33-C]. Keep shift counts below the operand's width, and in C cast narrow operands to an unsigned type before shifting [2 INT34-C][26 §Always typecast shifted values].
 10. **INT-10** *(GCC/Clang)* **Turn on conversion warnings and fix those that feed sizes and indices first.** "Integer signedness or truncation errors can cause buffer overflows" [16 -Wconversion].
@@ -178,7 +178,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 1. **UB-1** *(C/C++)* **The optimizer assumes undefined behavior never happens, and deletes checks that depend on it.** Signed overflow is the common case: compilers "may simply assume that signed integers never overflow and may generate object code accordingly" [2 INT32-C]. In one example a carry computation vanished: "The additions are gone!" [27 §Compiler Woes]. Check operands before the operation, and do wrapping arithmetic on unsigned types.
 2. **UB-2** *(C/C++)* **Check a pointer for null before the first dereference.** After a dereference the compiler may remove a later null check: in one kernel bug it "presumed that dev is not null, and threw away the code" [16 -fno-delete-null-pointer-checks]. Null dereference has led to code execution in kernels [2 EXP34-C].
 3. **UB-3** **Honor aliasing promises.** Passing overlapping regions to `memcpy` is undefined; use `memmove` [2 EXP43-C]. In Rust, "transmuting an & to &mut is always Undefined Behavior", and a mutable reference must never alias [18 transmutes, aliasing].
-4. **UB-4** *(GCC/Clang)* **Build production code with flags that define the common cases.** The hardening guide recommends `-fno-delete-null-pointer-checks`, `-fno-strict-overflow` and `-fno-strict-aliasing`, because "by default, undefined code can do anything and this is undesirable" [16]. Still fix the code.
+4. **UB-4** *(GCC/Clang)* **Build production code with flags that define the common cases of undefined behavior.** The hardening guide recommends `-fno-delete-null-pointer-checks`, `-fno-strict-overflow` and `-fno-strict-aliasing`, because "by default, undefined code can do anything and this is undesirable" [16]. Still fix the code.
 5. **UB-5** *(C/C++)* **Return a value on every path of a non-void function.** Otherwise the caller reads whatever was in the return register, even in a password check [2 MSC37-C].
 6. **UB-6** *(Rust)* **Know the full list of undefined behavior and allow none of it.** It includes dangling or unaligned pointers, data races, and producing an invalid value such as "a bool that isn't 0 or 1" or "an enum with an invalid discriminant" [18 what-unsafe-does][19 UNSAFE-NOUB]. Avoid `repr(packed)`: references to its fields are unaligned [18 other-reprs].
 
@@ -224,11 +224,11 @@ This file covers one process and its trust boundaries with the kernel, other pro
 1. **HARDEN-1** *(GCC/Clang)* **Set hardening flags explicitly in the build system.** "We recommend explicitly enabling desired compiler flags in your build scripts or build system configuration rather than relying on the toolchain defaults" [16]. The guide's baseline includes `-D_FORTIFY_SOURCE=3`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-fstrict-flex-arrays=3`, `-Wl,-z,relro -Wl,-z,now` and `-Wl,-z,noexecstack`, plus `-fPIE -pie` for executables [16 §TL;DR].
 2. **HARDEN-2** **Harden every component at build time, dependencies included.** Hardening "can become impossible to add" to binaries already shipped, and most options protect only the code compiled with them [16 §Background].
 3. **HARDEN-3** **Keep security checks in release builds, and crash on a violation.** "`DCHECK`s don't prevent security incidents, because release builds don't have them" [14]. A crash is better than continuing with corrupted memory [7]. The exception is `ARCH-10`.
-4. **HARDEN-4** **Test the hardened build, and treat a failure to build or run with these options as a bug** [16]. "A system that works quickly but is vulnerable to adversaries is likely to be unacceptable to users" [16].
+4. **HARDEN-4** **Test the hardened build, and treat a failure to build or run with these options as a bug** [16].
 
 ### Memory errors
 
-5. **HARDEN-5** *(C++)* **Turn on the standard library's hardened mode in production.** At Google it cost "an average 0.30% performance impact", "uncovered over 1,000 bugs", and cut the baseline segmentation-fault rate by 30% [8]. The flags are `-D_GLIBCXX_ASSERTIONS` or libc++'s fast hardening mode [16].
+5. **HARDEN-5** *(C++)* **Turn on the standard library's hardened mode in production.** At Google it cost "an average 0.30% performance impact", "uncovered over 1,000 bugs", and cut the baseline segmentation-fault rate by 30% [8]. The flags are `-D_GLIBCXX_ASSERTIONS` for libstdc++ and `-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST` for libc++ [16].
 6. **HARDEN-6** *(GCC/Clang)* **Use `_FORTIFY_SOURCE=3` with optimization in release builds.** It adds bounds checks to C library calls where the compiler knows the object size, and needs at least `-O1`; "at least -O2 is recommended" [16]. Turn it off in sanitizer builds (`VERIFY-2`).
 7. **HARDEN-7** **Keep stack canaries on, and know what they miss.** They cost under 1%, but they "do not protect indirect calls and jumps, and they are vulnerable to direct overwrite attacks and information leaks" [1 §III]. Probe large stack allocations with `-fstack-clash-protection`, so one allocation cannot jump the guard page [16].
 8. **HARDEN-8** **Harden the allocator.** Check free-list metadata on allocation and free [17 §Heap memory integrity]. See `TEMPORAL-2` for type-segregated reuse.
@@ -239,7 +239,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 10. **HARDEN-10** **No memory is both writable and executable.** "A page can be either writable or executable, but not both"; hardware enforces it at no cost [1 §II-B, Table II]. Just-in-time compilers break this, so make any writable window explicit and short [17 §Strict kernel memory permissions].
 11. **HARDEN-11** **Non-executable data does not stop code reuse.** It "does not protect against code reuse attacks like ROP" [1 §III]. Defend earlier, with memory safety or control-flow integrity.
 12. **HARDEN-12** **Randomize every region.** Address randomization "can always be bypassed if not all code and data sections are randomized" [1 §V-A]. Build position-independent executables; the cost is "negligible on 64-bit architectures" [16].
-13. **HARDEN-13** **Keep code pointers that never change in read-only memory.** Full RELRO is required: "partial RELRO is not sufficient" against overwrites of the global offset table [16]. Make function-pointer tables `const` and mark set-once variables read-only after initialization [17].
+13. **HARDEN-13** **Keep code pointers that never change in read-only memory.** Link with full RELRO (`-Wl,-z,relro -Wl,-z,now`): "partial RELRO is not sufficient" against overwrites of the global offset table [16]. Make function-pointer tables `const` and mark set-once variables read-only after initialization [17].
 14. **HARDEN-14** **Enable hardware control-flow protection.** Use `-fcf-protection=full` on x86_64 and `-mbranch-protection=standard` on AArch64 [16]. For returns, a shadow stack beats any static target set, because "at run-time, there is always exactly one correct target of a function return" [1 §VIII-B].
 15. **HARDEN-15** *(GCC/Clang)* **Clear scratch registers on return.** `-fzero-call-used-regs=used-gpr` "reduced the number of unique ROP gadgets in the resulting image by about 20%" in the kernel. "This is a mitigation, not a barrier" [16].
 16. **HARDEN-16** **Limit what the process can load.** Link with `--as-needed`, mark non-plugin libraries `nodlopen`, and avoid run-time search paths in release binaries, where an attacker "may be able to supply their own shared files" [16].
@@ -258,7 +258,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 4. **SECRET-4** **Do not index memory with secret data.** "Cache-based leaks have been successfully leveraged to retrieve secret keys" from RSA and AES, including by code in another virtual machine [27 §Execution Model]. Use bitwise logic, or read every entry and keep one with a masked copy.
 5. **SECRET-5** **Bound loops by public values.** One implementation "leaked the logarithm of the (secret) ECDSA nonce, which could be used to steal the private key of a TLS server" [26 §Avoid secret-dependent loop bounds].
 6. **SECRET-6** **Know which instructions take variable time.** Division can "trigger a faster code path when the divisor and/or the dividend is small" [27]. Multiplication is variable-time on some CPUs, such as the ARM9 [27], and compiler helper routines for wide multiplies may exit early [28].
-7. **SECRET-7** **Check the machine code.** "Timing is not considered observable behavior" in C or Rust, so the compiler may turn a mask into a branch [26]. Pass full-width control words, not booleans [27 §Compiler Woes].
+7. **SECRET-7** **Check the machine code.** "Timing is not considered observable behavior" in C or Rust, so the compiler may turn a mask into a branch [26]. Pass conditions as 32-bit integers set to 0 or 1, not booleans, so the compiler cannot assume their range and branch on them [27 §Compiler Woes].
 8. **SECRET-8** **When checking data derived from a secret, read everything and decide once.** "If any of the bytes does not have the right value, the good flag is cleared, but processing continues" [27 §CBC padding].
 
 ### Memory and randomness
@@ -273,11 +273,11 @@ This file covers one process and its trust boundaries with the kernel, other pro
 
 ### Fuzzing
 
-1. **VERIFY-1** **Fuzz every parser of untrusted input.** "Write fuzzers for any data that your code is ingesting" [14]. Fuzzing "has proven itself a must-have tool for memory-unsafe languages" [29 /docs/fuzzing/].
+1. **VERIFY-1** **Fuzz every parser of untrusted input.** "Write fuzzers for any data that your code is ingesting" [14].
 2. **VERIFY-2** **Fuzz with sanitizers, because many memory errors do not crash.** An out-of-bounds write can land in memory that "is still mapped in the process" [29 /docs/fuzzing/c-cpp/libfuzzer/]. Sanitizers cost "a 2× to 4× slowdown" and are for test builds, not production [16 §Sanitizers]. Disable `_FORTIFY_SOURCE` in these builds (`HARDEN-6`): it is "source fortification that is incompatible with ASan" [29 /docs/fuzzing/c-cpp/aflpp/].
 3. **VERIFY-3** **Write harnesses that take any input, never exit, and keep no state between runs.** "A harness must handle all kinds of input, such as empty, huge, or malformed inputs". Global state "can cause test cases to crash only during fuzzing but not afterwards" [29 /docs/fuzzing/techniques/writing-harnesses/].
 4. **VERIFY-4** **Measure coverage after each campaign and remove what blocks the fuzzer.** "A magic value check ... may be hard for a fuzzer to overcome" [29 /docs/fuzzing/c-cpp/techniques/coverage-analysis/]. Seed with real inputs and a dictionary. Skip checksums only in fuzzing builds: "carelessly skipping checks can lead to false positives" [29 /docs/fuzzing/c-cpp/techniques/obstacles/].
-5. **VERIFY-5** **Add property and differential checks to catch bugs that do not crash.** Examples are a round trip, `decode(encode(x)) == x`, and comparing two implementations [29 /docs/fuzzing/].
+5. **VERIFY-5** **Add property and differential checks to catch bugs that do not crash.** For example, check that `decode(encode(x)) == x`, or compare two implementations [29 /docs/fuzzing/].
 6. **VERIFY-6** **Fuzz continuously and keep every crash as a regression input.** "Ideally, you fuzz continuously on dedicated servers and in the continuous integration service you are already using" [29 /docs/fuzzing/techniques/faq/].
 7. **VERIFY-7** **Do not take bug finding as assurance.** "Bug finding alone does not achieve an acceptable level of assurance for memory-unsafe languages." One exploited bug "was missed despite high fuzzing coverage (97.55% in the relevant file)" [7]. Shadow-memory detectors miss a use-after-free once the memory is reallocated [1 §VI-C].
 8. **VERIFY-8** **When a fuzzer misses an exploited bug, change the fuzzer.** One kernel leak "could have been found by fuzzing if the fuzzer was set up to discover uninitialized memory" [20 CVE-2020-27950].
@@ -301,7 +301,7 @@ This file covers one process and its trust boundaries with the kernel, other pro
 1. Map the trust boundaries. For each component, count untrusted input, unsafe language and high privilege (`ARCH-1`).
 2. For each parser of untrusted input, ask whether it can move to a safe language or a sandbox (`LANG-2`, `ARCH-2`), and whether it is fuzzed with sanitizers (`VERIFY-1`, `VERIFY-2`).
 3. For each message from a less-privileged peer, check sizes, offsets and types (`ARCH-7`, `INT-1`, `TYPE-3`), and copy shared memory first (`RACE-2`).
-4. In unsafe code, check every size computation (`INT-1` to `INT-3`), every bound (`SPATIAL-1`, `SPATIAL-2`), every lifetime (`TEMPORAL-3`, `TEMPORAL-7`) and every value copied out (`INIT-2`).
+4. In C, C++ and Rust `unsafe` code, check every size computation (`INT-1` to `INT-3`), every bound (`SPATIAL-1`, `SPATIAL-2`), every lifetime (`TEMPORAL-3`, `TEMPORAL-7`) and every value copied out (`INIT-2`).
 5. For Rust `unsafe` and FFI, check the module-level soundness argument (`UNSAFE-1`, `UNSAFE-2`) and the boundary types (`FFI-2` to `FFI-4`).
 6. For secrets, check comparison, branches, table lookups and wiping (`SECRET-2` to `SECRET-4`, `SECRET-9`).
 7. Check that the build sets the hardening baseline and that the hardened build is the one tested (`HARDEN-1`, `HARDEN-4`).

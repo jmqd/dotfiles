@@ -1,6 +1,6 @@
 # High-Level Security Rules
 
-Rules for the security of services: authentication, sessions, authorization, tokens, cryptography and TLS use, input handling, browser-facing behavior, API design, service networking, cloud, credentials, supply chain and logging. Each rule cites its source. Parameters such as iteration counts, key sizes and timeouts are what the sources recommend today; re-check them before you rely on them. Statistics are dated and come from the authors' own data.
+Rules for the security of services. Each rule cites its source. Parameters such as iteration counts, key sizes and timeouts are what the sources recommend today; re-check them before you rely on them. Statistics are dated.
 
 Companion to [low-level-security-rules.md](low-level-security-rules.md), which covers memory safety, undefined behavior, `unsafe` code, hardening flags and constant-time code.
 
@@ -23,8 +23,8 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
   - `CRED`: secrets, keys and credential lifecycle
   - `SUPPLY`: source, build, dependencies and deployment
   - `LOG`: logging, detection, incident response and disclosure
-- **Order of work.** `DESIGN` applies to everything. For a review, start where untrusted requests enter (`AUTHN`, `AUTHZ`, `INPUT`), then follow credentials (`TOKEN`, `CRED`), then the platform (`NET`, `CLOUD`, `SUPPLY`), then what you could see after a breach (`LOG`).
-- **Vendor terms.** Some rules name an AWS, Google or Kubernetes mechanism as an example. The rule is the general statement; the mechanism shows one way to meet it.
+- **Order of work.** `DESIGN` applies to everything. For a review, follow the [checklist](#checklist-for-one-review) at the end of this file.
+- **Vendor terms.** When a rule names an AWS, Google or Kubernetes mechanism, the mechanism is one way to meet the rule, not the rule itself.
 
 ## Sources
 
@@ -35,7 +35,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 | "The Protection of Information in Computer Systems" (1975) [1] and *Building Secure and Reliable Systems* (2020) [2] | Saltzer and Schroeder; Google | The classic design principles, and how a large operator applies them to access, deployment and recovery. |
 | ASVS 5.0.0 [3], the Cheat Sheet Series [4], API Security Top 10 (2023) [5], Top 10:2025 [6] | OWASP | ASVS gives numbered, testable requirements. The cheat sheets give parameters and named pitfalls. The two lists rank what fails most. |
 | SP 800-63B-4, Digital Identity Guidelines (July 2025) [8] | NIST | Normative rules for passwords, multi-factor authentication, recovery and session lifetime. |
-| RFC 9700 (OAuth 2.0 security) [9] and RFC 8725 (JWT) [10] | IETF | Each recommendation is paired with the attack it stops. |
+| RFC 9700 (OAuth 2.0 security) [9] and RFC 8725 (JWT) [10] | IETF | Each recommendation names the attack it stops. |
 | RFC 9325 (TLS) [11], TLSRef Server-Side TLS 6.0 [12], "Cryptographic Right Answers" [13, 14] | IETF; TLSRef; Latacora | Concrete choices of protocol versions, cipher suites and primitives. |
 | SP 800-207 (Zero Trust) [15], BeyondProd [16], Google infrastructure security design overview [17] | NIST; Google | The zero-trust tenets and a worked design for service identity. |
 | AWS Well-Architected Security Pillar (November 2024) [20] and the NSA/CISA cloud information sheets (2024) [21] | AWS; NSA and CISA | Cloud identity, storage, network and logging practice, with stated anti-patterns. |
@@ -45,7 +45,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 
 | Source | Author | Focus |
 |---|---|---|
-| CWE Top 25 (2025) [7] | MITRE | Ranking data for cross-site request forgery, path traversal and deserialization. |
+| CWE Top 25 (2025) [7] | MITRE | Rank of cross-site request forgery; mitigations for path traversal and deserialization. |
 | SP 800-204 [18] and Zanzibar [19] | NIST; Google | Microservice security strategies; a consistent, central authorization system. |
 | Kubernetes Security Checklist [22] and NSA/CISA Kubernetes Hardening Guide 1.2 [23] | Kubernetes project; NSA and CISA | Cluster hardening. The guide is from 2022 and partly dated. |
 | MDN practical security guides [24] and Mozilla web security guidelines [25] | Mozilla | Exact header and cookie values. Where they differ, the newer MDN guides win. |
@@ -66,7 +66,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 6. **DESIGN-6** **Put cross-cutting controls in a shared framework or choke point, not in each handler.** A framework can ensure "authentication, authorization, and logging for every RPC method according to a policy that's defined centrally" [2 ch. 6]. "Choke points allow for policies to be consistently enforced across services" [16].
 7. **DESIGN-7** **Remove defect classes by design, and enforce the safe path with tooling.** Give developers safe building blocks "to ensure that a single developer error does not compromise the data of millions of users" [29 Directory Traversal]. Prefer compile-time rejection of risky APIs: "compiler errors provide immediate and actionable feedback" [2 ch. 12].
 8. **DESIGN-8** **Keep the trusted computing base small, and minimize what tenants share.** Exclude "any components that aren't actually involved in upholding the security policy" [2 ch. 6]. Every shared mechanism "represents a potential information path between users" [1].
-9. **DESIGN-9** **Design so that one stolen secret cannot unlock everything.** Identity systems should be built "in such a way that substantially reduces the risk of complete system-level compromise" [28 Rec. 6]. In the 2023 Microsoft Exchange Online intrusion, one consumer signing key gave access to enterprise mailboxes.
+9. **DESIGN-9** **Design so that one stolen secret cannot unlock everything.** Build identity systems "in such a way that substantially reduces the risk of complete system-level compromise" [28 Rec. 6]. In the 2023 Microsoft Exchange Online intrusion, one consumer signing key gave access to enterprise mailboxes.
 
 ### Attackers and assumptions
 
@@ -88,17 +88,17 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 4. **AUTHN-4** **Allow password managers and paste. Never use hints or security questions.** "Verifiers SHALL allow the use of password managers and autofill functionality" [8 §3.1.1.2]. One study found "a 19.7% success rate against 'Favourite food?' in English" [30 §3.4.1].
 5. **AUTHN-5** **Give the same response for existing and missing accounts.** Match the message, status code and timing on login, signup and reset. A response that returns "a 200 for a positive result and a 403 for a negative result" lets an attacker list accounts [4 Authentication].
 6. **AUTHN-6** **Throttle guessing without handing attackers a lockout.** Disable an authenticator after at most 100 consecutive failures, and add growing delays before that [8 §3.2.2]. "The counter of failed logins should be associated with the account itself, rather than the source IP address" [4 Authentication]. A hard freeze after three attempts opens "a denial-of-service attack" [30 §3.4.6].
-7. **AUTHN-7** **Protect recovery and one-time-code endpoints as strictly as login, and count operations, not HTTP requests.** Recovery endpoints "should be treated as login endpoints in terms of brute force, rate limiting, and lockout protections" [5 API2]. Batched queries otherwise bypass per-request limits (`SERVICE-2`).
+7. **AUTHN-7** **Protect recovery and one-time-code endpoints as strictly as login.** Recovery endpoints "should be treated as login endpoints in terms of brute force, rate limiting, and lockout protections" [5 API2]. Count operations, not HTTP requests, or batched queries bypass the limits (`SERVICE-2`).
 
 ### Multi-factor authentication
 
 8. **AUTHN-8** **Require two different kinds of factor.** Two secrets the user knows count as one: "a user-generated PIN and a password do not constitute two factors" [8 §2.2.1]. ASVS requires multi-factor authentication from Level 2 [3 6.3.3].
-9. **AUTHN-9** **Enforce it on every login path.** "Disable legacy authentication protocols and endpoints that cannot enforce MFA consistently" [4 Multifactor Authentication]. Attackers use the weakest path.
+9. **AUTHN-9** **Enforce it on every login path.** "Disable legacy authentication protocols and endpoints that cannot enforce MFA consistently" [4 Multifactor Authentication].
 10. **AUTHN-10** **Prefer phishing-resistant authenticators, and require them for staff and administrators.** Codes a user types "SHALL NOT be considered phishing-resistant because the manual entry does not bind the authenticator output to the specific session" [8 §3.2.5]. Google "replaced OTP second-factor authentication with the mandatory use of U2F-compatible security keys" [17].
 11. **AUTHN-11** **Do not use email as a second factor, and treat SMS and voice codes as restricted.** "Email SHALL NOT be used for out-of-band authentication" [8 §3.1.3.1]. Before sending a code by phone, check for signs of "device swap, SIM change, number porting" [8 §3.1.3.3].
 12. **AUTHN-12** **Do not accept a bare "approve" tap.** Make the user carry a code or number between the two channels, and limit how many prompts can be sent; plain approval prompts enable "authentication fatigue" attacks [8 §3.1.3].
 13. **AUTHN-13** **Make one-time codes single-use and short-lived.** An out-of-band code is invalid "unless completed within 10 minutes", is accepted "only once", and "generating a new authentication secret SHALL NOT reset the failed authentication count" [8 §3.1.3.2].
-14. **AUTHN-14** **Accept synced passkeys only up to the middle assurance level, and check the user-verification flag.** "If the user is not verified, agencies SHALL treat the authenticator as a single-factor cryptographic authenticator" [8 App. B]. The highest level needs "a non-exportable private key" [8 §2.3.2].
+14. **AUTHN-14** **Accept synced passkeys only up to assurance level 2, and check the user-verification flag.** "If the user is not verified, agencies SHALL treat the authenticator as a single-factor cryptographic authenticator" [8 App. B]. Level 3 needs "a non-exportable private key" [8 §2.3.2].
 15. **AUTHN-15** **Use biometrics only together with a physical authenticator.** "Biometrics SHALL only be used as part of multi-factor authentication with a physical authenticator" [8 §3.2.3].
 
 ### Recovery and account changes
@@ -120,7 +120,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 
 1. **SESSION-1** **Issue a fresh random session ID at login and on every privilege change.** Generate it with a secure random generator, with "at least 128 bits of entropy" [3 7.2.3, 7.2.4]. Accept only IDs the server issued [4 Session Management].
 2. **SESSION-2** **Enforce idle and absolute timeouts on the server.** NIST gives, for assurance levels 1, 2 and 3: about 30 days overall; 24 hours overall and 1 hour idle; 12 hours overall and 15 minutes idle [8 §2.1.3, §2.2.3, §2.3.3]. "When either timeout expires, the session SHALL be terminated" [8 §5.2]. An idle timeout alone lets a hijacked session live forever [4 Session Management].
-3. **SESSION-3** **Logout and account disablement must end the session on the server.** For self-contained tokens this means "maintaining a list of terminated tokens, disallowing tokens produced before a per-user date and time or rotating a per-user signing key" [3 7.4.1].
+3. **SESSION-3** **Logging out or disabling an account must end the session on the server.** For self-contained tokens this means "maintaining a list of terminated tokens, disallowing tokens produced before a per-user date and time or rotating a per-user signing key" [3 7.4.1].
 4. **SESSION-4** **Carry the session in a host-locked, script-proof cookie.** For example: `Set-Cookie: __Host-SessionID=<value>; Secure; HttpOnly; SameSite=Strict; Path=/` [4 Session Management]. The `__Host-` prefix stops a sibling subdomain from overwriting the cookie [24 Cookies]. Do not keep bearer session secrets in browser local storage [8 §5.1].
 5. **SESSION-5** **Do not treat "remember me" or a live token as proof the user is present.** Such features "SHALL NOT be used instead of authentication" [8 §5.1]. A relying party "SHALL NOT interpret the presence of an access token as an indicator of the subscriber's presence" [8 §5.1.2].
 6. **SESSION-6** **Give cookies the shortest life and narrowest scope that work.** "Session identifiers in particular should expire as quickly as possible", and set a `Domain` only when another host needs the cookie [24 Cookies].
@@ -130,7 +130,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 ### Core rules
 
 1. **AUTHZ-1** **Deny by default.** "Base access decisions on permission rather than exclusion" [1]. Configure the denial explicitly, not through a framework default that may change [4 Authorization]. "Except for public resources, deny by default" [6 A01].
-2. **AUTHZ-2** **Check every access.** "Every access to every object must be checked for authority", and remembered results need systematic updating when authority changes [1]. "Validating permissions correctly on just the majority of requests is insufficient" [4 Authorization].
+2. **AUTHZ-2** **Check every access.** "Every access to every object must be checked for authority", and remembered results must be systematically updated when authority changes [1]. "Validating permissions correctly on just the majority of requests is insufficient" [4 Authorization].
 3. **AUTHZ-3** **Decide on the server.** "Access control is only effective when implemented in trusted server-side code or serverless APIs, where the attacker cannot modify the access control check or metadata" [6 A01].
 4. **AUTHZ-4** **Check object-level access in every function that takes an ID from the client.** Verify that "the logged-in user has access to perform the requested action on the record in every function that uses an input from the client" [5 API1]. Look objects up inside the caller's scope: `@current_user.projects.find(params[:id])`, not `Project.find(params[:id])` [4 IDOR]. Hard-to-guess IDs are defense in depth only.
 5. **AUTHZ-5** **Route every function through one authorization module, and do not infer privilege from the URL.** "Don't assume that an API endpoint is regular or administrative only based on the URL path" [5 API5]. Use "a framework that requires every request handler or RPC to have well-defined access control restrictions" [2 ch. 12].
@@ -187,14 +187,14 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 
 ### Lifetime and kind
 
-19. **TOKEN-19** **Keep self-contained tokens short-lived, because they cannot be revoked.** "The token expiry times should be as short as possible since they determine the duration of the session and an active session cannot be revoked" [18 MS-SS-1]. Where the issuer also consumes the token, record issued tokens and check that record: Microsoft's system "accepted a token that it had not issued" [28 Rec. 6].
+19. **TOKEN-19** **Keep self-contained tokens short-lived.** "The token expiry times should be as short as possible since they determine the duration of the session and an active session cannot be revoked" [18 MS-SS-1]. Where the issuer also consumes the token, record issued tokens and check that record: Microsoft's system "accepted a token that it had not issued" [28 Rec. 6].
 20. **TOKEN-20** **API keys identify client applications, not users.** "OAuth is not authentication, and neither are API keys" [5 API2]. "Do not rely exclusively on API keys to protect sensitive, critical or high-value resources" [4 REST Security].
 21. **TOKEN-21** **Say what you mean inside the signed message.** "The interpretation of a protocol should depend only on its content, not its context; so everything of importance (such as principals' names) should be stated explicitly in the messages" [30 §4.8]. Check freshness with a remembered nonce, a counter or a bounded time, not with "different from the last one" [30 §4.3].
 
 ## 5. Cryptography
 
 1. **CRYPTO-1** **Do not assemble cryptography yourself.** "Code involving cryptographic primitives that was not developed and reviewed by experienced cryptographers commonly has serious flaws" [2 ch. 6]. "Don't freelance public key encryption, and don't use a low-level crypto library like OpenSSL or BouncyCastle" [13].
-2. **CRYPTO-2** **Encrypt only with authenticated encryption.** Latacora's order is a key management service, then NaCl secretbox, then XChaCha20-Poly1305, and "Avoid: Non-authenticated encryption" [14]. ASVS allows "approved ciphers and modes such as AES with GCM" and bans "insecure block modes (e.g., ECB) and weak padding schemes (e.g., PKCS#1 v1.5)" [3 11.3.1, 11.3.2].
+2. **CRYPTO-2** **Encrypt only with authenticated encryption.** Latacora's order is a key management service, then NaCl secretbox, then XChaCha20-Poly1305; it says "Avoid: Non-authenticated encryption" [14]. ASVS allows "approved ciphers and modes such as AES with GCM" and bans "insecure block modes (e.g., ECB) and weak padding schemes (e.g., PKCS#1 v1.5)" [3 11.3.1, 11.3.2].
 3. **CRYPTO-3** **Use 256-bit symmetric keys, nothing larger, and no cipher cascades.** "Things like large keys and cipher \"cascades\" are not just something to avoid, they're red flags" [14].
 4. **CRYPTO-4** **Authenticate messages with HMAC over SHA-2, and compare tags in constant time.** HMAC secures "APIs, cookies, tokens, and so on", and it is "important to compare the tag with a time-constant function" [14].
 5. **CRYPTO-5** **Hash with SHA-2. Never use MD5 or SHA-1.** "Disallowed hash functions, such as MD5, must not be used for any cryptographic purpose" [3 11.4.1]. Identify artifacts only with "cryptographic hashes with strong collision resistance" [26 threats].
@@ -216,8 +216,8 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 5. **TLS-5** **Validate the hostname and the whole certificate chain.** "Host name validation is security-critical for all common TLS use cases" [11 §7.1]. For internal services, "only trust specific internal CAs and specific self-signed certificates" [3 12.3.4].
 6. **TLS-6** **Encrypt internal traffic too.** Use TLS "regardless of whether it is an internal or public-facing API" [5 API8]. In a cloud, "traffic between customer resources in the cloud does not necessarily stay within the cloud" [21 Network Segmentation].
 7. **TLS-7** **Automate certificates and keep them short-lived.** "90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation" [12]. Manual renewal steps are an anti-pattern [20 SEC09-BP01]. Have "a strategy to distrust revoked certificates" [11 §7.5].
-8. **TLS-8** **Send HSTS with a long lifetime.** "Set a `max-age` value of at least six months (`15768000`). Longer periods, such as two years (`63072000`), are recommended" [24 TLS]. Add `includeSubDomains` and preloading only after every subdomain serves HTTPS.
-9. **TLS-9** **Redirect HTTP to HTTPS on the same host first.** Redirecting to a different host "prevents `Strict-Transport-Security` from being set for the first host" [24 TLS].
+8. **TLS-8** **Send `Strict-Transport-Security` with a long `max-age`.** "Set a `max-age` value of at least six months (`15768000`). Longer periods, such as two years (`63072000`), are recommended" [24 TLS]. Add `includeSubDomains` and preloading only after every subdomain serves HTTPS.
+9. **TLS-9** **For websites, redirect HTTP to HTTPS on the same host first.** Redirecting to a different host "prevents `Strict-Transport-Security` from being set for the first host" [24 TLS].
 10. **TLS-10** **Turn off the risky extras.** Do not use TLS-level compression [11 §3.3]. Rotate session-ticket keys "regularly, e.g., once every week" [11 §3.4]. Avoid 0-RTT data "unless an explicit specification exists for the application protocol" [11 §3.10].
 11. **TLS-11** **Meet minimum key sizes.** "DH key lengths of at least 2048 bits are REQUIRED", and "SHA-1 or MD5 MUST NOT be used" for signatures [11 §4.5].
 12. **TLS-12** **For your own client and server, use TLS 1.3 with your own trust anchors.** "In custom protocols, you don't have to (and shouldn't) depend on third-party CAs" [13]. Avoid "designing your own encrypted transport, which is a genuinely hard engineering problem" [14].
@@ -230,7 +230,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 2. **INPUT-2** **Parameterize every SQL statement, and make the unsafe form impossible.** Enforce "the use of parametrized queries across their applications"; sanitizing input is "brittle, difficult to enforce at scale, and frequently can be bypassed" [29 SQL Injection]. "You can design the database API so that mixing user input and SQL becomes impossible by design" [2 ch. 12]. "Binding procedure arguments protects the call, not dynamic SQL constructed inside the procedure" [4 SQL Injection Prevention].
 3. **INPUT-3** **Map table names, column names and sort order to fixed values.** They cannot be bound, so "map user choices to a strict allow-list of fixed, application-owned values" [4 SQL Injection Prevention].
 4. **INPUT-4** **Do not run input through a shell.** "The primary defense is to avoid calling OS commands directly." If you must, do not pass input "to command interpreters such as cmd.exe, powershell.exe, or sh -c" [4 OS Command Injection Defense]. Use library functions "that separate commands from their arguments" [29 OS Command Injection].
-5. **INPUT-5** **Encode output for its exact context, at render time.** "An application that protects 99 places and misses one is still vulnerable" [4 XSS Prevention]. Typed HTML values and auto-escaping templates cut reported defects "by two orders of magnitude" at Google [2 ch. 12]. Allow only safe URL schemes: "disallow javascript: or data:" [3 1.2.2].
+5. **INPUT-5** **Encode output for its exact context, at render time.** "An application that protects 99 places and misses one is still vulnerable" [4 XSS Prevention]. At Google, applications in one framework built on safe HTML types had "far fewer reported XSS vulnerabilities (by two orders of magnitude)" than applications without safe types [2 ch. 12]. Allow only safe URL schemes: "disallow javascript: or data:" [3 1.2.2].
 6. **INPUT-6** **Sanitize rich content with a known library, and never evaluate input.** User HTML must pass "a well-known and secure HTML sanitization library", and the application "avoids the use of eval() or other dynamic code execution features" [3 1.3.1, 1.3.2].
 
 ### Files and formats
@@ -258,9 +258,9 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 
 1. **WEB-1** **Protect form-based state changes with the framework's anti-forgery tokens.** The server "embeds an unpredictable value in the page", then "carries out the request only if it matches" [24 CSRF]. "Cross-Site Scripting (XSS) can defeat all CSRF mitigation techniques!" [4 CSRF Prevention]
 2. **WEB-2** **Reject cross-site state-changing requests using Fetch Metadata.** "By default, reject non-safe methods (POST / PUT / PATCH / DELETE) when Sec-Fetch-Site: cross-site." "Missing headers and Origin: null are not evidence of a same-origin request" [4 CSRF Prevention].
-3. **WEB-3** **Treat `SameSite` cookies as defense in depth.** "It's not a complete defense, and is best considered as an addition to one of the other defenses." Use `Strict` for cookies that authorize state changes [24 CSRF]. The older Mozilla guideline that calls it the best defense is superseded [25].
+3. **WEB-3** **Treat `SameSite` cookies as defense in depth.** "It's not a complete defense, and is best considered as an addition to one of the other defenses." Use `Strict` for cookies that authorize state changes [24 CSRF].
 4. **WEB-4** **Never change state on GET.** "Avoid using the `GET` method to issue state-changing requests", and beware frameworks' method override [24 CSRF]. Cross-site request forgery ranks third in the 2025 CWE Top 25 [7 CWE-352].
-5. **WEB-5** **Make script-issued state changes non-simple requests, and do not undo that with credentialed CORS.** A site "can defend against CSRF by ensuring that the state-changing requests that it issues are never simple requests" [24 CSRF].
+5. **WEB-5** **Make script-issued state changes non-simple requests, and do not undo that with credentialed CORS.** A site "can defend against CSRF by ensuring that the state-changing requests that it issues are never simple requests"; a `Content-Type` of `application/json` or a custom header makes a request non-simple [24 CSRF].
 
 ### Cross-origin and content rules
 
@@ -315,7 +315,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 
 1. **CLOUD-1** **Know which controls are yours.** "Customers often incorrectly assume that the cloud service provider (CSP) manages important aspects of safeguarding resources in the cloud that are not the CSP's responsibility" [21 Shared Responsibility].
 2. **CLOUD-2** **Separate environments and unrelated workloads into different accounts.** "Account-level separation is strongly recommended, as it provides a strong isolation boundary" [20 SEC01-BP01]. Do not "rely solely on attribute-based access control for environment isolation" [20 SEC03-BP02].
-3. **CLOUD-3** **Lock down the root identity.** "Do not create access keys for the root user" [20 SEC01-BP02]. Treat its email, DNS and phone recovery channels as critical.
+3. **CLOUD-3** **Lock down the root identity.** "Do not create access keys for the root user" [20 SEC01-BP02]. Lock down its email, DNS and phone recovery channels too.
 4. **CLOUD-4** **Cap what can ever be granted with organization-wide guardrails.** Do not rely "on the implicit deny foundation" of the permission system alone [20 SEC03-BP05].
 5. **CLOUD-5** **Grant at the lowest level of the hierarchy.** "Granting access to a \"folder\" or \"organizational unit\" grants access to all resources within that unit" [21 IAM].
 6. **CLOUD-6** **Block public storage by default, across the organization.** "Data storage services should never be placed into publicly accessible networks unless justified by a mission requirement that is periodically reassessed" [21 Secure Data]. Keep an inventory of shared resources [20 SEC03-BP07].
@@ -379,7 +379,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 6. **SUPPLY-6** **Verify what is being deployed, not only who deploys it.** "It is not sufficient to verify who initiated a deployment, because that actor may make a mistake or may be intentionally deploying a malicious change" [2 ch. 14]. Check the provenance signature, the artifact digest and the expected source and builder [26 verifying-artifacts].
 7. **SUPPLY-7** **Trust a few hardened platforms, and trace releases to source.** "Securely trace all software back to source code rather than trust individuals who have write access to package registries." "Require explicit attestations about an artifact's provenance; do not infer security properties from a platform's configurations" [26 principles].
 8. **SUPPLY-8** **Enforce deployment policy where it cannot be bypassed.** "Adversaries can bypass deployment decisions that don't occur at choke points" [2 ch. 14].
-9. **SUPPLY-9** **Sign what you build, and verify signatures, not only hashes.** "Hashes establish that artifacts have not been modified from the original version", but they do not show who published it [20 SEC06-BP04]. If a signature fails in the pipeline, "investigate the cause" [21 CI/CD].
+9. **SUPPLY-9** **Sign what you build, and verify signatures, not only hashes.** "Hashes establish that artifacts have not been modified from the original version", but they do not show who published them [20 SEC06-BP04]. If a signature fails in the pipeline, "investigate the cause" [21 CI/CD].
 10. **SUPPLY-10** **Treat configuration and infrastructure as code.** "Treat configuration as code by requiring that configuration changes be checked in, reviewed, and tested prior to deployment" [2 ch. 14]. After deployment, "manual updates to resources should be avoided to prevent resource drift" [21 IaC].
 11. **SUPPLY-11** **Prevent rollback to a known-vulnerable version.** Keep a minimum acceptable security version, "a low-water mark below which your systems should never operate" [2 ch. 9].
 12. **SUPPLY-12** **Deliver security updates automatically and signed.** Updates should be "automated and signed", "ideally without any user intervention" [29 SOHO].
@@ -387,7 +387,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 ### Dependencies
 
 13. **SUPPLY-13** **Pin dependencies, verify their hashes, and resolve them from one private feed.** "Configure the package manager to use only a single private feed" [4 CI/CD Security]. Without this, a public package with an internal name can be installed in its place [26 threats].
-14. **SUPPLY-14** **Keep an inventory of all dependencies, including transitive ones, and watch it.** "Track not just your direct dependencies, but their (transitive) dependencies, and so on" [6 A03]. An SBOM is itself a pipeline artifact: "SBOMs cannot be presumed accurate" [21 CI/CD].
+14. **SUPPLY-14** **Keep an inventory of all dependencies, including transitive ones, and watch it.** "Track not just your direct dependencies, but their (transitive) dependencies, and so on" [6 A03]. Verify a software bill of materials (SBOM) like any other pipeline output: "SBOMs cannot be presumed accurate" [21 CI/CD].
 15. **SUPPLY-15** **Set deadlines for fixing vulnerable components, and keep the patch path fast.** Define "risk based remediation time frames for 3rd party component versions with vulnerabilities" [3 15.1.1]. "New releases and their security patches won't make it into your environment until you rebuild" [2 ch. 7].
 16. **SUPPLY-16** **Prefer maintained, well-secured components to writing your own,** especially "cryptographic modules and protocols" [27 PW.4]. "Do not pick components that have a history of unfixed or slowly fixed security issues" [2 ch. 12].
 17. **SUPPLY-17** **Treat build tools and base images as artifacts to verify.** "The SLSA level of an artifact is independent of the level of its dependencies" [26 about].
@@ -409,12 +409,12 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 8. **LOG-8** **Protect logs as sensitive data.** "Be sure to protect logs and metadata just as you protect other data" [2 ch. 15].
 9. **LOG-9** **Turn on the logs a provider leaves off.** "CSPs may not enable critical logs by default" [21 Logs]. Control-plane, network-flow and DNS logs are "the basic logging sources to support security investigations" [20 SEC04-BP01]. "Sampling user authentication logs may not" be appropriate [21 Logs].
 10. **LOG-10** **Keep logs for as long as a slow investigation needs.** For key systems, "retention should include all time the key was in active use and extend at least two years beyond the expiration of that key" [28 Rec. 5].
-11. **LOG-11** **A service's audit logs belong in the base product.** "All access (including access by the CSP itself) to customer business data in the cloud produces logs that are available to the customer without additional charges" [28 Rec. 10]. The 2023 intrusion was found by a customer with premium logging.
+11. **LOG-11** **A service's audit logs belong in the base product.** "All access (including access by the CSP itself) to customer business data in the cloud produces logs that are available to the customer without additional charges" [28 Rec. 10]. A customer with premium logging found the 2023 intrusion.
 
 ### Detection
 
 12. **LOG-12** **Test that forbidden operations fail, and alert when they succeed.** "Operations that attempt to cross boundaries of role, location, or time separation should fail. If your logs record unexpected successes instead, these successes should be flagged" [2 ch. 8].
-13. **LOG-13** **Make forged credentials detectable.** Alerting on tokens "that do not conform to Microsoft's own token generation algorithms" could have stopped the 2023 intrusion [28 §2.1.1].
+13. **LOG-13** **Make forged credentials detectable.** Alerting on tokens "that do not conform to Microsoft's own token generation algorithms" likely could have stopped or detected the 2023 intrusion [28 §2.1.1].
 14. **LOG-14** **Declare the intended state of systems, and detect deviations.** "Thoroughly encoding the intended state is the foundation of excellent automation, security, intrusion detection, and recovery to a known state" [2 ch. 9].
 
 ### Response and disclosure
@@ -431,7 +431,7 @@ Companion to [low-level-security-rules.md](low-level-security-rules.md), which c
 1. List where untrusted requests enter and what each one can reach. Check that every entry point authenticates (`AUTHN-23`) and that every handler authorizes, down to the object and field (`AUTHZ-4` to `AUTHZ-7`).
 2. Follow each input into interpreters, parsers, file paths and outbound requests (`INPUT-1`, `INPUT-7`, `INPUT-9`, `INPUT-14`).
 3. For login, check throttling, uniform responses, multi-factor coverage and the recovery path (`AUTHN-5`, `AUTHN-6`, `AUTHN-9`, `AUTHN-16`).
-4. For tokens, check who chooses the algorithm, what is validated, lifetime and where tokens travel (`TOKEN-13`, `TOKEN-14`, `TOKEN-19`, `TOKEN-10`).
+4. For tokens, check who chooses the algorithm, what is validated, how long tokens live and where they travel (`TOKEN-13`, `TOKEN-14`, `TOKEN-19`, `TOKEN-10`).
 5. List every stored secret and ask whether it can be removed, shortened or scoped (`CRED-1`, `CRED-4`, `CRED-7`). Check key rotation and revocation (`CRED-6`, `CRED-12`).
 6. Check that internal calls are authenticated and encrypted, and that nothing bypasses the gateway (`NET-2`, `NET-5`, `TLS-6`).
 7. For cloud resources, check account separation, public exposure, the metadata service and backups (`CLOUD-2`, `CLOUD-6`, `CLOUD-8`, `CLOUD-9`).
