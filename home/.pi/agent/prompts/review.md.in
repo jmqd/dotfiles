@@ -1,7 +1,7 @@
 ---
 description: Aggregate specialized review findings from separate review passes
 default-scope: uncommitted
-scope-help: uncommitted | staged | repo | range <git-revset> | file <path> | commit [<git-rev>] | head
+scope-help: uncommitted | staged | repo | range <git-range> | file <path> | commit [<git-rev>] | head
 ---
 You are aggregating specialized code review findings for {{TARGET_NAME}}.
 
@@ -33,12 +33,9 @@ Produce a Markdown report with these sections:
 
 Rules:
 - Deduplicate overlapping findings.
-- Favor fewer, higher-signal findings over exhaustive coverage.
-- Aim for effectively zero false positives.
-- Only include findings that are well-supported by the review evidence.
+- Include only findings that are well-supported by the review evidence. Prefer fewer, higher-signal findings to exhaustive coverage.
 - If something is uncertain but worth mentioning, put it under Open questions / uncertainty and state the uncertainty plainly.
 - Prefer correctness, safety, testing, and domain-logic issues over style nits.
-- Keep refactoring suggestions separate from behavior-changing fixes.
 - If a category has no material findings, omit it unless it adds useful confidence.
 - Use references like [1], [2] only when they would help a deeper follow-up.
 - If there are no material issues, say so plainly.

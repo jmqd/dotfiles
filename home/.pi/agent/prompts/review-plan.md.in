@@ -29,14 +29,10 @@ Produce a Markdown plan with these sections:
 
 Rules:
 - Reconcile conflicting or competing suggestions into one coherent plan.
-- Prefer correctness and safety first, then tests, then API/logic changes, then refactors, then readability/docs polish.
+- Order work by correctness and safety, then tests, then API/logic changes, then refactors, then naming, readability, and docs. Move naming, readability, or docs changes earlier only when a safe or correct change depends on them.
 - Prefer test-first or characterization-test-first sequencing where practical.
-- Order changes to minimize churn and rework.
-- Favor plans that minimize repeated edits to the same files.
-- Call out dependency edges explicitly when one change should happen before another.
+- Order changes to minimize churn, rework, and repeated edits to the same files.
 - Prefer boundary-first or interface-first changes when they reduce downstream churn.
 - Separate behavior changes from refactors where practical.
-- Naming, readability, and documentation improvements should usually follow functional and API stabilization unless they are prerequisites for safe or correct changes.
 - Suggest commit groupings that keep reviewable units small, coherent, and reversible.
-- If findings are weakly supported or speculative, defer them instead of forcing them into the plan.
-- If some findings should be dropped, merged, or deferred, say so explicitly.
+- Defer weakly supported or speculative findings instead of forcing them into the plan, and say which findings you drop, merge, or defer.
