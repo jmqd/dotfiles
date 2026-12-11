@@ -419,9 +419,11 @@ same sessions, with no headings, legend or grouping, and was hard to read.
 - **Memory.** The reader indexes the transcript backwards a megabyte at a
   time, keeping only each entry's id, parent and role, and parses in full
   only the entries on the path it returns; an entry over 8 MiB is shown by
-  its size. Reading a 50 MB transcript whole used to cost about 120 MB per
-  request, and 32 requests at once peaked at 2.7 GB; now they stay under
-  30 MB together. At most four transcript reads run at once, since a read
+  its size. Measured on 2026-12-11 on a fresh daemon, reading a 20 MB
+  transcript through to its start (an unknown `before`): one read raised
+  the daemon's peak from 13 MB to 69 MB before and from 11 MB to 15 MB
+  after; 32 at once peaked at 859 MB before and 47 MB after, with the same
+  pages returned. At most four transcript reads run at once, since a read
   the page has given up on still runs to its end, and the page aborts its
   request when another session is opened. Every transcript line, agent
   frame and subprocess output has a length limit (32 MiB, 64 MiB and
