@@ -2,7 +2,7 @@
 
 `flow search` is the user-facing CLI for local repository search.
 
-Today it can search three local data sources:
+It searches three local data sources:
 
 - indexed code and paths via Zoekt
 - indexed commit metadata from local git history
@@ -12,7 +12,7 @@ The implementation is local-only. It builds and reads indexes under a per-user s
 
 ## What it does
 
-Use `flow search` when you want one command surface for:
+Subcommands:
 
 - `flow search code ...` for indexed code and path matches
 - `flow search commits ...` for indexed commit history matches
@@ -20,14 +20,7 @@ Use `flow search` when you want one command surface for:
 - `flow search reindex` to rebuild the local indexes
 - `flow search status` to inspect configured roots, index state, and managed service status
 
-`flow search query` is the broadest command. By default it searches:
-
-- Zoekt code/path index, if present
-- commit metadata index, if present
-
-and can also include dirty working tree matches with `--include-dirty`.
-
-## Current command surface
+## Commands
 
 ```bash
 flow search query [--repo <name-or-path>] [--path <fragment>] [--limit <n>] \
@@ -43,24 +36,16 @@ flow search reindex
 flow search status
 ```
 
-Notes on the current flags:
+Flags:
 
 - `--repo` accepts either an indexed repo name/display name or a repo path.
 - `--path` is a substring filter, not a glob.
-- `--since` currently accepts `YYYY-MM-DD`, RFC3339, or unix seconds.
+- `--since` accepts `YYYY-MM-DD`, RFC3339, or unix seconds.
 - `--output json` is available through the normal global `flow` output flag.
 
-## Reindexing is manual today
+## Reindexing is manual
 
-`flow search` does **not** keep its indexes up to date automatically.
-
-You currently need to run:
-
-```bash
-flow search reindex
-```
-
-whenever you want indexed code/path results or indexed commit results to reflect new repositories or new committed history.
+`flow search` does **not** update its indexes automatically. Run `flow search reindex` whenever indexed code/path or commit results should include new repositories or new commits.
 
 That command:
 
@@ -70,7 +55,7 @@ That command:
 - rebuilds the commit metadata SQLite database from scratch
 - rewrites the repo manifest used for repo selection/status, including the name Zoekt gave each repo (Zoekt names a repo with an `origin` remote after the remote URL, so `--repo` code search filters on that name rather than the directory name)
 
-If the indexes are missing, the current commands behave like this:
+If the indexes are missing, the commands behave like this:
 
 - `flow search code ...` fails and tells you to run `flow search reindex`
 - `flow search commits ...` fails and tells you to run `flow search reindex`
@@ -87,9 +72,8 @@ It searches live file contents from dirty files in exactly one repo:
 - the repo selected by `--repo`, or
 - if `--repo` is omitted, the repo containing the current working directory
 
-Current behavior/limits:
+Limits:
 
-- it does **not** scan all configured roots
 - it only looks at dirty tracked changes plus untracked files
 - it does **not** read deleted files or binary files
 - it skips files under excluded/generated directories such as `.git`, `.direnv`, `node_modules`, `dist`, `target`, and `result`
@@ -103,21 +87,13 @@ If you ask for `--include-dirty` outside a git repo and do not provide `--repo`,
 
 ## `--limit` semantics
 
-The current implementation uses `--limit` as a **per-search-domain** cap, not a global cap across the whole command.
+`--limit` caps each backend separately, not the whole command:
 
-That means:
-
-- `flow search code --limit 10 ...` returns at most 10 indexed code/path matches
+- `flow search code --limit 10 ...` returns at most 10 code/path matches
 - `flow search commits --limit 10 ...` returns at most 10 commit matches
-- `flow search query --limit 10 ...` can return more than 10 total results, because each enabled backend gets its own limit
+- `flow search query --limit 10 ...` can return up to 10 Zoekt code/path, 10 commit, and (with `--include-dirty`) 10 dirty matches
 
-For example, `flow search query --limit 10 ...` can currently include up to:
-
-- 10 Zoekt code/path matches
-- 10 commit matches
-- 10 dirty matches if `--include-dirty` is enabled
-
-The combined output is grouped by result kind in text mode; JSON output preserves the raw result list.
+Text output groups combined results by kind; JSON output keeps the raw result list. `query` does not rank or deduplicate results across backends.
 
 ## Search roots, state, and environment knobs
 
@@ -127,7 +103,7 @@ By default, `flow search`:
 - stores state under `~/.local/share/flow-search`
 - expects the managed Zoekt webserver to listen on `127.0.0.1:6070`
 
-Current environment overrides:
+Environment overrides:
 
 - `FLOW_SEARCH_ROOTS`: search roots for repo discovery (colon-separated, like `PATH`)
 - `FLOW_SEARCH_STATE_DIR`: state directory for indexes/metadata/status files
@@ -136,7 +112,7 @@ Current environment overrides:
 - `FLOW_SEARCH_ZOEKT_BIN`: zoekt CLI executable for code searches the webserver cannot answer
 - `FLOW_SEARCH_ZOEKT_GIT_INDEX_BIN`: zoekt-git-index executable to use for reindexing
 
-State layout today:
+State layout:
 
 - Zoekt index: `$FLOW_SEARCH_STATE_DIR/zoekt/index` (or `~/.local/share/flow-search/zoekt/index`), with `flow-index.json` beside the shards recording the commit and shard count of each indexed repo
 - commit metadata DB: `$FLOW_SEARCH_STATE_DIR/metadata/commits.sqlite`
@@ -187,15 +163,6 @@ No, but it makes code search much faster. `zoekt-webserver -rpc` keeps the shard
 The last check matters after a reindex. `flow search reindex` replaces the index directory, and the webserver notices only some time later; on a 618 MB index it served partial or stale results for 25-40 s. Its answers in that window would be wrong rather than slow, so before and after each search, flow compares the webserver's `/api/list` (repo names, `HEAD` commits and shard counts) with `flow-index.json` in the index directory. Any difference, or an index built before flow wrote that file, means the search goes to the CLI. A webserver pointed at another index directory is skipped the same way.
 
 `flow search reindex` never uses the webserver.
-
-## Current limitations worth knowing
-
-- reindexing is manual
-- indexed search freshness depends on the last successful `flow search reindex`
-- `query` merges backend results but does not rank/deduplicate them across backends
-- `--limit` is per backend/domain rather than global
-- dirty search is single-repo only and line-based
-- commit search is based on the local metadata database, not live git history reads at query time
 
 ## Examples
 
