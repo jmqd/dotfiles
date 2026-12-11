@@ -280,6 +280,99 @@ fn adjacent_blocks_get_one_shared_blank_line_from_both_rules() {
     assert_eq!(fix_both(input), expected);
 }
 
+#[test]
+fn tail_expression_after_multiline_code_gets_blank_line_above() {
+    let input = "fn f() -> Result<Indexes> {
+    let read_as_child = s
+        .fks()?
+        .iter()
+        .any(|fk| fk.is_self_referencing());
+    Ok(if read_as_child {
+        Indexes::MayBeRead
+    } else {
+        Indexes::Unread
+    })
+}
+
+fn g() -> u8 {
+    let x = a()
+        .b();
+    x
+}
+
+fn h() -> u8 {
+    let x = a();
+    x
+}
+";
+    let expected = "fn f() -> Result<Indexes> {
+    let read_as_child = s
+        .fks()?
+        .iter()
+        .any(|fk| fk.is_self_referencing());
+
+    Ok(if read_as_child {
+        Indexes::MayBeRead
+    } else {
+        Indexes::Unread
+    })
+}
+
+fn g() -> u8 {
+    let x = a()
+        .b();
+
+    x
+}
+
+fn h() -> u8 {
+    let x = a();
+    x
+}
+";
+    assert_eq!(fix_before(input), expected);
+}
+
+#[test]
+fn function_after_other_code_gets_blank_line_above_its_first_attribute() {
+    let input = "impl Flags {
+    #[inline]
+    /// Whether rows are deleted.
+    pub(crate) const fn deletes(self) -> bool {
+        self.get(Self::DELETES)
+    }
+    #[inline]
+    const fn set_deletes(&mut self, v: bool) {
+        self.set(Self::DELETES, v)
+    }
+    /// Unset.
+    fn clear(&mut self) {}
+}
+const X: u8 = 1;
+fn top() {}
+";
+    let expected = "impl Flags {
+    #[inline]
+    /// Whether rows are deleted.
+    pub(crate) const fn deletes(self) -> bool {
+        self.get(Self::DELETES)
+    }
+
+    #[inline]
+    const fn set_deletes(&mut self, v: bool) {
+        self.set(Self::DELETES, v)
+    }
+
+    /// Unset.
+    fn clear(&mut self) {}
+}
+const X: u8 = 1;
+
+fn top() {}
+";
+    assert_eq!(fix_before(input), expected);
+}
+
 /// Statements a generated function body is built from. Each is a complete,
 /// rustfmt-shaped statement at four spaces of indent.
 const STATEMENTS: &[&str] = &[
@@ -296,18 +389,33 @@ const STATEMENTS: &[&str] = &[
     "    let Some(y) = z else { return };",
     "    unsafe {\n        g();\n    }",
     "    m! {\n        if a {\n            b();\n        }\n        c();\n    }",
+    "    fn nested() {}",
+    "    #[inline]\n    /// doc\n    fn nested_with_attrs() {\n        a();\n    }",
+];
+
+/// Tail expressions a generated function body may end with.
+const TAILS: &[&str] = &[
+    "    x",
+    "    Ok(if a {\n        1\n    } else {\n        2\n    })",
 ];
 
 fn function_body() -> impl Strategy<Value = String> {
-    prop::collection::vec((0..STATEMENTS.len(), any::<bool>()), 0..12).prop_map(|parts| {
+    let parts = prop::collection::vec((0..STATEMENTS.len(), any::<bool>()), 0..12);
+    let tail = prop::option::of((0..TAILS.len(), any::<bool>()));
+    (parts, tail).prop_map(|(parts, tail)| {
         let mut body = String::from("fn f() {\n");
+        let tail = tail.map(|(index, blank_before)| (TAILS[index], blank_before));
 
-        for (index, blank_before) in parts {
+        for (line, blank_before) in parts
+            .into_iter()
+            .map(|(index, blank_before)| (STATEMENTS[index], blank_before))
+            .chain(tail)
+        {
             if blank_before {
                 body.push('\n');
             }
 
-            body.push_str(STATEMENTS[index]);
+            body.push_str(line);
             body.push('\n');
         }
 

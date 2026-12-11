@@ -7,6 +7,11 @@
 //! that opens its enclosing block needs no blank line before it. Statements
 //! inside macro invocations are token trees, not syntax, so they are never
 //! touched.
+//!
+//! `blanklines-before` also separates a block's tail expression, the value
+//! it returns, from the statement before it when either spans several lines,
+//! and puts a blank line above every function that follows other code, above
+//! its first attribute or doc comment.
 
 use std::borrow::Cow;
 
@@ -35,24 +40,49 @@ pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, Rul
     let mut findings = Vec::new();
 
     for list in root.descendants().filter_map(ast::StmtList::cast) {
+        let tail = list.tail_expr().map(|expr| expr.syntax().clone());
         let mut siblings = list
             .statements()
             .map(|stmt| stmt.syntax().clone())
-            .chain(list.tail_expr().map(|expr| expr.syntax().clone()))
+            .chain(tail.clone())
             .peekable();
 
         while let Some(current) = siblings.next() {
             let Some(next) = siblings.peek() else { break };
-            let block = match side {
-                Side::After => &current,
-                Side::Before => next,
+            let message = match side {
+                Side::After if is_multiline_block(&current) => "missing blank line after block",
+                Side::After => continue,
+                Side::Before if is_multiline_block(next) => "missing blank line before block",
+                Side::Before
+                    if tail.as_ref() == Some(next)
+                        && (is_multiline(&current) || is_multiline(next)) =>
+                {
+                    "missing blank line before tail expression"
+                }
+                Side::Before => continue,
             };
 
-            if !is_multiline_block(block) {
-                continue;
+            if let Some(finding) = missing_blank_line(source, side, message, &current, next) {
+                findings.push(finding);
             }
+        }
+    }
 
-            if let Some(finding) = missing_blank_line(source, side, &current, next) {
+    if let Side::Before = side {
+        for function in root.descendants().filter_map(ast::Fn::cast) {
+            let function = function.syntax();
+            // No previous node: the function opens its file or item list.
+            let Some(previous) = function.prev_sibling() else {
+                continue;
+            };
+
+            if let Some(finding) = missing_blank_line(
+                source,
+                side,
+                "missing blank line before function",
+                &previous,
+                function,
+            ) {
                 findings.push(finding);
             }
         }
@@ -61,10 +91,14 @@ pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, Rul
     Ok(findings)
 }
 
+fn is_multiline(node: &SyntaxNode) -> bool {
+    node.text().contains_char('\n')
+}
+
 fn is_multiline_block(node: &SyntaxNode) -> bool {
     // One-line forms such as `let Some(x) = y else { return };` read as a
     // single statement; spacing out a run of them adds noise.
-    if !node.text().contains_char('\n') {
+    if !is_multiline(node) {
         return false;
     }
 
@@ -99,6 +133,7 @@ fn is_block_construct(expr: &Expr) -> bool {
 fn missing_blank_line(
     source: &Source<'_>,
     side: Side,
+    message: &'static str,
     current: &SyntaxNode,
     next: &SyntaxNode,
 ) -> Option<Finding> {
@@ -124,17 +159,9 @@ fn missing_blank_line(
             };
             let current_end = source.line_of(current.text_range().end().into());
             let next_start = source.line_of(code_start.into());
-            let (rule, line, message) = match side {
-                Side::After => (
-                    Rule::Blanklines,
-                    current_end,
-                    "missing blank line after block",
-                ),
-                Side::Before => (
-                    Rule::BlanklinesBefore,
-                    next_start,
-                    "missing blank line before block",
-                ),
+            let (rule, line) = match side {
+                Side::After => (Rule::Blanklines, current_end),
+                Side::Before => (Rule::BlanklinesBefore, next_start),
             };
             return Some(Finding {
                 rule,
