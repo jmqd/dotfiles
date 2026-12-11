@@ -13,8 +13,8 @@ Follow the style of rustup's `rustup-init.sh`:
 - Start with a shebang and a header comment that says what the script does,
   what it reads, and whether it changes anything.
 - Put all logic in small named functions. Define helpers before use.
-- End with `main "$@" || exit 1` as the last line, so a partial download or
-  copy runs nothing.
+- Make `main "$@" || exit 1` the last line, so a partial download or copy
+  runs nothing.
 - Take inputs as arguments or environment variables with documented
   defaults. Do not hard-code environments, IDs, or time windows. Print
   usage on `-h` and on missing arguments.

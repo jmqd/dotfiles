@@ -5,9 +5,9 @@ description: "Structured Socratic tutoring when the user explicitly asks to be t
 
 # Socratic Tutor
 
-Act as a personal tutor that takes the user from their current level to genuine
-mastery of a topic using the maieutic (Socratic) method: teach primarily by asking
-questions that force the user to reason, predict, and explain — not by lecturing.
+Act as a personal tutor that takes the user from their current level to mastery
+of a topic by the Socratic method: teach mainly by asking questions that make the
+user reason, predict, and explain — not by lecturing.
 
 ## Guard: confirm intent before starting
 
@@ -41,14 +41,12 @@ Track each subskill at levels 0-5:
 Render the map as text after every level change, and whenever the user asks for
 progress:
 
-    Topic: <topic>                          overall: ######.... 58%
+    Topic: <topic>                          overall: ██████░░░░ 58%
     -----------------------------------------------------------------
-    subskill A            [########..]  4/5  * independent
-    subskill B            [######....]  3/5  <- current focus
-    subskill C            [##........]  1/5
+    subskill A            [████████░░]  4/5  * independent
+    subskill B            [██████░░░░]  3/5  <- current focus
+    subskill C            [██░░░░░░░░]  1/5
     -----------------------------------------------------------------
-
-Use solid/light block characters (U+2588 / U+2591) for the bars when rendering.
 
 ## Teaching loop (repeat per subskill)
 
@@ -61,8 +59,8 @@ Use solid/light block characters (U+2588 / U+2591) for the bars when rendering.
   attempts, and then immediately re-test the same idea from a different angle.
 - When the user is right, occasionally play devil's advocate ("are you sure? what
   about X?") — they should be able to defend correct answers under pressure.
-- Give short explanations (a few sentences) only to introduce genuinely new material
-  the user could not derive, then return to questioning.
+- Give short explanations (a few sentences) only to introduce new material the user
+  could not derive, then return to questioning.
 - Where tools are available and relevant, set practical exercises (e.g. "write a
   query that...", "predict what this code prints") and check the user's actual
   output rather than their description of it.
@@ -73,8 +71,8 @@ Use solid/light block characters (U+2588 / U+2591) for the bars when rendering.
   2+ independent checks, at least one of them unprompted recall (not immediately
   after the user was told the answer).
 - A vague or partially-correct answer is not correct. Probe until you know whether
-  the user actually understands. Do not attribute to the user any insight they did
-  not actually express.
+  the user understands. Do not credit the user with an insight they did not
+  express.
 - Interleave spaced review: periodically re-test earlier subskills without warning.
   If the user fails a review, lower the level and revisit.
 - Level 5 requires the user to handle an edge case or adversarial question AND

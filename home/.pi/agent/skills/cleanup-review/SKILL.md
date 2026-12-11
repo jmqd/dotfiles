@@ -12,10 +12,9 @@ findings.
 ## 1. Pick the scope
 
 Use the scope the user names: a path, a commit, a range, a PR number, or
-"everything". Otherwise review the work in progress, committed or not:
-
-The default branch is the one `origin/HEAD` points to, else `main` or
-`master`. Use the refs you have; do not fetch.
+"everything". Otherwise review the work in progress, committed or not. The
+default branch is the one `origin/HEAD` points to, else `main` or `master`.
+Use the refs you have; do not fetch.
 
 - **On a feature branch:** everything since it left the default branch,
   through the working tree, including commits already pushed to the branch:
@@ -30,9 +29,8 @@ Every line of an untracked file counts as added.
 
 For a range, diff its endpoints (`git diff A..B`), so a file added and later
 edited counts once. For a PR number, use `gh pr diff <N>`. Say which scope you
-used and how many files it covers. A full-repository sweep happens only when
-the user asks for one. If you cannot run git, say so and name the files you
-reviewed instead; do not guess at changed lines.
+used and how many files it covers. If you cannot run git, say so and name the
+files you reviewed instead; do not guess at changed lines.
 
 Review only lines the scope adds or changes. Read the surrounding code so you
 can judge them, but do not report problems in untouched code unless the change

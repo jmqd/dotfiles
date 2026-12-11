@@ -25,14 +25,12 @@ its callers, the data it stores, the modules it sits between.
 ## 2. Read the brief
 
 `brief.md`, beside this file, is the whole method: the test a flag must pass,
-where such decisions hide, and the bottom-up map. Read it now. The steps below
-are how to run it.
+where such decisions hide, and the bottom-up map. Read it now.
 
 ## 3. Get two readings
 
 Two models that read alone disagree usefully. Unless the user wants a single
-pass, pipe the change to `scripts/readers.sh`, which is in this skill's
-directory, from the root of the repository:
+pass, pipe the change to `scripts/readers.sh` from the root of the repository:
 
 ```sh
 git diff <scope> | <skill directory>/scripts/readers.sh
