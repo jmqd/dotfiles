@@ -15,7 +15,7 @@ oracle --engine browser --model gpt-5.6-sol -p "<standalone prompt>"
 
 Workflow:
 
-1. Turn the user request into a standalone Oracle prompt. Include only task-relevant repo context, constraints, commands, and exact errors that Oracle needs.
+1. Turn the user request into a standalone Oracle prompt. Include only the repo context, constraints, commands, and exact errors Oracle needs.
 2. If files are needed, choose the smallest useful file set. Never attach secrets, `.env` files, tokens, credentials, browser profiles, or unrelated whole-repo dumps.
 3. For file-backed consults, preview first:
 
@@ -26,11 +26,11 @@ oracle --engine browser --model gpt-5.6-sol \
   --file "<glob-or-path>"
 ```
 
-4. If the preview is reasonable, run Oracle. Use a short slug when the prompt is likely to run for a while, so step 5 can reattach to it by name:
+4. If the preview is reasonable, run Oracle. Use a 3-5 word slug when the prompt is likely to run for a while, so step 5 can reattach to it by name:
 
 ```sh
 oracle --engine browser --model gpt-5.6-sol \
-  --slug "<short-slug>" \
+  --slug "<3-5-word-slug>" \
   -p "<standalone prompt>" \
   --file "<glob-or-path>"
 ```
@@ -42,6 +42,6 @@ oracle status --hours 72
 oracle session <id-or-slug> --render
 ```
 
-6. Present Oracle's answer under `Oracle result`. Add a separate `Codex note` only when useful, and clearly distinguish Codex's interpretation from Oracle's output.
+6. Present Oracle's answer under `Oracle result`. Put Codex's own interpretation, only when useful, in a separate `Codex note`.
 
-Use API mode only if the user explicitly asks for it or explicitly approves API usage, since it can spend API credits.
+Use API mode only if the user explicitly asks for or approves it, since it can spend API credits.
