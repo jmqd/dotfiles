@@ -17,9 +17,9 @@ a results page adds the next page, a card adds its detail page. A task whose
 capture file exists is not planned again, so the loop ends, and it can be
 stopped and resumed at any point.
 
-The loop decides nothing. Which URLs may be fetched, when paging stops, which
-detail pages are worth reading and whether a failed page is tried again are
-the planner's decisions.
+The loop decides nothing. The planner decides which URLs may be fetched, when
+paging stops, which detail pages are worth reading and whether a failed page
+is tried again.
 
 ## Rules while fetching
 
@@ -27,8 +27,7 @@ the planner's decisions.
   side by side.
 - After each page, wait the task's `delay_seconds` before the next page on
   that site.
-- Fetch only `todo` tasks. `waiting` tasks are waiting for their site's
-  robots.txt; `disallowed` tasks must not be fetched at all.
+- Fetch only `todo` tasks.
 - When a site fails or shows a block page three times in a row, stop using it
   for this session. Leave its remaining tasks unfetched; write nothing for
   them.

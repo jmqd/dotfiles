@@ -32,8 +32,8 @@ else `~/japan-property`. Pass `--home DIR` to use another.
    robots.txt first and never plans a URL it disallows. A site that shuts
    out AI assistants by name is closed to this tool too. Do not fetch a
    disallowed URL another way.
-2. **Human pace.** One page every 3 seconds per site at the fastest. No
-   parallel requests to one site.
+2. **Human pace.** At most one page per site every `request_delay_seconds`
+   (3 by default, never under 2). No parallel requests to one site.
 3. **No logins, no CAPTCHA solving, no disguises, no proxies.** When a site
    shows a block or challenge page, stop using it for this run and report it.
 4. **Never submit a form** (inquiry, viewing request, registration).
@@ -53,8 +53,8 @@ python3 SKILL/scripts/jpsearch init          # creates the workspace and profile
 
 Read `<home>/profile.json`. If the request changes the criteria (a price
 ceiling, other areas, another structure), edit that file; `references/profile.md`
-explains each field. State the criteria you are searching with before you
-start, including these two defaults: a house sold with a tenant in place, or
+explains each field. Before you start, state the criteria you are searching
+with. Include two defaults: a house sold with a tenant in place, or
 described as something other than a dwelling (a warehouse, a company
 retreat), is listed for review, not as a match. If the request is ambiguous
 about something the profile cannot express, ask once.
@@ -137,12 +137,11 @@ For each manual source that covers the profile's areas, in that order:
 4. Open each listing that could qualify and file `JPX.detail()` with
    `jpsearch add detail FILE --source ID`.
 
-Wait 3 seconds between pages on one site. A site not in the registry can be
-filed under a new short id; it will appear in the coverage table.
+A site not in the registry can be filed under a new short id; it will appear
+in the coverage table.
 
-Budget your effort: the registry orders sources by how many matching houses
-they held when last checked. Stop a site when a page of results sorted by
-size has fallen below the thresholds.
+Stop a site when a page of results sorted by size has fallen below the
+thresholds.
 
 ## 5. Build and check the report
 

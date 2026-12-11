@@ -72,8 +72,9 @@ zone. It is `unverified` unless its lot is under every zone's minimum.
 
 ## Flags
 
-Flags come from the listing's own words, and two from its facts (the layout
-and the build date, taken from what most listings of the property state).
+Flags come from the listing's own words, and two from its facts
+(`not_a_dwelling` from the layout, `pre_1981_seismic_code` from the build
+date, taken from what most listings of the property state).
 Every flag is shown on the property's card. A flag changes the status only
 when the profile names it in `review_flags` or `reject_flags`.
 
