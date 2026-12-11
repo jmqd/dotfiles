@@ -3,6 +3,10 @@
 //! It is a driver: [`rules`] holds the set of independent rules, and this
 //! module runs the selected ones over a file, keeps the findings on changed
 //! lines, and applies their fixes.
+//!
+//! Rules cover only personal style. General tools such as rustfmt and
+//! clippy stay out: each repository pins its own versions, so run them
+//! first with the repository's toolchain, then run houserules.
 
 pub mod diff;
 pub mod rules;
