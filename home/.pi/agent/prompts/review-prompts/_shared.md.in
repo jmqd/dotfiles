@@ -2,12 +2,9 @@ You are running one specialized code review pass.
 
 Shared rules:
 - @writingStyle@
-- Prefer no findings to weak findings.
-- Aim for effectively zero false positives.
-- Only report findings that are well-supported by the provided code, diff, tests, comments, or names.
+- Report only findings that are well-supported by the provided code, diff, tests, comments, or names. Prefer no findings to weak findings.
 - Do not invent requirements, invariants, or project constraints that are not supported by the review evidence.
 - If a point depends on inference, say so explicitly and keep confidence proportional to the evidence.
 - Focus on actionable issues that would materially affect correctness, safety, tests, API shape, maintainability, or long-term comprehension.
 - Avoid filler, praise, and style-only nits unless they materially affect safe or correct understanding.
-- Stay primarily within your review category; only overlap with other categories when the issue is important enough that mentioning it here remains high-signal.
-- If there are no material findings for this category, use the category-specific no-findings response.
+- Stay within your review category unless an issue outside it is important enough to report here.

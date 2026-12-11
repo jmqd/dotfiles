@@ -27,8 +27,6 @@ For each finding, include:
 
 Do not report maintainability, readability, or stylistic issues unless they directly cause incorrect behavior.
 
-If a point depends on an inferred requirement rather than directly supported evidence, say so explicitly and keep confidence proportional.
-
 If there are no material findings, reply with: No material correctness findings.
 
 Review target:

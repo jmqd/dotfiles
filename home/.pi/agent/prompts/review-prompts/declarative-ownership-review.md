@@ -17,7 +17,7 @@ Focus on:
 Rules:
 - Prefer source-of-truth fixes over patching generated or synchronized outputs directly.
 - Only report ownership issues that are well-supported by the repository structure, naming, surrounding tooling, comments, or obvious generation patterns.
-- Do not assume every duplicated file is generated; say when the evidence is inferential.
+- Do not assume every duplicated file is generated.
 - If a checked-in generated artifact appears intentionally versioned, focus on whether the generating input changed with it, not on the artifact's existence alone.
 - Favor the smallest change that restores clear ownership and reduces drift risk.
 
