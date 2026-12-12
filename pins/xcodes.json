@@ -1,9 +1,9 @@
 {
-  "version": "2.2.0",
+  "version": "2.2.1",
   "sources": {
     "aarch64-darwin": {
-      "url": "https://github.com/XcodesOrg/xcodes/releases/download/2.2.0/xcodes.zip",
-      "hash": "sha256-PDzmxVDweTAMV4t0HiDqBAX74e6oCLgALvWR1WjOpWQ="
+      "url": "https://github.com/XcodesOrg/xcodes/releases/download/2.2.1/xcodes.zip",
+      "hash": "sha256-t+YKCV3LpCNaRjTmyZbbt7u2XjtYDHnD7X61zwLlfOM="
     }
   }
 }
