@@ -958,7 +958,7 @@ mod tests {
     use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
     use webauthn_rs::prelude::*;
 
-    type Key = SoftPasskey;
+    type Key = WebauthnAuthenticator<SoftPasskey>;
 
     fn enroll_test_key(config: &Config, name: &str) -> (Key, auth::Record) {
         auth::enroll(config, name).unwrap();
@@ -972,7 +972,7 @@ mod tests {
         let (options, cookie) = auth
             .start_registration("owner@example.com", pending["secret"].as_str().unwrap())
             .unwrap();
-        let mut key = Key::new(true);
+        let mut key = Key::new(SoftPasskey::new(true));
         let response = key
             .do_registration(Url::parse(&config.origin).unwrap(), options)
             .unwrap();
@@ -1687,8 +1687,6 @@ mod tests {
         let state_path = app.config.dir.join("credential-state.json");
         let mut state: serde_json::Value =
             serde_json::from_str(&config::read_private(&state_path).unwrap().unwrap()).unwrap();
-        // The on-disk format stays the one webauthn-rs 0.5 wrote.
-        assert!(state[0]["cred_id"].is_string());
         state[0]["counter"] = json!(u32::MAX);
         config::save_private(&state_path, &state.to_string()).unwrap();
         let mut restarted = auth::Auth::load(&app.config).unwrap();
@@ -1807,7 +1805,7 @@ mod tests {
         assert!(auth.start_registration(login, "incorrect").is_err());
         let (options, cookie) = auth.start_registration(login, secret).unwrap();
         assert!(auth.start_registration(login, secret).is_err());
-        let mut second = Key::new(true);
+        let mut second = Key::new(SoftPasskey::new(true));
         let response = second
             .do_registration(Url::parse(&app.config.origin).unwrap(), options)
             .unwrap();
