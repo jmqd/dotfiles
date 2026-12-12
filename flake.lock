@@ -83,8 +83,8 @@
       },
       "original": {
         "owner": "lox",
+        "ref": "v0.7.0",
         "repo": "notion-cli",
-        "rev": "f237f53ead3475716757caf726e6068d73bc4060",
         "type": "github"
       }
     },
