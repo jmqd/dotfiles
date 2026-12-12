@@ -17,22 +17,22 @@ path = "src/lib.rs"
 anyhow = "1.0"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-clap = { version = "4.5", features = ["derive", "env"] }
-clap_complete = "4.5"
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
 dirs = "7.0"
-flate2 = "1.1.10"
+flate2 = "1.1.11"
 fs2 = "0.4"
 plist = { version = "1.10", default-features = false }
 roxmltree = "0.21"
-rusqlite = "0.41"
+rusqlite = "0.44"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tempfile = "3.20"
+tempfile = "3.27"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-walkdir = "2.5"
+walkdir = "3.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Linux reads hwmon directly: sysinfo merges sensors that share a label, which
 # drops a second socket's k10temp.
-sysinfo = { version = "0.40.1", default-features = false, features = ["component"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["component"] }
