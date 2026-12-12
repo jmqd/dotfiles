@@ -9,8 +9,8 @@ description = "Read channels and messages from the Slack desktop app's local Ind
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crc32c = "0.6.9"
-jiff = { version = "1.1.0", default-features = false, features = ["std"] }
-serde = "1.0.229"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+serde = "1.0.230"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 snap = "1.1.2"
 
