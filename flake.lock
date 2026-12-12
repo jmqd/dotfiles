@@ -149,11 +149,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794888373,
-        "narHash": "sha256-1bsxm5A9QDHI/Ib2AFK9drrBUxfg7MGsZVDhEQZVcEs=",
+        "lastModified": 1797054660,
+        "narHash": "sha256-b77X0vAE6nLaW+tU41Gzn8adlmJkpgaETWfwpGfs4Ho=",
         "owner": "trueflow-dev",
         "repo": "trueflow",
-        "rev": "fb930bc0c351cae427c8939b7164b388c9d4127e",
+        "rev": "f6f8b1767b89dddb694b599120cc2a93ab8603ad",
         "type": "github"
       },
       "original": {
