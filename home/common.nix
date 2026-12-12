@@ -2,7 +2,6 @@
   config,
   lib,
   pkgs,
-  pkgsPreGcc16,
   ...
 }:
 let
@@ -292,8 +291,7 @@ in
         kubeaudit
         kubescape
         osv-scanner
-        # Hydra has no aarch64-linux prowler on unstable yet; see flake.nix.
-        (if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then pkgsPreGcc16.prowler else prowler)
+        prowler
         semgrep
         slsa-verifier
         syft

@@ -2,7 +2,6 @@
   config,
   lib,
   pkgs,
-  pkgsPreGcc16,
   ...
 }:
 let
@@ -326,7 +325,7 @@ in
           kdePackages.kcachegrind
           kdePackages.massif-visualizer
           kernelshark
-          pkgsPreGcc16.cutter
+          cutter
           ghidra
           imhex
           wireshark

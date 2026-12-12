@@ -3,9 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Last nixpkgs-unstable revision before the GCC 16 / pyjwt 2.14 breakage;
-    # see pkgsPreGcc16For below.
-    nixpkgs-pre-gcc16.url = "github:NixOS/nixpkgs/00455b0a3690d3f5dc61e9aef4277dc86235b73f";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -48,7 +45,6 @@
   outputs =
     {
       nixpkgs,
-      nixpkgs-pre-gcc16,
       flake-utils,
       rust-overlay,
       notion-cli,
@@ -65,17 +61,6 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
-
-      # Packages that fail on current nixpkgs-unstable come from the pre-GCC 16
-      # revision until their fixes land. Drop each use once it builds on
-      # unstable, then drop this input:
-      # - prowler on aarch64-linux: fixed by NixOS/nixpkgs#569147, but Hydra
-      #   has no aarch64-linux build on unstable yet
-      # - cutter: uic in Qt 6.12 rejects its .ui files, NixOS/nixpkgs#576576
-      pkgsPreGcc16BySystem = nixpkgs.lib.genAttrs systems (
-        system: import nixpkgs-pre-gcc16 { inherit system; }
-      );
-      pkgsPreGcc16For = system: pkgsPreGcc16BySystem.${system};
 
       # One package set per system and config. Reuse nixpkgs.legacyPackages for
       # the plain set so flake.nix shares the same instance as home-manager and
@@ -937,7 +922,6 @@
 
       mkHome =
         {
-          system,
           module,
           extraModules ? [ ],
           pkgs,
@@ -947,7 +931,6 @@
           inherit pkgs;
           extraSpecialArgs = {
             inherit emacs-sops;
-            pkgsPreGcc16 = pkgsPreGcc16For system;
           };
           modules = [
             module
@@ -992,7 +975,6 @@
           ];
         in
         mkHome {
-          inherit system;
           module = ./home/hosts/jmq-macos.nix;
           pkgs = macosPkgsBySystem.${system};
           localPkgs = macosLocalPkgsBySystem.${system};
@@ -1030,7 +1012,6 @@
                 home-manager.useGlobalPkgs = true;
                 home-manager.extraSpecialArgs = {
                   inherit emacs-sops;
-                  pkgsPreGcc16 = pkgsPreGcc16For system;
                 };
                 home-manager.users.jmq =
                   {
@@ -1066,26 +1047,22 @@
           impureUser = true;
         };
         "linux-aarch64" = mkHome {
-          system = "aarch64-linux";
           module = ./home/hosts/jmq-linux.nix;
           pkgs = unfreePkgsBySystem.aarch64-linux;
           localPkgs = unfreeLocalPkgsBySystem.aarch64-linux;
         };
         "linux-aarch64-lite" = mkHome {
-          system = "aarch64-linux";
           module = ./home/hosts/jmq-linux.nix;
           extraModules = [ liteHomeModule ];
           pkgs = unfreePkgsBySystem.aarch64-linux;
           localPkgs = unfreeLocalPkgsBySystem.aarch64-linux;
         };
         "linux-x86_64" = mkHome {
-          system = "x86_64-linux";
           module = ./home/hosts/jmq-linux.nix;
           pkgs = unfreePkgsBySystem.x86_64-linux;
           localPkgs = unfreeLocalPkgsBySystem.x86_64-linux;
         };
         "linux-x86_64-lite" = mkHome {
-          system = "x86_64-linux";
           module = ./home/hosts/jmq-linux.nix;
           extraModules = [ liteHomeModule ];
           pkgs = unfreePkgsBySystem.x86_64-linux;
