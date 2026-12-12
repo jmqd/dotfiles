@@ -28,9 +28,27 @@ pub struct Record {
 #[serde(deny_unknown_fields)]
 struct CounterState {
     origin: String,
+    #[serde(with = "base64url")]
     cred_id: CredentialID,
     public_key: COSEKey,
     counter: u32,
+}
+
+// webauthn-rs 0.5 wrote credential IDs as unpadded base64url strings; 0.6
+// made CredentialID a plain Vec<u8>, which serde writes as a number array.
+mod base64url {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        URL_SAFE_NO_PAD
+            .decode(<&str>::deserialize(deserializer)?)
+            .map_err(D::Error::custom)
+    }
 }
 
 struct Ceremony<T> {
