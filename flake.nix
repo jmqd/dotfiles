@@ -32,7 +32,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     voxtype = {
-      url = "github:peteonrails/voxtype/v1.3.0";
+      url = "github:peteonrails/voxtype/v1.3.2";
       inputs.flake-utils.follows = "flake-utils";
       inputs.nixpkgs.follows = "nixpkgs";
     };
@@ -202,11 +202,15 @@
             let
               upstream = voxtype.packages.${system};
               # Upstream's lock keeps releases with open advisories (most
-              # recently quinn-udp, RUSTSEC-2026-0538). pkgs/voxtype/Cargo.lock
-              # is upstream's lock after
+              # recently serde_json, RUSTSEC-2026-0649/0650/0659, and url,
+              # RUSTSEC-2026-0592). pkgs/voxtype/Cargo.lock is upstream's lock
+              # after
               #   cargo update -p rustls-webpki -p webpki-roots@<old> -p rustls \
-              #     -p quinn-proto -p quinn-udp -p bytes -p crossbeam-epoch
-              # Regenerate it on each voxtype bump; drop it once upstream catches up.
+              #     -p quinn-proto -p quinn-udp -p bytes -p crossbeam-epoch \
+              #     -p serde_json
+              #   cargo update -p url --precise <latest>
+              # (a plain `-p url` leaves it in place). Regenerate it on each
+              # voxtype bump; drop it once upstream catches up.
               lockFile = ./pkgs/voxtype/Cargo.lock;
               unwrapped = upstream.voxtype-vulkan-unwrapped.overrideAttrs (old: {
                 cargoDeps = pkgs.rustPlatform.importCargoLock {
