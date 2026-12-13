@@ -175,6 +175,41 @@ extraction rules rescans everything once.
 Subagent transcripts under the session's artifact directory are scanned too
 and attributed to the session. Advisor transcripts are not.
 
+The tail of each transcript also records, with no model:
+
+- **The reply that ended the turn**, by entry id and time. omp appends side
+  records such as `model_usage` after a turn, so the file's modification time
+  cannot say when the turn ended. Codex entries have no id and Antigravity
+  step numbers repeat, so for them the id is built from the line's byte
+  offset.
+- **A failed turn**: the latest model call ended in an error that nothing
+  after it recovered from. A later user message, tool result, or reply clears
+  it. omp writes `stopReason: "error"` with `errorMessage` and sometimes
+  `errorStatus`. Local transcripts hold 1,285 such replies, mostly retried
+  and recovered, and 65 transcripts end on one. The Antigravity CLI through
+  ACP writes the error as the reply text instead
+  (`⚠ RESOURCE_EXHAUSTED (code 429): …`, or `⚠ Verification Required`)
+  with no output tokens. Claude Code marks its
+  made-up error replies `isApiErrorMessage`, and the Antigravity CLI writes
+  `ERROR_MESSAGE` steps. No Codex or Gemini CLI transcript on this machine
+  records a failed call, so theirs is never set. The failure keeps provider,
+  model, HTTP status when known, the error on one line (the sentence inside a
+  JSON body or the heading of an HTML page), and the entry.
+- **A trailing question**: the turn ended normally with no tool call pending
+  and the last line of the reply, past trailing emphasis, backticks, quotes
+  and closing brackets, ends in `?`. A reply that ends in a fenced block ends
+  in code. The rule misses a question followed by a closing remark and takes
+  a rhetorical question for a real one.
+
+Each transcript also sums the tokens and cost of its model calls, side calls
+such as titles and recaps included, by UTC hour, provider, and model, so the
+page can group the hours into the user's local days. Cost is kept in
+millionths of a dollar so sums are exact. Only omp records cost. Claude Code, Codex,
+Gemini CLI and the Antigravity CLI record tokens only: their calls count as
+uncosted, and no price is guessed. Claude Code writes each content block of
+a reply as its own entry with the reply's usage, and Codex reports running
+totals, sometimes twice; each call is counted once.
+
 ### Objects
 
 An object's identity is one of:
