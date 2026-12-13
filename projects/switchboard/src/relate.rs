@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::links;
 use crate::object::{ObjectKey, hex};
 
 /// Smallest share of the smaller session's written files that both wrote.
@@ -115,8 +116,7 @@ pub enum OverlapDetail {
     /// which are uncommitted now.
     SameWorktree {
         worktree: String,
-        /// Sorted by path; never empty.
-        files: Vec<CollidingFile>,
+        files: CollidingFiles,
     },
     /// Both live sessions actively work on the same open pull request.
     SharedPullRequest { object: String },
@@ -127,24 +127,128 @@ pub enum OverlapDetail {
     CrossBranchFiles { shared: usize, files: Vec<String> },
 }
 
+impl OverlapDetail {
+    /// What this says of the sessions `keep` keeps, or `None` when that is
+    /// nothing: in one worktree, no file is left that two of them edited.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) -> Option<OverlapDetail> {
+        match self {
+            OverlapDetail::SameWorktree { worktree, files } => {
+                files.retain(keep).map(|files| OverlapDetail::SameWorktree {
+                    worktree: worktree.clone(),
+                    files,
+                })
+            }
+            OverlapDetail::SharedPullRequest { .. }
+            | OverlapDetail::SameBranch { .. }
+            | OverlapDetail::CrossBranchFiles { .. } => Some(self.clone()),
+        }
+    }
+
+    /// Whether `session` takes part in what this says: in one worktree, by
+    /// editing a colliding file; the other details are about both sessions
+    /// of a pair.
+    pub fn involves(&self, session: &str) -> bool {
+        match self {
+            OverlapDetail::SameWorktree { files, .. } => {
+                files.iter().any(|file| file.sessions.contains(session))
+            }
+            OverlapDetail::SharedPullRequest { .. }
+            | OverlapDetail::SameBranch { .. }
+            | OverlapDetail::CrossBranchFiles { .. } => true,
+        }
+    }
+}
+
 /// A file that two or more sessions in one worktree edited and that is
 /// uncommitted now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CollidingFile {
     /// Its place in the repository.
     pub path: String,
-    /// Ids of the sessions that edited it, sorted.
-    pub sessions: Vec<String>,
+    /// The sessions that edited it.
+    pub sessions: OverlapSessions,
 }
 
-/// The sessions of one overlap: two or more distinct session ids, sorted.
-/// A session works in one worktree, so at any time these name at most one
-/// overlap; a session joining or leaving makes it another.
+/// The colliding files of one worktree: one or more, sorted by path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CollidingFiles(Vec<CollidingFile>);
+
+impl CollidingFiles {
+    pub fn iter(&self) -> std::slice::Iter<'_, CollidingFile> {
+        self.0.iter()
+    }
+
+    /// The sessions that edited any of them.
+    pub fn editors(&self) -> BTreeSet<&str> {
+        self.0
+            .iter()
+            .flat_map(|file| &file.sessions)
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// These files as edited by the sessions `keep` keeps, or `None` when
+    /// no file is left that two of them edited.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) -> Option<CollidingFiles> {
+        let files: Vec<CollidingFile> = self
+            .0
+            .iter()
+            .filter_map(|file| {
+                file.sessions.retain(&keep).map(|sessions| CollidingFile {
+                    path: file.path.clone(),
+                    sessions,
+                })
+            })
+            .collect();
+
+        (!files.is_empty()).then_some(CollidingFiles(files))
+    }
+}
+
+impl TryFrom<Vec<CollidingFile>> for CollidingFiles {
+    type Error = String;
+
+    fn try_from(mut files: Vec<CollidingFile>) -> Result<Self, String> {
+        if files.is_empty() {
+            return Err("expected one or more colliding files".into());
+        }
+
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+
+        Ok(CollidingFiles(files))
+    }
+}
+
+impl<'a> IntoIterator for &'a CollidingFiles {
+    type Item = &'a CollidingFile;
+    type IntoIter = std::slice::Iter<'a, CollidingFile>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// The sessions of one overlap, or the editors of one colliding file: two
+/// or more distinct session ids, sorted. A session works in one worktree,
+/// so at any time the sessions of an overlap name at most one; a session
+/// joining or leaving makes it another.
+///
+/// Ids parsed from outside are also well-formed session ids
+/// ([`links::valid_id`]), as everything that stores or posts them expects.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "Vec<String>")]
-pub struct OverlapMembers(Vec<String>);
+pub struct OverlapSessions(Vec<String>);
 
-impl OverlapMembers {
+impl OverlapSessions {
+    /// Sessions found together, sorted and without repeats.
+    fn found(ids: BTreeSet<&str>) -> OverlapSessions {
+        OverlapSessions(ids.into_iter().map(str::to_owned).collect())
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
     pub fn iter(&self) -> std::slice::Iter<'_, String> {
         self.0.iter()
     }
@@ -154,12 +258,32 @@ impl OverlapMembers {
             .binary_search_by(|id| id.as_str().cmp(session))
             .is_ok()
     }
+
+    /// The ones `keep` keeps, when two or more are left.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) -> Option<OverlapSessions> {
+        let kept: Vec<String> = self.0.iter().filter(|id| keep(id)).cloned().collect();
+
+        (kept.len() >= 2).then_some(OverlapSessions(kept))
+    }
+
+    /// Every two of them, each pair in order.
+    pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().enumerate().flat_map(|(i, a)| {
+            self.0[i + 1..]
+                .iter()
+                .map(move |b| (a.as_str(), b.as_str()))
+        })
+    }
 }
 
-impl TryFrom<Vec<String>> for OverlapMembers {
+impl TryFrom<Vec<String>> for OverlapSessions {
     type Error = String;
 
     fn try_from(mut sessions: Vec<String>) -> Result<Self, String> {
+        if let Some(bad) = sessions.iter().find(|id| !links::valid_id(id)) {
+            return Err(format!("malformed session id {bad:?}"));
+        }
+
         sessions.sort_unstable();
         let distinct = sessions.windows(2).all(|pair| pair[0] != pair[1]);
 
@@ -167,42 +291,41 @@ impl TryFrom<Vec<String>> for OverlapMembers {
             return Err("expected two or more distinct session ids".into());
         }
 
-        Ok(OverlapMembers(sessions))
+        Ok(OverlapSessions(sessions))
+    }
+}
+
+impl<'a> IntoIterator for &'a OverlapSessions {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }
 
 /// Live sessions whose work overlaps: the sessions of one worktree that
 /// edited the same uncommitted files, or two sessions in separate checkouts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Overlap {
-    /// Named by the worktree for sessions in one, so it stays while its
-    /// sessions change; by the two sessions otherwise.
+    /// Derived from the worktree for sessions in one, so it stays while its
+    /// sessions change; from the two sessions otherwise.
     pub id: String,
-    /// Indexes of the subjects in `sessions`, in its order.
-    pub members: Vec<usize>,
-    pub sessions: OverlapMembers,
+    pub sessions: OverlapSessions,
     pub severity: OverlapSeverity,
     pub details: Vec<OverlapDetail>,
 }
 
 impl Overlap {
     fn new(
-        subjects: &[Subject<'_>],
-        name: &str,
-        mut members: Vec<usize>,
+        identity: &str,
+        ids: BTreeSet<&str>,
         severity: OverlapSeverity,
         details: Vec<OverlapDetail>,
     ) -> Overlap {
-        members.sort_unstable_by_key(|&member| subjects[member].id);
-        let sessions = members
-            .iter()
-            .map(|&member| subjects[member].id.to_owned())
-            .collect();
-
         Overlap {
-            id: hex(&Sha256::digest(name.as_bytes())[..6]),
-            members,
-            sessions: OverlapMembers(sessions),
+            id: hex(&Sha256::digest(identity.as_bytes())[..6]),
+            sessions: OverlapSessions::found(ids),
             severity,
             details,
         }
@@ -303,65 +426,59 @@ fn in_repository<'a>(path: &'a str, worktree: Option<&str>) -> &'a str {
 pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
     let mut found = Vec::new();
 
-    let mut sharing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut by_worktree: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
 
     for (index, subject) in subjects.iter().enumerate() {
         if subject.live
             && let Some(worktree) = subject.worktree
         {
-            sharing.entry(worktree).or_default().push(index);
+            by_worktree.entry(worktree).or_default().push(index);
         }
     }
 
-    for (worktree, sessions) in sharing {
+    for (worktree, indexes) in by_worktree {
         // Every session in a worktree has the same sample of it.
-        let Some(dirty) = subjects[sessions[0]].dirty_files else {
+        let Some(dirty) = subjects[indexes[0]].dirty_files else {
             continue;
         };
 
-        let mut editors: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut editors_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
 
-        for &session in &sessions {
-            for path in subjects[session].files.intersection(dirty) {
-                editors.entry(path.as_str()).or_default().push(session);
+        for &index in &indexes {
+            for path in subjects[index].files.intersection(dirty) {
+                editors_by_path
+                    .entry(path.as_str())
+                    .or_default()
+                    .insert(subjects[index].id);
             }
         }
 
-        let mut members = BTreeSet::new();
+        let mut ids = BTreeSet::new();
         let mut files = Vec::new();
 
-        for (path, editors) in editors {
+        for (path, editors) in editors_by_path {
             if editors.len() < 2 {
                 continue;
             }
 
-            members.extend(editors.iter().copied());
-            let mut sessions: Vec<String> = editors
-                .iter()
-                .map(|&editor| subjects[editor].id.to_owned())
-                .collect();
-            sessions.sort_unstable();
+            ids.extend(editors.iter().copied());
             files.push(CollidingFile {
                 path: in_repository(path, Some(worktree)).to_owned(),
-                sessions,
+                sessions: OverlapSessions::found(editors),
             });
         }
 
-        if files.is_empty() {
-            continue;
+        if let Ok(files) = CollidingFiles::try_from(files) {
+            found.push(Overlap::new(
+                &format!("worktree:{worktree}"),
+                ids,
+                OverlapSeverity::High,
+                vec![OverlapDetail::SameWorktree {
+                    worktree: worktree.to_owned(),
+                    files,
+                }],
+            ));
         }
-
-        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        found.push(Overlap::new(
-            subjects,
-            &format!("worktree:{worktree}"),
-            members.into_iter().collect(),
-            OverlapSeverity::High,
-            vec![OverlapDetail::SameWorktree {
-                worktree: worktree.to_owned(),
-                files,
-            }],
-        ));
     }
 
     let touched: Vec<BTreeSet<&str>> = subjects
@@ -454,9 +571,8 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
 
             if !details.is_empty() {
                 found.push(Overlap::new(
-                    subjects,
                     &format!("pair:{}\n{}", a.id.min(b.id), a.id.max(b.id)),
-                    vec![i, j],
+                    BTreeSet::from([a.id, b.id]),
                     severity,
                     details,
                 ));
@@ -491,11 +607,22 @@ mod tests {
             .collect()
     }
 
-    fn colliding(path: &str, sessions: &[&str]) -> CollidingFile {
-        CollidingFile {
-            path: path.into(),
-            sessions: sessions.iter().map(|&id| id.to_owned()).collect(),
-        }
+    /// The colliding files of one worktree, each by its path and editors.
+    fn colliding(files: &[(&str, &[&str])]) -> CollidingFiles {
+        files
+            .iter()
+            .map(|&(path, sessions)| CollidingFile {
+                path: path.into(),
+                sessions: sessions
+                    .iter()
+                    .map(|&id| id.to_owned())
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap(),
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
     }
 
     #[test]
@@ -570,7 +697,7 @@ mod tests {
                 OverlapSeverity::High,
                 [OverlapDetail::SameWorktree {
                     worktree: "/w".into(),
-                    files: vec![colliding("src/lib.rs", &["s1", "s3"])],
+                    files: colliding(&[("src/lib.rs", &["s1", "s3"])]),
                 }]
                 .as_slice(),
             )]
@@ -593,18 +720,20 @@ mod tests {
                 OverlapSeverity::High,
                 [OverlapDetail::SameWorktree {
                     worktree: "/w".into(),
-                    files: vec![
-                        colliding("src/lib.rs", &["s1", "s3"]),
-                        colliding("src/main.rs", &["s2", "s3"]),
-                    ],
+                    files: colliding(&[
+                        ("src/lib.rs", &["s1", "s3"]),
+                        ("src/main.rs", &["s2", "s3"]),
+                    ]),
                 }]
                 .as_slice(),
             )]
         );
+        // Named by the worktree, it keeps its id while sessions join it.
+        assert_eq!(found[0].id, "6d717c7d6585");
         assert_eq!(grown[0].id, found[0].id);
 
         // Once `src/lib.rs` is committed, what `s1` and `s3` edited is settled.
-        let committed = one_file.map(|subject| Subject {
+        let committed = one_file.clone().map(|subject| Subject {
             dirty_files: Some(&main),
             ..subject
         });
@@ -632,6 +761,31 @@ mod tests {
                 .as_slice(),
             )]
         );
+
+        // A pair is named by its two sessions, whichever was found first.
+        let pair_id = |subjects: &[Subject<'_>]| overlaps(subjects)[0].id.clone();
+        assert_eq!(pair_id(&checkouts), "dfac4b0938b1");
+        let [first, second] = checkouts.clone();
+        assert_eq!(pair_id(&[second, first]), "dfac4b0938b1");
+
+        // A worktree's overlap and the pairs from another checkout each
+        // have an id of their own.
+        let both = [
+            one_file[0].clone(),
+            one_file[1].clone(),
+            one_file[2].clone(),
+            Subject {
+                worktree: Some("/w2"),
+                ..session("s4", "/t/4.jsonl")
+            },
+        ]
+        .map(|subject| Subject {
+            active_prs: vec![&pr],
+            ..subject
+        });
+        let found = overlaps(&both);
+        let ids: BTreeSet<&str> = found.iter().map(|overlap| overlap.id.as_str()).collect();
+        assert_eq!((found.len(), ids.len()), (4, 4));
     }
 
     #[test]

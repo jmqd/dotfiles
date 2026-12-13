@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN,
@@ -41,7 +42,7 @@ use crate::leverage;
 use crate::links::{self, Action, CommandError, Links};
 use crate::model;
 use crate::object::EdgeKind;
-use crate::relate::OverlapMembers;
+use crate::relate::OverlapSessions;
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
 };
@@ -71,10 +72,10 @@ pub enum Mutation {
         object: String,
     },
     MuteOverlap {
-        sessions: OverlapMembers,
+        sessions: OverlapSessions,
     },
     UnmuteOverlap {
-        sessions: OverlapMembers,
+        sessions: OverlapSessions,
     },
     MarkSuperseded {
         donor: String,
@@ -2621,11 +2622,24 @@ async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
     }
 }
 
-/// Unified daemon endpoint for session control, graph curation and host actions.
+/// Unified daemon endpoint for session control, graph curation and host
+/// actions. JSON that is not an action, such as one naming a malformed
+/// session id, is a bad request.
 async fn dispatch_action(
     State(shared): State<Arc<Shared>>,
-    Json(action): Json<DaemonAction>,
+    action: Result<Json<DaemonAction>, JsonRejection>,
 ) -> Response {
+    let action = match action {
+        Ok(Json(action)) => action,
+        Err(rejection) => {
+            let status = match rejection.status() {
+                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+                status => status,
+            };
+            return failure(status, &rejection.body_text());
+        }
+    };
+
     match action {
         DaemonAction::PinObject {
             session,
@@ -2655,15 +2669,9 @@ async fn dispatch_action(
             run_mutation(&shared, Mutation::UnpinObject { session, object }).await
         }
         DaemonAction::MuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| links::valid_id(s)) {
-                return failure(StatusCode::BAD_REQUEST, "malformed session id");
-            }
             run_mutation(&shared, Mutation::MuteOverlap { sessions }).await
         }
         DaemonAction::UnmuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| links::valid_id(s)) {
-                return failure(StatusCode::BAD_REQUEST, "malformed session id");
-            }
             run_mutation(&shared, Mutation::UnmuteOverlap { sessions }).await
         }
         DaemonAction::MarkSuperseded { donor, survivor } => {

@@ -2272,14 +2272,20 @@ function objectRailTitle(o) {
   return /^[^\s@]+@([0-9a-f]{7,40})$/.exec(o.label)?.[1] ?? o.label;
 }
 
-function overlapLabel(d) {
+/** Colliding files an overlap's reason names before it counts the rest. */
+const REASON_FILES = 3;
+
+/** Why sessions overlap, in the words the daemon's inbox uses for it. */
+function overlapReason(d) {
   switch (d.kind) {
     case "sameWorktree": {
-      const [file, ...rest] = d.files;
-      if (!file) return "same worktree";
       const editors = new Set(d.files.flatMap((f) => f.sessions)).size;
       const who = editors === 2 ? "both" : `${editors} sessions`;
-      return `${who} edited ${file.path}${rest.length > 0 ? ` and ${rest.length} more` : ""} (uncommitted)`;
+      const paths = d.files.map((f) => f.path);
+      if (paths.length === 1) return `${who} edited ${paths[0]} (uncommitted)`;
+      const more = paths.length - REASON_FILES;
+      const named = paths.slice(0, REASON_FILES).join(", ");
+      return `${who} edited ${paths.length} uncommitted files: ${more > 0 ? `${named} and ${more} more` : named}`;
     }
     case "sharedPullRequest":
       return "same active PR";
@@ -5946,7 +5952,7 @@ function renderWorkstreamInPane(container, target) {
                   el("span", { class: `badge ${ov.severity === "high" ? "bad" : "warn"}` }, ov.severity),
                   el("strong", {}, overlapTitle(ov, graph.sessions)),
                 ),
-                el("div", { class: "muted" }, ov.details.map(overlapLabel).join(" · ")),
+                el("div", { class: "muted" }, ov.details.map(overlapReason).join(" · ")),
               ),
             ),
           ),
@@ -6466,7 +6472,7 @@ function renderOverlapInPane(container, target) {
   const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
   const members = ov.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
-  const why = ov.details.map(overlapLabel).join(" · ");
+  const why = ov.details.map(overlapReason).join(" · ");
   const colliding = ov.details.flatMap((d) => (d.kind === "sameWorktree" ? d.files : []));
 
   fill(
@@ -6508,7 +6514,7 @@ function renderOverlapInPane(container, target) {
         el(
           "div",
           { class: "detail-section" },
-          el("h3", {}, "Uncommitted Files Edited by More Than One"),
+          el("h3", {}, "Uncommitted Files Edited by More Than One Session"),
           colliding.map((file) =>
             el(
               "div",
@@ -7547,7 +7553,7 @@ function fillHoverCard(card, entity) {
     fill(
       card,
       el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, `Overlap (${ov.severity})`), closeBtn),
-      el("p", { class: "mt6 m0" }, ov.details.map(overlapLabel).join(" · ")),
+      el("p", { class: "mt6 m0" }, ov.details.map(overlapReason).join(" · ")),
     );
     return true;
   }
@@ -7776,7 +7782,7 @@ function openOverlap(ov) {
 
 function overlapPickerItem(ov, act = openOverlap) {
   const title = overlapTitle(ov, state.graph?.sessions ?? []);
-  const why = ov.details.map(overlapLabel).join(" · ");
+  const why = ov.details.map(overlapReason).join(" · ");
   return { badge: "overlap", label: title, sub: why, hay: `overlap ${title} ${why}`.toLowerCase(), run: () => act(ov) };
 }
 
@@ -10735,7 +10741,7 @@ function buildHomeNodes(graph, history) {
       // Its name is its sessions' names: it should not outrank them for their own words.
       labelWeight: 0.6,
       kind: "overlap",
-      sub: ov.details.map(overlapLabel).join(" · "),
+      sub: ov.details.map(overlapReason).join(" · "),
       also: [["overlap", 0.5]],
       prior: ov.severity === "high" ? 0.4 : 0.1,
       target: { type: "overlap", id: ov.id, scope: "live" },

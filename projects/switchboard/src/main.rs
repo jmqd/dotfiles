@@ -1200,18 +1200,12 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             Ok(())
         }
         DaemonAction::MuteOverlap { sessions } => {
-            for session in sessions.iter() {
-                require_valid_id(session, "session id")?;
-            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             engine.mute_overlap(sessions).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::UnmuteOverlap { sessions } => {
-            for session in sessions.iter() {
-                require_valid_id(session, "session id")?;
-            }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.unmute_overlap(&sessions).await?;
             println!("{}", actions::ok_response(None, None));
