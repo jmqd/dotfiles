@@ -3,18 +3,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::object::hex;
 use crate::refs;
 use crate::run::{End, run, run_prefix};
 use crate::transcript::clip;
 
-/// How long a sampled worktree status is reused across builds.
+/// How long a sampled status of an open session's worktree is reused, and
+/// how long such a directory's incomplete identity stands.
 const STATUS_TTL: Duration = Duration::from_secs(30);
+/// The same for worktrees and directories no open session is in: idle
+/// sibling worktrees and the directories of closed sessions.
+const IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Most uncommitted paths kept per worktree, and most shown in [`WorktreeView`].
 const MAX_DIRTY_PATHS: usize = 500;
 const VIEW_DIRTY_PATHS: usize = 25;
@@ -151,149 +158,343 @@ impl Worktree {
     }
 }
 
-/// What a lookup found, or when it found nothing. Nothing is asked again once
-/// [`STATUS_TTL`] has passed: the directory may have become a repository or
-/// gained an `origin` since, and the lookup may only have failed or timed out.
-enum Lookup {
-    Found(String),
-    Missing(Instant),
+/// What git said about a directory: the worktree it is in and that
+/// worktree's `origin` repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub root: Option<String>,
+    pub repository: Option<String>,
 }
 
-impl Lookup {
-    fn of(found: Option<String>) -> Lookup {
-        match found {
-            Some(value) => Lookup::Found(value),
-            None => Lookup::Missing(Instant::now()),
-        }
-    }
-
-    /// The answer to reuse, or `None` when it is time to ask again.
-    fn answer(&self) -> Option<Option<String>> {
-        match self {
-            Lookup::Found(value) => Some(Some(value.clone())),
-            Lookup::Missing(at) if at.elapsed() < STATUS_TTL => Some(None),
-            Lookup::Missing(_) => None,
-        }
+impl Identity {
+    /// A directory may become a repository or gain an `origin`, and a probe
+    /// may only have failed or timed out, so an identity that lacks either
+    /// is asked again; a whole one stands.
+    fn whole(&self) -> bool {
+        self.root.is_some() && self.repository.is_some()
     }
 }
 
+/// Probes of git a cache wants run, in [`probe`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    /// Directories to identify, each with whether to sample the worktree
+    /// found in the same probe.
+    pub identify: Vec<(String, bool)>,
+    /// Worktree roots to sample.
+    pub sample: Vec<String>,
+    /// Worktree roots whose sibling worktrees to list.
+    pub list: Vec<String>,
+}
+
+/// What [`probe`] found.
+#[derive(Debug, Default)]
+pub struct Reading {
+    pub identities: Vec<(String, Identity)>,
+    pub samples: Vec<(String, Sample)>,
+    pub siblings: Vec<(String, Vec<String>)>,
+}
+
+impl Reading {
+    /// Whether it identified a directory, which lets the sessions in it be
+    /// scanned.
+    pub fn identified(&self) -> bool {
+        !self.identities.is_empty()
+    }
+}
+
+/// What probes of git found, kept between builds. Running git is left to
+/// [`probe`]; the cache only says what is due and holds the answers.
 #[derive(Default)]
 pub struct Cache {
-    /// Working directory -> canonical git worktree root.
-    roots: HashMap<String, Lookup>,
-    /// Worktree root -> GitHub `owner/name` of `origin`.
-    repos: HashMap<String, Lookup>,
+    /// Directory -> its identity, and when it was probed.
+    identities: HashMap<String, (Instant, Identity)>,
     /// Worktree root -> latest sampled status.
     samples: HashMap<String, (Instant, Sample)>,
-    /// Worktree root -> cached list of sibling worktree paths from `git worktree list`.
-    sibling_worktrees: HashMap<String, (Instant, Vec<String>)>,
+    /// Worktree root -> paths of the repository's worktrees.
+    siblings: HashMap<String, (Instant, Vec<String>)>,
+}
+
+fn due(at: Instant, now: Instant, every: Duration) -> bool {
+    now.saturating_duration_since(at) >= every
 }
 
 impl Cache {
-    /// Drops cached roots, repositories, samples, and sibling lists for
-    /// directories no longer referenced by any known session.
-    pub fn prune(&mut self, active_cwds: &HashSet<&str>) {
-        self.roots.retain(|cwd, lookup| {
-            active_cwds.contains(cwd.as_str())
-                || matches!(lookup, Lookup::Missing(at) if at.elapsed() < STATUS_TTL)
-        });
-        let mut live_roots: HashSet<String> = self
-            .roots
-            .values()
-            .filter_map(|lookup| match lookup {
-                Lookup::Found(root) => Some(root.clone()),
-                Lookup::Missing(_) => None,
-            })
-            .collect();
-        self.sibling_worktrees
-            .retain(|root, (at, _)| live_roots.contains(root) && at.elapsed() < STATUS_TTL);
-        for (_, siblings) in self.sibling_worktrees.values() {
-            for sib in siblings {
-                live_roots.insert(sib.clone());
+    /// The probes due at `now` for the directories of open sessions (`live`)
+    /// and of sessions the history shows (`closed`): identities of both,
+    /// the status of open sessions' worktrees, and their idle sibling
+    /// worktrees, which are sampled less often.
+    pub fn wants(
+        &self,
+        now: Instant,
+        live: &BTreeSet<&str>,
+        closed: &BTreeSet<&str>,
+    ) -> Option<Request> {
+        let mut request = Request::default();
+        let mut live_roots: BTreeSet<&str> = BTreeSet::new();
+
+        for (cwd, is_live) in live.iter().map(|cwd| (*cwd, true)).chain(
+            closed
+                .iter()
+                .filter(|cwd| !live.contains(*cwd))
+                .map(|cwd| (*cwd, false)),
+        ) {
+            let every = if is_live { STATUS_TTL } else { IDLE_TTL };
+
+            match self.identities.get(cwd) {
+                Some((at, identity)) if identity.whole() || !due(*at, now, every) => {
+                    if is_live && let Some(root) = identity.root.as_deref() {
+                        live_roots.insert(root);
+                    }
+                }
+                Some(_) | None => request.identify.push((cwd.to_owned(), is_live)),
             }
         }
-        self.repos.retain(|root, _| live_roots.contains(root));
-        self.samples
-            .retain(|root, (at, _)| live_roots.contains(root) || at.elapsed() < STATUS_TTL);
+
+        let mut idle: BTreeSet<&str> = BTreeSet::new();
+
+        for root in &live_roots {
+            if self
+                .samples
+                .get(*root)
+                .is_none_or(|(at, _)| due(*at, now, STATUS_TTL))
+            {
+                request.sample.push((*root).to_owned());
+            }
+
+            match self.siblings.get(*root) {
+                Some((at, paths)) => {
+                    if due(*at, now, IDLE_TTL) {
+                        request.list.push((*root).to_owned());
+                    }
+
+                    idle.extend(
+                        paths
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|path| !live_roots.contains(path)),
+                    );
+                }
+                None => request.list.push((*root).to_owned()),
+            }
+        }
+
+        for path in idle {
+            match self.identities.get(path) {
+                Some((at, identity)) if identity.whole() || !due(*at, now, IDLE_TTL) => {
+                    if let Some(root) = identity.root.as_deref()
+                        && self
+                            .samples
+                            .get(root)
+                            .is_none_or(|(at, _)| due(*at, now, IDLE_TTL))
+                        && !request.sample.iter().any(|held| held == root)
+                    {
+                        request.sample.push(root.to_owned());
+                    }
+                }
+                Some(_) | None => request.identify.push((path.to_owned(), true)),
+            }
+        }
+
+        let empty =
+            request.identify.is_empty() && request.sample.is_empty() && request.list.is_empty();
+
+        (!empty).then_some(request)
     }
 
-    /// Lists all git worktrees belonging to the repository of `root`, cached
-    /// for `STATUS_TTL`. Returns canonical root paths of existing directories.
-    pub async fn list_siblings(&mut self, git: &Path, root: &str) -> Vec<String> {
-        if let Some((at, paths)) = self.sibling_worktrees.get(root)
-            && at.elapsed() < STATUS_TTL
-        {
-            return paths.clone();
+    /// Keeps what `probe` found, as of `now`.
+    pub fn apply(&mut self, now: Instant, reading: Reading) {
+        for (cwd, identity) in reading.identities {
+            self.identities.insert(cwd, (now, identity));
         }
-        let paths = git_out(git, root, &["worktree", "list", "--porcelain"])
-            .await
-            .map(|out| parse_worktree_list(&out))
+
+        for (root, sample) in reading.samples {
+            self.samples.insert(root, (now, sample));
+        }
+
+        for (root, paths) in reading.siblings {
+            self.siblings.insert(root, (now, paths));
+        }
+    }
+
+    /// What a probe found about `cwd`; `None` until one has answered.
+    pub fn identity(&self, cwd: &str) -> Option<&Identity> {
+        self.identities.get(cwd).map(|(_, identity)| identity)
+    }
+
+    /// The worktree `cwd` is in, with its latest sample, which is empty
+    /// until one is taken.
+    pub fn worktree(&self, cwd: &str) -> Option<Worktree> {
+        let identity = self.identity(cwd)?;
+        let root = identity.root.clone()?;
+        let sample = self
+            .samples
+            .get(&root)
+            .map(|(_, sample)| sample.clone())
             .unwrap_or_default();
-        self.sibling_worktrees
-            .insert(root.to_owned(), (Instant::now(), paths.clone()));
-        paths
-    }
 
-    /// Resolves the worktree root and `origin` repository of `cwd`. When
-    /// `live` is true, also refreshes branch and uncommitted file status.
-    pub async fn probe(&mut self, git: &Path, cwd: &str, live: bool) -> Option<Worktree> {
-        if !Path::new(cwd).is_dir() {
-            return None;
-        }
-        let root = match self.roots.get(cwd).and_then(Lookup::answer) {
-            Some(known) => known?,
-            None => {
-                let detected = git_out(git, cwd, &["rev-parse", "--show-toplevel"])
-                    .await
-                    .map(|out| {
-                        if Path::new(&out).is_dir() {
-                            out
-                        } else {
-                            cwd.to_owned()
-                        }
-                    });
-                self.roots
-                    .insert(cwd.to_owned(), Lookup::of(detected.clone()));
-                detected?
-            }
-        };
-        let repository = match self.repos.get(&root).and_then(Lookup::answer) {
-            Some(known) => known,
-            None => {
-                let repo = git_out(git, &root, &["remote", "get-url", "origin"])
-                    .await
-                    .and_then(|url| refs::repo_of_remote(&url));
-                self.repos.insert(root.clone(), Lookup::of(repo.clone()));
-                repo
-            }
-        };
-        let sample = if !live {
-            self.samples
-                .get(&root)
-                .map(|(_, s)| s.clone())
-                .unwrap_or_default()
-        } else if let Some((at, sample)) = self.samples.get(&root)
-            && at.elapsed() < STATUS_TTL
-        {
-            sample.clone()
-        } else {
-            let mut sample = git_status(git, &root)
-                .await
-                .map(|out| parse_porcelain_v2(&out, &root))
-                .unwrap_or_default();
-            if sample.branch.is_none() {
-                sample.branch = git_out(git, &root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-            }
-            self.samples
-                .insert(root.clone(), (Instant::now(), sample.clone()));
-            sample
-        };
         Some(Worktree {
+            repository: identity.repository.clone(),
             root,
-            repository,
             sample,
         })
     }
+
+    /// The worktrees of the repositories of `roots` that are not among
+    /// them, ordered by path, as far as they have been identified.
+    pub fn siblings(&self, roots: &BTreeSet<&str>) -> Vec<Worktree> {
+        let paths: BTreeSet<&str> = roots
+            .iter()
+            .filter_map(|root| self.siblings.get(*root))
+            .flat_map(|(_, paths)| paths.iter().map(String::as_str))
+            .filter(|path| !roots.contains(path))
+            .collect();
+
+        paths
+            .into_iter()
+            .filter_map(|path| self.worktree(path))
+            .collect()
+    }
+
+    /// Drops what is known of directories no session the engine shows is
+    /// in, and of worktrees that are none of theirs nor their siblings.
+    pub fn prune(&mut self, active_cwds: &HashSet<&str>) {
+        let roots: HashSet<String> = active_cwds
+            .iter()
+            .filter_map(|cwd| self.identity(cwd)?.root.clone())
+            .collect();
+        self.siblings.retain(|root, _| roots.contains(root));
+        let siblings: HashSet<&str> = self
+            .siblings
+            .values()
+            .flat_map(|(_, paths)| paths.iter().map(String::as_str))
+            .collect();
+        self.identities
+            .retain(|cwd, _| active_cwds.contains(cwd.as_str()) || siblings.contains(cwd.as_str()));
+        let kept: HashSet<&str> = self
+            .identities
+            .values()
+            .filter_map(|(_, identity)| identity.root.as_deref())
+            .collect();
+        self.samples.retain(|root, _| kept.contains(root.as_str()));
+    }
+}
+
+/// Git processes [`probe`] runs at once.
+const PROBES_AT_ONCE: usize = 4;
+
+/// One piece of a [`Request`].
+enum Job {
+    Identify(String, bool),
+    Sample(String),
+    List(String),
+}
+
+/// What one [`Job`] found.
+enum Found {
+    Identity(String, Identity, Option<(String, Sample)>),
+    Sample(String, Sample),
+    Siblings(String, Vec<String>),
+}
+
+/// Runs the probes of `request`, a few git processes at a time. A probe
+/// whose task stops is left out, and so asked again next time.
+pub async fn probe(git: &Path, request: Request) -> Reading {
+    let permits = Arc::new(Semaphore::new(PROBES_AT_ONCE));
+    let jobs = request
+        .identify
+        .into_iter()
+        .map(|(cwd, sample)| Job::Identify(cwd, sample))
+        .chain(request.sample.into_iter().map(Job::Sample))
+        .chain(request.list.into_iter().map(Job::List));
+    let mut tasks = JoinSet::new();
+
+    for job in jobs {
+        let (git, permits) = (git.to_path_buf(), Arc::clone(&permits));
+        tasks.spawn(async move {
+            // The semaphore is never closed.
+            let _permit = permits.acquire_owned().await.ok();
+
+            match job {
+                Job::Identify(cwd, sample) => {
+                    let identity = identify(&git, &cwd).await;
+                    let sampled = match (&identity.root, sample) {
+                        (Some(root), true) => Some((root.clone(), sample_status(&git, root).await)),
+                        (Some(_) | None, _) => None,
+                    };
+
+                    Found::Identity(cwd, identity, sampled)
+                }
+                Job::Sample(root) => {
+                    let sample = sample_status(&git, &root).await;
+                    Found::Sample(root, sample)
+                }
+                Job::List(root) => {
+                    let paths = git_out(&git, &root, &["worktree", "list", "--porcelain"])
+                        .await
+                        .map(|out| parse_worktree_list(&out))
+                        .unwrap_or_default();
+
+                    Found::Siblings(root, paths)
+                }
+            }
+        });
+    }
+
+    let mut reading = Reading::default();
+
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Found::Identity(cwd, identity, sampled)) => {
+                reading.identities.push((cwd, identity));
+                reading.samples.extend(sampled);
+            }
+            Ok(Found::Sample(root, sample)) => reading.samples.push((root, sample)),
+            Ok(Found::Siblings(root, paths)) => reading.siblings.push((root, paths)),
+            Err(err) => tracing::error!(error = %err, "a git probe stopped"),
+        }
+    }
+
+    reading
+}
+
+/// The worktree root of `cwd` and its `origin` repository.
+async fn identify(git: &Path, cwd: &str) -> Identity {
+    if !Path::new(cwd).is_dir() {
+        return Identity::default();
+    }
+
+    let root = git_out(git, cwd, &["rev-parse", "--show-toplevel"])
+        .await
+        .map(|out| {
+            if Path::new(&out).is_dir() {
+                out
+            } else {
+                cwd.to_owned()
+            }
+        });
+    let repository = match &root {
+        Some(root) => git_out(git, root, &["remote", "get-url", "origin"])
+            .await
+            .and_then(|url| refs::repo_of_remote(&url)),
+        None => None,
+    };
+
+    Identity { root, repository }
+}
+
+/// The branch and uncommitted paths of the worktree at `root`.
+async fn sample_status(git: &Path, root: &str) -> Sample {
+    let mut sample = git_status(git, root)
+        .await
+        .map(|out| parse_porcelain_v2(&out, root))
+        .unwrap_or_default();
+
+    if sample.branch.is_none() {
+        sample.branch = git_out(git, root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    }
+
+    sample
 }
 
 async fn git_out(git: &Path, cwd: &str, args: &[&str]) -> Option<String> {
@@ -767,19 +968,86 @@ mod tests {
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cache = Cache::default();
-        assert_eq!(cache.probe(&git, cwd, true).await, None);
+        let live = BTreeSet::from([cwd]);
+        let none = BTreeSet::new();
+        let start = Instant::now();
+        let request = cache.wants(start, &live, &none).unwrap();
+        assert_eq!(request.identify, [(cwd.to_owned(), true)]);
+        cache.apply(start, probe(&git, request).await);
+        assert_eq!(cache.worktree(cwd), None);
+        // Probed and found outside a repository: known, so its sessions
+        // are scanned without one.
+        assert_eq!(cache.identity(cwd), Some(&Identity::default()));
+
         std::fs::write(&initialised, "").unwrap();
         // Within the reuse window the answer stands, so git is not run again
         // for every session on every build.
-        assert_eq!(cache.probe(&git, cwd, true).await, None);
+        let soon = start + STATUS_TTL - Duration::from_secs(1);
+        assert_eq!(cache.wants(soon, &live, &none), None);
 
-        let long_ago = Instant::now().checked_sub(STATUS_TTL).unwrap();
-        for lookup in cache.roots.values_mut() {
-            *lookup = Lookup::Missing(long_ago);
-        }
-        let found = cache.probe(&git, cwd, true).await.unwrap();
+        let later = start + STATUS_TTL;
+        let request = cache.wants(later, &live, &none).unwrap();
+        cache.apply(later, probe(&git, request).await);
+        let found = cache.worktree(cwd).unwrap();
         assert_eq!(found.root, cwd);
         assert_eq!(found.sample.branch.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn an_idle_sibling_worktree_is_sampled_every_few_minutes_not_with_the_open_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let main = base.join("main");
+        let sibling = base.join("sibling");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let (main, sibling) = (main.to_str().unwrap(), sibling.to_str().unwrap());
+        // Stands in for git in a repository with two worktrees; `-C <dir>`
+        // comes first.
+        let git = base.join("git");
+        std::fs::write(
+            &git,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 *--show-toplevel*) printf '%s\\n' \"$2\" ;;\n\
+                 *get-url*) echo git@github.com:acme/widgets.git ;;\n\
+                 *status*) printf '# branch.head main\\0' ;;\n\
+                 *'worktree list'*) printf 'worktree %s\\nworktree %s\\n' '{main}' '{sibling}' ;;\n\
+                 *) exit 1 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cache = Cache::default();
+        let live = BTreeSet::from([main]);
+        let none = BTreeSet::new();
+        let start = Instant::now();
+
+        // Identity and status of the open session's worktree, then its
+        // siblings, then the idle sibling's identity and status.
+        for _ in 0..3 {
+            let request = cache.wants(start, &live, &none).unwrap();
+            cache.apply(start, probe(&git, request).await);
+        }
+
+        assert_eq!(cache.wants(start, &live, &none), None);
+        let roots = BTreeSet::from([main]);
+        let siblings = cache.siblings(&roots);
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].root, sibling);
+        assert_eq!(siblings[0].repository.as_deref(), Some("acme/widgets"));
+        assert_eq!(siblings[0].sample.branch.as_deref(), Some("main"));
+
+        let next_look = start + STATUS_TTL;
+        let request = cache.wants(next_look, &live, &none).unwrap();
+        assert_eq!(request.sample, [main.to_owned()]);
+        assert!(request.identify.is_empty() && request.list.is_empty());
+        cache.apply(next_look, probe(&git, request).await);
+
+        let request = cache.wants(start + IDLE_TTL, &live, &none).unwrap();
+        assert_eq!(request.sample, [main.to_owned(), sibling.to_owned()]);
+        assert_eq!(request.list, [main.to_owned()]);
     }
 
     #[test]

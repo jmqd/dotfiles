@@ -1,6 +1,12 @@
 //! Builds the graph: finds sessions, scans them, looks up the objects they
 //! touch, and relates the sessions to each other. The model-backed parts
 //! (summaries, initiatives, Slack inference) live in `think.rs`.
+//!
+//! A build gathers what local disk and the database hold, then derives the
+//! graph from it without waiting on anything. Asking the harnesses which
+//! sessions are open, probing git and looking objects up on GitHub are
+//! fetches (`fetch.rs`) that run outside the engine; what they find is
+//! applied to the engine and shows in the next build.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,7 +20,11 @@ use crate::acp::{self, AcpHub};
 use crate::actions;
 use crate::artifact::{self, ArtifactView};
 use crate::discover::{self, Head, Root, SessionFile};
-use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
+use crate::fetch::{
+    self, Fetch, FetchKind, Fetched, GitHubHealth, GitHubReading, GitHubRequest, LivenessReading,
+    LivenessRequest, Lookup, Tools,
+};
+use crate::github::{CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::links::Links;
@@ -70,14 +80,15 @@ pub struct Config {
 const OPEN_TTL: i64 = 10 * 60;
 const SETTLED_TTL: i64 = 24 * 60 * 60;
 const UNRESOLVED_TTL: i64 = 30 * 60;
-/// Pause after a lookup request fails outright.
-const RESOLVE_BACKOFF: Duration = Duration::from_secs(120);
-/// Lookup requests per refresh, so one refresh stays short.
-const RESOLVE_BATCHES: usize = 3;
 /// How long a branch's pull request lookup is trusted.
 const BRANCH_PR_TTL: Duration = Duration::from_secs(600);
 /// How often GitHub is polled for open PRs authored by or awaiting review from the user.
 const PR_DISCOVERY_TTL: Duration = Duration::from_secs(180);
+/// Builds a settle runs fetches between, at most: liveness, then worktree
+/// identities, then lookups of what the scans found, then branches, then
+/// discovered pull requests, with room for lookups that take more than one
+/// fetch.
+const SETTLE_ROUNDS: usize = 8;
 /// Seconds between two marks of one stored row as used. Cleaning counts in
 /// days, so a row is not written on every build.
 const MARK_EVERY: i64 = 24 * 60 * 60;
@@ -600,8 +611,10 @@ struct CachedHead {
 }
 
 struct Loaded {
-    modified: SystemTime,
-    size: u64,
+    /// The modification time and size of the file when it was scanned;
+    /// `None` for facts read back from the store and not yet checked
+    /// against the file.
+    stamp: Option<(SystemTime, u64)>,
     facts: Facts,
 }
 
@@ -612,19 +625,57 @@ pub(crate) struct Discovered {
     pub(crate) liveness: Liveness,
 }
 
-#[derive(Clone)]
-struct CachedSessionMeta {
-    repository: Option<String>,
-    worktree: Option<Worktree>,
-    subagents: Vec<PathBuf>,
+/// What a gather read from local disk and the database for a derive,
+/// besides what the engine keeps in its caches.
+#[derive(Default)]
+struct World {
+    /// Breadcrumbs of each root, mapping a transcript to its terminal.
+    terminals: Vec<HashMap<PathBuf, String>>,
+    /// Subagent transcripts of each gathered session, by session id.
+    subagents: HashMap<String, Vec<PathBuf>>,
+    /// The files of each gathered session that may be artifacts, by
+    /// session id.
+    candidates: HashMap<String, Vec<artifact::Candidate>>,
+    /// What each candidate's file holds, by path.
+    files: HashMap<String, artifact::FileFacts>,
+    /// The canonical path of each worktree, artifact and written file.
+    canon: HashMap<String, PathBuf>,
 }
 
-/// Whether a build performs full subprocess/filesystem/network discovery or
-/// rebuilds the graph immediately from cached discovery and in-memory state.
+/// Which sessions a graph shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RefreshMode {
-    Full,
-    Cached,
+enum Scope {
+    /// Open sessions.
+    Live,
+    /// Sessions in the history window that are not open; open ones take
+    /// part as relation targets.
+    History,
+}
+
+/// Directories whose worktrees are probed.
+#[derive(Default)]
+struct Dirs {
+    /// Those of open sessions.
+    live: BTreeSet<String>,
+    /// Those of sessions the history shows.
+    closed: BTreeSet<String>,
+}
+
+/// What a derive wanted looked up on GitHub.
+#[derive(Default)]
+struct Wants {
+    keys: Vec<ObjectKey>,
+    branches: Vec<(String, String)>,
+}
+
+/// What an applied fetch calls for before the page sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Republish {
+    /// Gather again: which sessions are open, or which can be scanned,
+    /// changed.
+    Gather,
+    /// Derive from what is held.
+    Derive,
 }
 
 pub(crate) struct MergedEdge {
@@ -688,7 +739,6 @@ pub struct Engine {
     pr_discovery_at: Option<Instant>,
     authored_prs: BTreeSet<ObjectKey>,
     review_requested_prs: BTreeSet<ObjectKey>,
-    resolve_after: Option<Instant>,
     /// Model replies by question digest.
     pub(crate) replies: HashMap<String, String>,
     /// Questions the latest build of open sessions wants answered.
@@ -734,14 +784,29 @@ pub struct Engine {
     replies_used: Vec<String>,
     pub(crate) reviews: ReviewQueue,
     pruned: Option<Instant>,
-    /// Cached output of the last full refresh so HTTP mutations can republish
-    /// immediately without blocking on subprocesses, network, or disk scans.
-    last_discovered: Option<(Vec<Discovered>, Option<String>)>,
-    last_terminals: Vec<HashMap<PathBuf, String>>,
-    last_assembled_meta: HashMap<String, CachedSessionMeta>,
-    last_extra_worktrees: Vec<Worktree>,
-    last_artifacts: BTreeMap<String, ArtifactView>,
-    last_canon: HashMap<String, PathBuf>,
+    tools: Arc<Tools>,
+    /// Every session listed by the latest gather, with liveness from the
+    /// latest reading; hosting is applied when a graph is derived.
+    listed: Vec<Discovered>,
+    /// What the latest gather of open sessions read.
+    world: World,
+    /// Directories of open sessions and of those the history shows, as of
+    /// the latest gather: the ones whose worktrees are probed.
+    dirs: Dirs,
+    fetching: HashSet<FetchKind>,
+    /// What the harnesses last said about which sessions are open.
+    liveness: Option<LivenessReading>,
+    /// The poll asked for a new liveness reading.
+    liveness_due: bool,
+    /// What the latest derive of open sessions, and of the history, wanted
+    /// looked up.
+    wants: Wants,
+    history_wants: Wants,
+    /// Discovered pull requests whose held lookup is missing or older than
+    /// the discovery says they are.
+    hydrate: BTreeSet<ObjectKey>,
+    /// How GitHub lookups have been going.
+    pub github: GitHubHealth,
 }
 
 /// When each stored row was last marked as used, in Unix seconds.
@@ -791,6 +856,13 @@ impl Engine {
             crate::model::settle(&cfg.state_dir)?;
         }
         let reviews = ReviewQueue::new(cfg.reviews.clone());
+        let tools = Arc::new(Tools {
+            omp: cfg.omp.clone(),
+            claude: cfg.claude.clone(),
+            lsof: cfg.lsof.clone(),
+            git: cfg.git.clone(),
+            gh: cfg.gh.clone(),
+        });
         let mut engine = Engine {
             cfg,
             store,
@@ -803,7 +875,6 @@ impl Engine {
             pr_discovery_at: None,
             authored_prs: BTreeSet::new(),
             review_requested_prs: BTreeSet::new(),
-            resolve_after: None,
             replies: HashMap::new(),
             wanted: BTreeMap::new(),
             in_flight: HashMap::new(),
@@ -834,12 +905,17 @@ impl Engine {
             replies_used: Vec::new(),
             reviews,
             pruned: None,
-            last_discovered: None,
-            last_terminals: Vec::new(),
-            last_assembled_meta: HashMap::new(),
-            last_extra_worktrees: Vec::new(),
-            last_artifacts: BTreeMap::new(),
-            last_canon: HashMap::new(),
+            tools,
+            listed: Vec::new(),
+            world: World::default(),
+            dirs: Dirs::default(),
+            fetching: HashSet::new(),
+            liveness: None,
+            liveness_due: false,
+            wants: Wants::default(),
+            history_wants: Wants::default(),
+            hydrate: BTreeSet::new(),
+            github: GitHubHealth::default(),
         };
         engine.load().await?;
         Ok(engine)
@@ -1777,141 +1853,413 @@ impl Engine {
         Arc::new(snapshot)
     }
 
-    /// Brings the graph of open sessions up to date and returns it.
+    /// Brings the graph of open sessions up to date from local disk and the
+    /// database, and returns it.
     pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        let (sessions, lease_error) = self.discover().await;
-        self.last_discovered = Some((sessions.clone(), lease_error.clone()));
-        let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
-        let live: Vec<&Discovered> = sessions
-            .iter()
-            .filter(|s| s.liveness == Liveness::Live)
-            .collect();
-        let shown = vec![true; live.len()];
-        self.wanted.clear();
-        let snapshot = self
-            .build(&live, &shown, Thinking::Ask, RefreshMode::Full)
-            .await?;
-        self.mark_replies().await?;
-        self.prune(&sessions).await?;
+        let started = Instant::now();
+        self.world = self.gather(Scope::Live).await?;
+        let gathered = started.elapsed();
+        let snapshot = self.derive_live();
+        let derived = started.elapsed();
+        self.mark_used(Scope::Live).await?;
+        let sessions = std::mem::take(&mut self.listed);
+        let pruned = self.prune(&sessions).await;
+        self.listed = sessions;
+        pruned?;
         self.forget_closed_sessions();
-        Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
+        tracing::debug!(
+            gather_ms = gathered.as_millis() as u64,
+            derive_ms = (derived - gathered).as_millis() as u64,
+            mark_ms = (started.elapsed() - derived).as_millis() as u64,
+            "refreshed"
+        );
+
+        Ok(snapshot)
     }
 
-    /// Rebuilds the live graph immediately from cached discovery and in-memory
-    /// curation state without spawning subprocesses, network requests, or disk
-    /// scans. Falls back to [`Self::refresh`] if no discovery has run yet.
-    pub async fn refresh_cached(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        let Some((mut sessions, lease_error)) = self.last_discovered.clone() else {
-            return self.refresh().await;
-        };
-        self.hosted = self
-            .acp
-            .as_ref()
-            .map(|hub| hub.snapshot())
-            .unwrap_or_default();
-        self.apply_hosted_sessions(&mut sessions);
-        let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
-        let live: Vec<&Discovered> = sessions
-            .iter()
-            .filter(|s| s.liveness == Liveness::Live)
-            .collect();
-        let shown = vec![true; live.len()];
-        self.wanted.clear();
-        let snapshot = self
-            .build(&live, &shown, Thinking::Ask, RefreshMode::Cached)
-            .await?;
-        Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
+    /// Derives the graph of open sessions again from what is held, with
+    /// what the hub hosts now: after a change made on the page, or a fetch
+    /// that changed no session's facts.
+    pub fn rederive(&mut self) -> Arc<Snapshot> {
+        self.hosted = self.hosted_now();
+        self.derive_live()
     }
 
     /// Sessions that are not open and were written within the history window,
     /// newest first. Open sessions take part only as relation targets.
     pub async fn history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        let (sessions, lease_error) = self.discover().await;
-        let participants: Vec<&Discovered> = sessions
-            .iter()
-            .filter(|s| s.liveness == Liveness::Live || self.in_history(s))
-            .collect();
-        let shown: Vec<bool> = participants
-            .iter()
-            .map(|s| s.liveness != Liveness::Live)
-            .collect();
-        let mut snapshot = self
-            .build(
-                &participants,
-                &shown,
-                Thinking::StoredOnly,
-                RefreshMode::Full,
-            )
-            .await?;
-        self.mark_replies().await?;
+        let world = self.gather(Scope::History).await?;
+        let (participants, shown, _) = self.participants(Scope::History);
+        let participants: Vec<&Discovered> = participants.iter().collect();
+        let mut snapshot = self.derive(&world, &participants, &shown, Scope::History);
+        self.mark_used(Scope::History).await?;
         self.forget_closed_sessions();
         snapshot.graph.sessions.sort_by(|a, b| {
             (std::cmp::Reverse(a.modified), &a.id).cmp(&(std::cmp::Reverse(b.modified), &b.id))
         });
-        snapshot.graph.lease_error = lease_error;
+        snapshot.graph.lease_error = self.lease_error();
         snapshot.graph.history_count = snapshot.graph.sessions.len();
         snapshot.graph.version = self.version;
         snapshot.graph.generated_at = unix_millis(SystemTime::now());
         Ok(Arc::new(snapshot))
     }
 
+    /// The graph of open sessions once every fetch it waits on has run, for
+    /// commands that have no daemon to fetch in the background.
+    pub async fn settle(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        self.settle_in(Scope::Live, true).await
+    }
+
+    /// As [`Engine::settle`], for the history.
+    pub async fn settle_history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        self.settle_in(Scope::History, true).await
+    }
+
+    /// The graph of open sessions once what local programs say has been
+    /// fetched: which sessions are open and the worktrees they are in, so
+    /// that a daemon's first graph shows what is open, scanned. GitHub is
+    /// left to the background; it may not answer.
+    pub async fn settle_local(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        self.settle_in(Scope::Live, false).await
+    }
+
+    async fn settle_in(
+        &mut self,
+        scope: Scope,
+        github: bool,
+    ) -> Result<Arc<Snapshot>, store::Error> {
+        let tools = Arc::clone(&self.tools);
+        let mut snapshot = self.build(scope).await?;
+
+        for _ in 0..SETTLE_ROUNDS {
+            let fetches = self.due(Instant::now(), github);
+
+            if fetches.is_empty() {
+                break;
+            }
+
+            for fetch in fetches {
+                let fetched = fetch::run(&tools, fetch).await;
+                self.fetched(fetched).await?;
+            }
+
+            snapshot = self.build(scope).await?;
+        }
+
+        Ok(snapshot)
+    }
+
+    async fn build(&mut self, scope: Scope) -> Result<Arc<Snapshot>, store::Error> {
+        match scope {
+            Scope::Live => self.refresh().await,
+            Scope::History => self.history().await,
+        }
+    }
+
+    /// The programs fetches run.
+    pub fn tools(&self) -> Arc<Tools> {
+        Arc::clone(&self.tools)
+    }
+
+    /// Asks for a new liveness reading: the daemon looks again each poll,
+    /// and when a session's link or hosting changed, as sessions open and
+    /// close then.
+    pub fn poll(&mut self) {
+        self.liveness_due = true;
+    }
+
+    /// Fetches that are due and not under way, marked under way.
+    pub fn due_fetches(&mut self) -> Vec<Fetch> {
+        self.due(Instant::now(), true)
+    }
+
+    /// As [`Engine::due_fetches`], as of `now`; GitHub only when `github`.
+    fn due(&mut self, now: Instant, github: bool) -> Vec<Fetch> {
+        let mut fetches = Vec::new();
+
+        if !self.fetching.contains(&FetchKind::Liveness)
+            && let Some(request) = self.liveness_wanted()
+        {
+            fetches.push(Fetch::Liveness(request));
+        }
+
+        if !self.fetching.contains(&FetchKind::Worktrees) {
+            let live: BTreeSet<&str> = self.dirs.live.iter().map(String::as_str).collect();
+            let closed: BTreeSet<&str> = self.dirs.closed.iter().map(String::as_str).collect();
+
+            if let Some(request) = self.worktrees.wants(now, &live, &closed) {
+                fetches.push(Fetch::Worktrees(request));
+            }
+        }
+
+        self.fetching.extend(fetches.iter().map(Fetch::kind));
+        // Which sessions are open and which branches they are on decide
+        // what is wanted, so lookups wait for the first liveness reading
+        // and for worktree probes, which TTLs keep rare. Later readings
+        // may come with every event of a hosted session; lookups would
+        // starve waiting on them.
+        let local = self.liveness.is_none() || self.fetching.contains(&FetchKind::Worktrees);
+
+        if github
+            && !local
+            && !self.fetching.contains(&FetchKind::GitHub)
+            && let Some(request) = self.github_wanted(now)
+        {
+            self.fetching.insert(FetchKind::GitHub);
+            fetches.push(Fetch::GitHub(request));
+        }
+
+        fetches
+    }
+
+    /// A liveness request when the poll asked for one, when none has been
+    /// made, or when a session was listed that the latest reading does not
+    /// cover: a new session then shows within one reading.
+    fn liveness_wanted(&mut self) -> Option<LivenessRequest> {
+        let uncovered = |reading: &LivenessReading| {
+            self.listed
+                .iter()
+                .any(|session| !reading.covered.contains(&session.head.header.id))
+        };
+
+        if !self.liveness_due && self.liveness.as_ref().is_some_and(|r| !uncovered(r)) {
+            return None;
+        }
+
+        self.liveness_due = false;
+        let mut request = LivenessRequest::default();
+
+        for session in &self.listed {
+            let root = &self.cfg.roots[session.file.root];
+            let id = &session.head.header.id;
+            request.ids.insert(id.clone());
+
+            if root.leased {
+                request.leased.push(id.clone());
+            }
+
+            match root.harness {
+                HarnessKind::Claude => request.claude = true,
+                HarnessKind::Antigravity => {
+                    let presence = root.base.join("presence");
+
+                    if !request.presence.contains(&presence) {
+                        request.presence.push(presence);
+                    }
+                }
+                HarnessKind::Codex | HarnessKind::Gemini => {
+                    if !request
+                        .transcripts
+                        .iter()
+                        .any(|(r, _)| *r == session.file.root)
+                    {
+                        request
+                            .transcripts
+                            .push((session.file.root, root.sessions.clone()));
+                    }
+                }
+                HarnessKind::Omp | HarnessKind::Pi => {}
+            }
+        }
+
+        Some(request)
+    }
+
+    /// Applies what a fetch came to, and says what the page needs then.
+    pub async fn fetched(&mut self, fetched: Fetched) -> Result<Republish, store::Error> {
+        match fetched {
+            Fetched::Liveness(reading) => {
+                self.fetching.remove(&FetchKind::Liveness);
+                self.liveness = Some(reading);
+                Ok(Republish::Gather)
+            }
+            Fetched::Worktrees(reading) => {
+                self.fetching.remove(&FetchKind::Worktrees);
+                let identified = reading.identified();
+                self.worktrees.apply(Instant::now(), reading);
+
+                // An identity lets the sessions in that directory be scanned.
+                Ok(if identified {
+                    Republish::Gather
+                } else {
+                    Republish::Derive
+                })
+            }
+            Fetched::GitHub(reading) => {
+                self.fetching.remove(&FetchKind::GitHub);
+                self.apply_github(reading).await?;
+                Ok(Republish::Derive)
+            }
+            Fetched::Stopped(kind) => {
+                self.fetching.remove(&kind);
+
+                match kind {
+                    FetchKind::GitHub => self.github.failed(
+                        Instant::now(),
+                        &crate::github::LookupError::Transient(
+                            "the lookup stopped before it ended".to_owned(),
+                        ),
+                        None,
+                    ),
+                    FetchKind::Liveness | FetchKind::Worktrees => {}
+                }
+
+                Ok(Republish::Derive)
+            }
+        }
+    }
+
+    fn hosted_now(&self) -> Arc<acp::AcpStateView> {
+        self.acp
+            .as_ref()
+            .map(|hub| hub.snapshot())
+            .unwrap_or_default()
+    }
+
+    fn lease_error(&self) -> Option<String> {
+        self.liveness
+            .as_ref()
+            .and_then(|reading| reading.leases.as_ref().err().cloned())
+    }
+
+    /// Derives the graph of open sessions from the latest gather.
+    fn derive_live(&mut self) -> Arc<Snapshot> {
+        let world = std::mem::take(&mut self.world);
+        let (participants, shown, history_count) = self.participants(Scope::Live);
+        let participants: Vec<&Discovered> = participants.iter().collect();
+        self.wanted.clear();
+        let snapshot = self.derive(&world, &participants, &shown, Scope::Live);
+        self.world = world;
+        let lease_error = self.lease_error();
+        self.finalize_live_snapshot(snapshot, history_count, lease_error)
+    }
+
+    /// The sessions a graph of `scope` takes part in, with hosting applied,
+    /// which of them it shows, and how many the history holds.
+    fn participants(&self, scope: Scope) -> (Vec<Discovered>, Vec<bool>, usize) {
+        let hosted: HashSet<&str> = self
+            .hosted
+            .sessions
+            .iter()
+            .map(|s| s.session.as_str())
+            .collect();
+        let mut history_count = 0;
+        let mut participants = Vec::new();
+
+        for session in &self.listed {
+            let live = session.liveness == Liveness::Live
+                || hosted.contains(session.head.header.id.as_str());
+            let in_history = !live && self.recent(session);
+            history_count += usize::from(in_history);
+            let taking_part = match scope {
+                Scope::Live => live,
+                Scope::History => live || in_history,
+            };
+
+            if taking_part {
+                let mut session = session.clone();
+
+                if live {
+                    session.liveness = Liveness::Live;
+                }
+
+                participants.push(session);
+            }
+        }
+
+        participants.extend(self.unlisted_hosted_sessions());
+        let shown = participants
+            .iter()
+            .map(|session| match scope {
+                Scope::Live => true,
+                Scope::History => session.liveness != Liveness::Live,
+            })
+            .collect();
+
+        (participants, shown, history_count)
+    }
+
+    /// Written within the history window.
+    fn recent(&self, session: &Discovered) -> bool {
+        SystemTime::now()
+            .duration_since(session.file.modified)
+            .is_ok_and(|age| age <= self.cfg.history)
+    }
+
     fn in_history(&self, session: &Discovered) -> bool {
-        session.liveness != Liveness::Live
-            && SystemTime::now()
-                .duration_since(session.file.modified)
-                .is_ok_and(|age| age <= self.cfg.history)
+        session.liveness != Liveness::Live && self.recent(session)
+    }
+
+    /// Marks the rows the latest derive of `scope` used: replies, and the
+    /// objects it wanted looked up.
+    async fn mark_used(&mut self, scope: Scope) -> Result<(), store::Error> {
+        self.mark_replies().await?;
+        let now = unix_seconds();
+        let wants = match scope {
+            Scope::Live => &self.wants,
+            Scope::History => &self.history_wants,
+        };
+        let discovered = match scope {
+            Scope::Live => Some(self.authored_prs.iter().chain(&self.review_requested_prs)),
+            Scope::History => None,
+        };
+        let due: Vec<ObjectKey> = wants
+            .keys
+            .iter()
+            .chain(discovered.into_iter().flatten())
+            .filter(|key| {
+                matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. })
+                    && mark_due(self.marked.objects.get(*key), now)
+            })
+            .cloned()
+            .collect();
+
+        for key in due {
+            self.store.mark_used(Used::Object(&key), now).await?;
+            self.marked.objects.insert(key, now);
+        }
+
+        Ok(())
     }
 
     /// Drops what builds keep of sessions that are not open: the facts of
-    /// their transcripts and their assembled metadata. The store keeps the
-    /// facts, and a history build reads them back; held in memory, they grew
-    /// with every session the history list showed.
+    /// their transcripts. The store keeps the facts, and a history build
+    /// reads them back; held in memory, they grew with every session the
+    /// history list showed.
     fn forget_closed_sessions(&mut self) {
-        let Some((sessions, _)) = &self.last_discovered else {
-            return;
-        };
-        let open: Vec<&Discovered> = sessions
-            .iter()
-            .filter(|s| s.liveness == Liveness::Live)
-            .collect();
+        let (open, _, _) = self.participants(Scope::Live);
         let ids: HashSet<&str> = open.iter().map(|s| s.head.header.id.as_str()).collect();
-        self.last_assembled_meta
+        self.world
+            .subagents
             .retain(|id, _| ids.contains(id.as_str()));
         let mut paths: HashSet<&Path> = open.iter().map(|s| s.file.path.as_path()).collect();
-        for meta in self.last_assembled_meta.values() {
-            paths.extend(meta.subagents.iter().map(PathBuf::as_path));
+
+        for subagents in self.world.subagents.values() {
+            paths.extend(subagents.iter().map(PathBuf::as_path));
         }
         self.transcripts
             .retain(|path, _| paths.contains(path.as_path()));
     }
 
-    /// Scans `participants`, relates them, and renders those marked in `shown`.
-    async fn build(
+    /// Relates `participants` and renders those marked in `shown`, from
+    /// what `world` and the engine hold. It waits on nothing: no store, no
+    /// file, no program. What it wants looked up is kept for the fetches.
+    fn derive(
         &mut self,
+        world: &World,
         participants: &[&Discovered],
         shown: &[bool],
-        thinking: Thinking,
-        mode: RefreshMode,
-    ) -> Result<Snapshot, store::Error> {
-        let terminals: Vec<HashMap<PathBuf, String>> = match mode {
-            RefreshMode::Full => {
-                let roots = self.cfg.roots.clone();
-                let loaded = tokio::task::spawn_blocking(move || {
-                    roots.iter().map(discover::terminals).collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                if thinking == Thinking::Ask {
-                    self.last_terminals.clone_from(&loaded);
-                }
-                loaded
-            }
-            RefreshMode::Cached => self.last_terminals.clone(),
+        scope: Scope,
+    ) -> Snapshot {
+        let thinking = match scope {
+            Scope::Live => Thinking::Ask,
+            Scope::History => Thinking::StoredOnly,
         };
-        let mut assembled = Vec::new();
-        for session in participants {
-            assembled.push(self.assemble(session, mode).await?);
-        }
+        let mut assembled: Vec<Assembled> = participants
+            .iter()
+            .map(|session| self.assemble(world, session))
+            .collect();
+
         for (session, parts) in participants.iter().zip(&mut assembled) {
             for pin in self
                 .pinned
@@ -1969,9 +2317,15 @@ impl Engine {
                 }
             }
         }
-        let discover_prs = thinking == Thinking::Ask;
-        if mode == RefreshMode::Full {
-            self.resolve(wanted, wanted_branches, discover_prs).await?;
+
+        let wants = Wants {
+            keys: wanted,
+            branches: wanted_branches,
+        };
+
+        match scope {
+            Scope::Live => self.wants = wants,
+            Scope::History => self.history_wants = wants,
         }
 
         for (session, parts) in participants.iter().zip(&mut assembled) {
@@ -2144,7 +2498,8 @@ impl Engine {
             // A breadcrumb outlives its session; only an open one has a terminal.
             let tty = (session.liveness == Liveness::Live)
                 .then(|| {
-                    terminals
+                    world
+                        .terminals
                         .get(session.file.root)
                         .and_then(|map| map.get(&session.file.path))
                         .cloned()
@@ -2404,117 +2759,24 @@ impl Engine {
 
         let mut objects: Vec<ObjectView> = details.values().map(|d| d.view.clone()).collect();
         objects.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
-        // Also discover idle sibling worktrees of active repos so discovered PRs
-        // immediately link to their checked-out local worktrees via `CheckedOutIn`.
-        let mut extra_worktrees = Vec::new();
-        if thinking == Thinking::Ask {
-            match mode {
-                RefreshMode::Full => {
-                    let mut seen_roots: HashSet<String> = HashSet::new();
-                    let mut probe_roots: Vec<String> = Vec::new();
-                    for v in &views {
-                        if let Some(ref wt) = v.worktree
-                            && seen_roots.insert(wt.path.clone())
-                        {
-                            probe_roots.push(wt.path.clone());
-                        }
-                    }
-                    let mut sibling_paths: BTreeSet<String> = BTreeSet::new();
-                    for root in &probe_roots {
-                        for sib in self.worktrees.list_siblings(&self.cfg.git, root).await {
-                            if !seen_roots.contains(&sib) {
-                                sibling_paths.insert(sib);
-                            }
-                        }
-                    }
-                    for sib in sibling_paths {
-                        if let Some(wt) = self.worktrees.probe(&self.cfg.git, &sib, true).await {
-                            extra_worktrees.push(wt);
-                        }
-                    }
-                    self.last_extra_worktrees.clone_from(&extra_worktrees);
-                }
-                RefreshMode::Cached => {
-                    extra_worktrees.clone_from(&self.last_extra_worktrees);
-                }
-            }
-        }
-        let artifact_nodes = match mode {
-            RefreshMode::Full => {
-                let views_cloned = views.clone();
-                let transcripts_cloned = transcripts.clone();
-                let written_cloned = written.clone();
-                let home_cloned = self.cfg.home.clone();
-                let collected = tokio::task::spawn_blocking(move || {
-                    artifact::collect_artifacts(
-                        &views_cloned,
-                        &transcripts_cloned,
-                        &written_cloned,
-                        &home_cloned,
-                    )
-                })
-                .await
-                .unwrap_or_default();
-                if thinking == Thinking::Ask {
-                    self.last_artifacts.clone_from(&collected);
-                }
-                collected
-            }
-            RefreshMode::Cached => {
-                let session_ws: HashMap<&str, Option<&str>> = views
+        // Idle sibling worktrees of active repos, so discovered PRs link to
+        // their checked-out local worktrees via `CheckedOutIn`.
+        let extra_worktrees = match thinking {
+            Thinking::Ask => {
+                let roots: BTreeSet<&str> = views
                     .iter()
-                    .map(|v| (v.id.as_str(), v.workstream_id.as_deref()))
+                    .filter_map(|v| v.worktree.as_ref().map(|wt| wt.path.as_str()))
                     .collect();
-                let mut cached = self.last_artifacts.clone();
-                for art in cached.values_mut() {
-                    art.workstream_id = art
-                        .sessions
-                        .iter()
-                        .find_map(|sid| session_ws.get(sid.as_str()).copied().flatten())
-                        .map(str::to_owned);
-                }
-                cached
+
+                self.worktrees.siblings(&roots)
             }
+            Thinking::StoredOnly => Vec::new(),
         };
-        let canon = match mode {
-            RefreshMode::Full => {
-                let mut paths_to_canon: HashSet<String> = HashSet::new();
-                for v in &views {
-                    if let Some(ref wt) = v.worktree {
-                        paths_to_canon.insert(wt.path.clone());
-                    }
-                }
-                for wt in &extra_worktrees {
-                    paths_to_canon.insert(wt.root.clone());
-                }
-                for art in artifact_nodes.values() {
-                    paths_to_canon.insert(art.path.clone());
-                }
-                for files in written.values() {
-                    for abs in files {
-                        paths_to_canon.insert(abs.clone());
-                    }
-                }
-                let resolved = tokio::task::spawn_blocking(move || {
-                    let mut map = HashMap::with_capacity(paths_to_canon.len());
-                    for raw in paths_to_canon {
-                        if let Ok(canon_path) = std::fs::canonicalize(&raw) {
-                            map.insert(raw, canon_path);
-                        }
-                    }
-                    map
-                })
-                .await
-                .unwrap_or_default();
-                if thinking == Thinking::Ask {
-                    self.last_canon.clone_from(&resolved);
-                }
-                resolved
-            }
-            RefreshMode::Cached => self.last_canon.clone(),
-        };
+        let artifact_nodes =
+            artifact::artifacts(&views, &world.candidates, &world.files, &self.cfg.home);
+        let canon = &world.canon;
         let worktree_nodes =
-            build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home, &canon);
+            build_worktree_nodes(&views, &extra_worktrees, &written, &self.cfg.home, canon);
         let mut worktree_list: Vec<WorktreeNodeView> = worktree_nodes.values().cloned().collect();
         worktree_list.sort_by(|a, b| {
             (std::cmp::Reverse(a.dirty_count), &a.folder, &a.id).cmp(&(
@@ -2578,9 +2840,10 @@ impl Engine {
             &workstreams,
             &overlaps,
             &self.node_edges,
-            &canon,
+            canon,
         );
-        Ok(Snapshot {
+
+        Snapshot {
             graph: Graph {
                 version: 0,
                 generated_at: 0,
@@ -2612,28 +2875,26 @@ impl Engine {
             written,
             reviews,
             graph_json: OnceLock::new(),
-        })
+        }
     }
 
-    /// Marks ACP-hosted sessions live and adds newly spawned ACP sessions whose
-    /// transcript files have not yet been flushed to disk.
-    fn apply_hosted_sessions(&self, sessions: &mut Vec<Discovered>) {
-        let acp_hosted: HashMap<String, acp::AcpSessionView> = self
-            .hosted
-            .sessions
+    /// ACP-hosted sessions whose transcript files have not yet been flushed
+    /// to disk, as open sessions.
+    fn unlisted_hosted_sessions(&self) -> Vec<Discovered> {
+        let listed: HashSet<&str> = self
+            .listed
             .iter()
-            .map(|s| (s.session.clone(), s.clone()))
+            .map(|s| s.head.header.id.as_str())
             .collect();
-        for sess in sessions.iter_mut() {
-            if acp_hosted.contains_key(&sess.head.header.id) {
-                sess.liveness = Liveness::Live;
-            }
-        }
-        // Include brand-new ACP sessions before their first transcript flush.
-        for (id, hosted) in acp_hosted {
-            if sessions.iter().any(|s| s.head.header.id == id) {
+        let mut sessions = Vec::new();
+
+        for hosted in &self.hosted.sessions {
+            if listed.contains(hosted.session.as_str()) {
                 continue;
             }
+
+            let id = hosted.session.clone();
+
             let Some(root_idx) = self
                 .cfg
                 .roots
@@ -2662,7 +2923,7 @@ impl Engine {
                     header: Header {
                         id,
                         version: 1,
-                        cwd: hosted.cwd,
+                        cwd: hosted.cwd.clone(),
                         created: None,
                         parent_session: None,
                         continuation_of: None,
@@ -2672,17 +2933,198 @@ impl Engine {
                 liveness: Liveness::Live,
             });
         }
+
+        sessions
     }
 
-    /// Lists sessions across all configured roots and queries each harness for
-    /// open sessions. A failed omp lease query leaves leased sessions with
-    /// unknown liveness and returns the reason.
-    async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
-        self.hosted = self
-            .acp
-            .as_ref()
-            .map(|hub| hub.snapshot())
-            .unwrap_or_default();
+    /// Reads what a derive of `scope` needs from local disk and the
+    /// database: the sessions listed, with liveness from the latest
+    /// reading, and the transcripts, terminals and files of those taking
+    /// part. Programs are left to fetches.
+    async fn gather(&mut self, scope: Scope) -> Result<World, store::Error> {
+        self.hosted = self.hosted_now();
+        self.listed = self.list().await;
+        let (participants, shown, _) = self.participants(scope);
+        self.dirs = Dirs {
+            live: participants
+                .iter()
+                .filter(|s| s.liveness == Liveness::Live)
+                .map(|s| s.head.header.cwd.clone())
+                .collect(),
+            closed: self
+                .listed
+                .iter()
+                .filter(|s| self.in_history(s))
+                .map(|s| s.head.header.cwd.clone())
+                .collect(),
+        };
+        let roots = self.cfg.roots.clone();
+        let transcripts: Vec<(String, HarnessKind, PathBuf)> = participants
+            .iter()
+            .map(|s| {
+                let harness = self.cfg.roots[s.file.root].harness;
+                (s.head.header.id.clone(), harness, s.file.path.clone())
+            })
+            .collect();
+        let (terminals, subagents) = tokio::task::spawn_blocking(move || {
+            let terminals: Vec<_> = roots.iter().map(discover::terminals).collect();
+            let subagents: HashMap<String, Vec<PathBuf>> = transcripts
+                .into_iter()
+                .map(|(id, harness, path)| {
+                    let found = match harness {
+                        HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Claude => {
+                            discover::subagent_transcripts(&path)
+                        }
+                        HarnessKind::Antigravity | HarnessKind::Gemini | HarnessKind::Codex => {
+                            Vec::new()
+                        }
+                    };
+
+                    (id, found)
+                })
+                .collect();
+
+            (terminals, subagents)
+        })
+        .await
+        .unwrap_or_default();
+
+        for session in &participants {
+            let harness = self.cfg.roots[session.file.root].harness;
+            let header = &session.head.header;
+            let subagent_paths = subagents.get(&header.id).map_or(&[][..], Vec::as_slice);
+
+            // A scan resolves bare `#123` refs against the session's
+            // repository and keeps its facts by byte cursor, so one made
+            // before the directory is identified would lose those refs for
+            // good. Until then the session shows the facts already held.
+            match self
+                .worktrees
+                .identity(&header.cwd)
+                .map(|identity| identity.repository.clone())
+            {
+                Some(repository) => {
+                    let repository = repository.as_deref();
+                    self.scan(
+                        harness,
+                        &session.file.path,
+                        &header.id,
+                        repository,
+                        &header.cwd,
+                        true,
+                    )
+                    .await?;
+
+                    for path in subagent_paths {
+                        self.scan(harness, path, &header.id, repository, &header.cwd, false)
+                            .await?;
+                    }
+                }
+                None => {
+                    for path in std::iter::once(&session.file.path).chain(subagent_paths) {
+                        self.hold_stored_facts(path).await?;
+                    }
+                }
+            }
+
+            let sampled = self
+                .worktrees
+                .worktree(&header.cwd)
+                .and_then(|wt| wt.sample.branch);
+            self.record_branch(session, sampled.as_deref()).await?;
+        }
+
+        // Files of shown sessions that may be artifacts, and the canonical
+        // paths of worktrees, artifacts and written files.
+        let mut written: Vec<(String, Vec<PathBuf>, Option<PathBuf>)> = Vec::new();
+        let mut canon_paths: HashSet<String> = HashSet::new();
+        let mut live_roots: BTreeSet<&str> = BTreeSet::new();
+        let worktrees: Vec<Option<Worktree>> = participants
+            .iter()
+            .map(|s| self.worktrees.worktree(&s.head.header.cwd))
+            .collect();
+
+        for ((session, is_shown), worktree) in participants.iter().zip(&shown).zip(&worktrees) {
+            if let Some(wt) = worktree {
+                canon_paths.insert(wt.root.clone());
+
+                if session.liveness == Liveness::Live {
+                    live_roots.insert(&wt.root);
+                }
+            }
+
+            let id = &session.head.header.id;
+            let files: BTreeSet<&str> = std::iter::once(&session.file.path)
+                .chain(subagents.get(id).into_iter().flatten())
+                .filter_map(|path| self.transcripts.get(path))
+                .flat_map(|loaded| loaded.facts.files_written.iter().map(String::as_str))
+                .collect();
+            canon_paths.extend(files.iter().map(|path| (*path).to_owned()));
+
+            if *is_shown {
+                let harness = self.cfg.roots[session.file.root].harness;
+                written.push((
+                    id.clone(),
+                    files.into_iter().map(PathBuf::from).collect(),
+                    artifact::brain_dir(harness, &session.file.path).map(Path::to_path_buf),
+                ));
+            }
+        }
+
+        if scope == Scope::Live {
+            for wt in self.worktrees.siblings(&live_roots) {
+                canon_paths.insert(wt.root);
+            }
+        }
+
+        let (candidates, files, canon) = tokio::task::spawn_blocking(move || {
+            let mut candidates = HashMap::new();
+            let mut files = HashMap::new();
+
+            for (id, mut paths, brain) in written {
+                if let Some(entries) = brain.and_then(|dir| std::fs::read_dir(dir).ok()) {
+                    paths.extend(entries.flatten().map(|entry| entry.path()));
+                }
+
+                let found = artifact::candidates(paths.iter().map(PathBuf::as_path));
+
+                for candidate in &found {
+                    if !files.contains_key(&candidate.path)
+                        && let Some(facts) = artifact::read_file(candidate)
+                    {
+                        files.insert(candidate.path.clone(), facts);
+                    }
+                }
+
+                candidates.insert(id, found);
+            }
+
+            canon_paths.extend(files.keys().cloned());
+            let canon: HashMap<String, PathBuf> = canon_paths
+                .into_iter()
+                .filter_map(|raw| {
+                    let resolved = std::fs::canonicalize(&raw).ok()?;
+                    Some((raw, resolved))
+                })
+                .collect();
+
+            (candidates, files, canon)
+        })
+        .await
+        .unwrap_or_default();
+
+        Ok(World {
+            terminals,
+            subagents,
+            candidates,
+            files,
+            canon,
+        })
+    }
+
+    /// Lists the sessions of every root, one file per session id, with
+    /// liveness from the latest reading.
+    async fn list(&mut self) -> Vec<Discovered> {
         let roots = self.cfg.roots.clone();
         let (indices, files) = tokio::task::spawn_blocking(move || {
             let indices: Vec<RootIndex> = roots
@@ -2767,220 +3209,56 @@ impl Engine {
             }
         }
 
-        let leased: Vec<&str> = by_id
-            .iter()
-            .filter(|(_, (file, _))| self.cfg.roots[file.root].leased)
-            .map(|(id, _)| id.as_str())
-            .collect();
-        let has_harness = |wanted: HarnessKind| {
-            by_id
-                .values()
-                .any(|(file, _)| self.cfg.roots[file.root].harness == wanted)
-        };
-        let check_claude = has_harness(HarnessKind::Claude);
-        let agy_dirs: Vec<PathBuf> = if has_harness(HarnessKind::Antigravity) {
-            self.cfg
-                .roots
-                .iter()
-                .filter(|r| r.harness == HarnessKind::Antigravity)
-                .map(|r| r.base.join("presence"))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let transcript_lsof_roots: Vec<(usize, PathBuf)> = self
-            .cfg
-            .roots
-            .iter()
-            .enumerate()
-            .filter(|(root_idx, root)| {
-                matches!(root.harness, HarnessKind::Codex | HarnessKind::Gemini)
-                    && by_id.values().any(|(f, _)| f.root == *root_idx)
-            })
-            .map(|(root_idx, root)| (root_idx, root.sessions.clone()))
-            .collect();
-        let omp_bin = self.cfg.omp.clone();
-        let claude_bin = self.cfg.claude.clone();
-        let lsof_bin = self.cfg.lsof.clone();
-
-        let omp_fut = async {
-            if leased.is_empty() {
-                Ok(HashSet::new())
-            } else {
-                discover::held_leases(&omp_bin, &leased).await
-            }
-        };
-        let claude_fut = async {
-            if check_claude {
-                Some(harness::active_claude_sessions(&claude_bin).await)
-            } else {
-                None
-            }
-        };
-        let agy_fut = async {
-            if agy_dirs.is_empty() {
-                return None;
-            }
-            let mut set = tokio::task::JoinSet::new();
-            for dir in agy_dirs {
-                let lsof = lsof_bin.clone();
-                set.spawn(async move { harness::open_files_in_dir(&lsof, &dir, false).await });
-            }
-            let mut ids = HashSet::new();
-            let mut err_out = None;
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok(Ok(paths)) => {
-                        for path in paths {
-                            if path.extension().is_some_and(|e| e == "lock")
-                                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                            {
-                                ids.insert(HarnessKind::Antigravity.format_id(stem));
-                            }
-                        }
-                    }
-                    Ok(Err(err)) => err_out = Some(err),
-                    Err(err) => err_out = Some(err.to_string()),
-                }
-            }
-            Some(match err_out {
-                Some(err) if ids.is_empty() => Err(err),
-                _ => Ok(ids),
-            })
-        };
-        let transcript_lsof_fut = async {
-            let mut set = tokio::task::JoinSet::new();
-            for (root_idx, dir) in transcript_lsof_roots {
-                let lsof = lsof_bin.clone();
-                set.spawn(async move {
-                    let res = harness::open_files_in_dir(&lsof, &dir, true).await;
-                    (root_idx, res)
-                });
-            }
-            let mut out = HashMap::new();
-            while let Some(joined) = set.join_next().await {
-                if let Ok((root_idx, res)) = joined {
-                    out.insert(root_idx, res);
-                }
-            }
-            out
-        };
-
-        let (held, claude_live, agy_live_ids, open_transcript_paths) =
-            tokio::join!(omp_fut, claude_fut, agy_fut, transcript_lsof_fut);
-        let lease_error = held.as_ref().err().cloned();
-
-        let acp_hosted: HashSet<&str> = self
-            .hosted
-            .sessions
-            .iter()
-            .map(|s| s.session.as_str())
-            .collect();
-
-        let mut sessions: Vec<Discovered> = by_id
+        by_id
             .into_iter()
-            .map(|(id, (file, head))| {
-                let root = &self.cfg.roots[file.root];
-                let liveness = if acp_hosted.contains(id.as_str()) {
-                    Liveness::Live
-                } else {
-                    match root.harness {
-                        HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
-                            (Ok(held), true) if held.contains(&id) => Liveness::Live,
-                            (Ok(_), true) => Liveness::NotLive,
-                            (Err(_), true) | (_, false) => Liveness::Unknown,
-                        },
-                        HarnessKind::Claude => match &claude_live {
-                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                            Some(Ok(_)) => Liveness::NotLive,
-                            Some(Err(_)) | None => Liveness::Unknown,
-                        },
-                        HarnessKind::Antigravity => match &agy_live_ids {
-                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                            Some(Ok(_)) => Liveness::NotLive,
-                            Some(Err(_)) | None => Liveness::Unknown,
-                        },
-                        HarnessKind::Codex | HarnessKind::Gemini => {
-                            match open_transcript_paths.get(&file.root) {
-                                Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
-                                Some(Ok(_)) => Liveness::NotLive,
-                                Some(Err(_)) | None => Liveness::Unknown,
-                            }
-                        }
-                    }
-                };
-                Discovered {
-                    file,
-                    head,
-                    liveness,
-                }
+            .map(|(id, (file, head))| Discovered {
+                liveness: self.liveness_of(&id, &file),
+                file,
+                head,
             })
-            .collect();
-
-        self.apply_hosted_sessions(&mut sessions);
-        (sessions, lease_error)
+            .collect()
     }
 
-    /// Scans a session's transcripts and merges their facts.
-    async fn assemble(
-        &mut self,
-        session: &Discovered,
-        mode: RefreshMode,
-    ) -> Result<Assembled, store::Error> {
+    /// What the latest liveness reading says of a session: `Unknown` until
+    /// one covers it, and when its harness could not tell.
+    fn liveness_of(&self, id: &str, file: &SessionFile) -> Liveness {
+        let Some(reading) = self.liveness.as_ref().filter(|r| r.covered.contains(id)) else {
+            return Liveness::Unknown;
+        };
+
+        let told = |answer: Option<&Result<HashSet<String>, String>>| match answer {
+            Some(Ok(live)) if live.contains(id) => Liveness::Live,
+            Some(Ok(_)) => Liveness::NotLive,
+            Some(Err(_)) | None => Liveness::Unknown,
+        };
+        let root = &self.cfg.roots[file.root];
+
+        match root.harness {
+            HarnessKind::Omp | HarnessKind::Pi if root.leased => told(Some(&reading.leases)),
+            HarnessKind::Omp | HarnessKind::Pi => Liveness::Unknown,
+            HarnessKind::Claude => told(reading.claude.as_ref()),
+            HarnessKind::Antigravity => told(reading.antigravity.as_ref()),
+            HarnessKind::Codex | HarnessKind::Gemini => match reading.transcripts.get(&file.root) {
+                Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
+                Some(Ok(_)) => Liveness::NotLive,
+                Some(Err(_)) | None => Liveness::Unknown,
+            },
+        }
+    }
+
+    /// Merges the facts held of a session's transcripts, with its worktree.
+    fn assemble(&self, world: &World, session: &Discovered) -> Assembled {
         let harness = self.cfg.roots[session.file.root].harness;
         let header = &session.head.header;
         let id = &header.id;
-        let (worktree, repository, subagents) = match mode {
-            RefreshMode::Full => {
-                let is_live = session.liveness == Liveness::Live;
-                let worktree = self
-                    .worktrees
-                    .probe(&self.cfg.git, &header.cwd, is_live)
-                    .await;
-                let repository = worktree.as_ref().and_then(|wt| wt.repository.clone());
-                let subagents = match harness {
-                    HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Claude => {
-                        let path = session.file.path.clone();
-                        tokio::task::spawn_blocking(move || discover::subagent_transcripts(&path))
-                            .await
-                            .unwrap_or_default()
-                    }
-                    HarnessKind::Antigravity | HarnessKind::Gemini | HarnessKind::Codex => {
-                        Vec::new()
-                    }
-                };
-                self.scan(
-                    harness,
-                    &session.file.path,
-                    id,
-                    repository.as_deref(),
-                    &header.cwd,
-                    true,
-                )
-                .await?;
-                for path in &subagents {
-                    self.scan(harness, path, id, repository.as_deref(), &header.cwd, false)
-                        .await?;
-                }
-                self.last_assembled_meta.insert(
-                    id.clone(),
-                    CachedSessionMeta {
-                        repository: repository.clone(),
-                        worktree: worktree.clone(),
-                        subagents: subagents.clone(),
-                    },
-                );
-                (worktree, repository, subagents)
-            }
-            RefreshMode::Cached => match self.last_assembled_meta.get(id).cloned() {
-                Some(meta) => (meta.worktree, meta.repository, meta.subagents),
-                None => (None, None, Vec::new()),
-            },
-        };
+        let worktree = self.worktrees.worktree(&header.cwd);
+        let repository = worktree.as_ref().and_then(|wt| wt.repository.clone());
+        let subagents = world.subagents.get(id).map_or(&[][..], Vec::as_slice);
 
         let mut edges: BTreeMap<ObjectKey, MergedEdge> = BTreeMap::new();
         let mut files = BTreeSet::new();
-        for path in std::iter::once(&session.file.path).chain(&subagents) {
+
+        for path in std::iter::once(&session.file.path).chain(subagents) {
             let Some(loaded) = self.transcripts.get(path) else {
                 continue;
             };
@@ -3020,27 +3298,39 @@ impl Engine {
             });
         }
 
-        let branch = match mode {
-            RefreshMode::Full => {
-                self.record_branch(
-                    session,
-                    worktree.as_ref().and_then(|wt| wt.sample.branch.as_deref()),
-                )
-                .await?
-            }
-            RefreshMode::Cached => worktree
-                .as_ref()
-                .and_then(|wt| wt.sample.branch.clone())
-                .or_else(|| self.branches.get(id).cloned()),
-        };
-        Ok(Assembled {
+        // Sampled from its worktree while the session is open, remembered
+        // afterwards.
+        let sampled = worktree
+            .as_ref()
+            .and_then(|wt| wt.sample.branch.clone())
+            .filter(|_| session.liveness == Liveness::Live);
+        let branch = sampled.or_else(|| self.branches.get(id).cloned());
+
+        Assembled {
             repository,
             branch,
             worktree,
             subagents: subagents.len(),
             edges,
             files,
-        })
+        }
+    }
+
+    /// Holds the stored facts of a transcript that is not to be scanned
+    /// yet, unless facts of it are already held.
+    async fn hold_stored_facts(&mut self, path: &Path) -> Result<(), store::Error> {
+        if self.transcripts.contains_key(path) {
+            return Ok(());
+        }
+
+        if let Some(stored_path) = path.to_str()
+            && let Some(facts) = self.store.facts(stored_path).await?
+        {
+            self.transcripts
+                .insert(path.to_owned(), Loaded { stamp: None, facts });
+        }
+
+        Ok(())
     }
 
     /// Brings one transcript's facts up to date, reading only what was
@@ -3072,11 +3362,13 @@ impl Engine {
             self.store.mark_used(used, now).await?;
             self.marked.transcripts.insert(path.to_owned(), now);
         }
-        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+
+        let stamp = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
+
         if self
             .transcripts
             .get(path)
-            .is_some_and(|l| l.modified == modified && l.size == meta.len())
+            .is_some_and(|l| l.stamp == Some(stamp))
         {
             return Ok(());
         }
@@ -3121,39 +3413,36 @@ impl Engine {
         self.transcripts.insert(
             path.to_owned(),
             Loaded {
-                modified,
-                size: meta.len(),
+                stamp: Some(stamp),
                 facts,
             },
         );
         Ok(())
     }
 
-    /// The branch a session works on: sampled from its worktree while it is
-    /// open, remembered afterwards.
+    /// Marks a session's branch row used and, while the session is open,
+    /// records the branch sampled from its worktree.
     async fn record_branch(
         &mut self,
         session: &Discovered,
         sampled: Option<&str>,
-    ) -> Result<Option<String>, store::Error> {
+    ) -> Result<(), store::Error> {
         let id = &session.head.header.id;
         let now = unix_seconds();
         if mark_due(self.marked.branches.get(id), now) {
             self.store.mark_used(Used::Branch(id), now).await?;
             self.marked.branches.insert(id.clone(), now);
         }
-        if session.liveness != Liveness::Live {
-            return Ok(self.branches.get(id).cloned());
-        }
-        if let Some(branch) = sampled
+
+        if session.liveness == Liveness::Live
+            && let Some(branch) = sampled
             && self.branches.get(id).map(String::as_str) != Some(branch)
         {
             self.store.put_branch(id, branch, now).await?;
             self.branches.insert(id.clone(), branch.to_owned());
         }
-        Ok(sampled
-            .map(str::to_owned)
-            .or_else(|| self.branches.get(id).cloned()))
+
+        Ok(())
     }
 
     /// Whether a branch's pull request belongs to a session that began at
@@ -3176,34 +3465,76 @@ impl Engine {
     }
 
     fn may_resolve(&self) -> bool {
-        self.cfg.network
-            && self
-                .resolve_after
-                .is_none_or(|until| Instant::now() >= until)
+        self.cfg.network && self.github.ready(Instant::now())
     }
 
-    /// Looks up objects and branch pull requests that were never looked up or
-    /// whose cached answer has aged, batching both into one GraphQL query per
-    /// chunk.
-    async fn resolve(
-        &mut self,
-        wanted: Vec<ObjectKey>,
-        wanted_branches: Vec<(String, String)>,
-        allow_pr_discovery: bool,
-    ) -> Result<(), store::Error> {
+    /// The GitHub requests due at `now`: the discovery of the user's open
+    /// pull requests every few minutes, then lookups of discovered pull
+    /// requests that changed, of objects whose held answer has aged, and of
+    /// branches' pull requests, as many as one fetch sends.
+    fn github_wanted(&mut self, now: Instant) -> Option<GitHubRequest> {
+        if !self.cfg.network || !self.github.ready(now) {
+            return None;
+        }
+
+        let discover = self
+            .pr_discovery_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= PR_DISCOVERY_TTL);
+        let mut lookups: Vec<Lookup> = self.hydrate.iter().cloned().map(Lookup::Object).collect();
+        let mut keys = self.due_keys(
+            self.wants
+                .keys
+                .iter()
+                .chain(&self.history_wants.keys)
+                .filter(|key| !self.hydrate.contains(*key)),
+        );
+        keys.sort();
+        keys.dedup();
+        lookups.extend(keys.into_iter().map(Lookup::Object));
+        let mut branches: Vec<(String, String)> = self
+            .wants
+            .branches
+            .iter()
+            .chain(&self.history_wants.branches)
+            .filter(|pair| {
+                self.branch_prs
+                    .get(*pair)
+                    .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= BRANCH_PR_TTL)
+            })
+            .cloned()
+            .collect();
+        branches.sort();
+        branches.dedup();
+        lookups.extend(
+            branches
+                .into_iter()
+                .map(|(repo, branch)| Lookup::Branch(repo, branch)),
+        );
+        lookups.truncate(self.github.batch * fetch::GITHUB_REQUESTS);
+
+        if !discover && lookups.is_empty() {
+            return None;
+        }
+
+        // Stamped when asked rather than when answered, so a discovery that
+        // fails is not sent again on every pass.
+        if discover {
+            self.pr_discovery_at = Some(now);
+        }
+
+        Some(GitHubRequest {
+            discover,
+            lookups,
+            batch: self.github.batch,
+        })
+    }
+
+    /// The GitHub objects and commits among `wanted` never looked up or
+    /// whose held answer has aged.
+    fn due_keys<'a>(&self, wanted: impl Iterator<Item = &'a ObjectKey>) -> Vec<ObjectKey> {
         let now = unix_seconds();
-        for key in &wanted {
-            if matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. })
-                && mark_due(self.marked.objects.get(key), now)
-            {
-                self.store.mark_used(Used::Object(key), now).await?;
-                self.marked.objects.insert(key.clone(), now);
-            }
-        }
-        if !self.may_resolve() {
-            return Ok(());
-        }
-        // Only accelerate polling globally when an active PR watch has NO specific subject_uri.
+        // Only accelerate polling globally when an active PR watch has NO
+        // specific subject_uri.
         let has_untargeted_pr_watch = self.watches.values().any(|w| {
             w.status == WatchStatus::Active
                 && w.trigger.subject_uri.is_none()
@@ -3223,8 +3554,8 @@ impl Engine {
             })
             .collect();
         let watched_ttl = self.watched_open_ttl;
-        let mut due_keys: Vec<ObjectKey> = wanted
-            .into_iter()
+
+        wanted
             .filter(|key| matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. }))
             .filter(|key| match self.resolutions.get(key) {
                 None => true,
@@ -3246,119 +3577,89 @@ impl Engine {
                     now - fetched_at >= ttl
                 }
             })
-            .collect();
-        due_keys.sort();
-        due_keys.dedup();
+            .cloned()
+            .collect()
+    }
 
-        let mut due_branches: Vec<(String, String)> = wanted_branches
-            .into_iter()
-            .filter(|pair| {
-                self.branch_prs
-                    .get(pair)
-                    .is_none_or(|(at, _)| at.elapsed() >= BRANCH_PR_TTL)
-            })
-            .collect();
-        due_branches.sort();
-        due_branches.dedup();
+    /// Keeps what GitHub said: every request that succeeded is applied,
+    /// whatever came of the others.
+    async fn apply_github(&mut self, reading: GitHubReading) -> Result<(), store::Error> {
+        let now = unix_seconds();
+        let at = Instant::now();
 
-        let mut discover_due = allow_pr_discovery
-            && self
-                .pr_discovery_at
-                .is_none_or(|at| at.elapsed() >= PR_DISCOVERY_TTL);
+        match reading.discovery {
+            Some(Ok(discovery)) => {
+                for listed in discovery.authored.iter().chain(&discovery.review_requested) {
+                    let held = match self.resolutions.get(&listed.key) {
+                        Some((_, Resolution::Resolved(source))) => Some(&source.updated_at),
+                        Some((_, Resolution::Unresolved { .. })) | None => None,
+                    };
 
-        let mut key_at = 0;
-        let mut branch_at = 0;
-        for _ in 0..RESOLVE_BATCHES {
-            if key_at >= due_keys.len() && branch_at >= due_branches.len() && !discover_due {
-                break;
-            }
-            let take_keys = (due_keys.len() - key_at).min(github::BATCH);
-            let room = github::BATCH - take_keys;
-            let take_branches = (due_branches.len() - branch_at).min(room);
-            let keys_slice = &due_keys[key_at..key_at + take_keys];
-            let branches_slice = &due_branches[branch_at..branch_at + take_branches];
-            key_at += take_keys;
-            branch_at += take_branches;
-            let run_discovery = discover_due;
-            discover_due = false;
-
-            match github::resolve_batch(&self.cfg.gh, keys_slice, branches_slice, run_discovery)
-                .await
-            {
-                Ok(batch) => {
-                    for (key, resolution) in batch.objects {
-                        let stored = StoredResolution {
-                            key,
-                            fetched_at: now,
-                            resolution,
-                        };
-                        self.store.put_resolution(&stored).await?;
-                        self.resolutions
-                            .insert(stored.key, (stored.fetched_at, stored.resolution));
-                    }
-                    let stamped = Instant::now();
-                    for (pair, found) in batch.branches {
-                        let key = match found {
-                            Some((key, source)) => {
-                                let stored = StoredResolution {
-                                    key,
-                                    fetched_at: now,
-                                    resolution: Resolution::Resolved(Arc::new(source)),
-                                };
-                                self.store.put_resolution(&stored).await?;
-                                self.marked.objects.insert(stored.key.clone(), now);
-                                self.resolutions.insert(
-                                    stored.key.clone(),
-                                    (stored.fetched_at, stored.resolution),
-                                );
-                                Some(stored.key)
-                            }
-                            None => None,
-                        };
-                        self.branch_prs.insert(pair, (stamped, key));
-                    }
-                    if run_discovery {
-                        self.pr_discovery_at = Some(stamped);
-                        let mut authored = BTreeSet::new();
-                        for (key, source) in batch.authored_prs {
-                            authored.insert(key.clone());
-                            let stored = StoredResolution {
-                                key,
-                                fetched_at: now,
-                                resolution: Resolution::Resolved(Arc::new(source)),
-                            };
-                            self.store.put_resolution(&stored).await?;
-                            self.marked.objects.insert(stored.key.clone(), now);
-                            self.resolutions
-                                .insert(stored.key, (stored.fetched_at, stored.resolution));
-                        }
-                        let mut review_req = BTreeSet::new();
-                        for (key, source) in batch.review_requested_prs {
-                            review_req.insert(key.clone());
-                            let stored = StoredResolution {
-                                key,
-                                fetched_at: now,
-                                resolution: Resolution::Resolved(Arc::new(source)),
-                            };
-                            self.store.put_resolution(&stored).await?;
-                            self.marked.objects.insert(stored.key.clone(), now);
-                            self.resolutions
-                                .insert(stored.key, (stored.fetched_at, stored.resolution));
-                        }
-                        self.authored_prs = authored;
-                        self.review_requested_prs = review_req;
+                    if held != Some(&listed.updated_at) {
+                        self.hydrate.insert(listed.key.clone());
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        error = err.as_str(),
-                        "GitHub lookup failed; pausing lookups"
-                    );
-                    self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
-                    break;
-                }
+
+                self.authored_prs = discovery.authored.into_iter().map(|l| l.key).collect();
+                self.review_requested_prs = discovery
+                    .review_requested
+                    .into_iter()
+                    .map(|l| l.key)
+                    .collect();
+                self.github.succeeded(false);
             }
+            Some(Err(error)) => self.github.failed(at, &error, None),
+            None => {}
         }
+
+        for lookup in reading.lookups {
+            let batch = match lookup {
+                Ok(batch) => batch,
+                Err(failure) => {
+                    self.github.failed(at, &failure.error, Some(failure.items));
+                    continue;
+                }
+            };
+
+            for (key, resolution) in batch.objects {
+                self.hydrate.remove(&key);
+                self.keep_resolution(key, resolution, now).await?;
+            }
+
+            for (pair, found) in batch.branches {
+                let key = match found {
+                    Some((key, source)) => {
+                        let resolution = Resolution::Resolved(Arc::new(source));
+                        self.keep_resolution(key.clone(), resolution, now).await?;
+                        Some(key)
+                    }
+                    None => None,
+                };
+                self.branch_prs.insert(pair, (at, key));
+            }
+
+            self.github.succeeded(true);
+        }
+
+        Ok(())
+    }
+
+    async fn keep_resolution(
+        &mut self,
+        key: ObjectKey,
+        resolution: Resolution,
+        now: i64,
+    ) -> Result<(), store::Error> {
+        let stored = StoredResolution {
+            key,
+            fetched_at: now,
+            resolution,
+        };
+        self.store.put_resolution(&stored).await?;
+        self.marked.objects.insert(stored.key.clone(), now);
+        self.resolutions
+            .insert(stored.key, (stored.fetched_at, stored.resolution));
+
         Ok(())
     }
 
@@ -4607,6 +4908,104 @@ mod tests {
         };
         let engine = Engine::open(cfg).await.unwrap();
         (dir, engine)
+    }
+
+    /// The GitHub fetch among those due at `at`.
+    fn github_fetch(engine: &mut Engine, at: Instant) -> Option<GitHubRequest> {
+        engine
+            .due(at, true)
+            .into_iter()
+            .find_map(|fetch| match fetch {
+                Fetch::GitHub(request) => Some(request),
+                Fetch::Liveness(_) | Fetch::Worktrees(_) => None,
+            })
+    }
+
+    #[tokio::test]
+    async fn a_lookup_github_cuts_short_is_sent_again_smaller_after_a_pause() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut engine) = test_engine().await;
+        // Discovery lists twelve pull requests; a lookup of more than eight
+        // items runs out of time at GitHub's gateway.
+        let listed: Vec<String> = (1..=12)
+            .map(|n| {
+                format!(
+                    r#"{{"number": {n}, "updatedAt": "2026-06-01T00:00:00Z", "repository": {{"nameWithOwner": "acme/widgets"}}}}"#
+                )
+            })
+            .collect();
+        let discovery = dir.path().join("discovery.json");
+        std::fs::write(
+            &discovery,
+            format!(
+                r#"{{"data": {{"authored": {{"nodes": [{}]}}, "reviewRequested": {{"nodes": []}}}}}}"#,
+                listed.join(",")
+            ),
+        )
+        .unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'search('*) exec cat '{}' ;;\nesac\n\
+                 n=$(printf '%s' \"$*\" | grep -o issueOrPullRequest | wc -l | tr -d ' ')\n\
+                 [ \"$n\" -le 8 ] || {{ echo 'HTTP 504: Gateway Timeout' >&2; exit 1; }}\n\
+                 echo '{{\"data\": {{}}}}'\n",
+                discovery.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        engine.cfg.network = true;
+        let tools = Arc::new(Tools {
+            omp: engine.cfg.omp.clone(),
+            claude: engine.cfg.claude.clone(),
+            lsof: engine.cfg.lsof.clone(),
+            git: engine.cfg.git.clone(),
+            gh,
+        });
+        engine.tools = Arc::clone(&tools);
+        let reading = LivenessReading {
+            covered: HashSet::new(),
+            leases: Ok(HashSet::new()),
+            claude: None,
+            antigravity: None,
+            transcripts: HashMap::new(),
+        };
+        engine.fetched(Fetched::Liveness(reading)).await.unwrap();
+
+        let start = Instant::now();
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert!(request.discover && request.lookups.is_empty());
+        let found = fetch::run(&tools, Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert!(!request.discover);
+        assert_eq!((request.lookups.len(), request.batch), (12, 16));
+        let found = fetch::run(&tools, Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+        assert_eq!(engine.github.failures, 1);
+        assert!(github_fetch(&mut engine, start + Duration::from_secs(1)).is_none());
+
+        // Half of what failed goes at a time, once the pause is over.
+        let request = github_fetch(&mut engine, start + Duration::from_secs(30)).unwrap();
+        assert_eq!((request.lookups.len(), request.batch), (12, 6));
+        let found = fetch::run(&tools, Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+        assert_eq!(engine.github.failures, 0);
+        assert!(engine.github.batch > 6);
+
+        for number in 1..=12 {
+            let key = ObjectKey::GitHub {
+                repo: "acme/widgets".into(),
+                number,
+            };
+            assert!(engine.resolutions.contains_key(&key), "#{number}");
+        }
+
+        assert!(github_fetch(&mut engine, start + Duration::from_secs(30)).is_none());
     }
 
     fn empty_snapshot() -> Snapshot {

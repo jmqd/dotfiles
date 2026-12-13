@@ -10,6 +10,7 @@ mod control;
 mod conversation;
 mod discover;
 mod engine;
+mod fetch;
 mod github;
 mod harness;
 mod http;
@@ -47,7 +48,8 @@ use tokio::sync::{mpsc, watch as tokio_watch};
 use crate::acp::{AcpBinaries, AcpHub, DeliveryMode};
 use crate::actions::DaemonAction;
 use crate::discover::Root;
-use crate::engine::{Config, Engine, unix_seconds};
+use crate::engine::{Config, Engine, Republish, unix_seconds};
+use crate::fetch::Fetched;
 use crate::harness::HarnessKind;
 use crate::keymap::{BindingOverride, KeymapConfig, KeymapPreset};
 use crate::transform::{PipelineOverride, TransformConfig, TransformOverride};
@@ -800,10 +802,12 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
         }
         Err(err) => return Err(err.to_string()),
     };
+    // No daemon fetches in the background here: what the graph waits on is
+    // fetched first.
     let mut snapshot = if history {
-        engine.history().await
+        engine.settle_history().await
     } else {
-        engine.refresh().await
+        engine.settle().await
     }
     .map_err(|e| e.to_string())?;
     // The daemon asks the model in the background; one run asks here and
@@ -821,7 +825,8 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            snapshot = engine.refresh().await.map_err(|e| e.to_string())?;
+
+            snapshot = engine.settle().await.map_err(|e| e.to_string())?;
         }
     }
     let mut graph = serde_json::to_value(&snapshot.graph).map_err(|e| e.to_string())?;
@@ -1322,7 +1327,7 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
                 require_valid_id(wid, "watch id")?;
             }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let snap = engine.settle().await.map_err(|e| e.to_string())?;
             let runner = engine.runner();
             let (trigger, resolved_repeat) =
                 watch::compile_watch(&text, &session, repeat, &snap, runner.as_ref()).await?;
@@ -1371,7 +1376,8 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
                 );
             }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let snap = engine.settle().await.map_err(|e| e.to_string())?;
+
             let Some(existing) = snap.graph.watches.iter().find(|w| w.id == id).cloned() else {
                 return Err(format!("unknown watch {id}"));
             };
@@ -1424,7 +1430,7 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
         } => {
             let transforms = cfg.transforms.clone();
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let snap = engine.settle().await.map_err(|e| e.to_string())?;
             let runner = engine.runner();
             let out = transform::run_transform_pipeline(
                 runner.as_ref(),
@@ -1497,7 +1503,7 @@ async fn run_watch(cfg: Config, cmd: WatchCommand) -> Result<(), String> {
                 return Err(actions::error_message(&reply));
             }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-            let snap = engine.refresh().await.map_err(|e| e.to_string())?;
+            let snap = engine.settle().await.map_err(|e| e.to_string())?;
             let payload = json!({
                 "watches": snap.graph.watches,
                 "events": snap.graph.watch_events,
@@ -1612,7 +1618,9 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     engine.set_watched_open_ttl((poll.as_secs() as i64).clamp(1, 30));
     let runner = engine.runner().map(Arc::new);
     let suggester = engine.suggester().map(Arc::new);
-    let first = engine.refresh().await.map_err(|e| e.to_string())?;
+    // The first graph shows which sessions are open, scanned: one that
+    // showed as unknown and then reappeared would be taken for new.
+    let first = engine.settle_local().await.map_err(|e| e.to_string())?;
 
     let (listener, other) = bind_loopback(port).await?;
     let port = listener
@@ -1674,6 +1682,9 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         "listening"
     );
 
+    // One fetch of each kind is under way at most.
+    let (fetch_tx, mut fetched) = mpsc::channel(4);
+    start_fetches(&mut engine, &fetch_tx);
     let (answers, mut answered) = mpsc::channel(MODEL_CALLS);
     let (watch_tx, mut watch_rx) = mpsc::channel(16);
     let (review_tx, mut review_rx) = mpsc::channel(8);
@@ -1695,9 +1706,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     loop {
         tokio::select! {
             _ = ticks.tick() => {
+                engine.poll();
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
+                publish(&mut engine, &shared, &fetch_tx).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
@@ -1709,22 +1721,25 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             } => {
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
+                publish(&mut engine, &shared, &fetch_tx).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
-            // A session finished a message: show it now, not at the next look.
+            // A session finished a message, or its link came or went: show
+            // it now, not at the next look. Sessions open and close then.
             () = links.changed() => {
+                engine.poll();
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
+                publish(&mut engine, &shared, &fetch_tx).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             () = acp.changed() => {
+                engine.poll();
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
+                publish(&mut engine, &shared, &fetch_tx).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
@@ -1738,7 +1753,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     Ok(_) => {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish_cached(&mut engine, &shared).await;
+                        publish_cached(&mut engine, &shared, &fetch_tx);
                         refresh_at.get_or_insert_with(|| {
                             tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
                         });
@@ -1753,7 +1768,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 }
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
+                publish(&mut engine, &shared, &fetch_tx).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
@@ -1762,7 +1777,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     Ok(true) => {
                         refresh_at = None;
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish(&mut engine, &shared).await;
+                        publish(&mut engine, &shared, &fetch_tx).await;
                         start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
@@ -1798,16 +1813,35 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 // for the next.
                 let started = start_reviews(&mut engine, &shared, &review_tx);
                 if changed || started {
-                    publish_cached(&mut engine, &shared).await;
+                    publish_cached(&mut engine, &shared, &fetch_tx);
                     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                 }
+            }
+            Some(found) = fetched.recv() => {
+                let republish = engine.fetched(found).await;
+                start_reviews(&mut engine, &shared, &review_tx);
+                match republish {
+                    Ok(Republish::Gather) => {
+                        refresh_at = None;
+                        publish(&mut engine, &shared, &fetch_tx).await;
+                    }
+                    Ok(Republish::Derive) => publish_cached(&mut engine, &shared, &fetch_tx),
+                    Err(err) => {
+                        tracing::error!(error = %err, "cannot store what a fetch found");
+                        start_fetches(&mut engine, &fetch_tx);
+                    }
+                }
+                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             Some(job) = pending_jobs.recv() => match job {
                 http::Job::History { reply } => {
                     let built = engine.history().await.map_err(|e| e.to_string());
                     // The requester may have gone away; nothing is owed then.
                     drop(reply.send(built));
+                    // The history may name directories not yet probed.
+                    start_fetches(&mut engine, &fetch_tx);
                 }
                 http::Job::Mutate { mutation, reply } => {
                     let needs_full_refresh = mutation_needs_full_refresh(&mutation);
@@ -1815,7 +1849,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     if outcome.is_ok() {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish_cached(&mut engine, &shared).await;
+                        publish_cached(&mut engine, &shared, &fetch_tx);
                         if needs_full_refresh {
                             refresh_at.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
@@ -2069,17 +2103,42 @@ fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
     });
 }
 
-async fn publish(engine: &mut Engine, shared: &http::Shared) {
+/// Gathers and derives the graph, hands it to the page, and starts the
+/// fetches it calls for.
+async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
     match engine.refresh().await {
         Ok(snapshot) => store_snapshot(shared, snapshot),
         Err(err) => tracing::error!(error = %err, "refresh failed"),
     }
+
+    start_fetches(engine, fetches);
 }
 
-async fn publish_cached(engine: &mut Engine, shared: &http::Shared) {
-    match engine.refresh_cached().await {
-        Ok(snapshot) => store_snapshot(shared, snapshot),
-        Err(err) => tracing::error!(error = %err, "cached refresh failed"),
+/// As [`publish`], deriving from what the engine holds.
+fn publish_cached(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
+    store_snapshot(shared, engine.rederive());
+    start_fetches(engine, fetches);
+}
+
+/// Starts the fetches the engine is due on background tasks; each sends
+/// what it came to back to the loop.
+fn start_fetches(engine: &mut Engine, done: &mpsc::Sender<Fetched>) {
+    let tools = engine.tools();
+
+    for fetch in engine.due_fetches() {
+        let kind = fetch.kind();
+        let (tools, done) = (Arc::clone(&tools), done.clone());
+        tokio::spawn(async move {
+            // In a task of its own, so that a fetch that panics still
+            // reports back and its kind does not stay under way.
+            let task = tokio::spawn(async move { fetch::run(&tools, fetch).await });
+            let found = task.await.unwrap_or_else(|err| {
+                tracing::error!(?kind, error = %err, "a fetch stopped");
+                Fetched::Stopped(kind)
+            });
+            // The daemon may be shutting down; nothing is owed then.
+            drop(done.send(found).await);
+        });
     }
 }
 

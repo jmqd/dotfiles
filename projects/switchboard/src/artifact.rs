@@ -1,10 +1,10 @@
 //! First-class artifacts (plans, specs, reviews, CSVs, SVG/HTML mockups)
 //! written by sessions or stored in Antigravity brain directories.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -156,93 +156,117 @@ fn extract_title(path: &Path, kind: ArtifactKind) -> String {
     fallback
 }
 
-/// Collects artifacts written by `views` (plus Antigravity `brain/<id>/*.md`
-/// artifacts), keyed by artifact id.
-pub fn collect_artifacts(
+/// A file a session wrote or keeps that may be an artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub path: String,
+    pub kind: ArtifactKind,
+}
+
+/// What a candidate's file holds, as read when the graph was gathered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFacts {
+    /// Unix milliseconds.
+    pub modified: u64,
+    pub title: String,
+}
+
+/// The Antigravity `brain/<id>` directory whose files belong to the
+/// session of `transcript`, which lives at `brain/<id>/<dir>/logs/`.
+pub fn brain_dir(harness: HarnessKind, transcript: &Path) -> Option<&Path> {
+    if harness != HarnessKind::Antigravity
+        || transcript
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".virtual"))
+    {
+        return None;
+    }
+
+    let logs = transcript.parent()?;
+
+    if logs.file_name().and_then(|n| n.to_str()) != Some("logs") {
+        return None;
+    }
+
+    logs.parent()?.parent()
+}
+
+/// The artifacts among the files a session wrote and those of its brain
+/// directory.
+pub fn candidates<'a>(files: impl IntoIterator<Item = &'a Path>) -> Vec<Candidate> {
+    files
+        .into_iter()
+        .filter_map(|path| {
+            Some(Candidate {
+                kind: classify_artifact(path)?,
+                path: path.to_str()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Reads what the graph shows of a candidate's file; `None` when it is not
+/// a file.
+pub fn read_file(candidate: &Candidate) -> Option<FileFacts> {
+    let path = Path::new(&candidate.path);
+    let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+
+    Some(FileFacts {
+        modified,
+        title: extract_title(path, candidate.kind),
+    })
+}
+
+/// The artifacts of `views`, keyed by artifact id, from each session's
+/// candidates and the files read for them. A candidate whose file was not
+/// read is left out.
+pub fn artifacts(
     views: &[SessionView],
-    transcripts: &BTreeMap<String, (HarnessKind, PathBuf)>,
-    written: &BTreeMap<String, BTreeSet<String>>,
+    candidates: &HashMap<String, Vec<Candidate>>,
+    files: &HashMap<String, FileFacts>,
     home: &Path,
 ) -> BTreeMap<String, ArtifactView> {
-    let mut by_path: BTreeMap<String, (ArtifactKind, BTreeSet<String>, Option<String>)> =
+    let mut by_path: BTreeMap<&str, (ArtifactKind, BTreeSet<String>, Option<String>)> =
         BTreeMap::new();
 
     for view in views {
-        let mut candidates: Vec<PathBuf> = written
-            .get(&view.id)
-            .into_iter()
-            .flatten()
-            .map(PathBuf::from)
-            .collect();
-
-        if view.harness == HarnessKind::Antigravity
-            && let Some((_, transcript)) = transcripts.get(&view.id)
-            && !transcript
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".virtual"))
-            && transcript
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|n| n.to_str())
-                == Some("logs")
-            && let Some(brain_dir) = transcript
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-            && let Ok(entries) = fs::read_dir(brain_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    candidates.push(path);
-                }
-            }
-        }
-
-        for candidate in candidates {
-            let Some(kind) = classify_artifact(&candidate) else {
-                continue;
-            };
-            let Some(path_str) = candidate.to_str() else {
-                continue;
-            };
+        for candidate in candidates.get(&view.id).into_iter().flatten() {
             let entry = by_path
-                .entry(path_str.to_owned())
-                .or_insert_with(|| (kind, BTreeSet::new(), view.workstream_id.clone()));
+                .entry(candidate.path.as_str())
+                .or_insert_with(|| (candidate.kind, BTreeSet::new(), None));
             entry.1.insert(view.id.clone());
-            if entry.2.is_none() && view.workstream_id.is_some() {
+
+            if entry.2.is_none() {
                 entry.2.clone_from(&view.workstream_id);
             }
         }
     }
 
     let mut out = BTreeMap::new();
-    for (path_str, (kind, sessions, workstream_id)) in by_path {
-        let path = Path::new(&path_str);
-        let Ok(meta) = fs::metadata(path) else {
+
+    for (path, (kind, sessions, workstream_id)) in by_path {
+        let Some(file) = files.get(path) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as u64);
-        let id = artifact_id(&path_str);
+
+        let id = artifact_id(path);
         out.insert(
             id.clone(),
             ArtifactView {
                 id,
-                display_path: display_path(path, home),
-                title: extract_title(path, kind),
+                display_path: display_path(Path::new(path), home),
+                title: file.title.clone(),
                 kind,
                 sessions: sessions.into_iter().collect(),
                 workstream_id,
-                modified,
-                path: path_str,
+                modified: file.modified,
+                path: path.to_owned(),
             },
         );
     }

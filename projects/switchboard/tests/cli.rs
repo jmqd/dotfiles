@@ -1351,7 +1351,7 @@ fn an_object_opens_to_its_metadata_source_record_and_the_text_that_named_it() {
         "author": {"login": "jmq"}}}}}));
     let server = world.serve();
 
-    let graph = server.get("/api/graph");
+    let graph = server.wait_for(|g| looked_up(g, "https://github.com/acme/widgets/pull/12"));
     let id = graph["objects"][0]["id"].as_str().unwrap();
     let detail = server.get(&format!("/api/objects/{id}"));
     assert_eq!(detail["key"], "acme/widgets#12");
@@ -2142,6 +2142,16 @@ fn session<'a>(graph: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|s| s["id"] == id)
         .unwrap_or_else(|| panic!("session {id} is not in the graph"))
+}
+
+/// Whether the object at `url` is in the graph with what GitHub said of
+/// it; a daemon looks objects up in the background.
+fn looked_up(graph: &Value, url: &str) -> bool {
+    graph["objects"].as_array().is_some_and(|objects| {
+        objects
+            .iter()
+            .any(|o| o["url"] == url && o["state"] != "unknown")
+    })
 }
 
 #[test]
@@ -3034,7 +3044,8 @@ fn branch_and_object_lookups_share_one_batch_and_surface_checks_and_reviews() {
     world.program(
         "gh",
         &format!(
-            "#!/bin/sh\nprintf 'call\\n' >>'{}'\nexec cat '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" | tr '\\n' ' ' >>'{}'\necho >>'{}'\nexec cat '{}'\n",
+            log.display(),
             log.display(),
             reply.display()
         ),
@@ -3052,7 +3063,18 @@ fn branch_and_object_lookups_share_one_batch_and_surface_checks_and_reviews() {
 
     let graph = world.dump();
     let calls = fs::read_to_string(&log).unwrap();
-    assert_eq!(calls.lines().count(), 1);
+    // The discovery of the user's open pull requests is a request of its
+    // own; the lookups of the issue and the branch share one.
+    let lookups: Vec<&str> = calls
+        .lines()
+        .filter(|call| !call.contains("search("))
+        .collect();
+    assert_eq!(lookups.len(), 1, "{calls}");
+    assert!(
+        lookups[0].contains("issueOrPullRequest(number: 7)")
+            && lookups[0].contains("headRefName: \"fix-wal\""),
+        "{calls}"
+    );
     assert_eq!(
         edges(&graph, "s1"),
         [
@@ -6492,6 +6514,7 @@ fn prompt_transforms_mention_expansion_auto_pinning_and_batch_dispatch_work_end_
     let g0 = server.wait_for(|g| {
         session(g, "s1")["controlMode"] == "bridgeAttached"
             && session(g, "s2")["controlMode"] == "bridgeAttached"
+            && looked_up(g, "https://github.com/acme/widgets/pull/42")
     });
     let art_id = g0["artifacts"][0]["id"].as_str().unwrap().to_owned();
 
@@ -6639,6 +6662,8 @@ fn batch_prompt_shared_repository_check_is_exact_and_order_independent() {
         session(g, "s1")["controlMode"] == "bridgeAttached"
             && session(g, "s2")["controlMode"] == "bridgeAttached"
             && session(g, "s3")["controlMode"] == "bridgeAttached"
+            && looked_up(g, "https://github.com/acme/alpha/pull/42")
+            && looked_up(g, "https://github.com/acme/widgets/pull/42")
     });
     assert_eq!(session(&g0, "s1")["repository"], "acme/widgets");
     assert_eq!(session(&g0, "s2")["repository"], Value::Null);
@@ -7248,6 +7273,183 @@ fn a_note_on_what_may_not_be_the_session_s_own_work_waits_for_the_reviewer_to_pi
     assert_eq!(asked_of(&world, "trueflow", " mark ").len(), 1);
 }
 
+/// A pull request node as a lookup returns it.
+fn pull_request(number: u64, title: &str, updated_at: &str) -> Value {
+    json!({
+        "__typename": "PullRequest", "number": number, "title": title,
+        "prState": "OPEN", "isDraft": false,
+        "url": format!("https://github.com/acme/widgets/pull/{number}"),
+        "createdAt": "2026-06-01T00:00:00Z", "updatedAt": updated_at,
+        "author": {"login": "jmq"}, "repository": {"nameWithOwner": "acme/widgets"}
+    })
+}
+
+/// A pull request as the discovery of the user's open ones lists it.
+fn listed(number: u64, updated_at: &str) -> Value {
+    json!({"number": number, "updatedAt": updated_at,
+           "repository": {"nameWithOwner": "Acme/Widgets"}})
+}
+
+#[test]
+fn discovery_looks_up_only_the_pull_requests_that_changed() {
+    let world = World::new();
+    let log = world.path("gh.calls");
+    // Discovery answers from one file and lookups from another; each call
+    // is logged on a line of its own.
+    world.program(
+        "gh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" | tr '\\n' ' ' >>'{log}'\necho >>'{log}'\n\
+             case \"$*\" in\n*'search('*) exec cat '{}' ;;\n*) exec cat '{}' ;;\nesac\n",
+            world.path("gh-discovery.json").display(),
+            world.path("gh.json").display(),
+            log = log.display(),
+        ),
+    );
+    let discovered = |second: &str| {
+        let body = json!({"data": {
+            "authored": {"issueCount": 2, "nodes": [listed(1, "2026-06-01T10:00:00Z"), listed(2, second)]},
+            "reviewRequested": {"issueCount": 0, "nodes": []}
+        }});
+        fs::write(world.path("gh-discovery.json"), body.to_string()).unwrap();
+    };
+    let lookups = |calls: &str| -> Vec<String> {
+        calls
+            .lines()
+            .filter(|call| !call.contains("search("))
+            .map(str::to_owned)
+            .collect()
+    };
+    let title = |graph: &Value, number: u64| -> String {
+        let url = format!("https://github.com/acme/widgets/pull/{number}");
+        let objects = graph["objects"].as_array().unwrap();
+        let object = objects.iter().find(|o| o["url"] == url).unwrap();
+        object["label"].as_str().unwrap().to_owned()
+    };
+
+    discovered("2026-06-01T11:00:00Z");
+    world.github(json!({"data": {"r0": {
+        "t1": pull_request(1, "One", "2026-06-01T10:00:00Z"),
+        "t2": pull_request(2, "Two", "2026-06-01T11:00:00Z"),
+    }}}));
+    let first = world.dump();
+    let calls = fs::read_to_string(&log).unwrap();
+    let asked = lookups(&calls);
+    assert_eq!(asked.len(), 1, "{calls}");
+    assert!(
+        asked[0].contains("issueOrPullRequest(number: 1)"),
+        "{calls}"
+    );
+    assert!(
+        asked[0].contains("issueOrPullRequest(number: 2)"),
+        "{calls}"
+    );
+    assert_eq!(title(&first, 1), "#1 One");
+    assert_eq!(title(&first, 2), "#2 Two");
+
+    // Only #2 changed since it was looked up.
+    fs::remove_file(&log).unwrap();
+    discovered("2026-06-02T09:00:00Z");
+    world.github(json!({"data": {"r0": {
+        "t2": pull_request(2, "Two, reworked", "2026-06-02T09:00:00Z"),
+    }}}));
+    let second = world.dump();
+    let calls = fs::read_to_string(&log).unwrap();
+    let asked = lookups(&calls);
+    assert_eq!(asked.len(), 1, "{calls}");
+    assert!(
+        asked[0].contains("issueOrPullRequest(number: 2)"),
+        "{calls}"
+    );
+    assert!(
+        !asked[0].contains("issueOrPullRequest(number: 1)"),
+        "{calls}"
+    );
+    assert_eq!(title(&second, 1), "#1 One");
+    assert_eq!(title(&second, 2), "#2 Two, reworked");
+    assert_eq!(second["objects"][0]["authored"], true);
+}
+
+#[test]
+fn the_daemon_answers_while_github_does_not() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Waits on GitHub",
+        &[user("u1", "see https://github.com/acme/widgets/pull/5")],
+    );
+    world.hold(&["s1"]);
+    world.github(json!({"data": {"r0": {"t5": pull_request(5, "Five", "2026-06-01T10:00:00Z")}}}));
+    let started = world.path("gh-started");
+    let release = world.path("gh-release");
+    // GitHub hangs until the test lets it answer.
+    world.program(
+        "gh",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec cat '{}'\n",
+            started.display(),
+            release.display(),
+            world.path("gh.json").display()
+        ),
+    );
+    /// Lets the stand-in end however the test does, so that it does not
+    /// outlive the daemon.
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            drop(fs::write(&self.0, ""));
+        }
+    }
+    let _released = Release(release.clone());
+    let server = world.serve();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "gh was never asked");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Should the loop wait on gh, the request below would wait for good;
+    // this lets it end so the test fails rather than hangs.
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = {
+        let release = release.clone();
+
+        std::thread::spawn(move || {
+            let waited = finished.recv_timeout(std::time::Duration::from_secs(20));
+
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                fs::write(release, "").unwrap();
+            }
+        })
+    };
+
+    let asked = std::time::Instant::now();
+    let (status, body) = server.post(
+        "/api/actions",
+        json!({"type": "upsertProject", "name": "While GitHub hangs"}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!release.exists(), "the change waited on GitHub");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    let graph = server.get("/api/graph");
+    assert_eq!(session(&graph, "s1")["liveness"], "live");
+    assert!(
+        graph["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "While GitHub hangs"),
+        "{graph}"
+    );
+    assert!(!looked_up(&graph, "https://github.com/acme/widgets/pull/5"));
+
+    drop(done);
+    watchdog.join().unwrap();
+    fs::write(&release, "").unwrap();
+    server.wait_for(|g| looked_up(g, "https://github.com/acme/widgets/pull/5"));
+}
+
 #[test]
 fn direct_pr_discovery_and_bidirectional_graph_edges_work_end_to_end() {
     let world = World::new();
@@ -7280,80 +7482,88 @@ fn direct_pr_discovery_and_bidirectional_graph_edges_work_end_to_end() {
                     "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS", "contexts": { "nodes": [] } } } }] },
                     "reviewThreads": { "nodes": [] },
                     "closingIssuesReferences": { "nodes": [] }
+                },
+                // Discovery lists these by number; a lookup hydrates them.
+                "t101": {
+                    "__typename": "PullRequest",
+                    "number": 101,
+                    "title": "WAL child handshake",
+                    "url": "https://github.com/acme/core/pull/101",
+                    "prState": "OPEN",
+                    "isDraft": false,
+                    "updatedAt": "2026-06-02T12:00:00Z",
+                    "author": { "login": "jmq" },
+                    "repository": { "nameWithOwner": "acme/core" },
+                    "headRefName": "feat/wal-child",
+                    "baseRefName": "feat/wal-base",
+                    "mergeStateStatus": "BLOCKED",
+                    "reviewDecision": "CHANGES_REQUESTED",
+                    "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE", "contexts": { "nodes": [] } } } }] },
+                    "reviewThreads": {
+                        "nodes": [
+                            {
+                                "isResolved": false,
+                                "isOutdated": false,
+                                "comments": { "nodes": [{ "url": "https://github.com/acme/core/pull/101#discussion_r1", "path": "src/wal.rs", "line": 42, "bodyText": "Guard EOF here", "author": { "login": "alice" } }] }
+                            },
+                            {
+                                "isResolved": false,
+                                "isOutdated": true,
+                                "comments": { "nodes": [{ "url": "https://github.com/acme/core/pull/101#discussion_r2", "path": "src/old.rs", "line": 7, "bodyText": "Outdated nit", "author": { "login": "bob" } }] }
+                            }
+                        ]
+                    },
+                    "closingIssuesReferences": {
+                        "nodes": [
+                            { "number": 50, "repository": { "nameWithOwner": "acme/core" } }
+                        ]
+                    }
+                },
+                "t202": {
+                    "__typename": "PullRequest",
+                    "number": 202,
+                    "title": "Fix connection leak",
+                    "url": "https://github.com/acme/core/pull/202",
+                    "prState": "OPEN",
+                    "isDraft": false,
+                    "updatedAt": "2026-06-02T13:00:00Z",
+                    "author": { "login": "teammate" },
+                    "repository": { "nameWithOwner": "acme/core" },
+                    "headRefName": "fix/conn-leak",
+                    "baseRefName": "main",
+                    "mergeStateStatus": "CLEAN",
+                    "reviewDecision": "REVIEW_REQUIRED",
+                    "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS", "contexts": { "nodes": [] } } } }] },
+                    "reviewThreads": { "nodes": [] },
+                    "closingIssuesReferences": { "nodes": [] }
                 }
             },
             "authored": {
-                "nodes": [
-                    {
-                        "__typename": "PullRequest",
-                        "number": 101,
-                        "title": "WAL child handshake",
-                        "url": "https://github.com/acme/core/pull/101",
-                        "prState": "OPEN",
-                        "isDraft": false,
-                        "updatedAt": "2026-06-02T12:00:00Z",
-                        "author": { "login": "jmq" },
-                        "repository": { "nameWithOwner": "acme/core" },
-                        "headRefName": "feat/wal-child",
-                        "baseRefName": "feat/wal-base",
-                        "mergeStateStatus": "BLOCKED",
-                        "reviewDecision": "CHANGES_REQUESTED",
-                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE", "contexts": { "nodes": [] } } } }] },
-                        "reviewThreads": {
-                            "nodes": [
-                                {
-                                    "isResolved": false,
-                                    "isOutdated": false,
-                                    "comments": { "nodes": [{ "url": "https://github.com/acme/core/pull/101#discussion_r1", "path": "src/wal.rs", "line": 42, "bodyText": "Guard EOF here", "author": { "login": "alice" } }] }
-                                },
-                                {
-                                    "isResolved": false,
-                                    "isOutdated": true,
-                                    "comments": { "nodes": [{ "url": "https://github.com/acme/core/pull/101#discussion_r2", "path": "src/old.rs", "line": 7, "bodyText": "Outdated nit", "author": { "login": "bob" } }] }
-                                }
-                            ]
-                        },
-                        "closingIssuesReferences": {
-                            "nodes": [
-                                { "number": 50, "repository": { "nameWithOwner": "acme/core" } }
-                            ]
-                        }
-                    }
-                ]
+                "issueCount": 1,
+                "nodes": [{
+                    "number": 101,
+                    "updatedAt": "2026-06-02T12:00:00Z",
+                    "repository": { "nameWithOwner": "acme/core" }
+                }]
             },
             "reviewRequested": {
-                "nodes": [
-                    {
-                        "__typename": "PullRequest",
-                        "number": 202,
-                        "title": "Fix connection leak",
-                        "url": "https://github.com/acme/core/pull/202",
-                        "prState": "OPEN",
-                        "isDraft": false,
-                        "updatedAt": "2026-06-02T13:00:00Z",
-                        "author": { "login": "teammate" },
-                        "repository": { "nameWithOwner": "acme/core" },
-                        "headRefName": "fix/conn-leak",
-                        "baseRefName": "main",
-                        "mergeStateStatus": "CLEAN",
-                        "reviewDecision": "REVIEW_REQUIRED",
-                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS", "contexts": { "nodes": [] } } } }] },
-                        "reviewThreads": { "nodes": [] },
-                        "closingIssuesReferences": { "nodes": [] }
-                    }
-                ]
+                "issueCount": 1,
+                "nodes": [{
+                    "number": 202,
+                    "updatedAt": "2026-06-02T13:00:00Z",
+                    "repository": { "nameWithOwner": "acme/core" }
+                }]
             }
         }
     }));
 
     let server = world.serve();
+    // Discovered pull requests show at once, and with what GitHub says of
+    // them once they are looked up.
     let g = server.wait_for(|g| {
-        let objs = g["objects"].as_array().unwrap();
-        objs.iter()
-            .any(|o| o["url"] == "https://github.com/acme/core/pull/101")
-            && objs
-                .iter()
-                .any(|o| o["url"] == "https://github.com/acme/core/pull/202")
+        looked_up(g, "https://github.com/acme/core/pull/100")
+            && looked_up(g, "https://github.com/acme/core/pull/101")
+            && looked_up(g, "https://github.com/acme/core/pull/202")
     });
     let objs = g["objects"].as_array().unwrap();
     let pr100 = objs

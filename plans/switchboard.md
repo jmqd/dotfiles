@@ -152,6 +152,31 @@ One task owns the engine and the database. It rebuilds the graph every 5 s and
 after each model reply, and swaps the result in for the HTTP handlers. Nothing
 under `~/.omp` or `~/.pi` is ever written.
 
+A build waits only on local disk and the database. It gathers the session
+files, transcripts, terminal breadcrumbs and artifact files, then derives the
+graph from them and from what the engine holds, waiting on nothing. Every
+program run for data is a fetch on a background task, at most one of each
+kind at a time, whose result the task applies before the next build:
+
+- **Liveness**: the omp lease query, `claude agents`, and `lsof` for the
+  other harnesses. Asked each poll, when a session's link or hosting
+  changes, and at once when a session is listed that the latest reading does
+  not cover.
+- **Worktrees**: `git rev-parse` and `git remote get-url` for the directory
+  of each session shown, `git status` for open sessions' worktrees every
+  30 s, and `git worktree list` and the status of idle sibling worktrees
+  every 5 minutes, four git processes at a time.
+- **GitHub**: see Objects.
+
+A transcript is scanned only once its directory has been probed, found in a
+repository or not: bare `#123` refs resolve against that repository, and
+facts are kept by byte cursor, so a scan made before would lose them. Until
+then the session shows the facts the database holds. The daemon's first
+graph comes after one liveness reading, the probes of the open sessions'
+directories and their scans, so an open session never shows as `unknown`
+first and reappears. `switchboard dump` and the commands that work without
+a daemon run every fetch the graph waits on before they print it.
+
 ### Scope
 
 - **Graph.** Live sessions only.
@@ -233,6 +258,15 @@ their parent, not nodes; the edge keeps the anchor URLs.
 GitHub lookups run only for objects linked at `viewed` strength or more. Open
 objects are looked up again after 10 minutes, settled ones after a day.
 
+Lookups go in requests of 16 items at first and never more than 32, three
+requests per fetch, through `gh` with a 20 s limit (GitHub stops a query at
+10 s). A request that fails because GitHub gave out (a server error, a
+timeout, a body that is not JSON, a rate limit) halves the next request;
+any failure pauses requests for 5 s, doubling up to 5 minutes; a success
+grows the requests by 4 items again. Requests that succeeded before one
+failed are kept. The engine keeps the lookups' health (last success,
+failures in a row, last error, next try) for the page.
+
 ### Edges from a session to an object
 
 Strongest first:
@@ -306,8 +340,9 @@ live and remembered afterwards.
 ### Liveness and activity
 
 Liveness is `live` (lease held), `notLive` (lease queried and not held), or
-`unknown` (the root has no lease, or the query failed; the page then says
-why). The daemon never infers an open session from a modification time.
+`unknown` (the root has no lease, the query failed, or no reading has
+covered the session yet; the page then says why). The daemon never infers
+an open session from a modification time.
 
 Activity comes from the transcript tail, with no model:
 
@@ -995,9 +1030,13 @@ offers three unforced choices:
      Removed redundant `Board` view, folded overlaps into `Inbox` + inline
      warnings, moved local trueflow session review to `SPC s r`, and added
      bidirectional node linking on `SPC g l`.
-   - **Direct GitHub PR discovery**: `github::resolve_batch` batches
-     `is:pr is:open author:@me` and `is:pr is:open review-requested:@me` alongside
-     regular object lookups (discovery runs every 3 minutes) so open
+   - **Direct GitHub PR discovery**: `github::discover` sends
+     `is:pr is:open author:@me` and `is:pr is:open review-requested:@me` as a
+     request of its own with only number, `updatedAt` and repository
+     (every 3 minutes, stamped when sent so a failure is not resent at once);
+     each field of the full set made the search slower, and all of them ran
+     into GitHub's 10 s limit. Discovered PRs whose `updatedAt` differs from
+     the held lookup are looked up in the regular batches, so open
      authored PRs and review requests surface immediately even before any
      local session mentions them, with `+ Drive in Session` /
      `+ Review in Session` spawning a backlinked local session on the PR's

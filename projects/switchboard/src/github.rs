@@ -1,6 +1,7 @@
 //! Reads titles, states, checks and review threads of GitHub objects through
 //! `gh api graphql`, batching direct object keys and branch pull-request
-//! lookups into one GraphQL request.
+//! lookups into one GraphQL request, and lists the user's open pull
+//! requests in a light request of its own.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -92,17 +93,66 @@ pub enum Resolution {
 pub type BranchLookup = ((String, String), Option<(ObjectKey, Source)>);
 
 /// Combined outcome of one batched GraphQL request.
+#[derive(Debug)]
 pub struct BatchResult {
     pub objects: Vec<(ObjectKey, Resolution)>,
     pub branches: Vec<BranchLookup>,
-    /// Open PRs discovered via `author:@me` when `discover_prs` is enabled.
-    pub authored_prs: Vec<(ObjectKey, Source)>,
-    /// Open PRs discovered via `review-requested:@me` when `discover_prs` is enabled.
-    pub review_requested_prs: Vec<(ObjectKey, Source)>,
 }
 
-/// Items (objects + branch queries) per GraphQL request.
-pub const BATCH: usize = 40;
+/// An open pull request of the user's, as the light discovery request
+/// names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub key: ObjectKey,
+    pub updated_at: Option<String>,
+}
+
+/// The user's open pull requests: those they wrote and those awaiting
+/// their review.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    pub authored: Vec<Listed>,
+    pub review_requested: Vec<Listed>,
+}
+
+/// Why a request to GitHub taught nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LookupError {
+    /// GitHub or the way to it gave out: a server error, a timeout, a body
+    /// cut short, a rate limit. A smaller request may get through later.
+    Transient(String),
+    /// Anything else, such as `gh` missing or signed out.
+    Failed(String),
+}
+
+impl LookupError {
+    pub fn is_transient(&self) -> bool {
+        match self {
+            LookupError::Transient(_) => true,
+            LookupError::Failed(_) => false,
+        }
+    }
+
+    /// The reason, which may quote `gh` or GitHub.
+    pub fn message(&self) -> &str {
+        match self {
+            LookupError::Transient(message) | LookupError::Failed(message) => message,
+        }
+    }
+}
+
+/// Whether a GraphQL error message says GitHub gave out rather than that
+/// the request was wrong.
+fn transient_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+
+    ["timeout", "timed out", "rate limit", "abuse"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// GitHub stops a GraphQL query at 10 s; the rest is the way there and back.
+const GRAPHQL_LIMIT: Duration = Duration::from_secs(20);
 
 // `last`, not `first`: threads come oldest first, and the ones still open are
 // mostly the newest, so the first 20 of a long review are all resolved.
@@ -129,26 +179,29 @@ const COMMIT_FIELDS: &str = "__typename \
     ... on Commit { oid messageHeadline url committedDate author { name user { login } } }";
 
 /// Runs one GraphQL query and returns its `(data, top_level_errors)`.
-async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), String> {
+async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), LookupError> {
+    // A run that did not come back timed out or lost its way to GitHub.
     let output = run(
         gh,
         &["api", "graphql", "-f", &format!("query={query}")],
         None,
         None,
-        Duration::from_secs(30),
+        GRAPHQL_LIMIT,
     )
-    .await?;
+    .await
+    .map_err(LookupError::Transient)?;
     // `gh` exits non-zero when any node failed but still prints the partial
-    // data, so the body decides.
+    // data, so the body decides. One that is not JSON is a gateway error
+    // page or a body cut short.
     let mut body: Value = serde_json::from_str(&output.stdout).map_err(|_| {
-        format!(
+        LookupError::Transient(format!(
             "gh api graphql failed: {}",
             first_line(if output.stderr.trim().is_empty() {
                 &output.stdout
             } else {
                 &output.stderr
             })
-        )
+        ))
     })?;
     let errors: Vec<String> = body
         .get("errors")
@@ -161,13 +214,53 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), String>
         .unwrap_or_default();
     match body.get_mut("data").map(Value::take) {
         Some(data) if data.is_object() => Ok((data, errors)),
-        _ => Err(format!(
-            "gh api graphql returned no data: {}",
-            errors
-                .first()
-                .map_or_else(|| first_line(&body.to_string()).to_owned(), Clone::clone)
-        )),
+        _ => {
+            let message = format!(
+                "gh api graphql returned no data: {}",
+                errors
+                    .first()
+                    .map_or_else(|| first_line(&body.to_string()).to_owned(), Clone::clone)
+            );
+
+            Err(if errors.iter().any(|e| transient_message(e)) {
+                LookupError::Transient(message)
+            } else {
+                LookupError::Failed(message)
+            })
+        }
     }
+}
+
+/// Lists the user's open pull requests with the fields that tell whether
+/// a held lookup is out of date, and nothing heavier: checks, review
+/// state and mergeability made this query run into GitHub's time limit.
+pub async fn discover(gh: &Path) -> Result<Discovery, LookupError> {
+    const LIGHT: &str = "issueCount nodes { ... on PullRequest { number updatedAt \
+                         repository { nameWithOwner } } }";
+    let query = format!(
+        "query {{ authored: search(query: \"is:pr is:open author:@me\", type: ISSUE, first: 30) \
+         {{ {LIGHT} }} \
+         reviewRequested: search(query: \"is:pr is:open review-requested:@me\", type: ISSUE, \
+         first: 30) {{ {LIGHT} }} }}"
+    );
+    let (data, errors) = graphql(gh, &query).await?;
+
+    if data["authored"].is_null()
+        && data["reviewRequested"].is_null()
+        && let Some(error) = errors.first()
+    {
+        let message = format!("gh api graphql error: {error}");
+        return Err(if transient_message(error) {
+            LookupError::Transient(message)
+        } else {
+            LookupError::Failed(message)
+        });
+    }
+
+    Ok(Discovery {
+        authored: parse_listed(&data["authored"]),
+        review_requested: parse_listed(&data["reviewRequested"]),
+    })
 }
 
 enum RepoItem<'a> {
@@ -175,16 +268,14 @@ enum RepoItem<'a> {
     Branch(String, &'a str),
 }
 
-/// Looks up `keys`, `branches` (`(repo, branch)`), and optionally open PRs
-/// (`author:@me` + `review-requested:@me`) in one GraphQL request.
-/// Keys that are not GitHub objects are ignored. `Err` means the whole request
-/// failed and nothing was learned.
+/// Looks up `keys` and `branches` (`(repo, branch)`) in one GraphQL
+/// request. Keys that are not GitHub objects are ignored. `Err` means the
+/// whole request failed and nothing was learned.
 pub async fn resolve_batch(
     gh: &Path,
     keys: &[ObjectKey],
     branches: &[(String, String)],
-    discover_prs: bool,
-) -> Result<BatchResult, String> {
+) -> Result<BatchResult, LookupError> {
     let mut by_repo: BTreeMap<&str, Vec<RepoItem<'_>>> = BTreeMap::new();
     for key in keys {
         match key {
@@ -209,12 +300,11 @@ pub async fn resolve_batch(
             .or_default()
             .push(RepoItem::Branch(format!("b{idx}"), branch.as_str()));
     }
-    if by_repo.is_empty() && !discover_prs {
+
+    if by_repo.is_empty() {
         return Ok(BatchResult {
             objects: Vec::new(),
             branches: Vec::new(),
-            authored_prs: Vec::new(),
-            review_requested_prs: Vec::new(),
         });
     }
 
@@ -250,14 +340,7 @@ pub async fn resolve_batch(
         }
         query.push_str(" }");
     }
-    if discover_prs {
-        query.push_str(&format!(
-            " authored: search(query: \"is:pr is:open author:@me\", type: ISSUE, first: 30) \
-             {{ nodes {{ ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} }} }} \
-             reviewRequested: search(query: \"is:pr is:open review-requested:@me\", type: ISSUE, first: 30) \
-             {{ nodes {{ ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} }} }}"
-        ));
-    }
+
     query.push_str(" }");
 
     let (data, errors) = graphql(gh, &query).await?;
@@ -265,18 +348,19 @@ pub async fn resolve_batch(
     // fail the batch instead of caching transient errors as "not found" for 30m.
     let transient_error = errors.iter().find(|e| {
         let lower = e.to_ascii_lowercase();
-        lower.contains("rate limit")
-            || lower.contains("saml")
-            || lower.contains("sso")
-            || lower.contains("abuse")
-            || lower.contains("timeout")
+        transient_message(e) || lower.contains("saml") || lower.contains("sso")
     });
     if let Some(err) = transient_error
         && data
             .as_object()
             .is_some_and(|obj| obj.values().all(Value::is_null))
     {
-        return Err(format!("gh api graphql error: {err}"));
+        let message = format!("gh api graphql error: {err}");
+        return Err(if transient_message(err) {
+            LookupError::Transient(message)
+        } else {
+            LookupError::Failed(message)
+        });
     }
 
     let mut objects = Vec::new();
@@ -347,52 +431,31 @@ pub async fn resolve_batch(
         }
     }
 
-    let authored_prs = parse_search_prs(&data["authored"]);
-    let review_requested_prs = parse_search_prs(&data["reviewRequested"]);
-
     Ok(BatchResult {
         objects,
         branches: branch_out,
-        authored_prs,
-        review_requested_prs,
     })
 }
 
-fn parse_search_prs(conn: &Value) -> Vec<(ObjectKey, Source)> {
+fn parse_listed(conn: &Value) -> Vec<Listed> {
     let Some(nodes) = conn["nodes"].as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for node in nodes {
-        let Some(src) = source(node) else {
-            continue;
-        };
-        let Some(number) = node["number"].as_u64() else {
-            continue;
-        };
-        let repo = node["repository"]["nameWithOwner"]
-            .as_str()
-            .map(str::to_ascii_lowercase)
-            .or_else(|| repo_from_github_url(&src.url));
-        let Some(repo) = repo else {
-            continue;
-        };
-        out.push((ObjectKey::GitHub { repo, number }, src));
-    }
-    out
-}
 
-fn repo_from_github_url(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))?;
-    let mut parts = rest.split('/');
-    let owner = parts.next()?;
-    let name = parts.next()?;
-    if owner.is_empty() || name.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{name}").to_ascii_lowercase())
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let number = node["number"].as_u64()?;
+            let repo = node["repository"]["nameWithOwner"]
+                .as_str()?
+                .to_ascii_lowercase();
+
+            Some(Listed {
+                key: ObjectKey::GitHub { repo, number },
+                updated_at: node["updatedAt"].as_str().map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 fn source(node: &Value) -> Option<Source> {
@@ -771,7 +834,7 @@ mod tests {
             ("acme/widgets".into(), "feat/two-open".into()),
             ("acme/widgets".into(), "feat/closed-then-open".into()),
         ];
-        let result = resolve_batch(&gh, &[], &branches, false).await.unwrap();
+        let result = resolve_batch(&gh, &[], &branches).await.unwrap();
         let picked: Vec<(String, Option<u64>)> = result
             .branches
             .into_iter()

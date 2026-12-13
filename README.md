@@ -424,7 +424,10 @@ branch checked out in the session's directory), `acted` (`gh pr merge`, a
 comment), `pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or
 `mentioned` (the URL only appears in output). `acted` records the attempt: a
 merge that GitHub refused still counts. It looks up titles and states with
-`gh` for links graded `viewed` or stronger.
+`gh` for links graded `viewed` or stronger. Lookups, `git` and the lease
+query run in the background: a link shows at once and gains its title when
+GitHub answers. When GitHub fails, lookups pause for 5 s, doubling up to
+5 minutes, and ask for fewer objects at a time.
 
 The page has a rail on the left and a workspace of one or two slots beside
 it. The rail lists what needs you, overlaps between sessions, the
@@ -551,7 +554,8 @@ Turso lets one process open the file at a time, so `switchboard dump` and
 `~/Library/Logs/switchboard.log`, which launchd does not rotate. Each event
 is one line with a UTC timestamp, level and module. `SWITCHBOARD_LOG` takes
 a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html)
-such as `switchboard=debug`; the default is `warn,switchboard=info`.
+such as `switchboard=debug`, which also logs how long each refresh phase
+and each background fetch took; the default is `warn,switchboard=info`.
 
 Run the tests with
 `cargo test --manifest-path projects/switchboard/Cargo.toml --locked` and
