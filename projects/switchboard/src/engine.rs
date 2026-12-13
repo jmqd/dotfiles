@@ -3350,7 +3350,10 @@ impl Engine {
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "GitHub lookup failed; pausing lookups");
+                    tracing::warn!(
+                        error = err.as_str(),
+                        "GitHub lookup failed; pausing lookups"
+                    );
                     self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
                     break;
                 }

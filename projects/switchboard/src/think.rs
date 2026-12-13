@@ -262,7 +262,10 @@ impl Engine {
                 self.replies.insert(digest, reply);
             }
             Err(reason) => {
-                tracing::warn!(error = reason.as_str(), "a model call failed; pausing model calls");
+                tracing::warn!(
+                    error = reason.as_str(),
+                    "a model call failed; pausing model calls"
+                );
                 self.model_after = Some(Instant::now() + MODEL_BACKOFF);
             }
         }

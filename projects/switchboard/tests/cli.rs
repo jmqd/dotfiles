@@ -1000,7 +1000,8 @@ fn serve_refuses_a_port_that_is_taken_on_the_other_loopback_address() {
         .unwrap_or_else(|| panic!("no line names [::1]:{port}: {why}"));
     assert!(line.contains(" ERROR switchboard: stopped"), "{line}");
     assert!(
-        line.get(..4).is_some_and(|year| year.bytes().all(|b| b.is_ascii_digit())),
+        line.get(..4)
+            .is_some_and(|year| year.bytes().all(|b| b.is_ascii_digit())),
         "{line}"
     );
     // Nothing is left that says a daemon serves this state directory.

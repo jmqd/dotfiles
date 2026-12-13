@@ -1529,7 +1529,7 @@ impl AcpHub {
                     .request("session/prompt", params, Duration::from_secs(3600))
                     .await
                 {
-                    tracing::warn!(session = %sid, error = %err, "an ACP prompt ended with an error");
+                    tracing::warn!(session = %sid, error = err.as_str(), "an ACP prompt ended with an error");
                 }
                 let (next, stale_perms) = {
                     let mut state = hub.lock();
@@ -2315,7 +2315,7 @@ impl AcpHub {
             // escaped, so a stack trace stays on the event's one line.
             "notice" if frame["level"] == "error" => tracing::warn!(
                 session = %self.session_of(peer),
-                message = frame["message"].as_str().unwrap_or_default(),
+                notice = frame["message"].as_str().unwrap_or_default(),
                 "omp reported an error"
             ),
             "extension_error" => tracing::warn!(

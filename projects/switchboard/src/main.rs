@@ -682,6 +682,7 @@ fn init_logging() {
             eprintln!(
                 "switchboard: SWITCHBOARD_LOG={spec:?} is not a log filter ({err}); using {DEFAULT_LOG_FILTER:?}"
             );
+
             EnvFilter::new(DEFAULT_LOG_FILTER)
         }),
         Err(std::env::VarError::NotPresent) => EnvFilter::new(DEFAULT_LOG_FILTER),
@@ -697,11 +698,15 @@ fn init_logging() {
         .init();
     std::panic::set_hook(Box::new(|info| {
         let backtrace = std::backtrace::Backtrace::capture();
+
         match backtrace.status() {
-            std::backtrace::BacktraceStatus::Captured => {
-                tracing::error!(panic = %info, backtrace = %backtrace, "panicked");
-            }
-            _ => tracing::error!(panic = %info, "panicked"),
+            // As strings, so that the log writes their newlines escaped.
+            std::backtrace::BacktraceStatus::Captured => tracing::error!(
+                panic = info.to_string(),
+                backtrace = backtrace.to_string(),
+                "panicked"
+            ),
+            _ => tracing::error!(panic = info.to_string(), "panicked"),
         }
     }));
 }
@@ -1733,7 +1738,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                             tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
                         });
                     }
-                    Err(err) => tracing::error!(session = %session, object = %target, error = %err, "cannot pin an object"),
+                    Err(err) => tracing::error!(session = %session, object = %target, error = err.as_str(), "cannot pin an object"),
                 }
             }
             Some((digest, reply)) = answered.recv() => {
@@ -1832,6 +1837,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             tracing::error!(error = %err, "a server task stopped");
         }
     }
+
     tracing::info!("stopped");
     Ok(())
 }
@@ -1840,6 +1846,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
 /// the review models on its own, and the log is where those calls show.
 fn log_reading(job: &review_queue::Job, outcome: &leverage::Outcome) {
     let session = &job.session;
+
     match outcome {
         leverage::Outcome::Ready { report } => {
             tracing::info!(session = %session, flags = report.flags.len(), "a leverage reading is ready");
@@ -2141,6 +2148,7 @@ fn start_reviews(
     let Some(started) = engine.reviews.next_reading(&snapshot.graph.sessions, now) else {
         return false;
     };
+
     tracing::info!(session = %started.job.session, "a leverage reading started");
     let done = done.clone();
     tokio::spawn(async move {
