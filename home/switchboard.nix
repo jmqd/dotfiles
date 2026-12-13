@@ -9,11 +9,13 @@
     keymap = "ijkl";
     # Who reads a session's commits for the decisions that need a human, as
     # the leverage-review skill does. `SPC s l` on a session's review asks
-    # for a reading. `review.auto = true` would also have a session's own
-    # branch read once it goes quiet: each reading is a call to both.
+    # for a reading; `review.auto` also has a session's own branch read once
+    # it goes quiet, at most once in half an hour per branch. Each reading
+    # is a call to both models.
     review.models = [
       "anthropic/claude-opus-5-5:medium"
       "antigravity-cli/gemini-4-neon:medium"
     ];
+    review.auto = true;
   };
 }
