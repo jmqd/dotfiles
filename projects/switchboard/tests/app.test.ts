@@ -2573,7 +2573,7 @@ test("the inbox count leads with sessions that need you; pull requests to look a
   assert.equal(quietTile.querySelector(".home-tile-hint")!.textContent, "3 pull requests");
 });
 
-test("failed sessions say why on their rows and in the topbar, count as needing you, and R asks once to try again", async () => {
+test("failed sessions say why on their rows and in the topbar, count as needing you, and R asks the one at point to try again", async () => {
   const base = sampleGraph();
   const failure = { provider: "acme-ai", model: "big-1", status: 429, message: "Resource has been exhausted", at: 1_700_000_000_000 };
   const reason = "Failed: 429 Resource has been exhausted (acme-ai/big-1)";
@@ -2594,13 +2594,13 @@ test("failed sessions say why on their rows and in the topbar, count as needing 
       },
     ],
   });
-  const prompts: Array<Record<string, unknown>> = [];
+  const retries: Array<Record<string, unknown>> = [];
   const app = await bootApp({
     fetchImpl: async (url, init) => {
       if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
       if (url === "/api/actions") {
         const body = JSON.parse(String(init?.body ?? "{}"));
-        if (body.type === "sessionPrompt") prompts.push(body);
+        if (body.type === "sessionRetry") retries.push(body);
         return { ok: true, status: 200, json: async () => ({ ok: true }) };
       }
       return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
@@ -2614,23 +2614,18 @@ test("failed sessions say why on their rows and in the topbar, count as needing 
   assert.equal(row.textContent, reason);
   assert.equal(row.classList.contains("is-failed"), true);
 
-  vm.runInContext('executeCommand("session.retry")', app.page);
+  // The daemon checks the failure the page saw is still the session's.
+  const rail = app.doc.getElementById("rail-list")!;
+  rail.focus();
+  app.fireKey(rail, "R");
   await app.flushMicrotasks();
-  vm.runInContext('executeCommand("session.retry")', app.page);
-  await app.flushMicrotasks();
-  assert.equal(prompts.length, 2);
-  assert.equal(prompts[0].session, "s1");
-  assert.equal(prompts[0].text, "Your last request failed (429 Resource has been exhausted). Please try again.");
-  // The session still shows the failure until the daemon reads the message,
-  // so R pressed again sends the same message, which the session takes once.
-  assert.equal(prompts[1].id, prompts[0].id);
+  assert.deepEqual(retries, [{ type: "sessionRetry", session: "s1", stateDigest: "Failed:e1" }]);
 
   // In the inbox, R asks the failed session at point, not the one on show.
   vm.runInContext('setRailMode("inbox")', app.page);
-  vm.runInContext('executeCommand("session.retry")', app.page);
+  app.fireKey(rail, "R");
   await app.flushMicrotasks();
-  assert.equal(prompts.length, 3);
-  assert.equal(prompts[2].session, "s2");
+  assert.deepEqual(retries[1], { type: "sessionRetry", session: "s2", stateDigest: "Failed:e2" });
 });
 
 test("a web notification shows each alert the daemon listed after the last graph the page saw", async () => {

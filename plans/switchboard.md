@@ -451,8 +451,11 @@ the first. Two or more open sessions that failed on one provider with one
 status make one of the graph's `stalls`, so the topbar can say that a
 provider out of quota stopped three sessions. `R` on the page asks a
 failed session to try again. No harness takes a retry command from a
-client (omp's RPC mode has none), so it sends a message naming the error,
-with one message id per failure so a second press is delivered once.
+client (omp's RPC mode has none), so the page sends `sessionRetry` with the
+session and the `stateDigest` it shows. The daemon refuses unless the session
+is open, failed, and still at that digest, words the message naming the
+error, and derives its message id from the session and digest, so asking
+again about one failure, from any page, is delivered once.
 
 Alerts are the inbox items about a session that needs the user now: a
 permission or approval, a question, a failure, a finished turn not yet

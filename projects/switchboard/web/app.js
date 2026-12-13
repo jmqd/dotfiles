@@ -320,13 +320,6 @@ const drafts = new Map();
 const transformHistory = new Map(); // sessionId -> { original, transformed, steps }
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
-/**
- * sessionId -> { digest, id }: the message R sends for the session's
- * failure. Kept after it is sent, until the failure changes, since the
- * session shows failed until the daemon reads the message; R pressed again
- * meanwhile resends the same message, which is delivered once.
- */
-const retryAttempts = new Map();
 const warmingSessions = new Map(); // sessionId -> Promise
 const composerSendBusy = new Set(); // sessionId
 const composerTransformBusy = new Set(); // sessionId
@@ -8046,27 +8039,16 @@ function insertMentionIntoActiveComposer(token) {
 }
 
 /**
- * Asks a session whose turn failed to try again. The harnesses have no
- * retry command a client can send, so this is a message saying what failed.
+ * Asks a session whose turn failed to try again. The daemon checks that the
+ * failure shown is still the session's, words the message, and sends it
+ * once per failure however often R is pressed.
  */
 async function retrySession(session) {
-  const failure = session.failure;
-  if (session.activity !== "failed" || !failure) {
+  if (session.activity !== "failed") {
     showNotice("retry", `${session.title} has no failed turn to try again`, { ttl: 4000 });
     return;
   }
-  let attempt = retryAttempts.get(session.id);
-  if (attempt?.digest !== session.stateDigest) {
-    attempt = { digest: session.stateDigest, id: crypto.randomUUID() };
-    retryAttempts.set(session.id, attempt);
-  }
-  const error = [failure.status, failure.message].filter(Boolean).join(" ");
-  await daemonAction({
-    type: "sessionPrompt",
-    session: session.id,
-    text: `Your last request failed (${error}). Please try again.`,
-    id: attempt.id,
-  });
+  await daemonAction({ type: "sessionRetry", session: session.id, stateDigest: session.stateDigest });
 }
 
 async function markTriageItem(entry, disposition) {

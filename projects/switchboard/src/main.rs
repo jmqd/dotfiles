@@ -1454,6 +1454,7 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
         }
         DaemonAction::FocusTerminal { .. }
         | DaemonAction::SessionPrompt { .. }
+        | DaemonAction::SessionRetry { .. }
         | DaemonAction::BatchPrompt { .. }
         | DaemonAction::SessionAbort { .. }
         | DaemonAction::AcpSpawn { .. }

@@ -96,6 +96,15 @@ pub enum DaemonAction {
         #[serde(default, rename = "deliverAs", alias = "deliver_as")]
         deliver_as: Option<DeliveryMode>,
     },
+    /// Asks an open session whose latest turn failed to try again, with a
+    /// message naming the error. `stateDigest` is the failure the asker saw:
+    /// a session that has moved on since is left alone, and asking again
+    /// about one failure sends one message.
+    SessionRetry {
+        session: String,
+        #[serde(rename = "stateDigest", alias = "state_digest")]
+        state_digest: String,
+    },
     /// Aborts the current turn of an open session.
     SessionAbort {
         session: String,

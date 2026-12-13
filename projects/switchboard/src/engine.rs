@@ -2290,17 +2290,13 @@ impl Engine {
     /// database, and returns it. A failure is kept for the page; the caller
     /// shows it by deriving again from what is held.
     pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        match self.refresh_once().await {
-            Ok(snapshot) => {
-                self.refresh_failing = None;
-                self.refresh_ok = Some(SystemTime::now());
-                Ok(snapshot)
-            }
-            Err(err) => {
-                Failing::note(&mut self.refresh_failing, err.to_string());
-                Err(err)
-            }
+        let refreshed = self.refresh_once().await;
+
+        if let Err(err) = &refreshed {
+            Failing::note(&mut self.refresh_failing, err.to_string());
         }
+
+        refreshed
     }
 
     /// Writes down that the graph made at `generated_at` is about to be
@@ -2397,6 +2393,10 @@ impl Engine {
     async fn refresh_once(&mut self) -> Result<Arc<Snapshot>, store::Error> {
         let started = Instant::now();
         self.world = self.gather(Scope::Live).await?;
+        // Before deriving, so the graph this refresh makes says it worked; a
+        // step after it that fails notes the failure again.
+        self.refresh_failing = None;
+        self.refresh_ok = Some(SystemTime::now());
         let gathered = started.elapsed();
         let snapshot = self.derive_live();
         let derived = started.elapsed();
@@ -5423,6 +5423,25 @@ fn failure_reason(failure: &FailureView) -> String {
     };
 
     format!("Failed: {status}{}{by}", failure.message)
+}
+
+/// The message that asks a session whose latest turn failed to try again;
+/// `None` when it has no failed turn.
+pub fn retry_prompt(view: &SessionView) -> Option<String> {
+    let failure = view.failure.as_ref()?;
+
+    if view.activity != Activity::Failed {
+        return None;
+    }
+
+    let error = match failure.status {
+        Some(status) => format!("{status} {}", failure.message),
+        None => failure.message.clone(),
+    };
+
+    Some(format!(
+        "Your last request failed ({error}). Please try again."
+    ))
 }
 
 /// When a transcript entry was written, in Unix milliseconds.

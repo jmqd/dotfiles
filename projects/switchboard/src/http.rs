@@ -24,6 +24,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
@@ -34,7 +35,7 @@ use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::catalog::{CommandProbe, ProbeFailed};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
-use crate::engine::{Liveness, SessionView, Snapshot};
+use crate::engine::{self, Liveness, SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, Reading};
 use crate::keymap::KeymapConfig;
@@ -42,6 +43,7 @@ use crate::leverage;
 use crate::links::{self, Action, CommandError, Links};
 use crate::model;
 use crate::object::EdgeKind;
+use crate::object::hex;
 use crate::relate::OverlapSessions;
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
@@ -2737,6 +2739,34 @@ async fn dispatch_action(
             }
             dispatch_session_prompt(&shared, session, text, id, deliver_as.unwrap_or_default())
                 .await
+        }
+        DaemonAction::SessionRetry {
+            session,
+            state_digest,
+        } => {
+            if !links::valid_id(&session) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
+            }
+
+            let live = shared.live();
+
+            let Some(view) = live.graph.sessions.iter().find(|s| s.id == session) else {
+                return failure(StatusCode::NOT_FOUND, "that session is not open");
+            };
+
+            let Some(text) = engine::retry_prompt(view) else {
+                return failure(StatusCode::CONFLICT, "that session has no failed turn");
+            };
+
+            if view.state_digest != state_digest {
+                return failure(StatusCode::CONFLICT, "that session has moved on since");
+            }
+
+            // One id per failure: the session's extension takes a message
+            // once, however often the retry is asked for.
+            let digest = Sha256::digest(format!("{session}\n{state_digest}").as_bytes());
+            let id = format!("retry-{}", &hex(&digest)[..32]);
+            dispatch_session_prompt(&shared, session, text, Some(id), DeliveryMode::FollowUp).await
         }
         DaemonAction::SessionAbort { session } => {
             match command_checked(&shared, &session, Order::Abort).await {

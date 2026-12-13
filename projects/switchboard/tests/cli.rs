@@ -917,6 +917,67 @@ fn an_error_omp_is_still_retrying_is_work_under_way_while_its_extension_says_so(
 }
 
 #[test]
+fn a_failed_session_is_asked_once_per_failure_to_try_again_and_a_stale_ask_is_refused() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Out of quota",
+        &[
+            user("u1", "go"),
+            fails("a1", 429, "Resource has been exhausted", false),
+        ],
+    );
+    world.session("s2", "Fine", &[user("u1", "go"), says("a1", "Done.")]);
+    world.hold(&["s1", "s2"]);
+    let server = world.serve();
+    let graph = server.get("/api/graph");
+    let digest = session(&graph, "s1")["stateDigest"].clone();
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        links.as_array().is_some_and(|l| l.len() == 1)
+    });
+    let retry = |session: &str, digest: &Value| {
+        server.post(
+            "/api/actions",
+            json!({"type": "sessionRetry", "session": session, "stateDigest": digest}),
+        )
+    };
+
+    std::thread::scope(|scope| {
+        let mut ids = Vec::new();
+
+        for _ in 0..2 {
+            let sent = scope.spawn(|| retry("s1", &digest));
+            let command = extension.answer(json!({"ok": true}));
+            assert_eq!(command["action"], "prompt");
+            assert_eq!(
+                command["text"],
+                "Your last request failed (429 Resource has been exhausted). Please try again."
+            );
+            ids.push(command["promptId"].clone());
+            assert_eq!(sent.join().unwrap().0, 200);
+        }
+
+        // Asked twice about one failure: one message, which the session
+        // takes once.
+        assert_eq!(ids[0], ids[1]);
+    });
+
+    let (status, error) = retry("s1", &json!("Failed:an-older-failure"));
+    assert_eq!(
+        (status, error.as_str()),
+        (409, "that session has moved on since")
+    );
+    let fine = session(&graph, "s2")["stateDigest"].clone();
+    let (status, error) = retry("s2", &fine);
+    assert_eq!(
+        (status, error.as_str()),
+        (409, "that session has no failed turn")
+    );
+}
+
+#[test]
 fn an_alert_keeps_its_first_time_across_side_records_and_restarts() {
     let world = World::new();
     let path = world.session("asks", "Asks", &[user("u1", "go"), says("a1", "Done.")]);
@@ -957,6 +1018,19 @@ fn an_alert_keeps_its_first_time_across_side_records_and_restarts() {
     let again = server.wait_for(|g| session(g, "asks")["activity"] == "waitingOnUser");
     assert_eq!(again["alerts"][0]["key"], alert["key"]);
     assert_eq!(again["alerts"][0]["at"], alert["at"]);
+
+    // While the daemon is down the session asks something new, which its
+    // transcript dates long before the last graph a client saw. It is new to
+    // that client all the same.
+    let seen = server.get("/api/graph")["generatedAt"].as_u64().unwrap();
+    drop(server);
+    append(user("u3", "and the index?"));
+    append(says("a3", "Shall I drop the index too?"));
+    let server = world.serve();
+    let later = server.get("/api/graph");
+    let alert = &later["alerts"][0];
+    assert_ne!(alert["key"], again["alerts"][0]["key"]);
+    assert!(alert["at"].as_u64().unwrap() > seen, "{alert} after {seen}");
 }
 
 #[test]
