@@ -409,6 +409,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
             }),
         )
         .route(
+            "/record.js",
+            get(|| {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/record.js"),
+                )
+            }),
+        )
+        .route(
             "/textbox.js",
             get(|| {
                 asset(
@@ -500,7 +509,7 @@ const FAVICON_SVG: &str = concat!(
 
 /// Paths served without signing in: the page itself, its static assets and
 /// favicons, and the request that signs in.
-const PUBLIC: [&str; 14] = [
+const PUBLIC: [&str; 15] = [
     "/",
     "/markdown.js",
     "/review.js",
@@ -508,6 +517,7 @@ const PUBLIC: [&str; 14] = [
     "/finder.js",
     "/entities.js",
     "/graph.js",
+    "/record.js",
     "/textbox.js",
     "/keys.js",
     "/app.js",

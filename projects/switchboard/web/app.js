@@ -100,6 +100,7 @@ const COMMAND_TITLES = {
   "view.home": "Home: find anything",
   "view.workspace": "Main workspace pane",
   "view.topology": "Interactive object graph",
+  "view.record": "Record: sessions, PRs and spend by day",
   "group.consolidate": "Consolidate overlapping sessions",
   "entity.link": "Link focused object to another object or URL",
   "group.pin": "Pin PR or URL to session",
@@ -133,7 +134,7 @@ const LEADER_GROUPS = {
   g: { title: "Graph & Streams", hint: "Link nodes, consolidate, streams" },
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork, tidy" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
-  v: { title: "Views", hint: "Home, Workspace, Graph" },
+  v: { title: "Views", hint: "Home, Workspace, Graph, Record" },
   s: { title: "Sessions", hint: "List, new session, review, work to read" },
 };
 
@@ -198,6 +199,7 @@ const DEFAULT_KEYMAP = {
     "v h": "view.home",
     "v m": "view.workspace",
     "v g": "view.topology",
+    "v r": "view.record",
     N: "notifications.toggle",
     "?": "help.toggle",
   },
@@ -207,6 +209,8 @@ const state = {
   graph: null,
   history: null,
   historyLoading: false,
+  // Why the last load of closed sessions failed, until one succeeds.
+  historyError: null,
   graphLoadSeq: 0,
   keymap: DEFAULT_KEYMAP,
   transforms: [],
@@ -223,7 +227,11 @@ const state = {
   // The harnesses a session can be started on, as the daemon reports them:
   // each with the command that starts it, and why that cannot run if so.
   harnesses: ["omp", "claude", "gemini", "agy"].map((harness) => ({ harness, program: null, missing: null })),
-  view: "home", // "home" | "workspace" | "topology"
+  view: "home", // "home" | "workspace" | "topology" | "record"
+  // The Record view's rows in order, each `{ key, target }`, and the key of
+  // the one at its keyboard cursor.
+  recordRows: [],
+  recordPoint: null,
   // The home finder: what is typed, the scopes it is narrowed to (a
   // category or the neighborhood of a node, innermost last), the hits
   // ranked for them, and which hit is selected.
@@ -1182,6 +1190,7 @@ function updateModeBar() {
   markPill.textContent = `${state.marked.size} marked`;
   $("btn-view-workspace").setAttribute("aria-pressed", String(state.view === "workspace"));
   $("btn-view-topology").setAttribute("aria-pressed", String(state.view === "topology"));
+  $("btn-view-record").setAttribute("aria-pressed", String(state.view === "record"));
   $("rail")?.classList.toggle("is-pane-focused", state.focusPane === "rail");
   $("stage")?.classList.toggle("is-pane-focused", state.focusPane === "stage");
 
@@ -2183,6 +2192,7 @@ function patchRailNode(node, item, active) {
     const due = item.due ?? null;
     const dueBadge = due && queueReadingBadge(due.reading);
     const sig = JSON.stringify([
+      s.spend?.total,
       s.title,
       s.topic,
       headline,
@@ -2206,6 +2216,8 @@ function patchRailNode(node, item, active) {
         s.branch ?? s.folder,
         dirtyCount > 0 && `${dirtyCount} uncommitted`,
         linkInfo?.activeTool && `running ${linkInfo.activeTool}`,
+        // `≥` marks a cost that leaves out calls with none recorded.
+        s.spend?.total.costMicros > 0 && `${s.spend.total.uncosted > 0 ? "≥" : ""}${dollars(s.spend.total.costMicros)}`,
         ago(s.modified),
       ].filter(Boolean);
 
@@ -2332,13 +2344,242 @@ function objectChip(object, edge, scope) {
 function renderWorkspace() {
   $("slots").hidden = state.view !== "workspace";
   $("topology-view").hidden = state.view !== "topology";
+  $("record-view").hidden = state.view !== "record";
 
   if (state.view === "topology") {
     renderTopologyView();
     return;
   }
+  if (state.view === "record") {
+    renderRecordView();
+    return;
+  }
 
   renderMainPane($("slot-0"));
+}
+
+// --- Record View ---
+
+/** PR and issue kinds the Record view lists under a session. */
+const RECORD_OBJECT_KINDS = new Set(["pullRequest", "issue", "issueOrPullRequest"]);
+
+/** A local day as the Record view heads it. */
+function recordDayLabel(day, now) {
+  if (day === localDay(now)) return "Today";
+  if (day === localDay(localDayStart(now, 1))) return "Yesterday";
+  const [y, m, d] = day.split("-").map(Number);
+  const date = new Date(y, m - 1, d);
+  return date.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: y === new Date(now).getFullYear() ? undefined : "numeric",
+  });
+}
+
+/** How a session in the record ended up, and its tone. */
+function recordOutcome(session, scope) {
+  const label = ACTIVITY[session.activity] ?? session.activity;
+  const tone = session.activity === "failed" ? "bad" : session.activity === "interrupted" ? "warn" : "";
+  const closed = scope === "history" && session.activity !== "closed";
+  return { text: closed ? `closed, ${label}` : label, tone };
+}
+
+function recordSpendList(title, entries, name) {
+  return el(
+    "div",
+    { class: "record-spend-list" },
+    el("h4", {}, title),
+    el(
+      "dl",
+      { class: "kv m0" },
+      entries.map((entry) => [
+        el("dt", {}, name(entry)),
+        el("dd", { class: entry.tally.uncosted > 0 ? "is-partial" : null, title: spendTitle(entry.tally) }, spendText(entry.tally)),
+      ]),
+    ),
+  );
+}
+
+/**
+ * The Record view: per local day, newest first, the sessions active that
+ * day with what they did and spent, and the day's spend by model and by
+ * workstream. Open sessions come from the graph and closed ones from the
+ * history, loaded when the view opens.
+ */
+function renderRecordView() {
+  const host = $("record-view");
+  const graph = state.graph;
+  if (!graph) {
+    state.recordRows = [];
+    fill(host, el("p", { class: "muted" }, "Loading…"));
+    return;
+  }
+  const now = Date.now();
+  const history = state.history;
+  const historyDays = graph.historyDays ?? 7;
+  const names = new Map([...(history?.workstreams ?? []), ...(graph.workstreams ?? [])].map((ws) => [ws.id, ws.name]));
+  const objects = {
+    live: new Map(graph.objects.map((o) => [o.id, o])),
+    history: new Map((history?.objects ?? []).map((o) => [o.id, o])),
+  };
+  const days = recordDays(
+    [
+      ...graph.sessions.map((session) => ({ session, scope: "live" })),
+      ...(history?.sessions ?? []).map((session) => ({ session, scope: "history" })),
+    ],
+    { now, since: localDayStart(now, historyDays), workstreamName: (id) => names.get(id) ?? null },
+  );
+
+  const rows = [];
+  const row = (key, target, cls, ...children) => {
+    rows.push({ key, target });
+    return el(
+      "div",
+      {
+        class: `record-row ${cls}`,
+        id: domId("record-row", key),
+        role: "option",
+        "data-key": key,
+        onclick: () => {
+          state.recordPoint = key;
+          openTarget(target);
+        },
+      },
+      ...children,
+    );
+  };
+
+  const sections = days.map((day) => {
+    const sessionRows = day.sessions.map(({ session, scope, spend }) => {
+      const outcome = recordOutcome(session, scope);
+      const place = [session.repository ?? session.folder, session.branch].filter(Boolean).join(" · ");
+      const acted = session.objects
+        .filter((edge) => edge.kind === "created" || edge.kind === "acted")
+        .map((edge) => ({ edge, object: objects[scope].get(edge.object) }))
+        .filter(({ object }) => object && RECORD_OBJECT_KINDS.has(object.kind));
+      return [
+        row(
+          `${day.day}|${scope}|${session.id}`,
+          { type: "session", id: session.id, scope },
+          "record-session",
+          el("span", { class: `dot is-${session.activity}`, title: ACTIVITY[session.activity] }),
+          el("span", { class: "record-title" }, session.title),
+          el("span", { class: "record-meta" }, [session.harness, place].filter(Boolean).join(" · ")),
+          el("span", { class: `badge ${outcome.tone}` }, outcome.text),
+          spend &&
+            el(
+              "span",
+              { class: `record-cost${spend.uncosted > 0 ? " is-partial" : ""}`, title: spendTitle(spend) },
+              spendText(spend),
+            ),
+        ),
+        acted.map(({ edge, object }) =>
+          row(
+            `${day.day}|${scope}|${session.id}|${object.id}`,
+            { type: "object", id: object.id, scope },
+            "record-object",
+            el("span", { class: `tag ${edge.kind}` }, LINKS[edge.kind].tag),
+            el("span", { class: "record-kind" }, KIND[object.kind] ?? object.kind),
+            el("span", { class: "record-title" }, object.label),
+            object.state && el("span", { class: "record-meta" }, object.state),
+          ),
+        ),
+      ];
+    });
+    return el(
+      "section",
+      { class: "record-day", "data-day": day.day },
+      el(
+        "div",
+        { class: "record-day-head" },
+        el("h3", {}, recordDayLabel(day.day, now)),
+        tallied(day.total) &&
+          el(
+            "span",
+            { class: `record-cost${day.total.uncosted > 0 ? " is-partial" : ""}`, title: spendTitle(day.total) },
+            spendText(day.total),
+          ),
+      ),
+      day.byModel.length > 0 &&
+        el(
+          "div",
+          { class: "record-spend" },
+          recordSpendList("By model", day.byModel, (m) =>
+            [m.provider, m.model].filter(Boolean).join(" / ") || "unnamed model",
+          ),
+          recordSpendList("By workstream", day.byWorkstream, (ws) => ws.name ?? (ws.id ? ws.id : "No workstream")),
+        ),
+      sessionRows.length === 0
+        ? el("p", { class: "muted" }, "No sessions.")
+        : el("div", { class: "record-sessions", role: "listbox", "aria-label": `Sessions of ${day.day}` }, sessionRows),
+    );
+  });
+
+  state.recordRows = rows;
+  if (!rows.some((r) => r.key === state.recordPoint)) state.recordPoint = rows[0]?.key ?? null;
+  const historyNote = history
+    ? `Open sessions, and those closed in the last ${plural(historyDays, "day")}.`
+    : state.historyError
+      ? `Closed sessions could not be loaded (${state.historyError}); only open sessions are listed.`
+      : "Loading closed sessions…";
+  fill(
+    host,
+    el(
+      "div",
+      { class: "record-bar" },
+      el("h2", {}, "Record"),
+      el("span", { class: state.historyError && !history ? "record-note is-error" : "record-note", role: "status" }, historyNote),
+    ),
+    sections,
+  );
+  markRecordPoint();
+}
+
+/** Rings the row at the Record view's cursor. */
+function markRecordPoint() {
+  for (const node of $("record-view").querySelectorAll(".record-row")) {
+    const on = node.dataset.key === state.recordPoint;
+    node.classList.toggle("is-point", on);
+    node.setAttribute("aria-selected", String(on));
+  }
+}
+
+/** Moves the Record view's cursor by `delta` rows, stopping at either end. */
+function moveRecordPoint(delta) {
+  const rows = state.recordRows;
+  if (rows.length === 0) return;
+  const at = Math.max(0, rows.findIndex((r) => r.key === state.recordPoint));
+  state.recordPoint = rows[Math.min(rows.length - 1, Math.max(0, at + delta))].key;
+  markRecordPoint();
+  document.getElementById(domId("record-row", state.recordPoint))?.scrollIntoView({ block: "nearest" });
+}
+
+/**
+ * Runs a command the Record view takes while it has the keyboard: moving
+ * its cursor, and opening the row there. False for any other command.
+ */
+function recordCommand(cmd) {
+  switch (cmd) {
+    case "nav.down":
+      moveRecordPoint(1);
+      return true;
+    case "nav.up":
+      moveRecordPoint(-1);
+      return true;
+    case "nav.top":
+      moveRecordPoint(-Infinity);
+      return true;
+    case "nav.bottom":
+      moveRecordPoint(Infinity);
+      return true;
+    case "nav.right":
+    case "entity.open":
+      openTarget(state.recordRows.find((r) => r.key === state.recordPoint)?.target);
+      return true;
+    default:
+      return false;
+  }
 }
 
 function emptyWorkspaceExplanation() {
@@ -5485,6 +5726,15 @@ function renderSessionDetailsTab(session, scope, data) {
         el("dd", { class: "mono" }, session.id),
         el("dt", {}, "Harness"),
         el("dd", {}, `${session.harness} (${CONTROL_LABELS[session.controlMode] ?? session.controlMode})`),
+        session.spend && [
+          el("dt", {}, "Spend"),
+          el(
+            "dd",
+            { class: session.spend.total.uncosted > 0 ? "is-partial" : null, title: spendTitle(session.spend.total) },
+            spendText(session.spend.total),
+            session.subagents > 0 && el("span", { class: "muted" }, ` with ${plural(session.subagents, "subagent")}`),
+          ),
+        ],
         session.topic && [el("dt", {}, "Topic tag"), el("dd", {}, session.topic)],
         el("dt", {}, "Folder"),
         el(
@@ -9227,6 +9477,11 @@ const HELP_PLACE_KEYS = [
     [["Esc"], "Step back: the text, then a scope, then home"],
   ]],
   ["In the inbox", [[["1", "2", "3"], "Answer a permission request with that option"]]],
+  ["In the Record view", [
+    [["j", "k", "gg", "G"], "Choose a session, PR or issue"],
+    [["Enter", "l"], "Open it"],
+    [["h"], "Back to the sidebar"],
+  ]],
 ];
 
 function openHelpSheet() {
@@ -9475,6 +9730,7 @@ function activateRailItem(item) {
 
 function stageScroller() {
   if (state.view === "topology") return $("topology-view");
+  if (state.view === "record") return $("record-view");
   return $("slot-0")?.querySelector(":scope > .slot-body") ?? null;
 }
 
@@ -9484,6 +9740,7 @@ function executeCommand(cmd) {
     state.view = "workspace";
     render();
   }
+  if (state.view === "record" && state.focusPane === "stage" && recordCommand(cmd)) return;
   const item = pointItem();
   switch (cmd) {
     case "nav.down":
@@ -9738,6 +9995,14 @@ function executeCommand(cmd) {
       break;
     case "view.topology":
       state.view = state.view === "topology" ? "workspace" : "topology";
+      render();
+      break;
+    case "view.record":
+      state.view = state.view === "record" ? "workspace" : "record";
+      if (state.view === "record") {
+        setFocusPane("stage");
+        if (!state.history && !state.historyLoading) void loadHistory();
+      }
       render();
       break;
     case "group.consolidate": {
@@ -11175,7 +11440,7 @@ async function loadGraph() {
   state.graph = nextGraph;
   noteAlerts(nextGraph);
   if (
-    !state.folded.has("sec:history") &&
+    (!state.folded.has("sec:history") || state.view === "record") &&
     beforeHist !== undefined &&
     beforeHist !== state.graph.historyCount
   ) {
@@ -11191,11 +11456,19 @@ async function loadHistory() {
   state.historyLoading = true;
   try {
     const response = await fetch("/api/history");
-    if (!response.ok) return;
-    state.history = await response.json();
+    if (response.ok) {
+      state.history = await response.json();
+      state.historyError = null;
+    } else {
+      state.historyError = `HTTP ${response.status}`;
+    }
     render();
   } catch {
-    // Retry on next expand/update.
+    // Retry on next expand/update. Closed sessions already shown stay.
+    if (!state.history) {
+      state.historyError = "the daemon did not answer";
+      render();
+    }
   } finally {
     state.historyLoading = false;
   }
@@ -11244,6 +11517,7 @@ function adoptLocationHash() {
 // Toolbar, modal sidebar tabs & static event wiring
 $("btn-view-workspace").onclick = () => executeCommand("view.workspace");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
+$("btn-view-record").onclick = () => executeCommand("view.record");
 $("btn-picker").onclick = () => openPicker("all");
 $("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();
