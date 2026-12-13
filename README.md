@@ -523,7 +523,10 @@ notification when a session newly needs you; clicking it opens that session.
 What already stood when it started is not posted, and nothing is posted twice
 when the daemon restarts. Allow notifications when macOS asks; the
 Notifications item in the Switchboard menu turns them off, and says when
-System Settings blocks them, with a way to open that setting.
+System Settings blocks them, with a way to open that setting. In a browser,
+`SPC N` turns on web notifications of the same alerts, except for the
+session on show while the page has focus.
+
 To sign in a browser you opened yourself:
 
 ```sh
