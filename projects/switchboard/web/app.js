@@ -100,7 +100,7 @@ const COMMAND_TITLES = {
   "view.home": "Home: find anything",
   "view.workspace": "Main workspace pane",
   "view.topology": "Interactive object graph",
-  "view.record": "Record: sessions, PRs and spend by day",
+  "view.journal": "Journal: sessions, PRs and spend by day",
   "group.consolidate": "Consolidate overlapping sessions",
   "entity.link": "Link focused object to another object or URL",
   "group.pin": "Pin PR or URL to session",
@@ -134,7 +134,7 @@ const LEADER_GROUPS = {
   g: { title: "Graph & Streams", hint: "Link nodes, consolidate, streams" },
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork, tidy" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
-  v: { title: "Views", hint: "Home, Workspace, Graph, Record" },
+  v: { title: "Views", hint: "Home, Workspace, Graph, Journal" },
   s: { title: "Sessions", hint: "List, new session, review, work to read" },
 };
 
@@ -199,7 +199,7 @@ const DEFAULT_KEYMAP = {
     "v h": "view.home",
     "v m": "view.workspace",
     "v g": "view.topology",
-    "v r": "view.record",
+    "v j": "view.journal",
     N: "notifications.toggle",
     "?": "help.toggle",
   },
@@ -211,6 +211,11 @@ const state = {
   historyLoading: false,
   // Why the last load of closed sessions failed, until one succeeds.
   historyError: null,
+  // When the closed sessions held were loaded, in Unix ms.
+  historyAt: null,
+  // A load of closed sessions was asked for while one was under way, so
+  // another follows it.
+  historyWanted: false,
   graphLoadSeq: 0,
   keymap: DEFAULT_KEYMAP,
   transforms: [],
@@ -227,11 +232,11 @@ const state = {
   // The harnesses a session can be started on, as the daemon reports them:
   // each with the command that starts it, and why that cannot run if so.
   harnesses: ["omp", "claude", "gemini", "agy"].map((harness) => ({ harness, program: null, missing: null })),
-  view: "home", // "home" | "workspace" | "topology" | "record"
-  // The Record view's rows in order, each `{ key, target }`, and the key of
+  view: "home", // "home" | "workspace" | "topology" | "journal"
+  // The Journal's rows in order, each `{ key, target }`, and the key of
   // the one at its keyboard cursor.
-  recordRows: [],
-  recordPoint: null,
+  journalRows: [],
+  journalPointKey: null,
   // The home finder: what is typed, the scopes it is narrowed to (a
   // category or the neighborhood of a node, innermost last), the hits
   // ranked for them, and which hit is selected.
@@ -1195,7 +1200,7 @@ function updateModeBar() {
   markPill.textContent = `${state.marked.size} marked`;
   $("btn-view-workspace").setAttribute("aria-pressed", String(state.view === "workspace"));
   $("btn-view-topology").setAttribute("aria-pressed", String(state.view === "topology"));
-  $("btn-view-record").setAttribute("aria-pressed", String(state.view === "record"));
+  $("btn-view-journal").setAttribute("aria-pressed", String(state.view === "journal"));
   $("rail")?.classList.toggle("is-pane-focused", state.focusPane === "rail");
   $("stage")?.classList.toggle("is-pane-focused", state.focusPane === "stage");
 
@@ -2198,6 +2203,7 @@ function patchRailNode(node, item, active) {
     const dueBadge = due && queueReadingBadge(due.reading);
     const sig = JSON.stringify([
       s.spend?.total,
+      s.spend?.unreadTranscripts,
       s.title,
       s.topic,
       headline,
@@ -2221,8 +2227,9 @@ function patchRailNode(node, item, active) {
         s.branch ?? s.folder,
         dirtyCount > 0 && `${dirtyCount} uncommitted`,
         linkInfo?.activeTool && `running ${linkInfo.activeTool}`,
-        // `≥` marks a cost that leaves out calls with none recorded.
-        s.spend?.total.costMicros > 0 && `${s.spend.total.uncosted > 0 ? "≥" : ""}${dollars(s.spend.total.costMicros)}`,
+        // `≥` marks a cost that leaves out calls: with none recorded, or not read.
+        s.spend?.total.costMicros > 0 &&
+          `${spendPartial(s.spend.total, s.spend.unreadTranscripts) ? "≥" : ""}${dollars(s.spend.total.costMicros)}`,
         ago(s.modified),
       ].filter(Boolean);
 
@@ -2351,32 +2358,33 @@ function objectChip(object, edge, scope) {
 function renderWorkspace() {
   $("slots").hidden = state.view !== "workspace";
   $("topology-view").hidden = state.view !== "topology";
-  $("record-view").hidden = state.view !== "record";
+  $("journal-view").hidden = state.view !== "journal";
 
   if (state.view === "topology") {
     renderTopologyView();
     return;
   }
-  if (state.view === "record") {
-    renderRecordView();
+  if (state.view === "journal") {
+    renderJournalView();
     return;
   }
 
   renderMainPane($("slot-0"));
 }
 
-// --- Record View ---
+// --- Journal View ---
 
-/** PR and issue kinds the Record view lists under a session. */
-const RECORD_OBJECT_KINDS = new Set(["pullRequest", "issue", "issueOrPullRequest"]);
+/** PR and issue kinds the Journal lists under a session. */
+const JOURNAL_OBJECT_KINDS = new Set(["pullRequest", "issue", "issueOrPullRequest"]);
 
-/** A local day as the Record view heads it. */
-function recordDayLabel(day, now) {
-  if (day === localDay(now)) return "Today";
-  if (day === localDay(localDayStart(now, 1))) return "Yesterday";
-  const [y, m, d] = day.split("-").map(Number);
-  const date = new Date(y, m - 1, d);
-  return date.toLocaleDateString(undefined, {
+/** A local date as the Journal heads its day. */
+function journalDayLabel(date, now) {
+  if (date === localDate(now)) return "Today";
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (date === localDate(yesterday.getTime())) return "Yesterday";
+  const [y, m, d] = date.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, {
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -2384,58 +2392,105 @@ function recordDayLabel(day, now) {
   });
 }
 
-/** How a session in the record ended up, and its tone. */
-function recordOutcome(session, scope) {
+/** How a session in the Journal ended up, and its tone. */
+function journalOutcome(session) {
   const label = ACTIVITY[session.activity] ?? session.activity;
-  const tone = session.activity === "failed" ? "bad" : session.activity === "interrupted" ? "warn" : "";
-  const closed = scope === "history" && session.activity !== "closed";
-  return { text: closed ? `closed, ${label}` : label, tone };
+  // A session that is over keeps the error its last turn ended in.
+  const endedFailing = session.failure && session.activity !== "failed";
+  const tone = session.failure ? "bad" : session.activity === "interrupted" ? "warn" : "";
+  return { text: endedFailing ? `${label}, failed` : label, tone };
 }
 
-function recordSpendList(title, entries, name) {
+/** A cost as the Journal shows it, flagged when it leaves calls out. */
+function journalCost(tally, unreadTranscripts) {
+  return el(
+    "span",
+    {
+      class: `journal-cost${spendPartial(tally, unreadTranscripts) ? " is-partial" : ""}`,
+      title: spendTitle(tally, unreadTranscripts),
+    },
+    spendText(tally, unreadTranscripts),
+  );
+}
+
+function journalSpendList(title, entries, name) {
   return el(
     "div",
-    { class: "record-spend-list" },
+    { class: "journal-spend-list" },
     el("h4", {}, title),
     el(
       "dl",
       { class: "kv m0" },
       entries.map((entry) => [
         el("dt", {}, name(entry)),
-        el("dd", { class: entry.tally.uncosted > 0 ? "is-partial" : null, title: spendTitle(entry.tally) }, spendText(entry.tally)),
+        el(
+          "dd",
+          {
+            class: spendPartial(entry.tally, entry.unreadTranscripts) ? "is-partial" : null,
+            title: spendTitle(entry.tally, entry.unreadTranscripts),
+          },
+          spendText(entry.tally, entry.unreadTranscripts),
+        ),
       ]),
     ),
   );
 }
 
+/** What the Journal says of the closed sessions it lists, and whether that is trouble. */
+function journalHistoryNote(historyDays) {
+  const error = state.historyError;
+  if (state.history && error) {
+    return [`Closed sessions as of ${clockTime(state.historyAt)}; refreshing failed: ${error}.`, true];
+  }
+  if (state.history) return [`Open sessions, and those closed in the last ${plural(historyDays, "day")}.`, false];
+  if (error) return [`Closed sessions could not be loaded: ${error}. Only open sessions are listed.`, true];
+  return ["Loading closed sessions…", false];
+}
+
+/** What the Journal was last built from; the same inputs build the same view. */
+let journalBuiltFrom = null;
+/** The key of the row the Journal last ringed. */
+let journalMarkedKey = null;
+
 /**
- * The Record view: per local day, newest first, the sessions active that
- * day with what they did and spent, and the day's spend by model and by
+ * The Journal: per local day, newest first, the sessions active that day
+ * with what they did and spent, and the day's spend by model and by
  * workstream. Open sessions come from the graph and closed ones from the
  * history, loaded when the view opens.
  */
-function renderRecordView() {
-  const host = $("record-view");
+function renderJournalView() {
+  const host = $("journal-view");
   const graph = state.graph;
   if (!graph) {
-    state.recordRows = [];
+    journalBuiltFrom = null;
+    state.journalRows = [];
     fill(host, el("p", { class: "muted" }, "Loading…"));
     return;
   }
   const now = Date.now();
+  const inputs = [graph, state.history, state.historyError, state.historyLoading, localDate(now)];
+  if (journalBuiltFrom?.every((input, i) => input === inputs[i])) {
+    markJournalPoint();
+    return;
+  }
+  journalBuiltFrom = inputs;
   const history = state.history;
-  const historyDays = graph.historyDays ?? 7;
-  const names = new Map([...(history?.workstreams ?? []), ...(graph.workstreams ?? [])].map((ws) => [ws.id, ws.name]));
+  const historyDays = graph.historyDays;
+  const names = new Map([...(history?.workstreams ?? []), ...graph.workstreams].map((ws) => [ws.id, ws.name]));
   const objects = {
     live: new Map(graph.objects.map((o) => [o.id, o])),
     history: new Map((history?.objects ?? []).map((o) => [o.id, o])),
   };
-  const days = recordDays(
+  const days = journalDays(
     [
       ...graph.sessions.map((session) => ({ session, scope: "live" })),
       ...(history?.sessions ?? []).map((session) => ({ session, scope: "history" })),
     ],
-    { now, since: localDayStart(now, historyDays), workstreamName: (id) => names.get(id) ?? null },
+    {
+      now,
+      since: journalWindowStart(now, historyDays),
+      workstreamName: (id) => names.get(id) ?? null,
+    },
   );
 
   const rows = [];
@@ -2444,12 +2499,13 @@ function renderRecordView() {
     return el(
       "div",
       {
-        class: `record-row ${cls}`,
-        id: domId("record-row", key),
+        class: `journal-row ${cls}`,
+        id: domId("journal-row", key),
         role: "option",
+        "aria-selected": "false",
         "data-key": key,
         onclick: () => {
-          state.recordPoint = key;
+          state.journalPointKey = key;
           openTarget(target);
         },
       },
@@ -2458,131 +2514,134 @@ function renderRecordView() {
   };
 
   const sections = days.map((day) => {
-    const sessionRows = day.sessions.map(({ session, scope, spend }) => {
-      const outcome = recordOutcome(session, scope);
+    const sessionRows = day.sessions.map(({ session, scope, tally, unreadTranscripts }) => {
+      const outcome = journalOutcome(session);
       const place = [session.repository ?? session.folder, session.branch].filter(Boolean).join(" · ");
-      const acted = session.objects
-        .filter((edge) => edge.kind === "created" || edge.kind === "acted")
+      // What the transcripts showed, though a pin or the session's branch
+      // may have raised the link since.
+      const touched = session.objects
+        .filter((edge) => edge.evidence === "created" || edge.evidence === "acted")
         .map((edge) => ({ edge, object: objects[scope].get(edge.object) }))
-        .filter(({ object }) => object && RECORD_OBJECT_KINDS.has(object.kind));
+        .filter(({ object }) => object && JOURNAL_OBJECT_KINDS.has(object.kind));
       return [
         row(
-          `${day.day}|${scope}|${session.id}`,
+          `${day.date}|${scope}|${session.id}`,
           { type: "session", id: session.id, scope },
-          "record-session",
+          "journal-session",
           el("span", { class: `dot is-${session.activity}`, title: ACTIVITY[session.activity] }),
-          el("span", { class: "record-title" }, session.title),
-          el("span", { class: "record-meta" }, [session.harness, place].filter(Boolean).join(" · ")),
+          el("span", { class: "journal-title" }, session.title),
+          el("span", { class: "journal-meta" }, [session.harness, place].filter(Boolean).join(" · ")),
           el("span", { class: `badge ${outcome.tone}` }, outcome.text),
-          spend &&
-            el(
-              "span",
-              { class: `record-cost${spend.uncosted > 0 ? " is-partial" : ""}`, title: spendTitle(spend) },
-              spendText(spend),
-            ),
+          tally && journalCost(tally, unreadTranscripts),
         ),
-        acted.map(({ edge, object }) =>
+        touched.map(({ edge, object }) =>
           row(
-            `${day.day}|${scope}|${session.id}|${object.id}`,
+            `${day.date}|${scope}|${session.id}|${object.id}`,
             { type: "object", id: object.id, scope },
-            "record-object",
-            el("span", { class: `tag ${edge.kind}` }, LINKS[edge.kind].tag),
-            el("span", { class: "record-kind" }, KIND[object.kind] ?? object.kind),
-            el("span", { class: "record-title" }, object.label),
-            object.state && el("span", { class: "record-meta" }, object.state),
+            "journal-object",
+            el("span", { class: `tag ${edge.evidence}` }, LINKS[edge.evidence].tag),
+            el("span", { class: "journal-kind" }, KIND[object.kind] ?? object.kind),
+            el("span", { class: "journal-title" }, object.label),
+            object.state && el("span", { class: "journal-meta" }, object.state),
           ),
         ),
       ];
     });
+    const spent = day.total.calls > 0 || day.total.costMicros > 0 || day.unreadTranscripts > 0;
     return el(
       "section",
-      { class: "record-day", "data-day": day.day },
+      { class: "journal-day", "data-date": day.date },
       el(
         "div",
-        { class: "record-day-head" },
-        el("h3", {}, recordDayLabel(day.day, now)),
-        tallied(day.total) &&
-          el(
-            "span",
-            { class: `record-cost${day.total.uncosted > 0 ? " is-partial" : ""}`, title: spendTitle(day.total) },
-            spendText(day.total),
-          ),
+        { class: "journal-day-head" },
+        el("h3", {}, journalDayLabel(day.date, now)),
+        spent && journalCost(day.total, day.unreadTranscripts),
       ),
-      day.byModel.length > 0 &&
+      day.byWorkstream.length > 0 &&
         el(
           "div",
-          { class: "record-spend" },
-          recordSpendList("By model", day.byModel, (m) =>
-            [m.provider, m.model].filter(Boolean).join(" / ") || "unnamed model",
-          ),
-          recordSpendList("By workstream", day.byWorkstream, (ws) => ws.name ?? (ws.id ? ws.id : "No workstream")),
+          { class: "journal-spend" },
+          day.byModel.length > 0 &&
+            journalSpendList("By model", day.byModel, (m) =>
+              [m.provider, m.model].filter(Boolean).join(" / ") || "unnamed model",
+            ),
+          journalSpendList("By workstream", day.byWorkstream, (ws) => ws.name ?? ws.id ?? "No workstream"),
         ),
       sessionRows.length === 0
         ? el("p", { class: "muted" }, "No sessions.")
-        : el("div", { class: "record-sessions", role: "listbox", "aria-label": `Sessions of ${day.day}` }, sessionRows),
+        : el("div", { class: "journal-sessions", role: "listbox", "aria-label": `Sessions of ${day.date}` }, sessionRows),
     );
   });
 
-  state.recordRows = rows;
-  if (!rows.some((r) => r.key === state.recordPoint)) state.recordPoint = rows[0]?.key ?? null;
-  const historyNote = history
-    ? `Open sessions, and those closed in the last ${plural(historyDays, "day")}.`
-    : state.historyError
-      ? `Closed sessions could not be loaded (${state.historyError}); only open sessions are listed.`
-      : "Loading closed sessions…";
+  state.journalRows = rows;
+  if (!rows.some((r) => r.key === state.journalPointKey)) state.journalPointKey = rows[0]?.key ?? null;
+  const [historyNote, trouble] = journalHistoryNote(historyDays);
   fill(
     host,
     el(
       "div",
-      { class: "record-bar" },
-      el("h2", {}, "Record"),
-      el("span", { class: state.historyError && !history ? "record-note is-error" : "record-note", role: "status" }, historyNote),
+      { class: "journal-bar" },
+      el("h2", {}, "Journal"),
+      el("span", { class: trouble ? "journal-note is-error" : "journal-note", role: "status" }, historyNote),
+      days.some((day) => offsetSplitsHours(day.date)) &&
+        el(
+          "span",
+          { class: "journal-note journal-hours" },
+          "Day boundaries are approximate to the hour: spend is kept by UTC hour, and this time zone is not a whole number of hours from UTC.",
+        ),
     ),
     sections,
   );
-  markRecordPoint();
+  journalMarkedKey = null;
+  markJournalPoint();
 }
 
-/** Rings the row at the Record view's cursor. */
-function markRecordPoint() {
-  for (const node of $("record-view").querySelectorAll(".record-row")) {
-    const on = node.dataset.key === state.recordPoint;
+/** Rings the row at the Journal's cursor, and unrings the one it left. */
+function markJournalPoint() {
+  if (journalMarkedKey === state.journalPointKey) return;
+  for (const [key, on] of [
+    [journalMarkedKey, false],
+    [state.journalPointKey, true],
+  ]) {
+    const node = key && document.getElementById(domId("journal-row", key));
+    if (!node) continue;
     node.classList.toggle("is-point", on);
     node.setAttribute("aria-selected", String(on));
   }
+  journalMarkedKey = state.journalPointKey;
 }
 
-/** Moves the Record view's cursor by `delta` rows, stopping at either end. */
-function moveRecordPoint(delta) {
-  const rows = state.recordRows;
+/** Moves the Journal's cursor by `delta` rows, stopping at either end. */
+function moveJournalPoint(delta) {
+  const rows = state.journalRows;
   if (rows.length === 0) return;
-  const at = Math.max(0, rows.findIndex((r) => r.key === state.recordPoint));
-  state.recordPoint = rows[Math.min(rows.length - 1, Math.max(0, at + delta))].key;
-  markRecordPoint();
-  document.getElementById(domId("record-row", state.recordPoint))?.scrollIntoView({ block: "nearest" });
+  const at = Math.max(0, rows.findIndex((r) => r.key === state.journalPointKey));
+  state.journalPointKey = rows[Math.min(rows.length - 1, Math.max(0, at + delta))].key;
+  markJournalPoint();
+  document.getElementById(domId("journal-row", state.journalPointKey))?.scrollIntoView({ block: "nearest" });
 }
 
 /**
- * Runs a command the Record view takes while it has the keyboard: moving
- * its cursor, and opening the row there. False for any other command.
+ * Runs a command the Journal takes while it has the keyboard: moving its
+ * cursor, and opening the row there. False for any other command.
  */
-function recordCommand(cmd) {
+function journalCommand(cmd) {
   switch (cmd) {
     case "nav.down":
-      moveRecordPoint(1);
+      moveJournalPoint(1);
       return true;
     case "nav.up":
-      moveRecordPoint(-1);
+      moveJournalPoint(-1);
       return true;
     case "nav.top":
-      moveRecordPoint(-Infinity);
+      moveJournalPoint(-Infinity);
       return true;
     case "nav.bottom":
-      moveRecordPoint(Infinity);
+      moveJournalPoint(Infinity);
       return true;
     case "nav.right":
     case "entity.open":
-      openTarget(state.recordRows.find((r) => r.key === state.recordPoint)?.target);
+      openTarget(state.journalRows.find((r) => r.key === state.journalPointKey)?.target);
       return true;
     default:
       return false;
@@ -5737,8 +5796,11 @@ function renderSessionDetailsTab(session, scope, data) {
           el("dt", {}, "Spend"),
           el(
             "dd",
-            { class: session.spend.total.uncosted > 0 ? "is-partial" : null, title: spendTitle(session.spend.total) },
-            spendText(session.spend.total),
+            {
+              class: spendPartial(session.spend.total, session.spend.unreadTranscripts) ? "is-partial" : null,
+              title: spendTitle(session.spend.total, session.spend.unreadTranscripts),
+            },
+            spendText(session.spend.total, session.spend.unreadTranscripts),
             session.subagents > 0 && el("span", { class: "muted" }, ` with ${plural(session.subagents, "subagent")}`),
           ),
         ],
@@ -9488,7 +9550,7 @@ const HELP_PLACE_KEYS = [
     [["Esc"], "Step back: the text, then a scope, then home"],
   ]],
   ["In the inbox", [[["1", "2", "3"], "Answer a permission request with that option"]]],
-  ["In the Record view", [
+  ["In the Journal", [
     [["j", "k", "gg", "G"], "Choose a session, PR or issue"],
     [["Enter", "l"], "Open it"],
     [["h"], "Back to the sidebar"],
@@ -9741,7 +9803,7 @@ function activateRailItem(item) {
 
 function stageScroller() {
   if (state.view === "topology") return $("topology-view");
-  if (state.view === "record") return $("record-view");
+  if (state.view === "journal") return $("journal-view");
   return $("slot-0")?.querySelector(":scope > .slot-body") ?? null;
 }
 
@@ -9751,7 +9813,7 @@ function executeCommand(cmd) {
     state.view = "workspace";
     render();
   }
-  if (state.view === "record" && state.focusPane === "stage" && recordCommand(cmd)) return;
+  if (state.view === "journal" && state.focusPane === "stage" && journalCommand(cmd)) return;
   const item = pointItem();
   switch (cmd) {
     case "nav.down":
@@ -10008,11 +10070,11 @@ function executeCommand(cmd) {
       state.view = state.view === "topology" ? "workspace" : "topology";
       render();
       break;
-    case "view.record":
-      state.view = state.view === "record" ? "workspace" : "record";
-      if (state.view === "record") {
+    case "view.journal":
+      state.view = state.view === "journal" ? "workspace" : "journal";
+      if (state.view === "journal") {
         setFocusPane("stage");
-        if (!state.history && !state.historyLoading) void loadHistory();
+        if (historyWanted()) void loadHistory();
       }
       render();
       break;
@@ -11445,14 +11507,11 @@ async function loadGraph() {
   state.unauth = false;
   state.offline = false;
   clearNotice("connection");
-  const beforeHist = state.graph?.historyCount;
   state.graph = nextGraph;
   noteAlerts(nextGraph);
-  if (
-    (!state.folded.has("sec:history") || state.view === "record") &&
-    beforeHist !== undefined &&
-    beforeHist !== state.graph.historyCount
-  ) {
+  // Closed sessions on show follow the graph's history window, and a load
+  // that failed is tried again.
+  if ((!state.folded.has("sec:history") || state.view === "journal") && historyWanted()) {
     void loadHistory();
   }
   renderFoldersMenu();
@@ -11460,27 +11519,55 @@ async function loadGraph() {
   return "ok";
 }
 
+/**
+ * Whether the closed sessions should be loaded again: none are held, the
+ * latest graph counts others than those held, or the last load failed.
+ */
+function historyWanted() {
+  return !state.history || state.history.historyDigest !== state.graph?.historyDigest || state.historyError !== null;
+}
+
+/**
+ * Loads the closed sessions. One asked for while a load is under way
+ * follows it, so what changed meanwhile is not missed; closed sessions
+ * already held stay on show when a load fails.
+ */
 async function loadHistory() {
-  if (state.historyLoading) return;
+  if (state.historyLoading) {
+    state.historyWanted = true;
+    return;
+  }
   state.historyLoading = true;
   try {
-    const response = await fetch("/api/history");
-    if (response.ok) {
-      state.history = await response.json();
-      state.historyError = null;
-    } else {
-      state.historyError = `HTTP ${response.status}`;
-    }
-    render();
-  } catch {
-    // Retry on next expand/update. Closed sessions already shown stay.
-    if (!state.history) {
-      state.historyError = "the daemon did not answer";
-      render();
-    }
+    state.historyError = await fetchHistory();
   } finally {
     state.historyLoading = false;
+    if (state.historyWanted) {
+      state.historyWanted = false;
+      void loadHistory();
+    }
   }
+  render();
+}
+
+/** Fetches the closed sessions into `state.history`; why it could not, or null. */
+async function fetchHistory() {
+  let response;
+  try {
+    response = await fetch("/api/history");
+  } catch {
+    return "the daemon did not answer";
+  }
+  if (!response.ok) {
+    return (await response.json().catch(() => ({}))).error ?? `the daemon answered ${response.status}`;
+  }
+  const history = await response.json().catch(() => null);
+  if (!Array.isArray(history?.sessions) || !Array.isArray(history?.objects)) {
+    return "the daemon's answer could not be read";
+  }
+  state.history = history;
+  state.historyAt = Date.now();
+  return null;
 }
 
 async function signInFromHash() {
@@ -11526,7 +11613,7 @@ function adoptLocationHash() {
 // Toolbar, modal sidebar tabs & static event wiring
 $("btn-view-workspace").onclick = () => executeCommand("view.workspace");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
-$("btn-view-record").onclick = () => executeCommand("view.record");
+$("btn-view-journal").onclick = () => executeCommand("view.journal");
 $("btn-picker").onclick = () => openPicker("all");
 $("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();

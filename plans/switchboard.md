@@ -261,7 +261,13 @@ counts as uncosted, and no price is guessed:
   nothing counts twice. The replies of that model it covers stop counting as
   uncosted. Its cost includes side calls Claude Code makes without writing a
   reply, which add cost but no calls or tokens. A model with tokens and no
-  cost has no price, and its replies stay uncosted.
+  cost has no price, and its replies stay uncosted. Unverified: whether a
+  `cost-state` includes the calls of subagents, whose transcripts have no
+  cost of their own. No transcript on this machine has subagents, and
+  third-party accounts disagree. If it does, a subagent's calls stay
+  uncosted after its session's cost already paid for them, so the session
+  is flagged incomplete when it is not. To check, compare a `cost-state`'s
+  per-model tokens with the replies of the session and its subagents.
 - **Codex** reports a running total and the call it adds. Parallel turns of
   `codex exec` interleave their totals, which go up and down, and a reading
   can repeat, so each call's own count is added once per distinct total,
@@ -273,22 +279,37 @@ counts as uncosted, and no price is guessed:
 
 A session's spend on the graph (`/api/graph`, `/api/history`, `dump`) adds
 its subagents' transcripts to its own, merging rows of the same hour,
-provider and model. It is absent when the transcripts record no call:
+provider and model. It is absent when the transcripts record no call and
+every one of them was read:
 
 ```json
 "spend": {
   "total": {"calls": 3, "uncosted": 1, "input": 30, "output": 60,
-            "cacheRead": 300, "costMicros": 750000},
+            "cacheRead": 300, "cacheWrite": 0, "costMicros": 750000},
   "rows": [{"hourStart": 1767225600, "provider": "anthropic",
-            "model": "claude-opus-5-5", "calls": 2, "input": 20,
-            "output": 40, "cacheRead": 200, "costMicros": 750000}]
+            "model": "claude-opus-5-5", "calls": 2, "uncosted": 0,
+            "input": 20, "output": 40, "cacheRead": 200, "cacheWrite": 0,
+            "costMicros": 750000}],
+  "unreadTranscripts": 0
 }
 ```
 
 Rows are sorted by hour, provider and model; `hourStart` is the start of
-the UTC hour in Unix seconds. Zero counts, and an unknown hour, provider or
-model, are left out. `costMicros` is a lower bound whenever `uncosted` is
-not zero, so the page shows the uncosted calls beside every cost it sums.
+the UTC hour in Unix seconds. An unknown hour, provider or model is
+`null`. `unreadTranscripts` counts transcripts of the session or its
+subagents whose facts are not held, because a scan failed or has not run
+yet. `costMicros` is a lower bound whenever `uncosted` or
+`unreadTranscripts` is not zero, so the page shows both beside every cost
+it sums.
+
+A session's edge to an object carries `evidence`, the strongest kind its
+transcripts gave the link, beside `kind`: a pin or the session's branch
+raises `kind` to `pinned` or `branch`, and `evidence` keeps `acted` or
+`created`. It is absent when only a pin or the branch links them.
+
+A session that closed or was interrupted keeps the `failure` its last turn
+ended in, with no `reason`: it needs nothing of the user, and the inbox,
+alerts and the topbar's stalls count only open sessions that failed.
 
 ### Objects
 
@@ -560,22 +581,35 @@ links.
   under it. The details are a second tab, and "Only this session" hides the
   map. On a narrow screen, opening a session scrolls to it.
 - **Spend.** The Details tab shows a session's cost with its subagents',
-  then `+ N uncosted calls` when any call had no recorded cost; a rail row
-  adds the cost to its foot, as `≥$1.20` when calls are uncosted.
-- **Record** (`SPC v r`). One section per local day, newest first: today,
-  and every day since the start of the history window on which a session
-  made a model call, began, or last wrote its transcript. An hourly spend
-  row counts on the local day its UTC hour starts on (a time zone offset by
-  :30 or :45 puts a straddling hour on the day it starts), and a row with
-  no hour on the day the transcript was last written. Each day sums its
-  spend by provider and model and by workstream, and lists its sessions,
-  last written first, with harness, repository and branch, activity
-  (`closed, failed` for a closed session that ended in an error), its spend
-  that day, and under it the PRs and issues it `created` or `acted` on.
-  Open sessions come from the graph; closed ones from `/api/history`,
-  loaded when the view opens, with a note while it loads or when it
-  failed. With the stage focused, `j`/`k`/`gg`/`G` move a cursor over the
-  session and object rows and `Enter` or `l` opens one in the workspace.
+  then `+ N uncosted calls` when any call had no recorded cost and
+  `+ N transcripts not read` when any could not be read; a rail row adds
+  the cost to its foot, as `≥$1.20` when either is so.
+- **Journal** (`SPC v j`). One section per local day, newest first: today,
+  and every day on which a session made a model call, began, or last wrote
+  its transcript, from the first local midnight at or after the history
+  window's start (now less its days of 24 hours, so a change of daylight
+  saving time moves nothing). A day before that is only partly covered and
+  is left out. An hourly spend row counts on the local day its UTC hour
+  starts on, and a row with no hour on the day the transcript was last
+  written. Where the time zone is a part of an hour off UTC (:30, :45), a
+  straddling hour lands on the day it starts, and the view says day
+  boundaries are approximate to the hour. Each day sums its spend by
+  provider and model and by workstream, and lists its sessions, last
+  written first, with harness, repository and branch, activity
+  (`closed, failed` for one that closed on a failed turn), its spend that
+  day, and under it the PRs and issues whose `evidence` is `created` or
+  `acted`. A session with transcripts not read counts them on each of its
+  days. Open sessions come from the graph; closed ones from
+  `/api/history`, loaded when the view opens and again whenever the
+  graph's `historyDigest` (which closed sessions the window holds, and
+  when each was last written) differs from the loaded one's, or the last
+  load failed. A load asked for while one is under way follows it. A note
+  says while it loads, or why it failed: the daemon's error, a status it
+  answered, or no answer, and, with an older copy shown, when that was
+  loaded. The view is built again only when the graph, the history, its
+  load state, or the date changes. With the stage focused,
+  `j`/`k`/`gg`/`G` move a cursor over the session and object rows and
+  `Enter` or `l` opens one in the workspace.
 
 About 1000 lines of plain JavaScript add selection, the two filters, the
 history fold-down, the conversation, and live refresh over server-sent

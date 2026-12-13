@@ -1,22 +1,25 @@
 "use strict";
 
-// What the Record view reckons, shared by `app.js` and its tests: model
+// What the Journal view reckons, shared by `app.js` and its tests: model
 // spend summed by the user's local days, and the sessions of each day.
 
-/** A sum of model calls, as the graph's `SpendTally` with its zeros kept. */
-function emptyTally() {
+/** A sum of model calls with nothing in it, shaped as the graph's `SpendTally`. */
+function zeroTally() {
   return { calls: 0, uncosted: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costMicros: 0 };
 }
 
-/** Adds the counts of `tally`, which leaves zeros out, to `sum`. */
+/** Adds the counts of `tally` to `sum`. */
 function addTally(sum, tally) {
-  for (const key of Object.keys(sum)) sum[key] += tally[key] ?? 0;
+  for (const key of Object.keys(sum)) sum[key] += tally[key];
   return sum;
 }
 
-/** Whether a tally counts anything at all. */
-function tallied(tally) {
-  return tally.calls > 0 || tally.costMicros > 0;
+/**
+ * Whether a cost leaves something out: calls whose transcript records no
+ * cost, or transcripts whose calls were not read at all.
+ */
+function spendPartial(tally, unreadTranscripts) {
+  return tally.uncosted > 0 || unreadTranscripts > 0;
 }
 
 /** Dollars of `micros`, to the cent; a cost under a cent is not shown as none. */
@@ -25,16 +28,20 @@ function dollars(micros) {
   return `$${(micros / 1e6).toFixed(2)}`;
 }
 
+const countOf = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
 /**
  * A tally in a few words: what its calls cost, then the calls whose cost no
- * transcript recorded, so a cost that leaves calls out never reads as the
- * whole.
+ * transcript recorded and the transcripts not read, so a cost that leaves
+ * calls out never reads as the whole.
  */
-function spendText(graphTally) {
-  const tally = addTally(emptyTally(), graphTally);
-  const uncosted = tally.uncosted > 0 && `${tally.uncosted} uncosted call${tally.uncosted === 1 ? "" : "s"}`;
-  if (uncosted && tally.costMicros === 0) return uncosted;
-  return uncosted ? `${dollars(tally.costMicros)} + ${uncosted}` : dollars(tally.costMicros);
+function spendText(tally, unreadTranscripts) {
+  const missing = [
+    tally.uncosted > 0 && countOf(tally.uncosted, "uncosted call"),
+    unreadTranscripts > 0 && `${countOf(unreadTranscripts, "transcript")} not read`,
+  ].filter(Boolean);
+  const cost = (tally.costMicros > 0 || missing.length === 0) && dollars(tally.costMicros);
+  return [cost, ...missing].filter(Boolean).join(" + ");
 }
 
 function tokenCount(n) {
@@ -43,9 +50,8 @@ function tokenCount(n) {
   return String(n);
 }
 
-/** A tally's calls and tokens, for a hover text. */
-function spendTitle(graphTally) {
-  const tally = addTally(emptyTally(), graphTally);
+/** A tally's calls and tokens, and what its cost leaves out, for a hover text. */
+function spendTitle(tally, unreadTranscripts) {
   const tokens = [
     [tally.input, "input"],
     [tally.output, "output"],
@@ -55,37 +61,57 @@ function spendTitle(graphTally) {
     .filter(([n]) => n > 0)
     .map(([n, what]) => `${tokenCount(n)} ${what}`);
   return [
-    `${tally.calls} model call${tally.calls === 1 ? "" : "s"}${tokens.length > 0 ? `: ${tokens.join(", ")} tokens` : ""}`,
-    tally.uncosted > 0 &&
-      `The cost leaves out ${tally.uncosted} call${tally.uncosted === 1 ? "" : "s"} whose transcript records no cost.`,
+    `${countOf(tally.calls, "model call")}${tokens.length > 0 ? `: ${tokens.join(", ")} tokens` : ""}`,
+    tally.uncosted > 0 && `The cost leaves out ${countOf(tally.uncosted, "call")} whose transcript records no cost.`,
+    unreadTranscripts > 0 &&
+      `${countOf(unreadTranscripts, "transcript")} of the session or its subagents could not be read, so their calls are not counted.`,
   ]
     .filter(Boolean)
     .join("\n");
 }
 
-/** The local calendar day of Unix ms `ms`, as `YYYY-MM-DD`. */
-function localDay(ms) {
+/** The local calendar date of Unix ms `ms`, as `YYYY-MM-DD`. */
+function localDate(ms) {
   const d = new Date(ms);
   const two = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 }
 
-/** Unix ms of the local midnight that begins the day `days` before `now`. */
-function localDayStart(now, days) {
-  const d = new Date(now);
-  d.setDate(d.getDate() - days);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+/**
+ * Unix ms of the first local midnight at or after `days` × 24 hours before
+ * `now`: where the history window, which reaches back that long, covers
+ * whole local days. The window is a span of hours, so this holds across a
+ * change of daylight saving time.
+ */
+function journalWindowStart(now, days) {
+  const edge = now - days * 86_400_000;
+  const midnight = new Date(edge);
+  midnight.setHours(0, 0, 0, 0);
+  if (midnight.getTime() < edge) {
+    midnight.setDate(midnight.getDate() + 1);
+    midnight.setHours(0, 0, 0, 0);
+  }
+  return midnight.getTime();
 }
 
-/** Sums `tally` into the entry of `map` under `key`, made by `make` when new. */
-function sumInto(map, key, make, tally) {
+/**
+ * Whether the time zone is a part of an hour off UTC on local `date`
+ * (`YYYY-MM-DD`), so a UTC hour of spend can straddle its midnight.
+ */
+function offsetSplitsHours(date) {
+  const [y, m, d] = date.split("-").map(Number);
+  return [new Date(y, m - 1, d), new Date(y, m - 1, d, 23, 59)].some((at) => at.getTimezoneOffset() % 60 !== 0);
+}
+
+/** Sums `tally` and `unreadTranscripts` into the entry of `map` under `key`, made by `make` when new. */
+function sumInto(map, key, make, tally, unreadTranscripts) {
   let entry = map.get(key);
   if (!entry) {
-    entry = { ...make(), tally: emptyTally() };
+    entry = { ...make(), tally: zeroTally(), unreadTranscripts: 0 };
     map.set(key, entry);
   }
   addTally(entry.tally, tally);
+  entry.unreadTranscripts += unreadTranscripts;
 }
 
 /** Entries of a sum map, the costliest first, then the most called. */
@@ -96,74 +122,88 @@ function costliest(map) {
 }
 
 /**
- * The days of the record, newest first: today, and each local day from
+ * The days of the journal, newest first: today, and each local day from
  * `since` (Unix ms) on which a session made model calls, began, or last
  * wrote its transcript. A day lists those sessions, the last written
  * first, each with what it spent that day, and sums the day's spend by
  * provider and model and by workstream. Spend rows are UTC hours, each
  * counted on the local day its start falls on; a row with no hour counts
- * on the day the transcript was last written.
+ * on the day the transcript was last written. A session with transcripts
+ * not read counts them on each of its days, since which days they cover
+ * is not known.
  *
  * `entries` are `{ session, scope }`, live ones first, so a closed copy of
  * a session listed live is skipped. `workstreamName(id)` names a
  * workstream, or is null when none goes by that id.
  */
-function recordDays(entries, { now, since, workstreamName }) {
-  const blankDay = (day) => ({ day, sessions: [], total: emptyTally(), byModel: new Map(), byWorkstream: new Map() });
-  const today = localDay(now);
+function journalDays(entries, { now, since, workstreamName }) {
+  const blankDay = (date) => ({
+    date,
+    sessions: [],
+    total: zeroTally(),
+    unreadTranscripts: 0,
+    byModel: new Map(),
+    byWorkstream: new Map(),
+  });
+  const today = localDate(now);
   const days = new Map([[today, blankDay(today)]]);
   const seen = new Set();
 
   for (const { session, scope } of entries) {
     if (seen.has(session.id)) continue;
     seen.add(session.id);
-    // Day -> the session's spend rows on it.
+    // Local date -> the session's spend rows on it.
     const active = new Map();
     const touch = (ms) => {
       if (!Number.isFinite(ms) || ms < since) return null;
-      const day = localDay(ms);
-      if (!active.has(day)) active.set(day, []);
-      return active.get(day);
+      const date = localDate(ms);
+      if (!active.has(date)) active.set(date, []);
+      return active.get(date);
     };
     touch(Date.parse(session.created ?? ""));
     touch(session.modified);
     for (const row of session.spend?.rows ?? []) {
-      touch(row.hourStart === undefined ? session.modified : row.hourStart * 1000)?.push(row);
+      touch(row.hourStart === null ? session.modified : row.hourStart * 1000)?.push(row);
     }
 
+    const unread = session.spend?.unreadTranscripts ?? 0;
     const stream = session.workstreamId ?? "";
-    for (const [day, rows] of active) {
-      if (!days.has(day)) days.set(day, blankDay(day));
-      const record = days.get(day);
-      const spend = emptyTally();
+    for (const [date, rows] of active) {
+      if (!days.has(date)) days.set(date, blankDay(date));
+      const bucket = days.get(date);
+      const tally = zeroTally();
       for (const row of rows) {
-        addTally(spend, row);
+        addTally(tally, row);
         sumInto(
-          record.byModel,
+          bucket.byModel,
           `${row.provider ?? ""}\n${row.model ?? ""}`,
-          () => ({ provider: row.provider ?? null, model: row.model ?? null }),
+          () => ({ provider: row.provider, model: row.model }),
           row,
+          0,
         );
       }
-      if (rows.length > 0) {
-        addTally(record.total, spend);
+      const spent = rows.length > 0 || unread > 0;
+      if (spent) {
+        addTally(bucket.total, tally);
+        bucket.unreadTranscripts += unread;
         sumInto(
-          record.byWorkstream,
+          bucket.byWorkstream,
           stream,
           () => ({ id: stream || null, name: (stream && workstreamName(stream)) || null }),
-          spend,
+          tally,
+          unread,
         );
       }
-      record.sessions.push({ session, scope, spend: rows.length > 0 ? spend : null });
+      bucket.sessions.push({ session, scope, tally: spent ? tally : null, unreadTranscripts: unread });
     }
   }
 
   return [...days.values()]
-    .sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0))
-    .map((record) => ({
-      ...record,
-      sessions: record.sessions.sort((a, b) => b.session.modified - a.session.modified),
-      byModel: costliest(record.byModel),
-      byWorkstream: costliest(record.byWorkstream),
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
+    .map((bucket) => ({
+      ...bucket,
+      sessions: bucket.sessions.sort((a, b) => b.session.modified - a.session.modified),
+      byModel: costliest(bucket.byModel),
+      byWorkstream: costliest(bucket.byWorkstream),
     }));
 }
