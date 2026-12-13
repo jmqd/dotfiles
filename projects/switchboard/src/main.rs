@@ -2108,7 +2108,11 @@ fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
 async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
     match engine.refresh().await {
         Ok(snapshot) => store_snapshot(shared, snapshot),
-        Err(err) => tracing::error!(error = %err, "refresh failed"),
+        Err(err) => {
+            tracing::error!(error = %err, "refresh failed");
+            // The page says so on a graph made again from what is held.
+            store_snapshot(shared, engine.rederive());
+        }
     }
 
     start_fetches(engine, fetches);

@@ -143,6 +143,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   text-overflow: ellipsis;
 }
 .status-urgent { color: var(--warn-text); font-weight: 600; }
+.status-trouble { color: var(--bad-text); cursor: help; text-decoration: underline dotted; }
 .toolbar { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
 .tool-btn, .btn {
   display: inline-flex;

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::task::JoinSet;
 
 use crate::discover;
+use crate::engine::{Trouble, unix_millis};
 use crate::github::{self, BatchResult, Discovery, LookupError};
 use crate::harness::{self, HarnessKind};
 use crate::object::ObjectKey;
@@ -150,6 +151,10 @@ pub struct GitHubHealth {
     pub last_error: Option<(SystemTime, String)>,
     /// No request is sent before this.
     pub retry_at: Option<Instant>,
+    /// `retry_at` as a wall-clock time, for the page.
+    retry_wall: Option<SystemTime>,
+    /// The first failure since the last request that succeeded.
+    failing_since: Option<SystemTime>,
 }
 
 impl Default for GitHubHealth {
@@ -160,6 +165,8 @@ impl Default for GitHubHealth {
             failures: 0,
             last_error: None,
             retry_at: None,
+            retry_wall: None,
+            failing_since: None,
         }
     }
 }
@@ -168,6 +175,19 @@ impl GitHubHealth {
     /// Whether a request may be sent at `now`.
     pub fn ready(&self, now: Instant) -> bool {
         self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// What the page is told while requests fail.
+    pub fn trouble(&self) -> Option<Trouble> {
+        let (since, (_, error)) = self.failing_since.zip(self.last_error.as_ref())?;
+
+        Some(Trouble {
+            since: unix_millis(since),
+            failures: self.failures,
+            error: crate::transcript::clip(error, 300),
+            retry_at: self.retry_wall.map(unix_millis),
+            last_ok: self.last_success.map(unix_millis),
+        })
     }
 
     /// Notes a request that succeeded; `lookups` when it was a lookup
@@ -183,6 +203,8 @@ impl GitHubHealth {
 
         self.failures = 0;
         self.retry_at = None;
+        self.retry_wall = None;
+        self.failing_since = None;
         self.last_success = Some(SystemTime::now());
 
         if lookups {
@@ -204,8 +226,11 @@ impl GitHubHealth {
         let pause = FIRST_BACKOFF
             .saturating_mul(1 << self.failures.saturating_sub(1).min(16))
             .min(MAX_BACKOFF);
+        let wall = SystemTime::now();
         self.retry_at = Some(now + pause);
-        self.last_error = Some((SystemTime::now(), error.message().to_owned()));
+        self.retry_wall = Some(wall + pause);
+        self.failing_since.get_or_insert(wall);
+        self.last_error = Some((wall, error.message().to_owned()));
         tracing::warn!(
             items,
             batch = self.batch,

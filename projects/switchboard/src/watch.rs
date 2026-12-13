@@ -1066,6 +1066,7 @@ mod tests {
                 version: 1,
                 generated_at: 1,
                 lease_error: None,
+                health: Default::default(),
                 history_count: 0,
                 history_days: 7,
                 projects: Vec::new(),

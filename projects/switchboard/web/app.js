@@ -10895,10 +10895,10 @@ function render() {
     [plural(activeSessions.length, "live session"), false],
     (graph.workstreams?.length ?? 0) > 0 && [plural(graph.workstreams.length, "workstream"), false],
   ].filter(Boolean);
-  fill(
-    $("status"),
+  fill($("status"), [
     facts.map(([text, urgent], i) => [i > 0 && " · ", el("span", { class: urgent && "status-urgent" }, text)]),
-  );
+    healthFacts(graph.health).map(([text, title]) => [" · ", el("span", { class: "status-trouble", title }, text)]),
+  ]);
 
   if (graph.leaseError) showNotice("lease", `Cannot query session leases: ${graph.leaseError}`, { error: true });
   else clearNotice("lease");
@@ -10938,6 +10938,37 @@ function renderHomeWaiting() {
   const nav = $("home-categories");
   nav.hidden = false;
   fill(nav, el("p", { class: "home-waiting", role: "status" }, $("status").textContent));
+}
+
+/** Clock time of a Unix ms instant, as the topbar says it. */
+function clockTime(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+/**
+ * What the daemon says is failing, as topbar facts: each a short text and a
+ * hover text with the error, how long, and when it is tried again.
+ */
+function healthFacts(health) {
+  const parts = [
+    ["github", "GitHub lookups failing", "titles, states, checks and reviews may be stale"],
+    ["refresh", "Not refreshing", "what is shown was read before it began failing"],
+    ["model", "Model calls paused", "names, summaries and groups wait"],
+  ];
+  return parts
+    .filter(([key]) => health?.[key])
+    .map(([key, text, effect]) => {
+      const trouble = health[key];
+      const title = [
+        trouble.error,
+        `Since ${clockTime(trouble.since)}, ${plural(trouble.failures, "failure")} in a row; ${effect}.`,
+        trouble.retryAt ? `Next try at ${clockTime(trouble.retryAt)}.` : null,
+        trouble.lastOk ? `Last worked at ${clockTime(trouble.lastOk)}.` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return [text, title];
+    });
 }
 
 /** Says how loading the graph goes; on home too, while there is no graph to show instead. */

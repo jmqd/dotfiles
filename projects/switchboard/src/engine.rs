@@ -532,6 +532,84 @@ pub struct InboxItemView {
     pub at: u64,
 }
 
+/// A part of the daemon that keeps failing, as the page says it. Times are
+/// Unix milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Trouble {
+    /// The first failure of this run of failures.
+    pub since: u64,
+    /// Failures in a row.
+    pub failures: u32,
+    /// What the latest failure said, on one line.
+    pub error: String,
+    /// When it is tried again, when the daemon waits before trying.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+    /// The latest success since the daemon started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_ok: Option<u64>,
+}
+
+/// What is failing. A part that works is absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Health {
+    /// GitHub lookups: titles, states, checks and reviews go stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<Trouble>,
+    /// Reading sessions and the database: the graph shown is the last good
+    /// one, made again from what was held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<Trouble>,
+    /// Model calls: names, summaries and groups wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Trouble>,
+}
+
+impl Health {
+    fn is_ok(&self) -> bool {
+        self.github.is_none() && self.refresh.is_none() && self.model.is_none()
+    }
+}
+
+/// A run of failures of one part of the daemon, kept until it next works.
+#[derive(Clone, Debug)]
+pub(crate) struct Failing {
+    since: SystemTime,
+    failures: u32,
+    error: String,
+}
+
+impl Failing {
+    /// Adds a failure to the run in `slot`, starting one when it was empty.
+    pub(crate) fn note(slot: &mut Option<Failing>, error: String) {
+        match slot {
+            Some(failing) => {
+                failing.failures = failing.failures.saturating_add(1);
+                failing.error = error;
+            }
+            None => {
+                *slot = Some(Failing {
+                    since: SystemTime::now(),
+                    failures: 1,
+                    error,
+                });
+            }
+        }
+    }
+
+    fn trouble(&self, retry_at: Option<SystemTime>, last_ok: Option<SystemTime>) -> Trouble {
+        Trouble {
+            since: unix_millis(self.since),
+            failures: self.failures,
+            error: crate::transcript::clip(&self.error, 300),
+            retry_at: retry_at.map(unix_millis),
+            last_ok: last_ok.map(unix_millis),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Graph {
@@ -541,6 +619,9 @@ pub struct Graph {
     pub generated_at: u64,
     /// Why liveness is unknown, when the lease query failed.
     pub lease_error: Option<String>,
+    /// The parts of the daemon that are failing.
+    #[serde(skip_serializing_if = "Health::is_ok")]
+    pub health: Health,
     /// Sessions that are not open and were written within the history window.
     pub history_count: usize,
     /// Days the history window reaches back.
@@ -748,6 +829,16 @@ pub struct Engine {
     /// Questions whose transcript entry is gone.
     pub(crate) unanswerable: HashSet<String>,
     pub(crate) model_after: Option<Instant>,
+    /// `model_after` as a wall-clock time, for the page.
+    pub(crate) model_retry_at: Option<SystemTime>,
+    /// Model calls failing since the latest that worked, and when one last
+    /// worked.
+    pub(crate) model_failing: Option<Failing>,
+    pub(crate) model_ok: Option<SystemTime>,
+    /// Refreshes failing since the latest that worked, and when one last
+    /// worked.
+    refresh_failing: Option<Failing>,
+    refresh_ok: Option<SystemTime>,
     /// Pasted threads by question digest; `None` when the reply found none.
     pub(crate) pastes: HashMap<String, Option<PasteFacts>>,
     /// The latest grouping, as (name, session ids), shown to the model so
@@ -828,7 +919,7 @@ pub(crate) fn unix_seconds() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn unix_millis(time: SystemTime) -> u64 {
+pub(crate) fn unix_millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
@@ -880,6 +971,11 @@ impl Engine {
             in_flight: HashMap::new(),
             unanswerable: HashSet::new(),
             model_after: None,
+            model_retry_at: None,
+            model_failing: None,
+            model_ok: None,
+            refresh_failing: None,
+            refresh_ok: None,
             pastes: HashMap::new(),
             last_initiatives: Vec::new(),
             last_main: HashMap::new(),
@@ -1837,6 +1933,7 @@ impl Engine {
     ) -> Arc<Snapshot> {
         snapshot.graph.lease_error = lease_error;
         snapshot.graph.history_count = history_count;
+        snapshot.graph.health = self.health();
 
         // A struct of strings, numbers and enums cannot fail to encode, and
         // the digest takes every byte written to it.
@@ -1854,8 +1951,38 @@ impl Engine {
     }
 
     /// Brings the graph of open sessions up to date from local disk and the
-    /// database, and returns it.
+    /// database, and returns it. A failure is kept for the page; the caller
+    /// shows it by deriving again from what is held.
     pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        match self.refresh_once().await {
+            Ok(snapshot) => {
+                self.refresh_failing = None;
+                self.refresh_ok = Some(SystemTime::now());
+                Ok(snapshot)
+            }
+            Err(err) => {
+                Failing::note(&mut self.refresh_failing, err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// What the page is told is failing.
+    fn health(&self) -> Health {
+        Health {
+            github: self.github.trouble(),
+            refresh: self
+                .refresh_failing
+                .as_ref()
+                .map(|failing| failing.trouble(None, self.refresh_ok)),
+            model: self
+                .model_failing
+                .as_ref()
+                .map(|failing| failing.trouble(self.model_retry_at, self.model_ok)),
+        }
+    }
+
+    async fn refresh_once(&mut self) -> Result<Arc<Snapshot>, store::Error> {
         let started = Instant::now();
         self.world = self.gather(Scope::Live).await?;
         let gathered = started.elapsed();
@@ -2848,6 +2975,7 @@ impl Engine {
                 version: 0,
                 generated_at: 0,
                 lease_error: None,
+                health: Default::default(),
                 history_count: 0,
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
                 projects,
@@ -4988,6 +5116,12 @@ mod tests {
         engine.fetched(found).await.unwrap();
         assert_eq!(engine.github.failures, 1);
         assert!(github_fetch(&mut engine, start + Duration::from_secs(1)).is_none());
+        // The page is told lookups fail, with what GitHub said and when the
+        // next try is.
+        let failing = engine.rederive().graph.health.github.clone().unwrap();
+        assert_eq!(failing.failures, 1);
+        assert!(failing.error.contains("504"), "{}", failing.error);
+        assert!(failing.retry_at.is_some_and(|at| at > failing.since));
 
         // Half of what failed goes at a time, once the pause is over.
         let request = github_fetch(&mut engine, start + Duration::from_secs(30)).unwrap();
@@ -4996,6 +5130,7 @@ mod tests {
         engine.fetched(found).await.unwrap();
         assert_eq!(engine.github.failures, 0);
         assert!(engine.github.batch > 6);
+        assert_eq!(engine.rederive().graph.health, Health::default());
 
         for number in 1..=12 {
             let key = ObjectKey::GitHub {
@@ -5014,6 +5149,7 @@ mod tests {
                 version: 1,
                 generated_at: 1,
                 lease_error: None,
+                health: Default::default(),
                 history_count: 0,
                 history_days: 7,
                 projects: Vec::new(),

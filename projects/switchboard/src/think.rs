@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::{
-    Assembled, Discovered, Engine, InitiativeView, MergedEdge, ObjectDetail, ObjectKind,
+    Assembled, Discovered, Engine, Failing, InitiativeView, MergedEdge, ObjectDetail, ObjectKind,
     SightingRef, StateView, Summary, SummaryOrigin, Thinking, TitleOrigin,
 };
 use crate::harness::{self, HarnessKind};
@@ -260,6 +260,9 @@ impl Engine {
                 let now = crate::engine::unix_seconds();
                 self.store.put_reply(&digest, &about, &reply, now).await?;
                 self.replies.insert(digest, reply);
+                self.model_failing = None;
+                self.model_retry_at = None;
+                self.model_ok = Some(SystemTime::now());
             }
             Err(reason) => {
                 tracing::warn!(
@@ -267,6 +270,8 @@ impl Engine {
                     "a model call failed; pausing model calls"
                 );
                 self.model_after = Some(Instant::now() + MODEL_BACKOFF);
+                self.model_retry_at = Some(SystemTime::now() + MODEL_BACKOFF);
+                Failing::note(&mut self.model_failing, reason);
             }
         }
         Ok(())
