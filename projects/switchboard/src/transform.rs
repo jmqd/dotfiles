@@ -766,6 +766,7 @@ mod tests {
                 alerts: Vec::new(),
                 stalls: Vec::new(),
                 history_count: 0,
+                history_digest: String::new(),
                 history_days: 7,
                 projects: Vec::new(),
                 initiatives: Vec::new(),
