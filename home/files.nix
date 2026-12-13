@@ -11,6 +11,11 @@ let
       path = if lib.hasSuffix ".in" (toString source) then renderInstructions source else source;
     }) (lib.filesystem.listFilesRecursive promptRoot)
   );
+  # clean-stale needs bash 4+; macOS's /bin/bash is 3.2.
+  cleanStale = pkgs.writeShellApplication {
+    name = "clean-stale";
+    text = builtins.readFile ../bin/clean-stale.sh;
+  };
 in
 {
   # Earlier generations linked this whole directory into the store; Home Manager
@@ -25,7 +30,7 @@ in
   home.file = {
     ".bashrc".source = ../.bashrc;
     ".gdbinit".source = ../.gdbinit;
-    ".local/bin/clean-stale".source = ../bin/clean-stale.sh;
+    ".local/bin/clean-stale".source = "${cleanStale}/bin/clean-stale";
     ".local/bin/linear".source = ../bin/linear;
     ".local/bin/link-private-data".source = ../bin/link-private-data.sh;
     ".local/bin/lint-secrets".source = ../bin/lint-secrets.sh;

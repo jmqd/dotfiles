@@ -665,9 +665,27 @@ case "$output" in *"clean gc"*) fail "dry run without a nightly runs cargo gc" ;
 [ ! -s "$calls" ] || fail "dry run without a nightly ran:$nl$(cat "$calls")"
 assert_kept "${expected_gone[@]}"
 
+# Runs that delete never overlap: a live lock holder stops the next one.
+lock="$HOME/.local/state/clean-stale.lock"
+mkdir -p "${lock%/*}"
+sleep 300 &
+holder=$!
+busy_pids+=("$holder")
+ln -s "$holder" "$lock"
+status=0
+output="$(run --yes 2>&1)" || status=$?
+[ "$status" -eq 1 ] || fail "run --yes beside a live lock: expected status 1, got $status:$nl$output"
+case "$output" in *"another run (pid $holder)"*) ;; *) fail "run --yes beside a live lock does not name it:$nl$output" ;; esac
+assert_kept "${expected_gone[@]}"
+kill "$holder"
+wait "$holder" 2>/dev/null || true
+
+# The holder has exited, so this run takes its lock over.
 if ! output="$(run --yes 2>&1)"; then
 	fail "run --yes failed:$nl$output"
 fi
+case "$output" in *"taking over the lock of exited run $holder"*) ;; *) fail "run --yes did not take over the stale lock:$nl$output" ;; esac
+[ ! -L "$lock" ] || fail "run --yes left its lock behind"
 assert_gone "${expected_gone[@]}"
 assert_kept "${expected_kept[@]}"
 for name in "${uninstalled[@]}"; do

@@ -760,6 +760,8 @@
               packages =
                 (with pkgs; [
                   awscli2
+                  # bin/clean-stale.sh needs bash 4+; macOS's /bin/bash is 3.2.
+                  bash
                   curl
                   git
                   gitleaks

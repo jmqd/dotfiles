@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 # Deletes regenerable files that nothing has touched for a while. Runs on
-# macOS and Linux with bash 3.2+ and either GNU or BSD userland tools.
+# macOS and Linux with bash 4+ and either GNU or BSD userland tools.
 set -euo pipefail
+
+# Path sets are associative arrays, which bash 3.2 (macOS /bin/bash) lacks.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+	printf 'clean-stale: needs bash 4 or later, not %s\n' "$BASH_VERSION" >&2
+	exit 1
+fi
 
 readonly default_age=36h
 # The README's policy: the current generation and four rollbacks.
 readonly keep_generations=5
 readonly tab=$'\t'
 readonly nl=$'\n'
+
+# check_plannable verdicts that prefetch_plannable computed ahead (1 or
+# 0), and the paths of planned rows that delete a whole tree.
+declare -A plannable_verdict=() planned_dirs=()
 
 usage() {
 	cat <<EOF
@@ -59,6 +69,9 @@ it, any git checkout whose own config could make git run a command
 filesystem records them: Linux relatime records at most one read a day,
 and macOS records only the first read after each change.
 
+Runs that delete take a lock in \${XDG_STATE_HOME:-~/.local/state}, so a
+second one exits at once; dry runs never wait for it.
+
 options:
   -n, --dry-run   print the plan and exit
   -y, --yes       delete without asking (required when stdin is not a TTY)
@@ -71,6 +84,10 @@ EOF
 main() {
 	parse_args "$@"
 	detect_environment
+	trap cleanup EXIT
+	if [ "$dry_run" -eq 0 ]; then
+		acquire_lock
+	fi
 	prepare_run
 	printf 'clean-stale: looking for files idle for %s (untouched since %s)\n' \
 		"$age" "$(date_at "$cutoff_epoch" '+%Y-%m-%d %H:%M')"
@@ -298,7 +315,6 @@ temp_candidates() {
 # Creates the work dir, fixes the clock, and starts the run state empty.
 prepare_run() {
 	work="$(mktemp -d "${TMPDIR:-/tmp}/clean-stale.XXXXXX")"
-	trap 'rm -rf "$work"' EXIT
 	plan="$work/plan"
 	open_paths="$work/open-paths"
 	notes="$work/notes"
@@ -324,13 +340,43 @@ prepare_run() {
 	reads_after="$cutoff"
 	reads_before="$scan_start"
 
-	# Newline-delimited planned paths, for under_planned without a process.
-	planned_dirs="$nl"
+	planned_dirs=()
 	forget_verdicts
 	forget_assessments
 	failures=0
 	done_items=0
 	deleted_kb=0
+}
+
+# Takes the run lock, a symlink to this run's pid, so that runs that
+# delete never overlap. A lock whose run has exited is taken over.
+acquire_lock() {
+	local dir="${XDG_STATE_HOME:-$home/.local/state}" holder
+	mkdir -p "$dir" || die "cannot create $dir"
+	if ! ln -s "$$" "$dir/clean-stale.lock" 2>/dev/null; then
+		holder="$(readlink "$dir/clean-stale.lock" 2>/dev/null || true)"
+		if [[ "$holder" =~ ^[1-9][0-9]*$ ]] && kill -0 "$holder" 2>/dev/null; then
+			printf 'clean-stale: another run (pid %s) holds %s\n' "$holder" "$dir/clean-stale.lock" >&2
+			exit 1
+		fi
+		warn "taking over the lock of exited run ${holder:-unknown}"
+		rm -f "$dir/clean-stale.lock"
+		if ! ln -s "$$" "$dir/clean-stale.lock" 2>/dev/null; then
+			printf 'clean-stale: another run took %s\n' "$dir/clean-stale.lock" >&2
+			exit 1
+		fi
+	fi
+	lock="$dir/clean-stale.lock"
+}
+
+# Removes what this run created: the work dir and the run lock.
+cleanup() {
+	if [ -n "${work:-}" ]; then
+		rm -rf "$work"
+	fi
+	if [ -n "${lock:-}" ]; then
+		rm -f "$lock"
+	fi
 }
 
 # --- Idle and in-use checks ---
@@ -463,17 +509,17 @@ check_plannable() {
 	is_idle "$path"
 }
 
-# Results prefetch_plannable computed ahead, as newline-delimited sets.
-# execute_plan clears them, so each deletion rechecks its path just
-# before it acts.
+# Verdicts prefetch_plannable computed ahead. execute_plan clears them, so
+# each deletion rechecks its path just before it acts.
 forget_verdicts() {
-	plannable_yes="$nl"
-	plannable_no="$nl"
+	plannable_verdict=()
 }
 
 plannable() {
-	case "$plannable_yes" in *"$nl$1$nl"*) return 0 ;; esac
-	case "$plannable_no" in *"$nl$1$nl"*) return 1 ;; esac
+	case "${plannable_verdict[$1]-}" in
+	1) return 0 ;;
+	0) return 1 ;;
+	esac
 	check_plannable "$1"
 }
 
@@ -510,21 +556,22 @@ $code
 # and caches the results for plannable. Paths it skips or misses are
 # checked when plannable asks.
 prefetch_plannable() {
-	local probe path ok batch seen="$nl"
+	local probe path ok batch
+	local -A seen=()
 	local paths=()
 	while IFS= read -r -d '' path; do
 		safe_path "$path" || continue
-		case "$plannable_yes$plannable_no$seen" in *"$nl$path$nl"*) continue ;; esac
-		seen="$seen$path$nl"
+		[ -z "${plannable_verdict[$path]+x}${seen[$path]+x}" ] || continue
+		seen[$path]=1
 		paths+=("$path")
 	done
 	[ "${#paths[@]}" -gt 0 ] || return 0
 	if [ "${#paths[@]}" -le 2 ]; then
 		for path in "${paths[@]}"; do
 			if check_plannable "$path"; then
-				plannable_yes="$plannable_yes$path$nl"
+				plannable_verdict[$path]=1
 			else
-				plannable_no="$plannable_no$path$nl"
+				plannable_verdict[$path]=0
 			fi
 		done
 		return 0
@@ -537,11 +584,7 @@ prefetch_plannable() {
 $(declare -f probe_paths check_plannable is_idle in_use on_parent_fs)
 probe_paths \"\$@\""
 	while IFS="$tab" read -r ok path; do
-		if [ "$ok" = 1 ]; then
-			plannable_yes="$plannable_yes$path$nl"
-		else
-			plannable_no="$plannable_no$path$nl"
-		fi
+		plannable_verdict[$path]="$ok"
 	done < <(printf '%s\0' "${paths[@]}" | parallel_runs "$batch" "$probe")
 }
 
@@ -555,7 +598,7 @@ prefetch_listed() {
 add() {
 	printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" >>"$plan"
 	if deletes_tree "$1"; then
-		planned_dirs="$planned_dirs$3$nl"
+		planned_dirs[$3]=1
 	fi
 }
 
@@ -575,7 +618,7 @@ note() {
 under_planned() {
 	local parent="$1"
 	while parent="${parent%/*}" && [ -n "$parent" ]; do
-		case "$planned_dirs" in *"$nl$parent$nl"*) return 0 ;; esac
+		[ -z "${planned_dirs[$parent]+x}" ] || return 0
 	done
 	return 1
 }
@@ -1124,7 +1167,8 @@ plan_cache_root() {
 # go. GPU and shader caches stay: they are small (about 30M in total on
 # a typical Mac), and recompiling them costs more than they free.
 chromium_cache_entries() {
-	local marker profile name seen="$nl"
+	local marker profile name
+	local -A seen=()
 	while IFS= read -r -d '' marker; do
 		profile="${marker%/*}"
 		case "${marker##*/}" in
@@ -1133,8 +1177,8 @@ chromium_cache_entries() {
 			[ "$profile" != "$1" ] && [ -f "$profile/Preferences" ] || continue
 			;;
 		esac
-		case "$seen" in *"$nl$profile$nl"*) continue ;; esac
-		seen="$seen$profile$nl"
+		[ -z "${seen[$profile]+x}" ] || continue
+		seen[$profile]=1
 		for name in Cache "Code Cache" component_crx_cache extensions_crx_cache; do
 			if [ -d "$profile/$name" ] && [ ! -L "$profile/$name" ]; then
 				printf '%s\0' "$profile/$name"
@@ -1542,7 +1586,7 @@ plan_rustup_toolchains() {
 		(cd / && RUSTUP_AUTO_INSTALL=0 rustup default 2>/dev/null | awk '{ print $1 "\t1\tthe rustup default" }') || true
 		(cd / && rustup override list 2>/dev/null | awk '/^\// { t = $NF; sub(/[ \t]+[^ \t]+$/, ""); print t "\t2\tthe rustup override for " $0 }') || true
 		for dir in "$dylint_drivers"/*; do
-			case "$planned_dirs" in *"$nl$dir$nl"*) continue ;; esac
+			[ -z "${planned_dirs[$dir]+x}" ] || continue
 			if [ -d "$dir" ]; then
 				printf '%s\t3\tthe dylint driver %s\n' "${dir##*/}" "$dir"
 			fi

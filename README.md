@@ -791,9 +791,11 @@ with a message.
 ## Cleaning idle files
 
 `clean-stale` deletes regenerable files that nothing has touched for 36 hours,
-then runs the garbage collectors it finds. Home Manager links
-`bin/clean-stale.sh` into `~/.local/bin`; `just clean-stale` runs it from the
-checkout. It prints the plan and asks before deleting anything.
+then runs the garbage collectors it finds. Home Manager installs it into
+`~/.local/bin` with nix's bash; `just clean-stale` runs it from the checkout in
+the dev shell. It prints the plan and asks before deleting anything. A run that
+deletes holds a lock in `${XDG_STATE_HOME:-~/.local/state}`, so a second one
+exits at once; dry runs never wait for it.
 
 ```bash
 clean-stale --dry-run              # print the plan only
@@ -860,9 +862,10 @@ It keeps:
 Each entry is checked again just before deletion. Run it by hand; it is not
 scheduled.
 
-It runs on macOS and Linux under bash 3.2 or later with BSD or GNU tools. It
-finds open files with `lsof`, or `/proc` on Linux without it. Filesystem walks
-(discovery, idle checks, sizes) run one per CPU.
+It runs on macOS and Linux under bash 4 or later with BSD or GNU tools; macOS's
+`/bin/bash` is 3.2 and too old. It finds open files with `lsof`, or `/proc` on
+Linux without it. Filesystem walks (discovery, idle checks, sizes) run one per
+CPU.
 
 ## Nix storage maintenance
 
