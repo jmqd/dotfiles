@@ -678,8 +678,8 @@ impl Facts {
         }
 
         match (
-            at.and_then(unix_millis),
-            header.created.as_deref().and_then(unix_millis),
+            at.and_then(timestamp_millis),
+            header.created.as_deref().and_then(timestamp_millis),
         ) {
             (Some(at), Some(created)) => at < created,
             _ => false,
@@ -1361,12 +1361,12 @@ fn omp_tally(usage: &serde_json::Value) -> Tally {
 
 /// The start of the UTC hour of an RFC 3339 timestamp, in Unix seconds.
 fn hour_start(timestamp: &str) -> Option<i64> {
-    unix_millis(timestamp).map(|millis| millis.div_euclid(3_600_000) * 3_600)
+    timestamp_millis(timestamp).map(|millis| millis.div_euclid(3_600_000) * 3_600)
 }
 
 /// An RFC 3339 timestamp in Unix milliseconds. A timestamp without a zone
 /// names no instant.
-fn unix_millis(timestamp: &str) -> Option<i64> {
+pub(crate) fn timestamp_millis(timestamp: &str) -> Option<i64> {
     let digits = |text: Option<&str>| -> Option<i64> {
         let text = text?;
 

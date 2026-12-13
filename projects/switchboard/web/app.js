@@ -52,12 +52,16 @@ function formatCi(ciState) {
 const INBOX_BADGES = {
   permission: ["perm", "warn"],
   agentWaiting: ["waiting", "warn"],
+  turnFailed: ["failed", "bad"],
   criticalOverlap: ["overlap", "bad"],
   prAttention: ["PR", "bad"],
   watchFired: ["watch", "ok"],
   turnUnread: ["unread", ""],
   reviewDue: ["to read", "ok"],
 };
+
+/** The tone of the activities that ask for the user. */
+const ACTIVITY_TONE = { waitingOnUser: "warn", failed: "bad" };
 
 const ACP_HARNESSES = new Set(["omp", "agy", "gemini", "claude"]);
 
@@ -107,6 +111,7 @@ const COMMAND_TITLES = {
   "acp.fork": "Fork session via ACP",
   "acp.resume": "Connect session via ACP",
   "acp.abort": "Stop active turn",
+  "session.retry": "Ask a failed session to try again",
   "watch.add": "Schedule free-flow watch",
   "batch.prompt": "Prompt all marked sessions",
   "batch.moveWorkstream": "Move marked sessions to stream",
@@ -158,7 +163,7 @@ const DEFAULT_KEYMAP = {
     o: "entity.openExternal", gx: "entity.openExternal",
     m: "mark.toggle", u: "mark.clear", z: "inbox.snooze", "/": "sidebar.filter", "?": "help.toggle",
     n: "review.next", p: "review.prev", a: "review.approve", x: "review.reject",
-    c: "review.comment", e: "review.edit",
+    c: "review.comment", e: "review.edit", R: "session.retry",
     " ": "mode.leader",
   },
   leader: {
@@ -302,6 +307,8 @@ const drafts = new Map();
 const transformHistory = new Map(); // sessionId -> { original, transformed, steps }
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
+/** sessionId -> { digest, id }: R pressed again on one failure resends one message, which is delivered once. */
+const retryAttempts = new Map();
 const warmingSessions = new Map(); // sessionId -> Promise
 const composerSendBusy = new Set(); // sessionId
 const composerTransformBusy = new Set(); // sessionId
@@ -1123,6 +1130,7 @@ function inboxNeeds(inbox) {
     switch (item.kind) {
       case "permission":
       case "agentWaiting":
+      case "turnFailed":
       case "turnUnread":
       case "reviewDue":
         sessions.add(item.sessionId ?? item.key);
@@ -2179,6 +2187,7 @@ function patchRailNode(node, item, active) {
       s.topic,
       headline,
       s.activity,
+      s.reason,
       s.harness,
       s.branch,
       dirtyCount,
@@ -2211,6 +2220,7 @@ function patchRailNode(node, item, active) {
           marked && el("span", { class: "badge mark" }, "m"),
           ...sessionGreyPills(s, item.objectsById, false),
         ),
+        s.reason && el("div", { class: `rail-reason is-${s.activity}` }, s.reason),
         headline && el("div", { class: "rail-headline" }, headline),
         // A row of the review queue says what waits and where its reading
         // stands.
@@ -7703,6 +7713,31 @@ function insertMentionIntoActiveComposer(token) {
   }
 }
 
+/**
+ * Asks a session whose turn failed to try again. The harnesses have no
+ * retry command a client can send, so this is a message saying what failed.
+ */
+async function retrySession(session) {
+  const failure = session.failure;
+  if (session.activity !== "failed" || !failure) {
+    showNotice("retry", `${session.title} has no failed turn to try again`, { ttl: 4000 });
+    return;
+  }
+  let attempt = retryAttempts.get(session.id);
+  if (attempt?.digest !== session.stateDigest) {
+    attempt = { digest: session.stateDigest, id: crypto.randomUUID() };
+    retryAttempts.set(session.id, attempt);
+  }
+  const error = [failure.status, failure.message].filter(Boolean).join(" ");
+  const res = await daemonAction({
+    type: "sessionPrompt",
+    session: session.id,
+    text: `Your last request failed (${error}). Please try again.`,
+    id: attempt.id,
+  });
+  if (res.ok) retryAttempts.delete(session.id);
+}
+
 async function markTriageItem(entry, disposition) {
   if (!entry) return;
   await daemonAction({
@@ -7714,13 +7749,9 @@ async function markTriageItem(entry, disposition) {
 
 async function markSessionSeen(session) {
   if (!session) return;
-  const inboxHit = (state.graph?.inbox ?? []).find((it) => it.key === `session:${session.id}`);
-  const digest =
-    inboxHit?.stateDigest ??
-    `${session.activity === "waitingOnUser" ? "WaitingOnUser" : "Idle"}:${session.modified}`;
   await daemonAction({
     type: "triageMark",
-    items: [{ key: `session:${session.id}`, stateDigest: digest }],
+    items: [{ key: `session:${session.id}`, stateDigest: session.stateDigest }],
     disposition: "seen",
   });
 }
@@ -9774,6 +9805,11 @@ function executeCommand(cmd) {
       if (s) void daemonAction({ type: "sessionAbort", session: s.id });
       break;
     }
+    case "session.retry": {
+      const s = item?.kind === "session" ? item.session : activeSession();
+      if (s) void retrySession(s);
+      break;
+    }
     case "review.open": {
       // The session at point when there is one, else the one on show.
       const shown = currentTarget();
@@ -10229,7 +10265,8 @@ function buildHomeNodes(graph, history) {
     if (s.supersededBy) return;
     const uri = `session:${s.id}`;
     const live = scope === "live";
-    const urgency = s.activity === "waitingOnUser" || s.unread ? 1 : s.activity === "working" ? 0.5 : 0;
+    const urgency =
+      s.activity === "waitingOnUser" || s.activity === "failed" || s.unread ? 1 : s.activity === "working" ? 0.5 : 0;
     add({
       uri,
       type: "session",
@@ -10504,7 +10541,7 @@ function homeMeta(node) {
   switch (node.type) {
     case "session":
       if (node.scope === "history") push("closed");
-      else push(ACTIVITY[d.activity] ?? d.activity, d.activity === "waitingOnUser" ? "warn" : null, `is-${d.activity}`);
+      else push(ACTIVITY[d.activity] ?? d.activity, ACTIVITY_TONE[d.activity] ?? null, `is-${d.activity}`);
       push(d.repository ?? d.folder);
       push(d.branch);
       push(d.modified && ago(d.modified));
@@ -10897,7 +10934,10 @@ function render() {
   ].filter(Boolean);
   fill($("status"), [
     facts.map(([text, urgent], i) => [i > 0 && " · ", el("span", { class: urgent && "status-urgent" }, text)]),
-    healthFacts(graph.health).map(([text, title]) => [" · ", el("span", { class: "status-trouble", title }, text)]),
+    [...healthFacts(graph.health), ...stallFacts(graph.stalls)].map(([text, title]) => [
+      " · ",
+      el("span", { class: "status-trouble", title }, text),
+    ]),
   ]);
 
   if (graph.leaseError) showNotice("lease", `Cannot query session leases: ${graph.leaseError}`, { error: true });
@@ -10969,6 +11009,24 @@ function healthFacts(health) {
         .join("\n");
       return [text, title];
     });
+}
+
+/**
+ * Open sessions whose turns failed the same way, as topbar facts: a
+ * provider out of quota or down stops every session on it at once.
+ */
+function stallFacts(stalls) {
+  return (stalls ?? []).map((stall) => {
+    const cause = [stall.provider, stall.status].filter(Boolean).join(" ") || "an error";
+    const title = [
+      stall.message,
+      stall.since ? `Since ${clockTime(stall.since)}.` : null,
+      "R on a session asks it to try again.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return [`${plural(stall.sessions.length, "session")} stopped by ${cause}`, title];
+  });
 }
 
 /** Says how loading the graph goes; on home too, while there is no graph to show instead. */

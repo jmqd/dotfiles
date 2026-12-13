@@ -37,7 +37,9 @@ use crate::store::{
     StoredResolution, TriageDisposition, TriageRecord, Used, WorkstreamStatus,
 };
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
-use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
+use crate::transcript::{
+    Context, EntryRef, Facts, Header, Last, Sighting, Tail, clip, timestamp_millis,
+};
 use crate::transform::TransformConfig;
 use crate::watch::{
     self, DueWatchEval, EventTrigger, Watch, WatchEvalFinished, WatchEvalResult, WatchEvent,
@@ -96,6 +98,9 @@ const MARK_EVERY: i64 = 24 * 60 * 60;
 /// the history window an unused row is kept.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How long an alert no graph lists is remembered: one that comes back
+/// within it keeps its first time, and so does not alert again.
+const ALERT_MEMORY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const TITLE_CHARS: usize = 80;
 type NormalizedEndpoint = (String, Option<(ObjectKey, Option<KindHint>)>);
 
@@ -110,15 +115,49 @@ pub enum Liveness {
     Unknown,
 }
 
+/// What a session is doing, most urgent first: the order sorts sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Activity {
     WaitingOnUser,
+    /// Open, and its latest turn ended in an error nothing recovered from.
+    Failed,
     Working,
     Idle,
     Unknown,
     Interrupted,
     Closed,
+}
+
+/// What an open session waits on the user for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Waiting {
+    /// A permission request of a session the daemon runs.
+    Permission,
+    /// A tool call waits for the user's approval.
+    Approval { tool: Option<String> },
+    /// The agent asked with its `ask` tool.
+    Ask,
+    /// The final reply ends in a question, asked in plain text.
+    Question { text: String },
+}
+
+/// The error a session's latest turn ended in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// HTTP status, when the transcript recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub message: String,
+    /// Unix milliseconds, when the transcript dated it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 fn activity(liveness: Liveness, tail: &Tail) -> Activity {
@@ -128,8 +167,12 @@ fn activity(liveness: Liveness, tail: &Tail) -> Activity {
         Liveness::Live => {
             if !tail.approvals.is_empty() || tail.pending_tools.values().any(|tool| tool == "ask") {
                 Activity::WaitingOnUser
-            } else if mid_turn {
+            } else if tail.failure.is_some() {
+                Activity::Failed
+            } else if mid_turn || tail.retrying.is_some() {
                 Activity::Working
+            } else if tail.question.is_some() {
+                Activity::WaitingOnUser
             } else {
                 match &tail.last {
                     // An aborted turn hands control back to the user.
@@ -248,6 +291,25 @@ pub struct SessionView {
     pub unread: bool,
     pub liveness: Liveness,
     pub activity: Activity,
+    /// What it waits on the user for, while `activity` is `WaitingOnUser`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
+    /// The error its latest turn ended in, while `activity` is `Failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<FailureView>,
+    /// Why it needs the user, in a line: what it waits for, or how it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What keys the session's inbox item, triage mark and alert: its
+    /// activity and the transcript entry its state stands at (the failure,
+    /// the question, the end of the turn). A side record appended after a
+    /// turn moves the file's mtime but not this, so a dismissed item stays
+    /// dismissed.
+    pub state_digest: String,
+    /// When the state began in Unix milliseconds: the entry's time, else the
+    /// file's last write.
+    #[serde(skip)]
+    pub state_since: u64,
     pub tty: Option<String>,
     pub subagents: usize,
     pub created: Option<String>,
@@ -503,6 +565,8 @@ pub struct WorkstreamView {
 pub enum InboxKind {
     Permission,
     AgentWaiting,
+    /// An open session's latest turn ended in an error.
+    TurnFailed,
     PrAttention,
     WatchFired,
     TurnUnread,
@@ -530,6 +594,61 @@ pub struct InboxItemView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<acp::PermissionOptionView>,
     pub at: u64,
+}
+
+/// Why an alert is raised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertKind {
+    /// A tool call or a permission waits for the user.
+    Approval,
+    /// The agent asked the user something.
+    Question,
+    /// The latest turn ended in an error.
+    Failed,
+    /// The session finished a turn and waits for the next message.
+    Finished,
+}
+
+/// Something that newly needs the user, for notifications. `key` names the
+/// reason and stays while it stands. `at` (Unix milliseconds, daemon clock)
+/// is when the daemon first listed it, kept across restarts: a client shows
+/// the alerts whose `at` is later than the newest graph it saw.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertView {
+    pub key: String,
+    pub session: String,
+    pub kind: AlertKind,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub at: u64,
+}
+
+/// Open sessions whose latest turns failed the same way: a provider out of
+/// quota, or down.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StallView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The newest of their errors.
+    pub message: String,
+    pub sessions: Vec<String>,
+    /// The earliest of their failures, Unix milliseconds, when dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+/// When an alert was first listed, and when that was last written down.
+#[derive(Clone, Debug)]
+struct AlertMemo {
+    first_ms: u64,
+    /// `listed_at` last written to the store, in Unix seconds.
+    saved_at: Option<i64>,
 }
 
 /// A part of the daemon that keeps failing, as the page says it. Times are
@@ -622,6 +741,12 @@ pub struct Graph {
     /// The parts of the daemon that are failing.
     #[serde(skip_serializing_if = "Health::is_ok")]
     pub health: Health,
+    /// What needs the user, for notifications; always present, so a client
+    /// can tell an empty list from a daemon that does not list alerts.
+    pub alerts: Vec<AlertView>,
+    /// Failed open sessions grouped by provider and status.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stalls: Vec<StallView>,
     /// Sessions that are not open and were written within the history window.
     pub history_count: usize,
     /// Days the history window reaches back.
@@ -839,6 +964,12 @@ pub struct Engine {
     /// worked.
     refresh_failing: Option<Failing>,
     refresh_ok: Option<SystemTime>,
+    /// Every alert listed lately, by key, with when it was first listed.
+    alerts: HashMap<String, AlertMemo>,
+    /// The keys of the latest live graph's alerts.
+    listed_alerts: Vec<String>,
+    /// `generated_at` of the latest graph handed to the page.
+    last_published: Option<u64>,
     /// Pasted threads by question digest; `None` when the reply found none.
     pub(crate) pastes: HashMap<String, Option<PasteFacts>>,
     /// The latest grouping, as (name, session ids), shown to the model so
@@ -976,6 +1107,9 @@ impl Engine {
             model_ok: None,
             refresh_failing: None,
             refresh_ok: None,
+            alerts: HashMap::new(),
+            listed_alerts: Vec::new(),
+            last_published: None,
             pastes: HashMap::new(),
             last_initiatives: Vec::new(),
             last_main: HashMap::new(),
@@ -1089,6 +1223,12 @@ impl Engine {
             .filter_map(|(_, raw)| serde_json::from_str::<WatchEvent>(&raw).ok())
             .collect();
         self.reviews.load(&self.store).await?;
+        for (key, first_ms) in self.store.alerts().await? {
+            self.alerts.entry(key).or_insert(AlertMemo {
+                first_ms: u64::try_from(first_ms).unwrap_or(0),
+                saved_at: None,
+            });
+        }
         Ok(())
     }
 
@@ -1885,6 +2025,12 @@ impl Engine {
             .map(|session| session.head.header.id.as_str())
             .collect();
         let pruned = self.store.prune(unix_seconds() - kept, &existing).await?;
+        let alert_cutoff = unix_seconds() - ALERT_MEMORY.as_secs() as i64;
+        self.store.prune_alerts(alert_cutoff).await?;
+        let listed: HashSet<&str> = self.listed_alerts.iter().map(String::as_str).collect();
+        self.alerts.retain(|key, memo| {
+            listed.contains(key.as_str()) || memo.saved_at.is_some_and(|at| at >= alert_cutoff)
+        });
         if pruned.total() > 0 {
             tracing::info!(
                 transcripts = pruned.transcripts,
@@ -1934,6 +2080,8 @@ impl Engine {
         snapshot.graph.lease_error = lease_error;
         snapshot.graph.history_count = history_count;
         snapshot.graph.health = self.health();
+        snapshot.graph.stalls = stalls(&snapshot.graph.sessions);
+        snapshot.graph.alerts = self.alerts_of(&snapshot.graph);
 
         // A struct of strings, numbers and enums cannot fail to encode, and
         // the digest takes every byte written to it.
@@ -1989,6 +2137,7 @@ impl Engine {
         let snapshot = self.derive_live();
         let derived = started.elapsed();
         self.mark_used(Scope::Live).await?;
+        self.save_alerts().await?;
         let sessions = std::mem::take(&mut self.listed);
         let pruned = self.prune(&sessions).await;
         self.listed = sessions;
@@ -2797,14 +2946,16 @@ impl Engine {
                 .or_else(|| self.workstream_sessions.get(&v.id).cloned());
             if v.liveness == Liveness::Live
                 && v.superseded_by.is_none()
-                && matches!(v.activity, Activity::WaitingOnUser | Activity::Idle)
+                && matches!(
+                    v.activity,
+                    Activity::WaitingOnUser | Activity::Failed | Activity::Idle
+                )
             {
                 let item_key = format!("session:{}", v.id);
-                let digest = format!("{:?}:{}", v.activity, v.modified);
                 let dismissed = self
                     .triage_states
                     .get(&item_key)
-                    .is_some_and(|t| t.state_digest == digest);
+                    .is_some_and(|t| t.state_digest == v.state_digest);
                 v.unread = !dismissed;
             }
         }
@@ -2976,6 +3127,8 @@ impl Engine {
                 generated_at: 0,
                 lease_error: None,
                 health: Default::default(),
+                alerts: Vec::new(),
+                stalls: Vec::new(),
                 history_count: 0,
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
                 projects,
@@ -3899,6 +4052,60 @@ impl Engine {
             Some((false, false)) if facts.tail.last == Last::Nothing => Activity::Idle,
             _ => activity(session.liveness, &facts.tail),
         };
+        let tail = &facts.tail;
+        // In the order `activity` weighs them.
+        let waiting = if derived_activity != Activity::WaitingOnUser {
+            None
+        } else if acp_state.is_some_and(|(_, waits)| waits) {
+            Some(Waiting::Permission)
+        } else if let Some(call) = tail.approvals.iter().next() {
+            Some(Waiting::Approval {
+                tool: tail.pending_tools.get(call).cloned(),
+            })
+        } else if tail.pending_tools.values().any(|tool| tool == "ask") {
+            Some(Waiting::Ask)
+        } else {
+            tail.question.as_ref().map(|question| Waiting::Question {
+                text: question.text.clone(),
+            })
+        };
+        let failure = (derived_activity == Activity::Failed)
+            .then_some(tail.failure.as_ref())
+            .flatten()
+            .map(|failure| FailureView {
+                provider: failure.provider.clone(),
+                model: failure.model.clone(),
+                status: failure.status,
+                message: failure.message.clone(),
+                at: entry_millis(&failure.entry),
+            });
+        let reason = match (&waiting, &failure) {
+            (Some(waiting), _) => Some(waiting_reason(waiting)),
+            (None, Some(failure)) => Some(failure_reason(failure)),
+            (None, None) => None,
+        };
+        let entry = |entry: &EntryRef| (entry.entry_id.clone(), entry_millis(entry));
+        let state_entry: Option<(String, Option<u64>)> = match (&waiting, derived_activity) {
+            (Some(Waiting::Approval { .. }), _) => tail
+                .approvals
+                .iter()
+                .next()
+                .map(|call| (format!("approval:{call}"), None)),
+            (Some(Waiting::Ask), _) => tail
+                .pending_tools
+                .iter()
+                .find(|(_, tool)| *tool == "ask")
+                .map(|(call, _)| (format!("ask:{call}"), None)),
+            (Some(Waiting::Question { .. }), _) => tail.question.as_ref().map(|q| entry(&q.entry)),
+            (Some(Waiting::Permission), _) => None,
+            (None, Activity::Failed) => tail.failure.as_ref().map(|f| entry(&f.entry)),
+            (None, _) => tail.turn_end.as_ref().map(entry),
+        };
+        let modified = unix_millis(session.file.modified);
+        let (state_digest, state_since) = match state_entry {
+            Some((id, at)) => (format!("{derived_activity:?}:{id}"), at.unwrap_or(modified)),
+            None => (format!("{derived_activity:?}:{modified}"), modified),
+        };
         SessionView {
             resume_command: harness.resume_command(&id),
             id,
@@ -3924,10 +4131,15 @@ impl Engine {
             unread: false,
             liveness: session.liveness,
             activity: derived_activity,
+            waiting,
+            failure,
+            reason,
+            state_digest,
+            state_since,
             tty,
             subagents: parts.subagents,
             created: session.head.header.created.clone(),
-            modified: unix_millis(session.file.modified),
+            modified,
             unsupported: facts.unsupported,
             superseded_by: self.superseded.get(&session.head.header.id).cloned(),
             objects: objects.into_iter().map(|(_, edge)| edge).collect(),
@@ -4365,23 +4577,29 @@ fn build_inbox(
         }
         if v.activity == Activity::WaitingOnUser && !perm_sessions.contains(v.id.as_str()) {
             let key = format!("session:{}", v.id);
-            let digest = format!("{:?}:{}", v.activity, v.modified);
-            if !is_dismissed(&key, &digest) {
+            if !is_dismissed(&key, &v.state_digest) {
+                let (kind, detail) = if waiting {
+                    let detail = v.reason.clone().or_else(|| {
+                        v.short_summary
+                            .clone()
+                            .or_else(|| v.summary.as_ref().map(|s| s.text.clone()))
+                    });
+                    (InboxKind::AgentWaiting, detail)
+                } else {
+                    (InboxKind::TurnFailed, v.reason.clone())
+                };
                 items.push(InboxItemView {
                     key,
-                    kind: InboxKind::AgentWaiting,
-                    state_digest: digest,
+                    kind,
+                    state_digest: v.state_digest.clone(),
                     title: v.title.clone(),
-                    detail: v
-                        .short_summary
-                        .clone()
-                        .or_else(|| v.summary.as_ref().map(|s| s.text.clone())),
+                    detail,
                     target_uri: format!("session:{}", v.id),
                     session_id: Some(v.id.clone()),
                     object_id: None,
                     request_id: None,
                     options: Vec::new(),
-                    at: v.modified,
+                    at: v.state_since,
                 });
             }
         }
@@ -4530,11 +4748,10 @@ fn build_inbox(
             && v.unread
         {
             let key = format!("session:{}", v.id);
-            let digest = format!("{:?}:{}", v.activity, v.modified);
             items.push(InboxItemView {
                 key,
                 kind: InboxKind::TurnUnread,
-                state_digest: digest,
+                state_digest: v.state_digest.clone(),
                 title: v.title.clone(),
                 detail: v
                     .short_summary
@@ -4545,7 +4762,7 @@ fn build_inbox(
                 object_id: None,
                 request_id: None,
                 options: Vec::new(),
-                at: v.modified,
+                at: v.state_since,
             });
         }
     }
@@ -4677,6 +4894,82 @@ fn build_worktree_nodes(
         }
     }
     nodes
+}
+
+/// Failed open sessions grouped by provider and status, the most sessions
+/// first.
+fn stalls(views: &[SessionView]) -> Vec<StallView> {
+    /// A stall and the time of its newest failure, whose message it shows.
+    struct Group {
+        stall: StallView,
+        newest: Option<u64>,
+    }
+    let mut groups: BTreeMap<(Option<&str>, Option<u16>), Group> = BTreeMap::new();
+
+    for view in views {
+        let Some(failure) = view.failure.as_ref() else {
+            continue;
+        };
+        if view.superseded_by.is_some() {
+            continue;
+        }
+        let Group { stall, newest } = groups
+            .entry((failure.provider.as_deref(), failure.status))
+            .or_insert_with(|| Group {
+                stall: StallView {
+                    provider: failure.provider.clone(),
+                    status: failure.status,
+                    message: failure.message.clone(),
+                    sessions: Vec::new(),
+                    since: failure.at,
+                },
+                newest: failure.at,
+            });
+        stall.sessions.push(view.id.clone());
+        if failure.at > *newest {
+            *newest = failure.at;
+            stall.message.clone_from(&failure.message);
+        }
+        stall.since = match (stall.since, failure.at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    let mut stalls: Vec<StallView> = groups.into_values().map(|group| group.stall).collect();
+    stalls.sort_by_key(|stall| std::cmp::Reverse(stall.sessions.len()));
+    stalls
+}
+
+/// What a waiting session waits for, in the inbox's words.
+fn waiting_reason(waiting: &Waiting) -> String {
+    match waiting {
+        Waiting::Question { text } => format!("Asks: {text}"),
+        Waiting::Approval { tool: Some(tool) } => format!("Waits for approval to run {tool}"),
+        Waiting::Approval { tool: None } => "Waits for a tool call's approval".to_owned(),
+        Waiting::Ask => "Asks a question".to_owned(),
+        Waiting::Permission => "Waits for a permission".to_owned(),
+    }
+}
+
+/// A turn failure on one line: status, message, and who answered.
+fn failure_reason(failure: &FailureView) -> String {
+    let status = failure.status.map(|s| format!("{s} ")).unwrap_or_default();
+    let by = match (&failure.provider, &failure.model) {
+        (Some(provider), Some(model)) => format!(" ({provider}/{model})"),
+        (Some(name), None) | (None, Some(name)) => format!(" ({name})"),
+        (None, None) => String::new(),
+    };
+    format!("Failed: {status}{}{by}", failure.message)
+}
+
+/// When a transcript entry was written, in Unix milliseconds.
+fn entry_millis(entry: &EntryRef) -> Option<u64> {
+    entry
+        .at
+        .as_deref()
+        .and_then(timestamp_millis)
+        .and_then(|millis| u64::try_from(millis).ok())
 }
 
 fn edge_relation_and_weight(kind: EdgeKind) -> (RelationKind, u8) {
@@ -5150,6 +5443,8 @@ mod tests {
                 generated_at: 1,
                 lease_error: None,
                 health: Default::default(),
+                alerts: Vec::new(),
+                stalls: Vec::new(),
                 history_count: 0,
                 history_days: 7,
                 projects: Vec::new(),
@@ -5373,6 +5668,11 @@ mod tests {
             unread: false,
             liveness: Liveness::Live,
             activity: Activity::Working,
+            waiting: None,
+            failure: None,
+            reason: None,
+            state_digest: String::new(),
+            state_since: 0,
             tty: None,
             subagents: 0,
             created: None,
@@ -5429,6 +5729,7 @@ mod tests {
         let at = |id: &str, title: &str, activity: Activity, modified: u64| SessionView {
             activity,
             modified,
+            state_since: modified,
             unread: activity == Activity::Idle,
             ..live_view(id, title)
         };

@@ -755,6 +755,19 @@ fn activity_tells_a_blocked_session_from_a_working_and_an_idle_one() {
     );
 }
 
+/// An assistant reply that failed: omp writes the provider's error.
+fn fails(id: &str, status: u16, message: &str, retried: bool) -> Value {
+    let mut entry = json!({"type": "message", "id": id, "timestamp": "2026-01-01T00:05:00.000Z",
+           "message": {"role": "assistant", "stopReason": "error", "provider": "acme-ai",
+                       "model": "big-1", "errorStatus": status, "errorMessage": message,
+                       "content": []}});
+    if retried {
+        entry["message"]["retryRecovery"] =
+            json!({"kind": "auto-retry", "status": "superseded", "attempt": 1});
+    }
+    entry
+}
+
 #[test]
 fn subagent_work_belongs_to_its_session_and_its_task_text_is_not_a_paste() {
     let world = World::new();

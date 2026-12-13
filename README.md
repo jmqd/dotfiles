@@ -435,7 +435,15 @@ workstreams sessions fall into, and the open sessions; a slot shows a
 session's conversation and details, or an object. `Board` lays the
 workstreams out as cards and `Topology` draws sessions and objects as a
 graph. Keys are modal, in the manner of vi: `?` lists them, `SPC` opens the
-leader menu, and `services.switchboard.keymap` picks `hjkl` or `ijkl`. Two
+leader menu, and `services.switchboard.keymap` picks `hjkl` or `ijkl`.
+
+A session is working, idle, waiting on you, or failed, and a row says why it
+needs you: the question its last turn ended on, the tool call waiting for
+approval, or the error that ended its turn, such as a provider's `429`. A
+turn the harness is retrying on its own counts as working. When a provider
+out of quota or down stops several sessions, the topbar says how many; `R`
+asks a failed session to try again. The harnesses have no retry command
+for a client, so this sends a message saying what failed. Two
 sessions are related when they link the same object, work on the same
 non-trunk branch, wrote at least three of the same files making up 30% of the
 smaller session's writes, or one continues the other. Housekeeping files such

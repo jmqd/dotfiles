@@ -6,6 +6,7 @@
 /** What each session activity is called on screen. */
 const ACTIVITY = {
   waitingOnUser: "waiting on you",
+  failed: "failed",
   working: "working",
   idle: "idle",
   unknown: "state unknown",
@@ -426,7 +427,7 @@ function nodePriority(node, edge) {
             : 3;
   const actRank =
     node.type === "session"
-      ? node.data?.activity === "waitingOnUser"
+      ? node.data?.activity === "waitingOnUser" || node.data?.activity === "failed"
         ? 0
         : node.data?.activity === "working"
           ? 1

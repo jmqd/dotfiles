@@ -1621,6 +1621,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     // The first graph shows which sessions are open, scanned: one that
     // showed as unknown and then reappeared would be taken for new.
     let first = engine.settle_local().await.map_err(|e| e.to_string())?;
+    engine.published(first.graph.generated_at);
 
     let (listener, other) = bind_loopback(port).await?;
     let port = listener
@@ -2093,7 +2094,8 @@ fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
     }
 }
 
-fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
+fn store_snapshot(engine: &mut Engine, shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
+    engine.published(snapshot.graph.generated_at);
     let version = snapshot.graph.version;
     *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
     shared.version.send_if_modified(|held| {
@@ -2107,11 +2109,12 @@ fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
 /// fetches it calls for.
 async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
     match engine.refresh().await {
-        Ok(snapshot) => store_snapshot(shared, snapshot),
+        Ok(snapshot) => store_snapshot(engine, shared, snapshot),
         Err(err) => {
             tracing::error!(error = %err, "refresh failed");
             // The page says so on a graph made again from what is held.
-            store_snapshot(shared, engine.rederive());
+            let snapshot = engine.rederive();
+            store_snapshot(engine, shared, snapshot);
         }
     }
 
@@ -2120,7 +2123,8 @@ async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sen
 
 /// As [`publish`], deriving from what the engine holds.
 fn publish_cached(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
-    store_snapshot(shared, engine.rederive());
+    let snapshot = engine.rederive();
+    store_snapshot(engine, shared, snapshot);
     start_fetches(engine, fetches);
 }
 

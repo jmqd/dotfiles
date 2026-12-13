@@ -74,6 +74,7 @@ pub fn escape(text: &str) -> String {
 fn activity_words(activity: Activity) -> (&'static str, &'static str) {
     match activity {
         Activity::WaitingOnUser => ("is-waitingOnUser", "waiting on you"),
+        Activity::Failed => ("is-failed", "failed"),
         Activity::Working => ("is-working", "working"),
         Activity::Idle => ("is-idle", "idle"),
         Activity::Unknown => ("is-unknown", "state unknown"),

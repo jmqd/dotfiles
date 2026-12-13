@@ -30,7 +30,7 @@ use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -156,6 +156,15 @@ CREATE TABLE leverage_readings (
     id         TEXT PRIMARY KEY,
     record     TEXT NOT NULL,
     updated_at INTEGER NOT NULL
+);
+",
+    // When each alert was first listed, in Unix milliseconds, so a restart
+    // does not make standing alerts new; `listed_at` (seconds) ages them out.
+    "
+CREATE TABLE alerts (
+    key         TEXT PRIMARY KEY,
+    first_at_ms INTEGER NOT NULL,
+    listed_at   INTEGER NOT NULL
 );
 ",
 ];
@@ -856,6 +865,40 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Each alert key with when it was first listed, in Unix milliseconds.
+    pub async fn alerts(&self) -> Result<Vec<(String, i64)>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT key, first_at_ms FROM alerts", ())
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    /// Records that `key` was listed at `now` (seconds); `first_at_ms` is
+    /// kept from the first time.
+    pub async fn put_alert(&self, key: &str, first_at_ms: i64, now: i64) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO alerts (key, first_at_ms, listed_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (key) DO UPDATE SET listed_at = excluded.listed_at",
+                (key, first_at_ms, now),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets alerts not listed since `cutoff` (seconds); returns how many.
+    pub async fn prune_alerts(&self, cutoff: i64) -> Result<u64, Error> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM alerts WHERE listed_at < ?1", (cutoff,))
+            .await?)
     }
 
     pub async fn triage_states(&self) -> Result<Vec<TriageRecord>, Error> {

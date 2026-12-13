@@ -374,13 +374,36 @@ an open session from a modification time.
 
 Activity comes from the transcript tail, with no model:
 
-- `waitingOnUser`: an unresolved `tool_approval_requested`, or an `ask` tool
-  call with no result.
-- `working`: the tail is a user message, a tool result, or a tool call with no
-  result.
+- `waitingOnUser`: an unresolved `tool_approval_requested`, an `ask` tool
+  call with no result, an ACP permission request, or a turn that ended on a
+  question. The session's `waiting` says which.
+- `failed`: the turn ended in an error nothing recovered from; `failure`
+  holds the provider, model, status and message.
+- `working`: the tail is a user message, a tool result, a tool call with no
+  result, or an error omp is retrying.
 - `idle`: the tail is an assistant message that stopped or was aborted.
 - `closed` or `interrupted` for a session that is not live, by its
   `session_exit` record and whether the tail was mid-turn.
+
+Approvals and asks come before a failure, and a failure before a question.
+A session's `reason` says on one line why it needs the user; rows, the
+inbox and notifications show it. `stateDigest` keys its inbox item, triage
+mark and alert: the activity and the entry the state stands at (the
+question, the failure, the end of the turn), not the file's modification
+time, which side records move. Open failed sessions are grouped by
+provider and status into the graph's `stalls`, so the topbar can say that
+a provider out of quota stopped three sessions. `R` on the page asks a
+failed session to try again. No harness takes a retry command from a
+client (omp's RPC mode has none), so it sends a message naming the error,
+with one message id per failure so a second press is delivered once.
+
+Alerts are the inbox items about a session that needs the user now: a
+permission or approval, a question, a failure, a finished turn not yet
+seen. Each carries `at`, when it was first listed, kept in the `alerts`
+table across restarts and forgotten 7 days after it is last listed. A new
+alert's `at` is its entry's time, but never at or before the last graph
+the daemon published, so a client holding that graph's `generatedAt` as its
+mark sees it as new.
 
 ### Original data
 
@@ -402,6 +425,7 @@ again. Later phases add tables, such as `pinned_edges`, `muted_overlaps` and
 | `objects` | object identity | the GitHub record, or why there is none |
 | `branches` | session id | the branch a session was last seen on |
 | `model_replies` | question digest | the model's raw reply, and the task it answers |
+| `alerts` | inbox key and state digest | when the alert was first listed, and when last |
 
 Each row carries what cleaning needs, in Unix seconds: `created_at`,
 `refreshed_at` (when its content was last written; `fetched_at` on objects)

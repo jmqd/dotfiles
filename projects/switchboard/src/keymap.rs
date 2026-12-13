@@ -49,6 +49,7 @@ impl KeymapConfig {
             ("x".into(), "review.reject".into()),
             ("c".into(), "review.comment".into()),
             ("e".into(), "review.edit".into()),
+            ("R".into(), "session.retry".into()),
             (" ".into(), "mode.leader".into()),
         ]);
         let leader = BTreeMap::from([

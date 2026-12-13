@@ -2570,6 +2570,64 @@ test("the inbox count leads with sessions that need you; pull requests to look a
   assert.equal(quietTile.querySelector(".home-tile-hint")!.textContent, "3 pull requests");
 });
 
+test("a failed session says why on its row and in the topbar, counts as needing you, and R asks it once to try again", async () => {
+  const base = sampleGraph();
+  const failed = {
+    ...base.sessions[0],
+    activity: "failed",
+    failure: { provider: "acme-ai", model: "big-1", status: 429, message: "Resource has been exhausted", at: 1_700_000_000_000 },
+    reason: "Failed: 429 Resource has been exhausted (acme-ai/big-1)",
+    stateDigest: "Failed:e1",
+  };
+  const g = sampleGraph({
+    sessions: [failed, base.sessions[1]],
+    stalls: [{ provider: "acme-ai", status: 429, message: "Resource has been exhausted", sessions: ["s1"], since: 1_700_000_000_000 }],
+    inbox: [
+      {
+        key: "session:s1",
+        kind: "turnFailed",
+        stateDigest: "Failed:e1",
+        title: failed.title,
+        detail: failed.reason,
+        targetUri: "session:s1",
+        sessionId: "s1",
+        at: 1_700_000_000_000,
+      },
+    ],
+  });
+  const prompts: Array<Record<string, unknown>> = [];
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.type === "sessionPrompt") prompts.push(body);
+        // The first try does not get through, so R is pressed again.
+        const ok = prompts.length > 1;
+        return { ok, status: ok ? 200 : 502, json: async () => (ok ? { ok: true } : { error: "unreachable" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+    },
+  });
+
+  assert.match(app.doc.getElementById("status")!.textContent, /1 session stopped by acme-ai 429/);
+  assert.equal(app.doc.getElementById("count-inbox")!.textContent, "1");
+  vm.runInContext('setRailMode("sessions")', app.page);
+  const reason = app.doc.querySelector(".rail-reason")!;
+  assert.equal(reason.textContent, "Failed: 429 Resource has been exhausted (acme-ai/big-1)");
+  assert.equal(reason.classList.contains("is-failed"), true);
+
+  vm.runInContext('executeCommand("session.retry")', app.page);
+  await app.flushMicrotasks();
+  vm.runInContext('executeCommand("session.retry")', app.page);
+  await app.flushMicrotasks();
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].session, "s1");
+  assert.equal(prompts[0].text, "Your last request failed (429 Resource has been exhausted). Please try again.");
+  // The same message both times, so the session takes it once.
+  assert.equal(prompts[1].id, prompts[0].id);
+});
+
 test("a web notification shows each alert the daemon listed after the last graph the page saw", async () => {
   const shown: Array<{ title: string; body: string; tag: string; note: { onclick: (() => void) | null } }> = [];
   class FakeNotification {

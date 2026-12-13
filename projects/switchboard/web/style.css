@@ -436,6 +436,13 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 /* Seen and Snooze show on the pointed row only; x and z act on that row. */
 .rail-item:not(.is-point):not(:focus-within) .inbox-dismiss,
 .rail-item:not(.is-point):not(:focus-within) .inbox-dismiss-only { display: none; }
+.rail-reason {
+  font-size: 12.5px;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+.rail-reason.is-waitingOnUser { color: var(--warn-text); }
+.rail-reason.is-failed { color: var(--bad-text); }
 /* Prominent Opus-low short summary in session rows */
 .rail-headline {
   font-size: 12.5px;
@@ -478,7 +485,7 @@ h1 { font-size: 14px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
 .dot.is-working, .dot.open, .dot.ci-success { background: var(--ok); }
 .dot.is-waitingOnUser, .dot.draft, .dot.ci-pending { background: var(--warn); }
 .dot.merged { background: var(--done); }
-.dot.closed, .dot.is-interrupted, .dot.ci-failure { background: var(--bad); }
+.dot.closed, .dot.is-interrupted, .dot.is-failed, .dot.ci-failure { background: var(--bad); }
 .dot.is-idle, .dot.is-unknown, .dot.unknown { background: transparent; border: 2px solid var(--muted); }
 
 /* Small neutral grey pill tags (used for harness, stripped topic tags, and compact PR tags).
@@ -1246,7 +1253,7 @@ button.grey-pill:hover {
 #graph circle.dot.is-working, #graph circle.dot.open { fill: var(--ok); }
 #graph circle.dot.is-waitingOnUser, #graph circle.dot.draft { fill: var(--warn); }
 #graph circle.dot.merged { fill: var(--done); }
-#graph circle.dot.closed, #graph circle.dot.is-interrupted { fill: var(--bad); }
+#graph circle.dot.closed, #graph circle.dot.is-interrupted, #graph circle.dot.is-failed { fill: var(--bad); }
 #graph circle.dot.is-idle, #graph circle.dot.is-unknown, #graph circle.dot.unknown { fill: none; stroke: var(--muted); stroke-width: 2; }
 #graph .edge, #graph .rel { fill: none; stroke: var(--viewed); stroke-width: 1.5; }
 #graph .edge.pinned, #graph .edge.created { stroke: var(--created); stroke-width: 2.5; }
@@ -1720,7 +1727,7 @@ ul.plain li:first-child { border-top: 0; }
 .fg-dot.is-working, .fg-dot.is-open, .fg-dot.is-ci-success { fill: var(--ok); }
 .fg-dot.is-waitingOnUser, .fg-dot.is-draft, .fg-dot.is-ci-pending { fill: var(--warn); }
 .fg-dot.is-merged { fill: var(--done); }
-.fg-dot.is-closed, .fg-dot.is-interrupted, .fg-dot.is-ci-failure { fill: var(--bad); }
+.fg-dot.is-closed, .fg-dot.is-interrupted, .fg-dot.is-failed, .fg-dot.is-ci-failure { fill: var(--bad); }
 .fg-dot.is-idle, .fg-dot.is-unknown { fill: none; stroke: var(--muted); stroke-width: 2; }
 
 .seg-group { display: inline-flex; gap: 3px; }
