@@ -891,19 +891,30 @@ async fn tidy_apply(State(shared): State<Arc<Shared>>, Json(body): Json<TidyRequ
         return failure(StatusCode::NOT_FOUND, "unknown worktree");
     };
 
-    let results = tidy_of(&shared)
-        .apply(&dir, &body.entries, || live_dirs(&shared))
-        .await;
-    let changed = results.iter().any(|applied| match applied.outcome {
-        tidy::Outcome::Done(_) | tidy::Outcome::Failed { .. } => true,
-        tidy::Outcome::Skipped { .. } => false,
+    // Its own task: a closed tab drops this handler, which must not kill
+    // git mid-step or leave the remaining entries undone.
+    let applying = tokio::spawn(async move {
+        let results = tidy_of(&shared)
+            .apply(&dir, &body.entries, || live_dirs(&shared))
+            .await;
+        let changed = results.iter().any(|applied| match &applied.outcome {
+            tidy::Outcome::Done(_) => true,
+            tidy::Outcome::Skipped { done, .. } | tidy::Outcome::Failed { done, .. } => {
+                *done != tidy::Done::default()
+            }
+        });
+
+        if changed && mutate(&shared, Mutation::WorktreesTidied).await.is_err() {
+            tracing::warn!("cannot refresh the graph after tidying worktrees");
+        }
+
+        results
     });
 
-    if changed && mutate(&shared, Mutation::WorktreesTidied).await.is_err() {
-        tracing::warn!("cannot refresh the graph after tidying worktrees");
+    match applying.await {
+        Ok(results) => Json(json!({ "results": results })).into_response(),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
-
-    Json(json!({ "results": results })).into_response()
 }
 
 async fn artifact_detail(

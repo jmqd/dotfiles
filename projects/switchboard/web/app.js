@@ -8314,52 +8314,71 @@ function worktreeInView() {
 
 /** The order a tidy plan's actions are listed in, and what each group is called. */
 const TIDY_GROUPS = [
-  ["remove", "Remove to the Trash"],
-  ["prune", "Drop records of missing directories"],
-  ["rescue", "Rescue to a branch, then remove"],
+  ["trash", "Move to the Trash"],
+  ["prune", "Move records of missing directories to the Trash"],
+  ["rescue", "Rescue to a branch, then move to the Trash"],
   ["keep", "Keep"],
 ];
+
+/** The step of applying an entry, as the command it runs. */
+const TIDY_STEPS = {
+  copyIndex: "copying the index",
+  writeIndexTree: "git write-tree of the index",
+  commitIndex: "git commit-tree of the index",
+  addAll: "git add -A",
+  writeTree: "git write-tree",
+  commitTree: "git commit-tree",
+  createRef: "git update-ref of the rescue branch",
+  trash: "the move to the Trash",
+  trashMetadata: "the move of its git metadata to the Trash",
+  deleteBranch: "git update-ref -d of the branch",
+};
 
 function formatBytes(bytes) {
   if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
   return `${Math.ceil(bytes / 1024)} KB`;
 }
 
+/** A tally of files in words, "at least" when not every file was counted. */
+function tallyText(tally, noun) {
+  return `${tally.complete ? "" : "at least "}${plural(tally.files, noun)} (${formatBytes(tally.bytes)})`;
+}
+
 /** What is uncommitted in a planned worktree, and what goes to the Trash with it. */
-function tidyUncommitted(uncommitted) {
-  if (!uncommitted) return null;
-  const { tracked, untracked, ignored } = uncommitted;
-  const atLeast = (tally) => (tally.complete ? "" : "at least ");
+function tidyUncommitted(entry) {
+  if (!entry.uncommitted) return null;
+  const { tracked, untracked, ignored } = entry.uncommitted;
+  const moves = entry.action === "trash" || entry.action === "rescue";
   const parts = [];
   if (tracked > 0) parts.push(plural(tracked, "changed file"));
-  if (untracked.files > 0) {
-    parts.push(`${atLeast(untracked)}${plural(untracked.files, "untracked file")} (${formatBytes(untracked.bytes)})`);
-  }
-  if (ignored.files > 0) {
-    parts.push(`${atLeast(ignored)}${plural(ignored.files, "ignored file")} (${formatBytes(ignored.bytes)}) go to the Trash`);
+  if (untracked.files > 0 || !untracked.complete) parts.push(tallyText(untracked, "untracked file"));
+  if (ignored.files > 0 || !ignored.complete) {
+    parts.push(`${tallyText(ignored, "ignored file")}${moves ? " go to the Trash" : ""}`);
   }
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 /** What became of an applied entry, in words. */
 function tidyOutcomeText(result) {
-  if (result.outcome === "skipped") return `Skipped: ${result.why}`;
   const did = [
     result.rescueBranch && `rescued to ${result.rescueBranch}`,
     result.trashedTo && `moved to ${result.trashedTo}`,
+    result.metadataTrashedTo && `its git metadata to ${result.metadataTrashedTo}`,
     result.deletedBranch && `deleted branch ${result.branch}`,
   ].filter(Boolean);
+  const already = did.length > 0 ? ` (already ${did.join(", ")})` : "";
+  if (result.outcome === "skipped") return `Skipped: ${result.why}${already}`;
   // What restoring it from the Trash needs.
   const was = result.head ? ` · was ${result.branch ?? "detached"} at ${result.head.slice(0, 12)}` : "";
   if (result.outcome === "failed") {
-    return `Failed at ${result.step}: ${result.error}${did.length > 0 ? ` (already ${did.join(", ")})` : ""}${was}`;
+    return `Failed at ${TIDY_STEPS[result.step] ?? result.step}: ${result.error}${already}${was}`;
   }
-  return did.length > 0 ? `Done: ${did.join(", ")}${was}` : "Done: record dropped";
+  return `Done: ${did.join(", ")}${was}`;
 }
 
 /**
  * Shows the plan for tidying the repository of worktree `wt` and applies
- * the entries chosen. Removals and prunes start chosen; rescues start
+ * the entries chosen. Moves and prunes start chosen; rescues start
  * unchosen; what is kept cannot be chosen.
  */
 async function openTidySheet(wt) {
@@ -8399,12 +8418,12 @@ async function openTidySheet(wt) {
   const rows = plan.entries.map((entry) => {
     const box = el("input", {
       type: "checkbox",
-      checked: entry.action === "remove" || entry.action === "prune",
+      checked: entry.action === "trash" || entry.action === "prune",
       disabled: entry.action === "keep",
       "aria-label": `Apply to ${entry.folder}`,
     });
     const result = el("div", { class: "tidy-result", role: "status", hidden: true });
-    const uncommitted = tidyUncommitted(entry.uncommitted);
+    const uncommitted = tidyUncommitted(entry);
     const node = el(
       "li",
       { class: "tidy-entry", "data-action": entry.action, "data-path": entry.path },
@@ -8451,12 +8470,17 @@ async function openTidySheet(wt) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          worktree: wt.id,
+          // The repository, not the worktree the sheet was opened on,
+          // which may be among those moved away.
+          worktree: plan.repository,
           entries: chosen.map(({ entry }) => ({
             path: entry.path,
             head: entry.head ?? null,
             statusDigest: entry.statusDigest,
             action: entry.action,
+            branch: entry.branch ?? null,
+            deleteBranch: entry.deleteBranch ?? null,
+            rescueBranch: entry.rescueBranch ?? null,
           })),
         }),
       });
@@ -8512,9 +8536,9 @@ async function openTidySheet(wt) {
       el(
         "p",
         { class: "muted m0" },
-        `Removing moves a worktree, ignored files included, to ${plan.trash}; nothing is deleted. ` +
-          "A rescue first commits uncommitted work to a new rescue/ branch. " +
-          "Each chosen worktree is read again before anything is done to it.",
+        `A worktree's folder, ignored files included, and its git metadata move to ${plan.trash}; ` +
+          "moving both back restores it. A rescue first commits uncommitted work to a new rescue/ branch. " +
+          "Only a merged branch is deleted, at the commit shown. Each chosen worktree is read again before anything is done to it.",
       ),
       groups,
       status.node,

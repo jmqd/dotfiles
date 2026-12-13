@@ -8994,18 +8994,20 @@ fn the_daemon_plans_a_worktree_tidy_and_moves_the_chosen_worktree_to_the_trash()
             .clone()
     };
     let done = entry(&finished);
-    assert_eq!(done["action"], "remove", "{done}");
+    assert_eq!(done["action"], "trash", "{done}");
     assert_eq!(done["deleteBranch"], "finished");
     assert_eq!(done["uncommitted"]["ignored"]["files"], 1);
     assert_eq!(entry(&busy)["action"], "rescue");
     assert_eq!(entry(&repo)["action"], "keep");
     let body = json!({
-        "worktree": repo,
+        "worktree": plan["repository"],
         "entries": [{
             "path": done["path"],
             "head": done["head"],
             "statusDigest": done["statusDigest"],
             "action": done["action"],
+            "branch": done["branch"],
+            "deleteBranch": done["deleteBranch"],
         }],
     });
     let bearer = format!("Bearer {}", server.token);

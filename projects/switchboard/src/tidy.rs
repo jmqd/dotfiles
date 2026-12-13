@@ -1,22 +1,30 @@
 //! Tidies one repository's git worktrees. [`Tidy::plan`] reads fresh git
-//! state and proposes, for each worktree, to keep it, prune its record,
-//! remove it, or rescue its uncommitted work and then remove it.
+//! state and proposes, for each worktree, to keep it, move it to the Trash,
+//! or rescue its uncommitted work to a branch and then move it, and for
+//! each record of a missing directory, to move that record to the Trash.
 //! [`Tidy::apply`] carries out the entries the user chose, each checked
 //! again right before it acts.
 //!
-//! Nothing here deletes work. Removing a worktree moves its directory, with
-//! its ignored files, to the Trash by a single `rename(2)`. Uncommitted work
-//! is first committed with plumbing onto a new `rescue/<name>` branch, which
-//! runs no hooks and leaves the worktree's branch and index alone.
+//! Nothing here deletes work. A worktree's folder, ignored files included,
+//! and its administrative directory under `<common dir>/worktrees/` (index,
+//! HEAD and its reflog, per-worktree refs, submodule repositories,
+//! operation state) each move to the Trash by a single `rename(2)` that
+//! never replaces; moving both back restores the worktree. No
+//! `git worktree prune` runs, so no other record is touched. Uncommitted
+//! work is first committed the way `git stash` does, from a copy of the
+//! worktree's index onto a new `rescue/<name>` branch: no hook runs and the
+//! worktree's branch and index stay as they were. The only ref deleted is a
+//! merged branch, and only at the commit the plan saw.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -24,11 +32,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::object::{hex, utc_civil};
+use crate::object::{Civil, hex, utc_civil};
 use crate::run::run_env;
 use crate::transcript::{clip, shell_quote_arg};
 
-/// How long a git call that only reads may take.
+/// How long a git call that only reads may take, and counting a
+/// worktree's files.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 /// How long a git call that writes may take: `git add -A` hashes every
 /// changed file.
@@ -48,9 +57,19 @@ const IGNORED_FILES_COUNTED: u64 = 100_000;
 const ERROR_CHARS: usize = 300;
 /// Names tried in the Trash before giving up.
 const TRASH_NAMES: u32 = 100;
-/// The scratch index a rescue builds its tree in, inside the worktree's own
-/// administrative directory, which pruning removes with it.
-const RESCUE_INDEX: &str = "switchboard-rescue.index";
+/// What a worktree's administrative directory is called in the Trash,
+/// after the name its folder got there.
+const METADATA_SUFFIX: &str = ".git-worktree";
+/// Files or directories in an administrative directory that mean an
+/// operation is under way, and what each says.
+const OPERATIONS: [(&str, &str); 6] = [
+    ("rebase-merge", "a rebase"),
+    ("rebase-apply", "a rebase or `git am`"),
+    ("MERGE_HEAD", "a merge"),
+    ("CHERRY_PICK_HEAD", "a cherry-pick"),
+    ("REVERT_HEAD", "a revert"),
+    ("BISECT_LOG", "a bisect"),
+];
 
 /// Held while entries are applied: git locks a repository's worktree
 /// metadata, so entries run one at a time.
@@ -89,48 +108,47 @@ impl Trash {
         }
     }
 
-    /// Moves `dir` into the Trash as `<name> <UTC time>` and returns where
-    /// it went. Only a rename: a move to another volume fails rather than
-    /// copy and delete.
-    fn put(&self, dir: &Path, now: i64) -> Result<PathBuf, String> {
-        let kind = fs::symlink_metadata(dir)
-            .map_err(|err| format!("cannot read {}: {err}", dir.display()))?
-            .file_type();
-
-        if !kind.is_dir() {
-            return Err(format!("{} is not a directory", dir.display()));
-        }
-
-        let name = dir
-            .file_name()
-            .ok_or_else(|| format!("{} has no name", dir.display()))?;
-        let at = utc_civil(now);
-        let mut stem = name.to_os_string();
-        stem.push(format!(
-            " {}-{:02}-{:02} {:02}.{:02}.{:02}",
-            at.year, at.month, at.day, at.hour, at.minute, at.second
-        ));
+    /// Makes the directory items land in, and says which device it is on.
+    fn prepare(&self) -> Result<u64, String> {
         let items = self.items();
         fs::create_dir_all(&items)
             .map_err(|err| format!("cannot make {}: {err}", items.display()))?;
 
+        device(&items)
+    }
+
+    /// Moves the directory `source` into the Trash as `stem`, or `stem N`
+    /// when that is taken, and returns where it went. Only a rename that
+    /// never replaces: a move to another volume fails rather than copy and
+    /// delete.
+    fn put(&self, source: &Path, stem: &OsStr, now: i64) -> Result<PathBuf, String> {
+        let kind = fs::symlink_metadata(source)
+            .map_err(|err| format!("cannot read {}: {err}", source.display()))?
+            .file_type();
+
+        if !kind.is_dir() {
+            return Err(format!("{} is not a directory", source.display()));
+        }
+
+        let items = self.items();
+
         for attempt in 1..=TRASH_NAMES {
-            let mut candidate = stem.clone();
+            let mut name = stem.to_os_string();
 
             if attempt > 1 {
-                candidate.push(format!(" {attempt}"));
+                name.push(format!(" {attempt}"));
             }
 
-            let target = items.join(&candidate);
+            let target = items.join(&name);
             let info = match self {
                 Trash::Folder(_) => None,
-                Trash::Xdg(trash) => match reserve_info(trash, &candidate, dir, now)? {
+                Trash::Xdg(trash) => match reserve_info(trash, &name, source, now)? {
                     Some(info) => Some(info),
                     None => continue,
                 },
             };
 
-            match renameat_with(CWD, dir, CWD, &target, RenameFlags::NOREPLACE) {
+            match renameat_with(CWD, source, CWD, target.as_path(), RenameFlags::NOREPLACE) {
                 Ok(()) => return Ok(target),
                 Err(err) => {
                     if let Some(info) = info {
@@ -143,7 +161,7 @@ impl Trash {
                     if err != rustix::io::Errno::EXIST {
                         return Err(format!(
                             "cannot move {} to {}: {}",
-                            dir.display(),
+                            source.display(),
                             items.display(),
                             std::io::Error::from(err)
                         ));
@@ -154,10 +172,28 @@ impl Trash {
 
         Err(format!(
             "no free name for {} in {}",
-            dir.display(),
+            source.display(),
             items.display()
         ))
     }
+}
+
+/// `<name> <UTC date and time> UTC`, what a folder is called in the Trash.
+fn trash_stem(name: &OsStr, now: i64) -> OsString {
+    let at = utc_civil(now);
+    let mut stem = name.to_os_string();
+    stem.push(format!(
+        " {}-{:02}-{:02} {:02}.{:02}.{:02} UTC",
+        at.year, at.month, at.day, at.hour, at.minute, at.second
+    ));
+
+    stem
+}
+
+fn device(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|meta| meta.dev())
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))
 }
 
 /// Writes the `.trashinfo` that names where `name` came from, before the
@@ -168,6 +204,7 @@ fn reserve_info(
     origin: &Path,
     now: i64,
 ) -> Result<Option<PathBuf>, String> {
+    let at = local_civil(now)?;
     let dir = trash.join("info");
     fs::create_dir_all(&dir).map_err(|err| format!("cannot make {}: {err}", dir.display()))?;
     let mut file_name = name.to_os_string();
@@ -182,7 +219,6 @@ fn reserve_info(
         Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(None),
         Err(err) => return Err(format!("cannot write {}: {err}", path.display())),
     };
-    let at = utc_civil(now);
     let record = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}-{:02}-{:02}T{:02}:{:02}:{:02}\n",
         percent_encoded(origin.as_os_str()),
@@ -197,6 +233,32 @@ fn reserve_info(
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
 
     Ok(Some(path))
+}
+
+/// `now` in the system's local time zone, which a `.trashinfo` records.
+fn local_civil(now: i64) -> Result<Civil, String> {
+    let time: libc::time_t = now;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: `localtime_r` reads `time` and writes only into `tm`, both
+    // valid for the call; it is the reentrant form, so no shared buffer is
+    // involved.
+    let filled = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
+
+    if filled.is_null() {
+        return Err("cannot read the local time".to_owned());
+    }
+
+    // SAFETY: `localtime_r` returned non-null, so it filled `tm`.
+    let tm = unsafe { tm.assume_init() };
+
+    Ok(Civil {
+        year: i64::from(tm.tm_year) + 1900,
+        month: i64::from(tm.tm_mon) + 1,
+        day: i64::from(tm.tm_mday),
+        hour: i64::from(tm.tm_hour),
+        minute: i64::from(tm.tm_min),
+        second: i64::from(tm.tm_sec),
+    })
 }
 
 /// A path as a URI path: every byte but unreserved ones and `/` escaped.
@@ -220,6 +282,15 @@ enum Checkout {
     Branch(String),
     Detached,
     Bare,
+}
+
+impl Checkout {
+    fn branch(&self) -> Option<&str> {
+        match self {
+            Checkout::Branch(name) => Some(name),
+            Checkout::Detached | Checkout::Bare => None,
+        }
+    }
 }
 
 /// One record of `git worktree list --porcelain -z`.
@@ -264,7 +335,7 @@ fn parse_list(output: &str) -> Vec<Listed> {
 
         match key {
             "HEAD" => {
-                listed.head = Some(value.to_owned()).filter(|oid| oid.bytes().any(|b| b != b'0'))
+                listed.head = Some(value.to_owned()).filter(|oid| oid.bytes().any(|b| b != b'0'));
             }
             "branch" => {
                 let name = value.strip_prefix("refs/heads/").unwrap_or(value);
@@ -282,11 +353,16 @@ fn parse_list(output: &str) -> Vec<Listed> {
     out
 }
 
-/// A repository as `git worktree list` gives it.
+/// A repository as `git worktree list` and its common directory give it.
 struct Repo {
     /// The main worktree, or the bare repository: git's first record.
     main: PathBuf,
     worktrees: Vec<Listed>,
+    /// Each worktree's path with links resolved, or as listed when its
+    /// directory is gone.
+    canonical: Vec<PathBuf>,
+    /// Each linked worktree's administrative directory, when found.
+    admin: Vec<Option<PathBuf>>,
     /// The full name of the branch work is merged into, when there is one.
     default: Option<String>,
 }
@@ -306,20 +382,136 @@ impl Repo {
             .first()
             .map(|first| first.path.clone())
             .ok_or_else(|| format!("{} lists no worktree", any.display()))?;
+        let common = git_in(
+            git,
+            &main,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &[],
+            READ_LIMIT,
+        )
+        .await?;
+        let canonical = worktrees
+            .iter()
+            .map(|listed| canonical(&listed.path))
+            .collect::<Vec<_>>();
+        let admin = admin_dirs(Path::new(common.trim()), &worktrees, &canonical);
         let default = default_branch(git, &main).await;
 
         Ok(Repo {
             main,
             worktrees,
+            canonical,
+            admin,
             default,
         })
     }
 
-    fn find(&self, path: &str) -> Option<&Listed> {
+    fn find(&self, path: &str) -> Option<usize> {
         self.worktrees
             .iter()
-            .find(|listed| listed.path.as_os_str() == OsStr::new(path))
+            .position(|listed| listed.path.as_os_str() == OsStr::new(path))
     }
+
+    /// The default branch's own name: `main` for `refs/remotes/origin/main`.
+    fn default_name(&self) -> Option<&str> {
+        let full = self.default.as_deref()?;
+
+        Some(match full.strip_prefix("refs/remotes/") {
+            Some(remote) => remote.split_once('/').map_or(remote, |(_, name)| name),
+            None => full.strip_prefix("refs/heads/").unwrap_or(full),
+        })
+    }
+
+    /// Another listed worktree inside the one at `index`.
+    fn nested_in(&self, index: usize) -> Option<&Path> {
+        let outer = &self.canonical[index];
+
+        self.canonical
+            .iter()
+            .enumerate()
+            .find(|(other, inner)| *other != index && *inner != outer && inner.starts_with(outer))
+            .map(|(other, _)| self.worktrees[other].path.as_path())
+    }
+
+    /// The branch `index` has checked out, and may be deleted with it:
+    /// merged, not the default branch, and checked out nowhere else.
+    fn deletable_branch(&self, index: usize, state: &State) -> Option<String> {
+        let branch = self.worktrees[index].checkout.branch()?;
+        let elsewhere = self
+            .worktrees
+            .iter()
+            .enumerate()
+            .any(|(other, listed)| other != index && listed.checkout.branch() == Some(branch));
+
+        (*state == State::CleanMerged && self.default_name() != Some(branch) && !elsewhere)
+            .then(|| branch.to_owned())
+    }
+}
+
+/// Finds each linked worktree's administrative directory: the one under
+/// `<common>/worktrees/` whose `gitdir` file names the worktree.
+fn admin_dirs(common: &Path, worktrees: &[Listed], resolved: &[PathBuf]) -> Vec<Option<PathBuf>> {
+    let mut found: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+        for entry in entries.flatten() {
+            let admin = entry.path();
+
+            let Ok(text) = fs::read_to_string(admin.join("gitdir")) else {
+                continue;
+            };
+
+            let named = Path::new(text.trim());
+            let dot_git = if named.is_absolute() {
+                named.to_owned()
+            } else {
+                admin.join(named)
+            };
+            let dir = match dot_git.file_name() {
+                Some(name) if name == ".git" => {
+                    dot_git.parent().map_or(dot_git.clone(), Path::to_owned)
+                }
+                _ => dot_git,
+            };
+            let dir = lexical(&dir);
+            found.push((canonical(&dir), dir, admin));
+        }
+    }
+
+    worktrees
+        .iter()
+        .zip(resolved)
+        .enumerate()
+        .map(|(index, (listed, resolved))| {
+            if index == 0 {
+                return None;
+            }
+
+            let listed = lexical(&listed.path);
+
+            found
+                .iter()
+                .find(|(canonical, dir, _)| *dir == listed || canonical == resolved)
+                .map(|(_, _, admin)| admin.clone())
+        })
+        .collect()
+}
+
+/// `path` with `.` and `..` resolved by name alone.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+
+    out
 }
 
 /// `refs/remotes/origin/HEAD`'s target, else `main`, else `master`.
@@ -367,17 +559,39 @@ pub struct Tally {
     pub complete: bool,
 }
 
+impl Tally {
+    fn files_text(&self) -> String {
+        let files = if self.files == 1 { "file" } else { "files" };
+
+        if self.complete {
+            format!("{} {files}", self.files)
+        } else {
+            format!("at least {} {files}", self.files)
+        }
+    }
+}
+
 /// Counts the files at `paths` under `root`, descending into directories
-/// without following links, up to `most` files.
-fn tally(root: &Path, paths: &[String], most: u64) -> Tally {
+/// without following links or leaving `root`'s filesystem, up to `most`
+/// files and until `deadline`.
+fn tally(root: &Path, paths: &[String], most: u64, deadline: Instant) -> Tally {
     let mut tally = Tally {
         complete: true,
         ..Tally::default()
     };
+
+    let Ok(root_device) = device(root) else {
+        tally.complete = false;
+        return tally;
+    };
+
     let mut stack: Vec<PathBuf> = paths.iter().map(|rel| root.join(rel)).collect();
+    let mut seen = 0_u32;
 
     while let Some(path) = stack.pop() {
-        if tally.files >= most {
+        seen = seen.wrapping_add(1);
+
+        if tally.files >= most || (seen.is_multiple_of(256) && Instant::now() >= deadline) {
             tally.complete = false;
             break;
         }
@@ -386,6 +600,11 @@ fn tally(root: &Path, paths: &[String], most: u64) -> Tally {
             tally.complete = false;
             continue;
         };
+
+        if meta.dev() != root_device {
+            tally.complete = false;
+            continue;
+        }
 
         if meta.is_dir() {
             match fs::read_dir(&path) {
@@ -409,23 +628,35 @@ fn tally(root: &Path, paths: &[String], most: u64) -> Tally {
     tally
 }
 
-/// A linked worktree's state as read for a plan.
+/// Whether a read counts the ignored files that would go to the Trash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ignored {
+    Count,
+    /// Applying needs only what decides the action.
+    Skip,
+}
+
+/// A linked worktree's state as read from git.
 #[derive(Clone, Debug)]
 struct Probe {
     /// Digest of the status output: any change to what is uncommitted
     /// changes it.
     digest: String,
     tracked: u64,
+    unmerged: bool,
     untracked: Tally,
-    ignored: Tally,
+    ignored: Option<Tally>,
     /// On a branch: HEAD is in the default branch. Detached: a branch or
     /// tag holds HEAD.
     reachable: bool,
-    /// The scratch index a rescue would use.
-    index: PathBuf,
 }
 
-async fn probe(git: &Path, listed: &Listed, default: Option<&str>) -> Result<Probe, String> {
+async fn probe(
+    git: &Path,
+    listed: &Listed,
+    default: Option<&str>,
+    ignored: Ignored,
+) -> Result<Probe, String> {
     let dir = &listed.path;
     // Without `--no-optional-locks` git rewrites the index under
     // `index.lock`, and a commit a session runs meanwhile fails.
@@ -444,104 +675,108 @@ async fn probe(git: &Path, listed: &Listed, default: Option<&str>) -> Result<Pro
     )
     .await?;
     let digest = hex(&Sha256::digest(status.as_bytes()));
-    let (tracked, untracked) = parse_status(&status);
-    let ignored = git_in(
-        git,
-        dir,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-        ],
-        &[],
-        READ_LIMIT,
-    )
-    .await?;
-    let ignored: Vec<String> = ignored
-        .split('\0')
-        .filter(|rel| !rel.is_empty())
-        .map(|rel| rel.trim_end_matches('/').to_owned())
-        .collect();
+    let parsed = parse_status(&status);
+    let ignored_paths = match ignored {
+        Ignored::Skip => None,
+        Ignored::Count => {
+            let listed = git_in(
+                git,
+                dir,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "--directory",
+                ],
+                &[],
+                READ_LIMIT,
+            )
+            .await?;
+
+            Some(
+                listed
+                    .split('\0')
+                    .filter(|rel| !rel.is_empty())
+                    .map(|rel| rel.trim_end_matches('/').to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
     let reachable = match &listed.checkout {
         Checkout::Branch(_) => match default {
-            Some(default) => is_ancestor(git, dir, default).await?,
+            Some(default) => is_ancestor(git, dir, "HEAD", default).await?,
             None => false,
         },
-        Checkout::Detached => !git_in(
-            git,
-            dir,
-            &[
-                "for-each-ref",
-                "--count=1",
-                "--contains",
-                "HEAD",
-                "--format=%(refname)",
-                "refs/heads",
-                "refs/tags",
-            ],
-            &[],
-            READ_LIMIT,
-        )
-        .await?
-        .trim()
-        .is_empty(),
+        Checkout::Detached => held_by_a_ref(git, dir, "HEAD").await?,
         Checkout::Bare => false,
     };
-    let index = admin_dir(dir)?.join(RESCUE_INDEX);
     let root = dir.clone();
+    let untracked = parsed.untracked;
     let (untracked, ignored) = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + READ_LIMIT;
+
         (
-            tally(&root, &untracked, UNTRACKED_FILES_CAP + 1),
-            tally(&root, &ignored, IGNORED_FILES_COUNTED),
+            tally(&root, &untracked, UNTRACKED_FILES_CAP + 1, deadline),
+            ignored_paths.map(|paths| tally(&root, &paths, IGNORED_FILES_COUNTED, deadline)),
         )
     })
     .await
-    .map_err(|err| format!("cannot measure files: {err}"))?;
+    .map_err(|err| format!("cannot count files: {err}"))?;
 
     Ok(Probe {
         digest,
-        tracked,
+        tracked: parsed.tracked,
+        unmerged: parsed.unmerged,
         untracked,
         ignored,
         reachable,
-        index,
     })
 }
 
-/// Tracked changes counted, and untracked paths, in `git status
-/// --porcelain=v2 -z` output.
-fn parse_status(output: &str) -> (u64, Vec<String>) {
-    let mut tracked = 0;
-    let mut untracked = Vec::new();
+struct Status {
+    tracked: u64,
+    unmerged: bool,
+    untracked: Vec<String>,
+}
+
+/// What `git status --porcelain=v2 -z` output says is uncommitted.
+fn parse_status(output: &str) -> Status {
+    let mut status = Status {
+        tracked: 0,
+        unmerged: false,
+        untracked: Vec::new(),
+    };
     let mut records = output.split('\0');
 
     while let Some(record) = records.next() {
         if let Some(path) = record.strip_prefix("? ") {
-            untracked.push(path.to_owned());
+            status.untracked.push(path.to_owned());
         } else if record.starts_with("2 ") {
             // A rename names the path it came from as the next record.
             records.next();
-            tracked += 1;
-        } else if record.starts_with("1 ") || record.starts_with("u ") {
-            tracked += 1;
+            status.tracked += 1;
+        } else if record.starts_with("1 ") {
+            status.tracked += 1;
+        } else if record.starts_with("u ") {
+            status.tracked += 1;
+            status.unmerged = true;
         }
     }
 
-    (tracked, untracked)
+    status
 }
 
-/// Whether HEAD in `dir` is in `default`. Exit 1 says it is not; any other
+/// Whether `commit` is in `default`. Exit 1 says it is not; any other
 /// failure says something on stderr and is an error.
-async fn is_ancestor(git: &Path, dir: &Path, default: &str) -> Result<bool, String> {
+async fn is_ancestor(git: &Path, dir: &Path, commit: &str, default: &str) -> Result<bool, String> {
     let args = [
         OsStr::new("-C"),
         dir.as_os_str(),
         OsStr::new("merge-base"),
         OsStr::new("--is-ancestor"),
-        OsStr::new("HEAD"),
+        OsStr::new(commit),
         OsStr::new(default),
     ];
     let out = run_env(git, &args, &[], None, None, READ_LIMIT)
@@ -557,17 +792,45 @@ async fn is_ancestor(git: &Path, dir: &Path, default: &str) -> Result<bool, Stri
     }
 }
 
-/// The worktree's administrative directory, which its `.git` file names.
-fn admin_dir(dir: &Path) -> Result<PathBuf, String> {
-    let dot_git = dir.join(".git");
-    let text = fs::read_to_string(&dot_git)
-        .map_err(|err| format!("cannot read {}: {err}", dot_git.display()))?;
-    let named = text
-        .lines()
-        .find_map(|line| line.strip_prefix("gitdir: "))
-        .ok_or_else(|| format!("{} names no git directory", dot_git.display()))?;
+/// Whether a branch or tag holds `commit`.
+async fn held_by_a_ref(git: &Path, dir: &Path, commit: &str) -> Result<bool, String> {
+    let held = git_in(
+        git,
+        dir,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            commit,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/tags",
+        ],
+        &[],
+        READ_LIMIT,
+    )
+    .await?;
 
-    Ok(dir.join(named.trim()))
+    Ok(!held.trim().is_empty())
+}
+
+/// An operation under way in the administrative directory `admin`, or
+/// submodule repositories kept there.
+fn metadata_state(admin: &Path) -> Option<State> {
+    if let Some((_, operation)) = OPERATIONS
+        .iter()
+        .find(|(name, _)| admin.join(name).symlink_metadata().is_ok())
+    {
+        return Some(State::InProgress {
+            operation: (*operation).to_owned(),
+        });
+    }
+
+    let modules = fs::read_dir(admin.join("modules"))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+
+    modules.then_some(State::Submodules)
 }
 
 /// What a worktree is found to be, which decides what is done with it.
@@ -579,12 +842,20 @@ pub enum State {
     Locked {
         reason: String,
     },
-    /// A session is open in it.
+    /// A session that may be running works in it.
     Live,
-    /// Its directory is gone.
-    Prunable {
-        reason: String,
+    /// Another listed worktree lives inside its folder.
+    Nested {
+        inner: String,
     },
+    /// A rebase, merge, cherry-pick, revert or bisect is under way.
+    InProgress {
+        operation: String,
+    },
+    /// Its submodules' repositories live in its administrative directory.
+    Submodules,
+    /// It has unresolved conflicts, which a rescue commit cannot hold.
+    Unmerged,
     /// Its branch has no commit yet, so there is nothing to rescue onto.
     NoCommit,
     /// Its state could not be read.
@@ -593,6 +864,16 @@ pub enum State {
     },
     /// Its untracked files are too large to commit.
     TooLarge,
+    /// Its directory is gone, and a branch or tag holds its HEAD, or it has
+    /// none.
+    Prunable {
+        reason: String,
+    },
+    /// Its directory is gone, and its HEAD is a commit no branch or tag
+    /// holds.
+    PrunableOrphan {
+        reason: String,
+    },
     /// Tracked changes, untracked files, or both.
     Dirty,
     CleanMerged,
@@ -608,11 +889,12 @@ pub enum State {
 #[serde(rename_all = "camelCase")]
 pub enum Action {
     Keep,
-    /// Drop the record of a worktree whose directory is gone.
+    /// Move the record of a missing directory to the Trash.
     Prune,
-    /// Move it to the Trash.
-    Remove,
-    /// Commit what is not on a branch to a new rescue branch, then remove.
+    /// Move the folder and its record to the Trash.
+    Trash,
+    /// Point a new rescue branch at what no branch holds, then move to the
+    /// Trash what is left.
     Rescue,
 }
 
@@ -621,7 +903,7 @@ impl Action {
         match self {
             Action::Keep => "keeping",
             Action::Prune => "pruning",
-            Action::Remove => "removal",
+            Action::Trash => "a move to the Trash",
             Action::Rescue => "a rescue",
         }
     }
@@ -634,47 +916,20 @@ impl State {
             | State::Bare
             | State::Locked { .. }
             | State::Live
+            | State::Nested { .. }
+            | State::InProgress { .. }
+            | State::Submodules
+            | State::Unmerged
             | State::NoCommit
             | State::Unreadable { .. }
             | State::TooLarge => Action::Keep,
             State::Prunable { .. } => Action::Prune,
-            State::CleanMerged | State::CleanUnmerged | State::CleanContained => Action::Remove,
-            State::Dirty | State::CleanOrphan => Action::Rescue,
+            State::CleanMerged | State::CleanUnmerged | State::CleanContained => Action::Trash,
+            State::PrunableOrphan { .. } | State::Dirty | State::CleanOrphan => Action::Rescue,
         }
     }
 
-    /// The state, unless it takes reading the worktree to tell.
-    fn without_probe(listed: &Listed, main: bool, live: bool) -> Option<State> {
-        if listed.checkout == Checkout::Bare {
-            Some(State::Bare)
-        } else if main {
-            Some(State::Main)
-        } else if let Some(reason) = &listed.locked {
-            Some(State::Locked {
-                reason: reason.clone(),
-            })
-        } else if live {
-            Some(State::Live)
-        } else if let Some(reason) = &listed.prunable {
-            Some(State::Prunable {
-                reason: reason.clone(),
-            })
-        } else if listed.head.is_none() {
-            Some(State::NoCommit)
-        } else {
-            None
-        }
-    }
-
-    fn of_probe(listed: &Listed, probe: &Result<Probe, String>) -> State {
-        let probe = match probe {
-            Ok(probe) => probe,
-            Err(error) => {
-                return State::Unreadable {
-                    error: error.clone(),
-                };
-            }
-        };
+    fn of_probe(listed: &Listed, probe: &Probe) -> State {
         let untracked = probe.untracked;
 
         if untracked.files > UNTRACKED_FILES_CAP
@@ -686,8 +941,12 @@ impl State {
 
         if !untracked.complete {
             return State::Unreadable {
-                error: "cannot measure every untracked file".to_owned(),
+                error: "cannot count every untracked file".to_owned(),
             };
+        }
+
+        if probe.unmerged {
+            return State::Unmerged;
         }
 
         if probe.tracked > 0 || untracked.files > 0 {
@@ -705,29 +964,36 @@ impl State {
 
     /// Why it is kept, or what is done, in words.
     fn reason(&self, untracked: Option<&Tally>, default: Option<&str>) -> String {
-        let default = default.map_or("the default branch", short_ref);
+        let default = default.unwrap_or("the default branch");
 
         match self {
             State::Main => "the main worktree".to_owned(),
             State::Bare => "the bare repository".to_owned(),
             State::Locked { reason } if reason.is_empty() => "locked".to_owned(),
             State::Locked { reason } => format!("locked: {reason}"),
-            State::Live => "a session is open in it".to_owned(),
-            State::Prunable { .. } => "its directory is gone".to_owned(),
+            State::Live => "a session may be running in it".to_owned(),
+            State::Nested { inner } => format!("the worktree {inner} lives inside it"),
+            State::InProgress { operation } => format!("{operation} is under way in it"),
+            State::Submodules => "its submodules' repositories live in its git metadata".to_owned(),
+            State::Unmerged => "it has unresolved conflicts".to_owned(),
             State::NoCommit => "its branch has no commit yet".to_owned(),
             State::Unreadable { error } => format!("cannot read its state: {error}"),
             State::TooLarge => {
                 let tally = untracked.copied().unwrap_or_default();
 
                 format!(
-                    "untracked files too large to commit: {} in {} files, the largest {}",
+                    "untracked files too large to commit: {} in {}, the largest {}",
                     size(tally.bytes),
-                    tally.files,
+                    tally.files_text(),
                     size(tally.largest)
                 )
             }
+            State::Prunable { .. } => "its directory is gone".to_owned(),
+            State::PrunableOrphan { .. } => {
+                "its directory is gone, and no branch or tag holds its commit".to_owned()
+            }
             State::Dirty => "uncommitted work, rescued to a branch first".to_owned(),
-            State::CleanMerged => format!("clean, and its branch is in {default}"),
+            State::CleanMerged => format!("clean, and its commit is in {default}"),
             State::CleanUnmerged => format!("clean; its branch is not in {default} and stays"),
             State::CleanContained => "clean, at a commit a branch or tag holds".to_owned(),
             State::CleanOrphan => "clean, at a commit no branch or tag holds".to_owned(),
@@ -735,10 +1001,66 @@ impl State {
     }
 }
 
-fn short_ref(name: &str) -> &str {
-    name.strip_prefix("refs/heads/")
-        .or_else(|| name.strip_prefix("refs/remotes/"))
-        .unwrap_or(name)
+/// Reads the worktree at `index` and decides its state; the probe is
+/// there when its state took reading it with git.
+async fn assess(
+    git: &Path,
+    repo: &Repo,
+    index: usize,
+    live: bool,
+    ignored: Ignored,
+) -> (State, Option<Probe>) {
+    let listed = &repo.worktrees[index];
+    let early = if listed.checkout == Checkout::Bare {
+        Some(State::Bare)
+    } else if index == 0 {
+        Some(State::Main)
+    } else if let Some(reason) = &listed.locked {
+        Some(State::Locked {
+            reason: reason.clone(),
+        })
+    } else if live {
+        Some(State::Live)
+    } else {
+        repo.nested_in(index).map(|inner| State::Nested {
+            inner: inner.display().to_string(),
+        })
+    };
+
+    if let Some(state) = early {
+        return (state, None);
+    }
+
+    let Some(admin) = &repo.admin[index] else {
+        let error = "cannot find its git metadata".to_owned();
+        return (State::Unreadable { error }, None);
+    };
+
+    if let Some(reason) = &listed.prunable {
+        let reason = reason.clone();
+        let state = match (&listed.checkout, &listed.head) {
+            (Checkout::Detached, Some(head)) => match held_by_a_ref(git, &repo.main, head).await {
+                Ok(true) => State::Prunable { reason },
+                Ok(false) => State::PrunableOrphan { reason },
+                Err(error) => State::Unreadable { error },
+            },
+            _ => State::Prunable { reason },
+        };
+        return (state, None);
+    }
+
+    if listed.head.is_none() {
+        return (State::NoCommit, None);
+    }
+
+    if let Some(state) = metadata_state(admin) {
+        return (state, None);
+    }
+
+    match probe(git, listed, repo.default.as_deref(), ignored).await {
+        Ok(probe) => (State::of_probe(listed, &probe), Some(probe)),
+        Err(error) => (State::Unreadable { error }, None),
+    }
 }
 
 fn size(bytes: u64) -> String {
@@ -785,14 +1107,15 @@ pub struct Entry {
     pub rescue_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_branch: Option<String>,
-    /// What applying it runs, in order.
+    /// What applying it does, in order.
     pub commands: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
-    /// The main worktree, or the bare repository.
+    /// The main worktree, or the bare repository; an apply names the
+    /// repository by it.
     pub repository: String,
     pub folder: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -811,32 +1134,44 @@ pub struct Chosen {
     pub head: Option<String>,
     pub status_digest: String,
     pub action: Action,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub delete_branch: Option<String>,
+    #[serde(default)]
+    pub rescue_branch: Option<String>,
 }
 
 /// A step of applying an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Step {
-    ReadTree,
+    CopyIndex,
+    WriteIndexTree,
+    CommitIndex,
     AddAll,
     WriteTree,
     CommitTree,
     CreateRef,
     Trash,
-    Prune,
+    TrashMetadata,
     DeleteBranch,
 }
 
 /// Why a chosen entry was not applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Skip {
     /// The repository could not be read.
     Unreadable {
         error: String,
     },
     /// The repository no longer lists the worktree.
-    Gone,
+    Unlisted,
     /// It is now one to keep.
     Kept {
         reason: String,
@@ -844,9 +1179,20 @@ pub enum Skip {
     HeadMoved {
         now: Option<String>,
     },
+    BranchChanged {
+        now: Option<String>,
+    },
     StatusChanged,
     ActionChanged {
         now: Action,
+    },
+    /// Whether its branch is deleted with it changed.
+    DeletionChanged {
+        now: Option<String>,
+    },
+    /// The rescue branch named is not one a plan of it makes.
+    UnplannedRescueBranch {
+        name: Option<String>,
     },
 }
 
@@ -854,28 +1200,40 @@ impl Skip {
     fn why(&self) -> String {
         match self {
             Skip::Unreadable { error } => format!("cannot read the repository: {error}"),
-            Skip::Gone => "the repository no longer lists it".to_owned(),
+            Skip::Unlisted => "the repository no longer lists it".to_owned(),
             Skip::Kept { reason } => format!("kept: {reason}"),
             Skip::HeadMoved { .. } => "its HEAD moved since the plan".to_owned(),
+            Skip::BranchChanged { .. } => "its branch changed since the plan".to_owned(),
             Skip::StatusChanged => "what is uncommitted changed since the plan".to_owned(),
             Skip::ActionChanged { now } => format!("it now calls for {}", now.word()),
+            Skip::DeletionChanged { .. } => {
+                "whether its branch is deleted changed since the plan".to_owned()
+            }
+            Skip::UnplannedRescueBranch { .. } => {
+                "the rescue branch is not one the plan names".to_owned()
+            }
         }
     }
 }
 
-/// What applying an entry did.
+/// What applying an entry did, so far as it went.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Done {
-    /// Where its directory went.
+    /// Where its folder went.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trashed_to: Option<String>,
+    /// Where its administrative directory went.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_trashed_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rescue_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rescue_commit: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub deleted_branch: bool,
 }
@@ -888,9 +1246,13 @@ pub struct Done {
 )]
 pub enum Outcome {
     Done(Done),
+    /// Skipped; what was done before the check that stopped it took
+    /// effect.
     Skipped {
         skip: Skip,
         why: String,
+        #[serde(flatten)]
+        done: Done,
     },
     /// A step failed; the steps before it took effect.
     Failed {
@@ -930,69 +1292,62 @@ pub struct Tidy<'a> {
 
 impl Tidy<'_> {
     /// Plans the tidying of the repository `any` is a worktree of. `live`
-    /// holds the directories open sessions work in.
+    /// holds the directories sessions that may be running work in.
     pub async fn plan(&self, any: &Path, live: &[PathBuf]) -> Result<Plan, String> {
-        let repo = Repo::read(self.git, any).await?;
+        let repo = Arc::new(Repo::read(self.git, any).await?);
         let live = canonical_all(live);
         let gate = Arc::new(Semaphore::new(GIT_AT_ONCE));
         let git: Arc<Path> = Arc::from(self.git);
-        let mut states: Vec<Option<State>> = Vec::with_capacity(repo.worktrees.len());
-        let mut probes: Vec<Option<Result<Probe, String>>> = vec![None; repo.worktrees.len()];
+        let mut assessed: Vec<Option<(State, Option<Probe>)>> = vec![None; repo.worktrees.len()];
         let mut reading = JoinSet::new();
 
-        for (index, listed) in repo.worktrees.iter().enumerate() {
-            let state = State::without_probe(listed, index == 0, is_live(&listed.path, &live));
+        for index in 0..repo.worktrees.len() {
+            let live = is_live(&repo.canonical[index], &live);
+            let gate = Arc::clone(&gate);
+            let git = Arc::clone(&git);
+            let repo = Arc::clone(&repo);
+            reading.spawn(async move {
+                let read = match gate.acquire_owned().await {
+                    Ok(_permit) => assess(&git, &repo, index, live, Ignored::Count).await,
+                    Err(closed) => (
+                        State::Unreadable {
+                            error: closed.to_string(),
+                        },
+                        None,
+                    ),
+                };
 
-            if state.is_none() {
-                let gate = Arc::clone(&gate);
-                let git = Arc::clone(&git);
-                let listed = listed.clone();
-                let default = repo.default.clone();
-                reading.spawn(async move {
-                    let read = match gate.acquire_owned().await {
-                        Ok(_permit) => probe(&git, &listed, default.as_deref()).await,
-                        Err(closed) => Err(closed.to_string()),
-                    };
-
-                    (index, read)
-                });
-            }
-
-            states.push(state);
+                (index, read)
+            });
         }
 
         while let Some(joined) = reading.join_next().await {
             let (index, read) = joined.map_err(|err| format!("a worktree read failed: {err}"))?;
-            probes[index] = Some(read);
+            assessed[index] = Some(read);
         }
 
         let mut taken = rescue_branches(self.git, &repo.main).await?;
         let mut entries = Vec::with_capacity(repo.worktrees.len());
 
-        for ((listed, state), read) in repo.worktrees.iter().zip(states).zip(probes) {
-            let (state, probe) = match (state, read) {
-                (Some(state), _) => (state, None),
-                (None, Some(read)) => (State::of_probe(listed, &read), read.ok()),
-                (None, None) => unreachable!("every worktree without a state was read"),
+        for (index, read) in assessed.into_iter().enumerate() {
+            let Some((state, probe)) = read else {
+                unreachable!("every worktree was read");
             };
             let rescue_branch = match state.action() {
                 Action::Rescue => {
-                    let name = rescue_name(&listed.path, &taken);
+                    let name = rescue_name(&repo.worktrees[index].path, &taken);
                     taken.insert(name.clone());
                     Some(name)
                 }
-                Action::Keep | Action::Prune | Action::Remove => None,
+                Action::Keep | Action::Prune | Action::Trash => None,
             };
-            entries.push(self.entry(&repo, listed, state, probe.as_ref(), rescue_branch));
+            entries.push(self.entry(&repo, index, state, probe.as_ref(), rescue_branch));
         }
 
         Ok(Plan {
             repository: repo.main.display().to_string(),
             folder: folder(self.home, &repo.main),
-            default_branch: repo
-                .default
-                .as_deref()
-                .map(|name| short_ref(name).to_owned()),
+            default_branch: repo.default_name().map(str::to_owned),
             trash: folder(self.home, &self.trash.items()),
             entries,
         })
@@ -1001,26 +1356,17 @@ impl Tidy<'_> {
     fn entry(
         &self,
         repo: &Repo,
-        listed: &Listed,
+        index: usize,
         state: State,
         probe: Option<&Probe>,
         rescue_branch: Option<String>,
     ) -> Entry {
-        let branch = match &listed.checkout {
-            Checkout::Branch(name) => Some(name.clone()),
-            Checkout::Detached | Checkout::Bare => None,
-        };
-        let delete_branch = if state == State::CleanMerged {
-            branch.clone()
-        } else {
-            None
-        };
-        let action = state.action();
+        let listed = &repo.worktrees[index];
+        let delete_branch = repo.deletable_branch(index, &state);
         let commands = commands(
-            &repo.main,
-            listed,
+            repo,
+            index,
             &state,
-            probe,
             rescue_branch.as_deref(),
             delete_branch.as_deref(),
             &self.trash.items(),
@@ -1029,16 +1375,16 @@ impl Tidy<'_> {
         Entry {
             path: listed.path.display().to_string(),
             folder: folder(self.home, &listed.path),
-            branch,
+            branch: listed.checkout.branch().map(str::to_owned),
             head: listed.head.clone(),
             status_digest: probe.map(|probe| probe.digest.clone()).unwrap_or_default(),
-            reason: state.reason(probe.map(|probe| &probe.untracked), repo.default.as_deref()),
+            reason: state.reason(probe.map(|probe| &probe.untracked), repo.default_name()),
+            action: state.action(),
             state,
-            action,
             uncommitted: probe.map(|probe| Uncommitted {
                 tracked: probe.tracked,
                 untracked: probe.untracked,
-                ignored: probe.ignored,
+                ignored: probe.ignored.unwrap_or_default(),
             }),
             rescue_branch,
             delete_branch,
@@ -1048,9 +1394,10 @@ impl Tidy<'_> {
 
     /// Applies the chosen entries of a plan of the repository `any` is a
     /// worktree of, one at a time, and says what became of each, in the
-    /// order given. `live` tells, when asked, the directories open sessions
-    /// work in. Each entry is read again first and skipped if it no longer
-    /// matches the plan; a skip or a failure stops only its own entry.
+    /// order given. `live` tells, when asked, the directories sessions that
+    /// may be running work in. Each entry is read again first and skipped
+    /// if it no longer matches the plan; a skip or a failure stops only its
+    /// own entry.
     pub async fn apply(
         &self,
         any: &Path,
@@ -1058,88 +1405,69 @@ impl Tidy<'_> {
         live: impl Fn() -> Vec<PathBuf>,
     ) -> Vec<Applied> {
         let _held = APPLYING.lock().await;
-        let mut outcomes: Vec<Option<Outcome>> = vec![None; chosen.len()];
-        // Prunes first: one `git worktree prune` serves them all, and a
-        // removal's own prune would leave them listed as gone.
-        let mut pruning = Vec::new();
-        let mut main = None;
+        // Read once: `any` may be among the worktrees moved away.
+        let main = Repo::read(self.git, any).await.map(|repo| repo.main);
+        let mut applied = Vec::with_capacity(chosen.len());
 
-        for (index, entry) in chosen.iter().enumerate() {
-            if entry.action != Action::Prune {
-                continue;
-            }
-
-            match self.recheck(any, entry, &live).await {
-                Ok(ready) => {
-                    pruning.push(index);
-                    main = Some(ready.repo.main);
-                }
-                Err(skip) => outcomes[index] = Some(skipped(skip)),
-            }
-        }
-
-        if let Some(main) = main {
-            let pruned = prune(self.git, &main).await;
-
-            for index in pruning {
-                outcomes[index] = Some(match &pruned {
-                    Ok(()) => Outcome::Done(Done::default()),
-                    Err(error) => Outcome::Failed {
-                        step: Step::Prune,
+        for entry in chosen {
+            let outcome = match &main {
+                Err(error) => skipped(
+                    Skip::Unreadable {
                         error: error.clone(),
-                        done: Done::default(),
                     },
-                });
-            }
-        }
-
-        for (index, entry) in chosen.iter().enumerate() {
-            outcomes[index] = Some(match entry.action {
-                Action::Prune => continue,
-                Action::Keep => skipped(Skip::Kept {
-                    reason: "it was planned to be kept".to_owned(),
-                }),
-                Action::Remove | Action::Rescue => match self.recheck(any, entry, &live).await {
-                    Ok(ready) => self.carry_out(ready).await,
-                    Err(skip) => skipped(skip),
+                    Done::default(),
+                ),
+                Ok(main) => match entry.action {
+                    Action::Keep => skipped(
+                        Skip::Kept {
+                            reason: "it was planned to be kept".to_owned(),
+                        },
+                        Done::default(),
+                    ),
+                    Action::Prune | Action::Trash | Action::Rescue => {
+                        match self.recheck(main, entry, &live).await {
+                            Ok(ready) => self.carry_out(ready, entry, &live).await,
+                            Err(skip) => skipped(skip, Done::default()),
+                        }
+                    }
                 },
+            };
+            applied.push(Applied {
+                path: entry.path.clone(),
+                outcome,
             });
         }
 
-        chosen
-            .iter()
-            .zip(outcomes)
-            .map(|(entry, outcome)| Applied {
-                path: entry.path.clone(),
-                outcome: outcome
-                    .unwrap_or_else(|| unreachable!("every chosen entry has an outcome")),
-            })
-            .collect()
+        applied
     }
 
     /// Reads the worktree of `entry` afresh and holds it to the plan.
     async fn recheck(
         &self,
-        any: &Path,
+        main: &Path,
         entry: &Chosen,
         live: &impl Fn() -> Vec<PathBuf>,
     ) -> Result<Ready, Skip> {
-        let repo = Repo::read(self.git, any)
+        let repo = Repo::read(self.git, main)
             .await
             .map_err(|error| Skip::Unreadable { error })?;
-        let listed = repo.find(&entry.path).cloned().ok_or(Skip::Gone)?;
-        let main = listed.path == repo.main;
-        let live = is_live(&listed.path, &canonical_all(&live()));
-        let (state, probe) = match State::without_probe(&listed, main, live) {
-            Some(state) => (state, None),
-            None => {
-                let read = probe(self.git, &listed, repo.default.as_deref()).await;
-                (State::of_probe(&listed, &read), read.ok())
-            }
-        };
+        let index = repo.find(&entry.path).ok_or(Skip::Unlisted)?;
+        let listed = &repo.worktrees[index];
+        let live = is_live(&repo.canonical[index], &canonical_all(&live()));
+        let (state, probe) = assess(self.git, &repo, index, live, Ignored::Skip).await;
 
         if state.action() != entry.action {
-            return Err(changed(&state, probe.as_ref(), repo.default.as_deref()));
+            return Err(match state.action() {
+                Action::Keep => Skip::Kept {
+                    reason: state.reason(
+                        probe.as_ref().map(|probe| &probe.untracked),
+                        repo.default_name(),
+                    ),
+                },
+                now @ (Action::Prune | Action::Trash | Action::Rescue) => {
+                    Skip::ActionChanged { now }
+                }
+            });
         }
 
         if listed.head != entry.head {
@@ -1148,81 +1476,157 @@ impl Tidy<'_> {
             });
         }
 
+        let branch = listed.checkout.branch().map(str::to_owned);
+
+        if branch != entry.branch {
+            return Err(Skip::BranchChanged { now: branch });
+        }
+
         let digest = probe.as_ref().map_or("", |probe| probe.digest.as_str());
 
         if digest != entry.status_digest {
             return Err(Skip::StatusChanged);
         }
 
+        let delete_branch = repo.deletable_branch(index, &state);
+
+        if delete_branch != entry.delete_branch {
+            return Err(Skip::DeletionChanged { now: delete_branch });
+        }
+
+        let rescue_branch = match state.action() {
+            Action::Rescue => match planned_rescue(entry.rescue_branch.as_deref(), &listed.path) {
+                Some(name) => Some(name.to_owned()),
+                None => {
+                    return Err(Skip::UnplannedRescueBranch {
+                        name: entry.rescue_branch.clone(),
+                    });
+                }
+            },
+            Action::Keep | Action::Prune | Action::Trash => None,
+        };
+
         Ok(Ready {
             repo,
-            listed,
+            index,
             state,
-            probe,
+            rescue_branch,
+            delete_branch,
         })
     }
 
-    /// Rescues if the state calls for it, then removes.
-    async fn carry_out(&self, ready: Ready) -> Outcome {
+    /// Rescues if the state calls for it, then moves to the Trash the
+    /// folder, if it is there, and the administrative directory, then
+    /// deletes a merged branch.
+    async fn carry_out(
+        &self,
+        ready: Ready,
+        entry: &Chosen,
+        live: &impl Fn() -> Vec<PathBuf>,
+    ) -> Outcome {
         let Ready {
             repo,
-            listed,
+            index,
             state,
-            probe,
+            rescue_branch,
+            delete_branch,
         } = ready;
+        let listed = &repo.worktrees[index];
         let mut done = Done {
-            branch: match &listed.checkout {
-                Checkout::Branch(name) => Some(name.clone()),
-                Checkout::Detached | Checkout::Bare => None,
-            },
+            branch: entry.branch.clone(),
             head: listed.head.clone(),
             ..Done::default()
         };
         let failed = |step: Step, error: String, done: Done| Outcome::Failed { step, error, done };
 
-        if state.action() == Action::Rescue {
-            let (Some(head), Some(probe)) = (listed.head.as_deref(), probe.as_ref()) else {
-                unreachable!("a rescue is planned only for a read worktree with a commit");
+        let Some(admin) = repo.admin[index].as_deref() else {
+            let error = "cannot find its git metadata".to_owned();
+            return failed(Step::TrashMetadata, error, done);
+        };
+
+        let folder_there = listed.prunable.is_none();
+        // Checked before anything changes: a move to another volume fails.
+        let trash_device = match self.trash.prepare() {
+            Ok(device) => device,
+            Err(error) => return failed(Step::Trash, error, done),
+        };
+        let mut sources = vec![(Step::TrashMetadata, admin)];
+
+        if folder_there {
+            sources.push((Step::Trash, &listed.path));
+        }
+
+        for (step, source) in sources {
+            match device(source) {
+                Ok(device) if device == trash_device => {}
+                Ok(_) => {
+                    let error = format!(
+                        "{} is on another volume than the Trash; nothing was moved",
+                        source.display()
+                    );
+                    return failed(step, error, done);
+                }
+                Err(error) => return failed(step, error, done),
+            }
+        }
+
+        if let Some(name) = &rescue_branch {
+            let Some(head) = listed.head.as_deref() else {
+                unreachable!("a rescue is planned only for a worktree with a commit");
             };
 
-            let taken = match rescue_branches(self.git, &repo.main).await {
-                Ok(taken) => taken,
-                Err(error) => return failed(Step::CreateRef, error, done),
-            };
-            let name = rescue_name(&listed.path, &taken);
-            let rescued = rescue(
-                self.git,
-                &repo.main,
-                &listed.path,
-                head,
-                (state == State::Dirty).then_some(probe.index.as_path()),
-                &name,
-            )
-            .await;
+            let scratch = (state == State::Dirty).then_some(admin);
 
-            if let Err(failure) = rescued {
-                return failed(failure.step, failure.error, done);
+            match rescue(self.git, &repo.main, &listed.path, head, scratch, name).await {
+                Ok(commit) => {
+                    tracing::info!(worktree = %listed.path.display(), branch = %name, commit = %commit, "rescued a worktree's work to a branch");
+                    done.rescue_branch = Some(name.clone());
+                    done.rescue_commit = Some(commit);
+                }
+                Err(failure) => return failed(failure.step, failure.error, done),
+            }
+        }
+
+        let now = crate::engine::unix_seconds();
+        let mut metadata_stem = if folder_there {
+            // A session may have started while the rescue ran.
+            if is_live(&repo.canonical[index], &canonical_all(&live())) {
+                let skip = Skip::Kept {
+                    reason: State::Live.reason(None, None),
+                };
+                return skipped(skip, done);
             }
 
-            done.rescue_branch = Some(name);
+            let stem = trash_stem(listed.path.file_name().unwrap_or_default(), now);
+
+            match self.trash.put(&listed.path, &stem, now) {
+                Ok(target) => {
+                    tracing::info!(from = %listed.path.display(), to = %target.display(), "moved a worktree to the Trash");
+                    let name = target.file_name().unwrap_or_default().to_os_string();
+                    done.trashed_to = Some(target.display().to_string());
+                    name
+                }
+                Err(error) => return failed(Step::Trash, error, done),
+            }
+        } else {
+            trash_stem(listed.path.file_name().unwrap_or_default(), now)
+        };
+        metadata_stem.push(METADATA_SUFFIX);
+
+        match self.trash.put(admin, &metadata_stem, now) {
+            Ok(target) => {
+                tracing::info!(from = %admin.display(), to = %target.display(), "moved a worktree's git metadata to the Trash");
+                done.metadata_trashed_to = Some(target.display().to_string());
+            }
+            Err(error) => return failed(Step::TrashMetadata, error, done),
         }
 
-        match self.trash.put(&listed.path, crate::engine::unix_seconds()) {
-            Ok(target) => done.trashed_to = Some(target.display().to_string()),
-            Err(error) => return failed(Step::Trash, error, done),
-        }
-
-        if let Err(error) = prune(self.git, &repo.main).await {
-            return failed(Step::Prune, error, done);
-        }
-
-        if state == State::CleanMerged
-            && let Some(branch) = done.branch.clone()
-        {
+        if let (Some(branch), Some(head)) = (delete_branch, listed.head.as_deref()) {
+            // At the commit the plan saw, which is in the default branch.
             let deleted = git_in(
                 self.git,
                 &repo.main,
-                &["branch", "-d", &branch],
+                &["update-ref", "-d", &format!("refs/heads/{branch}"), head],
                 &[],
                 WRITE_LIMIT,
             )
@@ -1232,6 +1636,7 @@ impl Tidy<'_> {
                 return failed(Step::DeleteBranch, error, done);
             }
 
+            tracing::info!(branch = %branch, commit = %head, "deleted a merged branch");
             done.deleted_branch = true;
         }
 
@@ -1242,85 +1647,64 @@ impl Tidy<'_> {
 /// A chosen entry that still matches its plan, read afresh.
 struct Ready {
     repo: Repo,
-    listed: Listed,
+    index: usize,
     state: State,
-    /// Read for a worktree to remove or rescue.
-    probe: Option<Probe>,
+    rescue_branch: Option<String>,
+    delete_branch: Option<String>,
 }
 
-fn skipped(skip: Skip) -> Outcome {
+fn skipped(skip: Skip, done: Done) -> Outcome {
     Outcome::Skipped {
         why: skip.why(),
         skip,
+        done,
     }
 }
 
-/// Why an entry whose state is now `state` no longer holds.
-fn changed(state: &State, probe: Option<&Probe>, default: Option<&str>) -> Skip {
-    match state.action() {
-        Action::Keep => Skip::Kept {
-            reason: state.reason(probe.map(|probe| &probe.untracked), default),
-        },
-        now @ (Action::Prune | Action::Remove | Action::Rescue) => Skip::ActionChanged { now },
-    }
+/// `name` when it is a rescue branch a plan of the worktree at `dir`
+/// makes: `rescue/<name>` or `rescue/<name>-<number>`.
+fn planned_rescue<'a>(name: Option<&'a str>, dir: &Path) -> Option<&'a str> {
+    let name = name?;
+    let base = rescue_base(dir);
+    let rest = name.strip_prefix(&base)?;
+    let numbered = rest
+        .strip_prefix('-')
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+
+    (rest.is_empty() || numbered).then_some(name)
 }
 
-/// Points the new branch `name` at a commit of what is uncommitted in
-/// `dir`, built with the scratch index `index`, or at `head` when there is
-/// no index because nothing is uncommitted. The update is create-only: it
-/// fails if `name` was taken meanwhile.
+/// Points the new branch `name` at the commit `git stash` would make of
+/// what is uncommitted in `dir`, built from a copy of the index in the
+/// administrative directory `admin`, or at `head` when there is no `admin`
+/// because nothing is uncommitted, and returns that commit. The update is
+/// create-only: it fails if `name` was taken meanwhile.
 async fn rescue(
     git: &Path,
     main: &Path,
     dir: &Path,
     head: &str,
-    index: Option<&Path>,
+    admin: Option<&Path>,
     name: &str,
-) -> Result<(), Failure> {
-    let commit = if let Some(index) = index {
-        let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let message = rescue_message(dir);
-        let made = async {
-            git_in(git, dir, &["read-tree", head], &env, WRITE_LIMIT)
-                .await
-                .map_err(Failure::at(Step::ReadTree))?;
-            git_in(git, dir, &["add", "-A"], &env, WRITE_LIMIT)
-                .await
-                .map_err(Failure::at(Step::AddAll))?;
-            let tree = git_in(git, dir, &["write-tree"], &env, WRITE_LIMIT)
-                .await
-                .map_err(Failure::at(Step::WriteTree))?;
+) -> Result<String, Failure> {
+    let commit = match admin {
+        Some(admin) => {
+            let scratch = scratch_index(admin);
+            let made = stash_commit(git, dir, head, admin, &scratch).await;
 
-            git_in(
-                git,
-                dir,
-                &[
-                    "commit-tree",
-                    "--no-gpg-sign",
-                    tree.trim(),
-                    "-p",
-                    head,
-                    "-m",
-                    &message,
-                ],
-                &[],
-                WRITE_LIMIT,
-            )
-            .await
-            .map_err(Failure::at(Step::CommitTree))
+            for leftover in [scratch.clone(), lock_of(&scratch)] {
+                if let Err(err) = fs::remove_file(&leftover)
+                    && err.kind() != ErrorKind::NotFound
+                {
+                    // Left in the administrative directory, which goes
+                    // to the Trash next.
+                    tracing::warn!(path = %leftover.display(), error = %err, "cannot remove a rescue index");
+                }
+            }
+
+            made?
         }
-        .await;
-
-        if let Err(err) = fs::remove_file(index)
-            && err.kind() != ErrorKind::NotFound
-        {
-            // Left in the administrative directory, which pruning removes.
-            tracing::warn!(path = %index.display(), error = %err, "cannot remove a rescue index");
-        }
-
-        made?.trim().to_owned()
-    } else {
-        head.to_owned()
+        None => head.to_owned(),
     };
     git_in(
         git,
@@ -1332,63 +1716,175 @@ async fn rescue(
     .await
     .map_err(Failure::at(Step::CreateRef))?;
 
-    Ok(())
+    Ok(commit)
+}
+
+/// The commit of the work tree whose second parent, when the index
+/// differs from HEAD, is a commit of the index, as `git stash` makes.
+async fn stash_commit(
+    git: &Path,
+    dir: &Path,
+    head: &str,
+    admin: &Path,
+    scratch: &Path,
+) -> Result<String, Failure> {
+    let index = admin.join("index");
+    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    // A copy keeps what is staged and the index's file stamps, so only
+    // changed files are hashed again.
+    fs::copy(&index, scratch).map_err(|err| Failure {
+        step: Step::CopyIndex,
+        error: format!("cannot copy {}: {err}", index.display()),
+    })?;
+    let index_tree = git_in(git, dir, &["write-tree"], &env, WRITE_LIMIT)
+        .await
+        .map_err(Failure::at(Step::WriteIndexTree))?;
+    let index_tree = index_tree.trim();
+    let head_tree = git_in(
+        git,
+        dir,
+        &["rev-parse", &format!("{head}^{{tree}}")],
+        &[],
+        READ_LIMIT,
+    )
+    .await
+    .map_err(Failure::at(Step::WriteIndexTree))?;
+    let index_commit = if index_tree == head_tree.trim() {
+        None
+    } else {
+        let commit = git_in(
+            git,
+            dir,
+            &[
+                "commit-tree",
+                "--no-gpg-sign",
+                index_tree,
+                "-p",
+                head,
+                "-m",
+                &index_message(dir),
+            ],
+            &[],
+            WRITE_LIMIT,
+        )
+        .await
+        .map_err(Failure::at(Step::CommitIndex))?;
+
+        Some(commit.trim().to_owned())
+    };
+    git_in(git, dir, &["add", "-A"], &env, WRITE_LIMIT)
+        .await
+        .map_err(Failure::at(Step::AddAll))?;
+    let tree = git_in(git, dir, &["write-tree"], &env, WRITE_LIMIT)
+        .await
+        .map_err(Failure::at(Step::WriteTree))?;
+    let message = rescue_message(dir);
+    let mut args = vec!["commit-tree", "--no-gpg-sign", tree.trim(), "-p", head];
+
+    if let Some(index_commit) = &index_commit {
+        args.extend(["-p", index_commit.as_str()]);
+    }
+
+    args.extend(["-m", message.as_str()]);
+    let commit = git_in(git, dir, &args, &[], WRITE_LIMIT)
+        .await
+        .map_err(Failure::at(Step::CommitTree))?;
+
+    Ok(commit.trim().to_owned())
+}
+
+/// A scratch index of its own for each rescue, beside the real one: a
+/// split index finds its shared part there, and a lock a killed rescue
+/// left behind cannot block the next.
+fn scratch_index(admin: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+
+    admin.join(format!(
+        "switchboard-rescue-{}-{nanos}.index",
+        std::process::id()
+    ))
+}
+
+fn lock_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
 fn rescue_message(dir: &Path) -> String {
     format!("Rescue uncommitted work from {}", dir.display())
 }
 
-async fn prune(git: &Path, main: &Path) -> Result<(), String> {
-    git_in(
-        git,
-        main,
-        &["worktree", "prune", "--expire", "now"],
-        &[],
-        WRITE_LIMIT,
-    )
-    .await
-    .map(drop)
+fn index_message(dir: &Path) -> String {
+    format!("Index of {}", dir.display())
 }
 
-/// The exact commands applying an entry runs; `<tree>` and `<commit>`
-/// stand for what the commands before them print.
+/// What applying an entry does; `<…>` stands for what is only known
+/// then.
 fn commands(
-    main: &Path,
-    listed: &Listed,
+    repo: &Repo,
+    index: usize,
     state: &State,
-    probe: Option<&Probe>,
     rescue_branch: Option<&str>,
     delete_branch: Option<&str>,
     trash: &Path,
 ) -> Vec<String> {
+    let listed = &repo.worktrees[index];
     let dir = &listed.path;
-    let prune = shown(None, main, &["worktree", "prune", "--expire", "now"]);
-    let trash_it = format!(
-        "mv {} {}/",
-        shell_quote_arg(&dir.display().to_string()),
-        shell_quote_arg(&trash.display().to_string())
+
+    let Some(admin) = repo.admin[index].as_deref() else {
+        return Vec::new();
+    };
+
+    let quoted = |path: &Path| shell_quote_arg(&path.display().to_string());
+    let name = listed
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let move_folder = format!(
+        "rename without replacing {} {}",
+        quoted(dir),
+        quoted(&trash.join(format!("{name} <date time> UTC")))
     );
+    let move_admin = format!(
+        "rename without replacing {} {}",
+        quoted(admin),
+        quoted(&trash.join(format!("{name} <date time> UTC{METADATA_SUFFIX}")))
+    );
+    let mut out = Vec::new();
 
-    match (state.action(), &listed.head, probe) {
-        (Action::Keep, _, _) => Vec::new(),
-        (Action::Prune, _, _) => vec![prune],
-        (Action::Remove, _, _) => {
-            let mut out = vec![trash_it, prune];
-
-            if let Some(branch) = delete_branch {
-                out.push(shown(None, main, &["branch", "-d", branch]));
-            }
-
-            out
-        }
-        (Action::Rescue, Some(head), Some(probe)) => {
-            let name = format!("refs/heads/{}", rescue_branch.unwrap_or("rescue/<name>"));
-            let mut out = Vec::new();
+    match (state.action(), &listed.head) {
+        (Action::Keep, _) => return out,
+        (Action::Prune, _) => {}
+        (Action::Trash, _) => out.push(move_folder),
+        (Action::Rescue, Some(head)) => {
             let commit = if *state == State::Dirty {
-                let index = Some(probe.index.as_path());
-                let message = rescue_message(dir);
-                out.push(shown(index, dir, &["read-tree", head]));
+                let scratch = admin.join("switchboard-rescue-<pid>-<time>.index");
+                let index = Some(scratch.as_path());
+                out.push(format!(
+                    "cp {} {}",
+                    quoted(&admin.join("index")),
+                    quoted(&scratch)
+                ));
+                out.push(shown(index, dir, &["write-tree"]));
+                out.push(
+                    shown(
+                        None,
+                        dir,
+                        &[
+                            "commit-tree",
+                            "--no-gpg-sign",
+                            "<index tree>",
+                            "-p",
+                            head,
+                            "-m",
+                            &index_message(dir),
+                        ],
+                    ) + "  # when the index differs from HEAD",
+                );
                 out.push(shown(index, dir, &["add", "-A"]));
                 out.push(shown(index, dir, &["write-tree"]));
                 out.push(shown(
@@ -1400,8 +1896,10 @@ fn commands(
                         "<tree>",
                         "-p",
                         head,
+                        "-p",
+                        "<index commit>",
                         "-m",
-                        &message,
+                        &rescue_message(dir),
                     ],
                 ));
 
@@ -1409,15 +1907,29 @@ fn commands(
             } else {
                 head.as_str()
             };
-            out.push(shown(None, main, &["update-ref", &name, commit, ""]));
-            out.push(trash_it);
-            out.push(prune);
-            out
+            let name = format!("refs/heads/{}", rescue_branch.unwrap_or("rescue/<name>"));
+            out.push(shown(None, &repo.main, &["update-ref", &name, commit, ""]));
+
+            if listed.prunable.is_none() {
+                out.push(move_folder);
+            }
         }
-        (Action::Rescue, _, _) => {
-            unreachable!("a rescue is planned only for a read worktree with a commit")
+        (Action::Rescue, None) => {
+            unreachable!("a rescue is planned only for a worktree with a commit")
         }
     }
+
+    out.push(move_admin);
+
+    if let (Some(branch), Some(head)) = (delete_branch, &listed.head) {
+        out.push(shown(
+            None,
+            &repo.main,
+            &["update-ref", "-d", &format!("refs/heads/{branch}"), head],
+        ));
+    }
+
+    out
 }
 
 fn shown(index: Option<&Path>, dir: &Path, args: &[&str]) -> String {
@@ -1458,12 +1970,16 @@ async fn rescue_branches(git: &Path, main: &Path) -> Result<BTreeSet<String>, St
         .collect())
 }
 
-/// `rescue/<directory name>`, with a number after it when that is taken.
-fn rescue_name(dir: &Path, taken: &BTreeSet<String>) -> String {
-    let base = format!(
+fn rescue_base(dir: &Path) -> String {
+    format!(
         "rescue/{}",
         ref_component(dir.file_name().unwrap_or_default())
-    );
+    )
+}
+
+/// `rescue/<directory name>`, with a number after it when that is taken.
+fn rescue_name(dir: &Path, taken: &BTreeSet<String>) -> String {
+    let base = rescue_base(dir);
 
     if !taken.contains(&base) {
         return base;
@@ -1489,7 +2005,7 @@ fn ref_component(name: &OsStr) -> String {
     let mut out = String::new();
 
     for ch in name.to_string_lossy().chars() {
-        let ch = if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+        let ch = if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
             ch
         } else {
             '-'
@@ -1560,10 +2076,10 @@ fn canonical(dir: &Path) -> PathBuf {
     fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
 }
 
-/// Whether a session works in `dir` or below it.
+/// Whether a session works in the worktree at the canonical `dir` or below
+/// it.
 fn is_live(dir: &Path, live: &[PathBuf]) -> bool {
-    let dir = canonical(dir);
-    live.iter().any(|open| open.starts_with(&dir))
+    live.iter().any(|open| open.starts_with(dir))
 }
 
 fn folder(home: &Path, path: &Path) -> String {
@@ -1576,6 +2092,7 @@ fn folder(home: &Path, path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::process::Command;
 
@@ -1611,10 +2128,23 @@ mod tests {
             .arg("-C")
             .arg(dir)
             .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .unwrap()
             .status
             .success()
+    }
+
+    fn admin_of(worktree: &Path) -> PathBuf {
+        PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    fn make_big(dir: &Path) {
+        // Sparse: its size is what is on record, not what is written.
+        fs::File::create(dir.join("model.bin"))
+            .unwrap()
+            .set_len(UNTRACKED_FILE_CAP + 1)
+            .unwrap();
     }
 
     impl World {
@@ -1654,6 +2184,13 @@ mod tests {
             path
         }
 
+        /// A worktree whose directory went missing.
+        fn gone(&self, name: &str, how: &[&str]) -> PathBuf {
+            let path = self.worktree(name, how);
+            fs::rename(&path, self.root().join(format!("{name}-moved-away"))).unwrap();
+            path
+        }
+
         fn tidy(&self) -> Tidy<'_> {
             Tidy {
                 git: Path::new("git"),
@@ -1670,11 +2207,17 @@ mod tests {
             self.tidy().apply(&self.repo(), chosen, Vec::new).await
         }
 
+        /// What `git worktree list` says, a line per worktree.
         fn listed(&self) -> Vec<String> {
             git(&self.repo(), &["worktree", "list", "--porcelain"])
-                .lines()
-                .filter_map(|line| line.strip_prefix("worktree "))
-                .map(str::to_owned)
+                .split("\n\n")
+                .map(|record| {
+                    record
+                        .lines()
+                        .filter(|line| !line.starts_with("HEAD "))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
                 .collect()
         }
     }
@@ -1692,6 +2235,9 @@ mod tests {
             head: entry.head.clone(),
             status_digest: entry.status_digest.clone(),
             action: entry.action,
+            branch: entry.branch.clone(),
+            delete_branch: entry.delete_branch.clone(),
+            rescue_branch: entry.rescue_branch.clone(),
         }
     }
 
@@ -1725,9 +2271,11 @@ mod tests {
             ],
         );
         let live = world.worktree("live", &["-b", "live"]);
-        let gone = world.worktree("gone", &["-b", "gone"]);
-        fs::rename(&gone, world.root().join("moved-away")).unwrap();
-        let merged = world.worktree("merged", &["-b", "merged"]);
+        world.gone("gone", &["-b", "gone"]);
+        let loose = world.worktree("gone-loose", &["--detach", "main"]);
+        git(&loose, &["commit", "-q", "--allow-empty", "-m", "loose"]);
+        fs::rename(&loose, world.root().join("gone-loose-moved-away")).unwrap();
+        world.worktree("merged", &["-b", "merged"]);
         let unmerged = world.worktree("unmerged", &["-b", "unmerged"]);
         git(&unmerged, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
         world.worktree("contained", &["--detach", "main"]);
@@ -1737,51 +2285,112 @@ mod tests {
         fs::write(tracked.join("README.md"), "changed\n").unwrap();
         let untracked = world.worktree("untracked", &["-b", "untracked"]);
         fs::write(untracked.join("notes.txt"), "new\n").unwrap();
-        let big = world.worktree("big", &["-b", "big"]);
-        // Sparse: its size is what is on record, not what is written.
-        fs::File::create(big.join("model.bin"))
-            .unwrap()
-            .set_len(UNTRACKED_FILE_CAP + 1)
-            .unwrap();
+        make_big(&world.worktree("big", &["-b", "big"]));
+        let outer = world.worktree("outer", &["-b", "outer"]);
+        let inner = outer.join("inner");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                inner.to_str().unwrap(),
+                "-b",
+                "inner",
+            ],
+        );
+        let merging = world.worktree("merging", &["-b", "merging"]);
+        git(
+            &merging,
+            &["merge", "-q", "--no-ff", "--no-commit", "unmerged"],
+        );
+        let conflicted = world.worktree("conflicted", &["-b", "conflicted"]);
+        fs::write(conflicted.join("README.md"), "mine\n").unwrap();
+        git(&conflicted, &["stash", "-q"]);
+        fs::write(conflicted.join("README.md"), "theirs\n").unwrap();
+        git(&conflicted, &["commit", "-q", "-am", "theirs"]);
+        assert!(
+            !succeeds(&conflicted, &["stash", "pop", "-q"]),
+            "the stash applies cleanly"
+        );
 
         let plan = world.plan(&[live.join("src")]).await;
 
-        let states: BTreeMap<&str, (State, Action)> = plan
+        let states: BTreeMap<String, (State, Action)> = plan
             .entries
             .iter()
-            .filter(|entry| Path::new(&entry.path) != gone)
             .map(|entry| {
                 let name = Path::new(&entry.path)
                     .file_name()
                     .unwrap()
                     .to_str()
                     .unwrap();
+                let state = match &entry.state {
+                    State::Prunable { .. } => State::Prunable {
+                        reason: String::new(),
+                    },
+                    State::PrunableOrphan { .. } => State::PrunableOrphan {
+                        reason: String::new(),
+                    },
+                    other => other.clone(),
+                };
 
-                (name, (entry.state.clone(), entry.action))
+                (name.to_owned(), (state, entry.action))
             })
             .collect();
-        let locked_state = State::Locked {
-            reason: "on a stick".to_owned(),
-        };
-        let expected = BTreeMap::from([
-            ("repo", (State::Main, Action::Keep)),
-            ("locked", (locked_state, Action::Keep)),
-            ("live", (State::Live, Action::Keep)),
-            ("merged", (State::CleanMerged, Action::Remove)),
-            ("unmerged", (State::CleanUnmerged, Action::Remove)),
-            ("contained", (State::CleanContained, Action::Remove)),
-            ("orphan", (State::CleanOrphan, Action::Rescue)),
-            ("tracked", (State::Dirty, Action::Rescue)),
-            ("untracked", (State::Dirty, Action::Rescue)),
-            ("big", (State::TooLarge, Action::Keep)),
-        ]);
+        let expected: BTreeMap<String, (State, Action)> = [
+            ("repo", State::Main, Action::Keep),
+            (
+                "locked",
+                State::Locked {
+                    reason: "on a stick".to_owned(),
+                },
+                Action::Keep,
+            ),
+            ("live", State::Live, Action::Keep),
+            (
+                "gone",
+                State::Prunable {
+                    reason: String::new(),
+                },
+                Action::Prune,
+            ),
+            (
+                "gone-loose",
+                State::PrunableOrphan {
+                    reason: String::new(),
+                },
+                Action::Rescue,
+            ),
+            ("merged", State::CleanMerged, Action::Trash),
+            ("unmerged", State::CleanUnmerged, Action::Trash),
+            ("contained", State::CleanContained, Action::Trash),
+            ("orphan", State::CleanOrphan, Action::Rescue),
+            ("tracked", State::Dirty, Action::Rescue),
+            ("untracked", State::Dirty, Action::Rescue),
+            ("big", State::TooLarge, Action::Keep),
+            (
+                "outer",
+                State::Nested {
+                    inner: inner.display().to_string(),
+                },
+                Action::Keep,
+            ),
+            ("inner", State::CleanMerged, Action::Trash),
+            (
+                "merging",
+                State::InProgress {
+                    operation: "a merge".to_owned(),
+                },
+                Action::Keep,
+            ),
+            ("conflicted", State::Unmerged, Action::Keep),
+        ]
+        .into_iter()
+        .map(|(name, state, action)| (name.to_owned(), (state, action)))
+        .collect();
         assert_eq!(states, expected);
-        let gone_entry = entry(&plan, &gone);
-        assert!(
-            matches!(gone_entry.state, State::Prunable { .. }),
-            "{gone_entry:?}"
-        );
-        assert_eq!(gone_entry.action, Action::Prune);
+        let merged = world.root().join("merged");
         assert_eq!(
             entry(&plan, &merged).delete_branch.as_deref(),
             Some("merged")
@@ -1797,6 +2406,73 @@ mod tests {
             (0, 1)
         );
         assert_eq!(plan.default_branch.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_whose_submodules_live_in_its_git_metadata_is_kept() {
+        let world = World::new();
+        let source = world.root().join("library");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "lib",
+            ],
+        );
+        let repo = world.repo();
+        git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                "lib",
+            ],
+        );
+        git(&repo, &["commit", "-q", "-m", "add lib"]);
+        let linked = world.worktree("linked", &["-b", "linked"]);
+        git(
+            &linked,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+            ],
+        );
+        git(
+            &linked.join("lib"),
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "only here",
+            ],
+        );
+
+        let plan = world.plan(&[]).await;
+
+        assert_eq!(entry(&plan, &linked).state, State::Submodules);
+        assert_eq!(entry(&plan, &linked).action, Action::Keep);
     }
 
     #[tokio::test]
@@ -1827,11 +2503,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_clean_merged_worktree_goes_to_the_trash_with_its_ignored_files_and_its_branch_is_deleted()
+    async fn a_clean_merged_worktree_and_its_metadata_go_to_the_trash_and_only_its_branch_is_deleted()
      {
         let world = World::new();
         let merged = world.worktree("merged", &["-b", "merged"]);
         fs::write(merged.join("local.env"), "SECRET=1\n").unwrap();
+        let gone = world.gone("gone", &["-b", "gone"]);
         let plan = world.plan(&[]).await;
         let planned = entry(&plan, &merged);
         assert_eq!(planned.uncommitted.as_ref().unwrap().ignored.files, 1);
@@ -1848,21 +2525,84 @@ mod tests {
             fs::read_to_string(trashed.join("local.env")).unwrap(),
             "SECRET=1\n"
         );
+        let metadata = PathBuf::from(did.metadata_trashed_to.as_deref().unwrap());
+        assert_eq!(
+            metadata.file_name().unwrap().to_str().unwrap(),
+            format!(
+                "{}{METADATA_SUFFIX}",
+                trashed.file_name().unwrap().to_str().unwrap()
+            )
+        );
+        assert!(metadata.join("HEAD").exists());
         assert!(!merged.exists());
         assert!(did.deleted_branch);
         assert!(!succeeds(
             &world.repo(),
             &["rev-parse", "--verify", "refs/heads/merged"]
         ));
-        assert_eq!(world.listed(), [world.repo().display().to_string()]);
+        let listed = world.listed();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(
+            listed[1].starts_with(&format!(
+                "worktree {} branch refs/heads/gone prunable",
+                gone.display()
+            )),
+            "an unchosen record was touched: {listed:?}"
+        );
     }
 
     #[tokio::test]
-    async fn a_dirty_worktree_is_rescued_to_a_branch_before_it_goes_to_the_trash() {
+    async fn moving_the_folder_and_its_metadata_back_restores_a_trashed_worktree() {
+        let world = World::new();
+        let kept = world.worktree("kept", &["-b", "kept"]);
+        git(&kept, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        let admin = admin_of(&kept);
+        let plan = world.plan(&[]).await;
+
+        let applied = world.apply(&[chosen(entry(&plan, &kept))]).await;
+
+        let did = done(&applied[0]);
+        assert!(!did.deleted_branch);
+        fs::rename(did.trashed_to.as_deref().unwrap(), &kept).unwrap();
+        fs::rename(did.metadata_trashed_to.as_deref().unwrap(), &admin).unwrap();
+        assert_eq!(git(&kept, &["symbolic-ref", "--short", "HEAD"]), "kept");
+        assert_eq!(git(&kept, &["status", "--porcelain"]), "");
+        let listed = world.listed();
+        assert_eq!(
+            listed[1],
+            format!("worktree {} branch refs/heads/kept", kept.display())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_linked_worktree_on_the_default_branch_goes_without_deleting_it() {
+        let world = World::new();
+        git(&world.repo(), &["switch", "-q", "-c", "elsewhere"]);
+        let on_main = world.worktree("on-main", &["main"]);
+        let plan = world.plan(&[]).await;
+        let planned = entry(&plan, &on_main);
+        assert_eq!(
+            (&planned.state, &planned.delete_branch),
+            (&State::CleanMerged, &None)
+        );
+
+        let applied = world.apply(&[chosen(planned)]).await;
+
+        assert!(!done(&applied[0]).deleted_branch);
+        assert!(succeeds(
+            &world.repo(),
+            &["rev-parse", "--verify", "refs/heads/main"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_rescue_commits_the_staged_and_the_working_versions_as_git_stash_does() {
         let world = World::new();
         let dirty = world.worktree("dirty", &["-b", "dirty"]);
         let before = git(&dirty, &["rev-parse", "HEAD"]);
-        fs::write(dirty.join("README.md"), "changed\n").unwrap();
+        fs::write(dirty.join("README.md"), "staged\n").unwrap();
+        git(&dirty, &["add", "README.md"]);
+        fs::write(dirty.join("README.md"), "worktree\n").unwrap();
         fs::write(dirty.join("notes.txt"), "new\n").unwrap();
         fs::write(dirty.join("local.env"), "SECRET=1\n").unwrap();
         let plan = world.plan(&[]).await;
@@ -1874,14 +2614,19 @@ mod tests {
         let did = done(&applied[0]);
         assert_eq!(did.rescue_branch.as_deref(), Some("rescue/dirty"));
         let repo = world.repo();
-        assert_eq!(git(&repo, &["show", "rescue/dirty:README.md"]), "changed");
+        assert_eq!(git(&repo, &["show", "rescue/dirty:README.md"]), "worktree");
+        assert_eq!(git(&repo, &["show", "rescue/dirty^2:README.md"]), "staged");
         assert_eq!(git(&repo, &["show", "rescue/dirty:notes.txt"]), "new");
         assert!(!succeeds(
             &repo,
             &["cat-file", "-e", "rescue/dirty:local.env"]
         ));
-        assert_eq!(git(&repo, &["rev-parse", "rescue/dirty^"]), before);
+        assert_eq!(git(&repo, &["rev-parse", "rescue/dirty^1"]), before);
         assert_eq!(git(&repo, &["rev-parse", "dirty"]), before);
+        assert_eq!(
+            did.rescue_commit.as_deref(),
+            Some(git(&repo, &["rev-parse", "rescue/dirty"]).as_str())
+        );
         let trashed = PathBuf::from(did.trashed_to.as_deref().unwrap());
         assert_eq!(
             fs::read_to_string(trashed.join("local.env")).unwrap(),
@@ -1891,16 +2636,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_move_leaves_the_rescued_worktree_with_its_branch_and_index_as_they_were() {
-        let mut world = World::new();
+    async fn a_session_that_starts_during_a_rescue_keeps_the_worktree_as_it_was() {
+        let world = World::new();
         let dirty = world.worktree("dirty", &["-b", "dirty"]);
         fs::write(dirty.join("staged.txt"), "staged\n").unwrap();
         git(&dirty, &["add", "staged.txt"]);
         fs::write(dirty.join("README.md"), "changed\n").unwrap();
-        let index = admin_dir(&dirty).unwrap().join("index");
+        let index = admin_of(&dirty).join("index");
         let index_before = fs::read(&index).unwrap();
         let status_before = git(&dirty, &["status", "--porcelain"]);
         let head_before = git(&dirty, &["rev-parse", "HEAD"]);
+        let plan = world.plan(&[]).await;
+        let asked = Cell::new(0);
+        // Not live when checked before the rescue, live after it.
+        let live = || {
+            asked.set(asked.get() + 1);
+            if asked.get() > 1 {
+                vec![dirty.clone()]
+            } else {
+                Vec::new()
+            }
+        };
+
+        let applied = world
+            .tidy()
+            .apply(&world.repo(), &[chosen(entry(&plan, &dirty))], live)
+            .await;
+
+        match &applied[0].outcome {
+            Outcome::Skipped {
+                skip: Skip::Kept { .. },
+                done,
+                ..
+            } => {
+                assert_eq!(done.rescue_branch.as_deref(), Some("rescue/dirty"));
+                assert_eq!(done.trashed_to, None);
+            }
+            other => panic!("the worktree was not kept: {other:?}"),
+        }
+
+        assert!(dirty.exists());
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+        assert_eq!(git(&dirty, &["status", "--porcelain"]), status_before);
+        assert_eq!(git(&dirty, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(git(&dirty, &["symbolic-ref", "HEAD"]), "refs/heads/dirty");
+        assert_eq!(
+            git(&world.repo(), &["show", "rescue/dirty^2:staged.txt"]),
+            "staged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trash_that_cannot_be_used_stops_the_entry_before_anything_changes() {
+        let mut world = World::new();
+        let dirty = world.worktree("dirty", &["-b", "dirty"]);
+        fs::write(dirty.join("README.md"), "changed\n").unwrap();
         let blocked = world.root().join("not-a-dir");
         fs::write(&blocked, "").unwrap();
         world.trash = Trash::Folder(blocked);
@@ -1911,19 +2701,33 @@ mod tests {
         match &applied[0].outcome {
             Outcome::Failed { step, done, .. } => {
                 assert_eq!(*step, Step::Trash);
-                assert_eq!(done.rescue_branch.as_deref(), Some("rescue/dirty"));
+                assert_eq!(done.rescue_branch, None);
             }
-            other => panic!("the move did not fail: {other:?}"),
+            other => panic!("the entry did not fail: {other:?}"),
         }
 
         assert!(dirty.exists());
-        assert_eq!(fs::read(&index).unwrap(), index_before);
-        assert_eq!(git(&dirty, &["status", "--porcelain"]), status_before);
-        assert_eq!(git(&dirty, &["rev-parse", "HEAD"]), head_before);
-        assert_eq!(git(&dirty, &["symbolic-ref", "HEAD"]), "refs/heads/dirty");
+        assert!(!succeeds(
+            &world.repo(),
+            &["rev-parse", "--verify", "refs/heads/rescue/dirty"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lock_a_killed_rescue_left_does_not_block_the_next() {
+        let world = World::new();
+        let dirty = world.worktree("dirty", &["-b", "dirty"]);
+        fs::write(dirty.join("notes.txt"), "new\n").unwrap();
+        let admin = admin_of(&dirty);
+        fs::write(admin.join("switchboard-rescue-1-1.index"), "").unwrap();
+        fs::write(admin.join("switchboard-rescue-1-1.index.lock"), "").unwrap();
+        let plan = world.plan(&[]).await;
+
+        let applied = world.apply(&[chosen(entry(&plan, &dirty))]).await;
+
         assert_eq!(
-            git(&world.repo(), &["show", "rescue/dirty:staged.txt"]),
-            "staged"
+            done(&applied[0]).rescue_branch.as_deref(),
+            Some("rescue/dirty")
         );
     }
 
@@ -1964,24 +2768,18 @@ mod tests {
         let locked = world.worktree("locked", &["-b", "locked"]);
         git(&repo, &["worktree", "lock", locked.to_str().unwrap()]);
         let big = world.worktree("big", &["-b", "big"]);
-        fs::File::create(big.join("model.bin"))
-            .unwrap()
-            .set_len(UNTRACKED_FILE_CAP + 1)
-            .unwrap();
+        make_big(&big);
         let busy = world.worktree("busy", &["-b", "busy"]);
         let plan = world.plan(&[]).await;
         // As a page might send them, asking for what the plan kept.
-        let forged = |path: &Path, action: Action| {
-            let planned = entry(&plan, path);
-
-            Chosen {
-                action,
-                ..chosen(planned)
-            }
+        let forged = |path: &Path, action: Action| Chosen {
+            action,
+            rescue_branch: Some("rescue/big".to_owned()),
+            ..chosen(entry(&plan, path))
         };
         let chosen = [
-            forged(&repo, Action::Remove),
-            forged(&locked, Action::Remove),
+            forged(&repo, Action::Trash),
+            forged(&locked, Action::Trash),
             forged(&big, Action::Rescue),
             chosen(entry(&plan, &busy)),
         ];
@@ -1998,6 +2796,21 @@ mod tests {
         for dir in [&repo, &locked, &big, &busy] {
             assert!(dir.exists(), "{} was moved", dir.display());
         }
+    }
+
+    #[tokio::test]
+    async fn an_apply_named_by_a_worktree_it_moves_away_still_applies_the_rest() {
+        let world = World::new();
+        let first = world.worktree("first", &["-b", "first"]);
+        let second = world.worktree("second", &["-b", "second"]);
+        let plan = world.plan(&[]).await;
+        let chosen = [chosen(entry(&plan, &first)), chosen(entry(&plan, &second))];
+
+        let applied = world.tidy().apply(&first, &chosen, Vec::new).await;
+
+        done(&applied[0]);
+        done(&applied[1]);
+        assert!(!second.exists());
     }
 
     #[tokio::test]
@@ -2021,34 +2834,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worktree_whose_directory_is_gone_has_its_record_pruned() {
+    async fn a_missing_directory_has_its_record_moved_to_the_trash_and_a_loose_commit_rescued() {
         let world = World::new();
-        let gone = world.worktree("gone", &["-b", "gone"]);
-        fs::rename(&gone, world.root().join("moved-away")).unwrap();
+        let gone = world.gone("gone", &["-b", "gone"]);
+        let loose = world.worktree("loose", &["--detach", "main"]);
+        git(&loose, &["commit", "-q", "--allow-empty", "-m", "loose"]);
+        let commit = git(&loose, &["rev-parse", "HEAD"]);
+        fs::rename(&loose, world.root().join("loose-moved-away")).unwrap();
         let plan = world.plan(&[]).await;
+        assert_eq!(entry(&plan, &loose).action, Action::Rescue);
 
-        let applied = world.apply(&[chosen(entry(&plan, &gone))]).await;
+        let applied = world
+            .apply(&[chosen(entry(&plan, &gone)), chosen(entry(&plan, &loose))])
+            .await;
 
-        done(&applied[0]);
-        assert_eq!(world.listed(), [world.repo().display().to_string()]);
+        for applied in &applied {
+            let did = done(applied);
+            assert!(
+                PathBuf::from(did.metadata_trashed_to.as_deref().unwrap())
+                    .join("HEAD")
+                    .exists()
+            );
+            assert_eq!(did.trashed_to, None);
+        }
+
+        assert_eq!(git(&world.repo(), &["rev-parse", "rescue/loose"]), commit);
+        assert_eq!(world.listed().len(), 1);
     }
 
     #[tokio::test]
-    async fn an_xdg_trash_records_where_each_worktree_came_from() {
+    async fn an_xdg_trash_records_where_each_item_came_from() {
         let mut world = World::new();
         let trash = world.root().join("xdg-trash");
         world.trash = Trash::Xdg(trash.clone());
         let merged = world.worktree("with space", &["-b", "merged"]);
+        let admin = admin_of(&merged);
         let plan = world.plan(&[]).await;
 
         let applied = world.apply(&[chosen(entry(&plan, &merged))]).await;
 
-        let trashed = PathBuf::from(done(&applied[0]).trashed_to.as_deref().unwrap());
-        assert_eq!(trashed.parent(), Some(trash.join("files").as_path()));
-        let mut info_name = trashed.file_name().unwrap().to_os_string();
-        info_name.push(".trashinfo");
-        let info = fs::read_to_string(trash.join("info").join(info_name)).unwrap();
-        let origin = merged.display().to_string().replace(' ', "%20");
-        assert!(info.contains(&format!("\nPath={origin}\n")), "{info}");
+        let did = done(&applied[0]);
+
+        for (item, origin) in [
+            (&did.trashed_to, &merged),
+            (&did.metadata_trashed_to, &admin),
+        ] {
+            let item = PathBuf::from(item.as_deref().unwrap());
+            assert_eq!(item.parent(), Some(trash.join("files").as_path()));
+            let mut info_name = item.file_name().unwrap().to_os_string();
+            info_name.push(".trashinfo");
+            let info = fs::read_to_string(trash.join("info").join(info_name)).unwrap();
+            let origin = origin.display().to_string().replace(' ', "%20");
+            assert!(info.contains(&format!("\nPath={origin}\n")), "{info}");
+            let date = info
+                .lines()
+                .find_map(|line| line.strip_prefix("DeletionDate="))
+                .unwrap();
+            assert_eq!((date.len(), &date[10..11]), (19, "T"), "{date}");
+        }
     }
 }
