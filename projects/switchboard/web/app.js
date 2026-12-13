@@ -80,7 +80,7 @@ const COMMAND_TITLES = {
   "sidebar.reviews": "Work to read, and PRs awaiting my review",
   "sidebar.objects": "Objects (Slack, Issues, Worktrees, Artifacts)",
   "sidebar.watches": "Watches & Reactions sidebar",
-  "notify.toggle": "Turn notifications on or off",
+  "notifications.toggle": "Turn notifications on or off",
   "sidebar.overlaps": "Overlaps, in the Triage Inbox",
   "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
@@ -191,7 +191,7 @@ const DEFAULT_KEYMAP = {
     "v h": "view.home",
     "v m": "view.workspace",
     "v g": "view.topology",
-    N: "notify.toggle",
+    N: "notifications.toggle",
     "?": "help.toggle",
   },
 };
@@ -1137,9 +1137,14 @@ function inboxNeeds(inbox) {
   const parts = [
     sessions.size > 0 && `${plural(sessions.size, "session")} need${sessions.size === 1 ? "s" : ""} you`,
     other > 0 && plural(other, "other item"),
-    prs > 0 && `${plural(prs, "pull request")} need${prs === 1 ? "s" : ""} attention`,
+    prs > 0 && `${plural(prs, "pull request")} to look at`,
   ].filter(Boolean);
   return { you, prs, summary: parts.length > 0 ? parts.join(" · ") : "Inbox zero" };
+}
+
+/** The Inbox's count: what needs you, or failing that the PRs to look at. */
+function inboxBadge(needs) {
+  return String(needs.you > 0 ? needs.you : needs.prs);
 }
 
 /** How many live sessions wait on you: for a reply, or to grant a permission. */
@@ -1194,7 +1199,7 @@ function updateModeBar() {
 
     const ci = $("count-inbox");
     if (ci) {
-      ci.textContent = String(needs.you > 0 ? needs.you : needs.prs);
+      ci.textContent = inboxBadge(needs);
       ci.title = needs.summary;
       ci.classList.toggle("has-warn", needs.you > 0);
     }
@@ -8903,7 +8908,7 @@ const HELP_GROUPS = [
   ["Lists", ["sidebar.", "inbox."]],
   ["Sessions", ["mode.insert", "mode.steer", "acp.", "mark.", "batch.", "workstream.", "group.", "watch."]],
   ["Review", ["review."]],
-  ["Menus", ["mode.leader", "help."]],
+  ["Menus", ["mode.leader", "help.", "notifications."]],
 ];
 
 /** Keys that only mean something in one place, so no keymap binds them. */
@@ -8983,7 +8988,7 @@ function openHelpSheet() {
 function wkCommandBadge(cmd) {
   const g = state.graph;
   if (!g) return null;
-  if (cmd === "sidebar.inbox") return String((g.inbox ?? []).length);
+  if (cmd === "sidebar.inbox") return inboxBadge(inboxNeeds(g.inbox));
   if (cmd === "sidebar.sessions") return String(g.sessions.filter((s) => !s.supersededBy).length);
   if (cmd === "sidebar.prs") return String(filterMyPrs(g).length);
   if (cmd === "sidebar.reviews") {
@@ -9280,7 +9285,7 @@ function executeCommand(cmd) {
     case "sidebar.watches":
       setRailMode("watches");
       break;
-    case "notify.toggle":
+    case "notifications.toggle":
       void toggleNotifications();
       break;
     case "inbox.snooze":
@@ -9915,6 +9920,7 @@ const HOME_COMMANDS = new Set([
   "picker.sessions",
   "picker.objects",
   "help.toggle",
+  "notifications.toggle",
   "acp.spawn",
   "watch.add",
   "workstream.new",
@@ -10692,57 +10698,43 @@ function setGraphStatus(text) {
 }
 
 /**
- * Web notifications for what newly needs the user, from the daemon's
- * `attention` list. switchboard-desktop posts native ones itself, so the page
- * stays quiet there. The keys listed when the page first sees a graph, and
- * first again after losing the daemon, are taken as known: a restart of
- * either side must not replay old alerts. A key stays known for a day after
- * it was last listed, so one that drops out and comes back alerts once.
+ * Web notifications for the daemon's `alerts`. The daemon decides what is
+ * new: each alert's `at` is when it first listed that reason, kept across its
+ * restarts. The page only remembers the newest graph time it has seen and
+ * shows the alerts listed after it, so a restart of either side replays
+ * nothing and a lost connection loses nothing. The Switchboard app posts
+ * native notifications itself, so the page stays quiet inside it.
  */
 const NOTIFY_PREF = "switchboard.notifications";
-const ATTENTION_MEMORY_MS = 24 * 60 * 60 * 1000;
-const ATTENTION_KEYS_MAX = 2000;
-/** Attention key to when it was last listed, in Unix ms. */
-const attentionSeen = new Map();
-let attentionBaselined = false;
+/** `generatedAt` of the newest graph seen; null until the first one. */
+let alertsMark = null;
 
 function insideDesktopApp() {
   return typeof navigator !== "undefined" && /\bSwitchboardDesktop\//.test(navigator.userAgent ?? "");
 }
 
-function notificationsSupported() {
+/** Whether this page posts notifications: a browser that can, not the app. */
+function pageNotifies() {
   return typeof Notification !== "undefined" && !insideDesktopApp();
 }
 
 function notificationsWanted() {
-  return (
-    notificationsSupported() &&
-    Notification.permission === "granted" &&
-    globalThis.localStorage?.getItem(NOTIFY_PREF) !== "off"
-  );
+  return pageNotifies() && Notification.permission === "granted" && globalThis.localStorage?.getItem(NOTIFY_PREF) !== "off";
 }
 
-function noteAttention(graph) {
-  const items = graph.attention ?? [];
-  const now = Date.now();
-  const fresh = attentionBaselined ? items.filter((item) => !attentionSeen.has(item.key)) : [];
-  attentionBaselined = true;
-  for (const item of items) attentionSeen.set(item.key, now);
-  for (const [key, at] of attentionSeen) {
-    if (now - at > ATTENTION_MEMORY_MS) attentionSeen.delete(key);
-  }
-  if (attentionSeen.size > ATTENTION_KEYS_MAX) {
-    const oldest = [...attentionSeen].sort((a, b) => a[1] - b[1]);
-    for (const [key] of oldest.slice(0, attentionSeen.size - ATTENTION_KEYS_MAX)) attentionSeen.delete(key);
-  }
-  if (!notificationsWanted()) return;
-  const showing = currentTarget();
-  for (const item of fresh) {
-    if (document.hasFocus?.() && showing?.type === "session" && showing.id === item.session) continue;
-    const note = new Notification(item.title, { body: item.detail, tag: item.key });
+function noteAlerts(graph) {
+  const mark = alertsMark;
+  alertsMark = Math.max(mark ?? 0, graph.generatedAt ?? 0);
+  if (mark === null || !Array.isArray(graph.alerts) || !notificationsWanted()) return;
+  // No notification for the session the user is looking at.
+  const showing =
+    document.hasFocus?.() && state.view === "workspace" && state.slot.target?.type === "session" ? state.slot.target.id : null;
+  for (const alert of graph.alerts) {
+    if (!(alert.at > mark) || alert.session === showing) continue;
+    const note = new Notification(alert.title, { body: alert.detail ?? "", tag: alert.key });
     note.onclick = () => {
       globalThis.focus?.();
-      openTarget({ type: "session", id: item.session, scope: "live" });
+      openTarget({ type: "session", id: alert.session, scope: "live" });
       note.close();
     };
   }
@@ -10750,11 +10742,11 @@ function noteAttention(graph) {
 
 /** Turns web notifications on (asking the browser once) or off. */
 async function toggleNotifications() {
-  if (!notificationsSupported()) {
+  if (!pageNotifies()) {
     showNotice(
       "notify",
       insideDesktopApp()
-        ? "switchboard-desktop shows notifications itself; turn them off in its menu."
+        ? "The Switchboard app shows notifications itself; turn them off under Switchboard > Notifications."
         : "This browser cannot show notifications.",
       { ttl: 6000 },
     );
@@ -10787,7 +10779,6 @@ async function loadGraph() {
   } catch {
     if (seq === state.graphLoadSeq) {
       state.offline = true;
-      attentionBaselined = false;
       setGraphStatus("Reconnecting to daemon…");
       showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     }
@@ -10820,7 +10811,7 @@ async function loadGraph() {
   clearNotice("connection");
   const beforeHist = state.graph?.historyCount;
   state.graph = nextGraph;
-  noteAttention(nextGraph);
+  noteAlerts(nextGraph);
   if (
     !state.folded.has("sec:history") &&
     beforeHist !== undefined &&
@@ -11127,7 +11118,6 @@ function connectEvents() {
     if (eventSource !== events) return;
     sseHadDisconnect = true;
     state.offline = true;
-    attentionBaselined = false;
     if ($("status")) $("status").textContent = "Reconnecting to daemon…";
     showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     const closedState = typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;

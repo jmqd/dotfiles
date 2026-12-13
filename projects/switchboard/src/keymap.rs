@@ -82,7 +82,7 @@ impl KeymapConfig {
             ("v h".into(), "view.home".into()),
             ("v m".into(), "view.workspace".into()),
             ("v g".into(), "view.topology".into()),
-            ("N".into(), "notify.toggle".into()),
+            ("N".into(), "notifications.toggle".into()),
             ("?".into(), "help.toggle".into()),
         ]);
 

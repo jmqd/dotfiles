@@ -822,7 +822,7 @@ export function sampleGraph(overrides: Record<string, unknown> = {}) {
     overlaps: [],
     pendingPermissions: [],
     inbox: [],
-    attention: [] as unknown[],
+    alerts: [] as unknown[],
     worktrees: [
       {
         id: "wt-1",
@@ -2516,7 +2516,7 @@ test("the topbar and the Sessions tile count the same sessions waiting on you, a
   assert.equal(sessionsTile.querySelector(".home-tile-hint")!.textContent, "2 waiting on you");
 });
 
-test("the inbox count leads with sessions that need you; pull requests needing attention are counted apart", async () => {
+test("the inbox count leads with sessions that need you; pull requests to look at are counted apart", async () => {
   const item = (kind: string, n: number, sessionId?: string) => ({
     key: `${kind}:${n}`,
     kind,
@@ -2547,7 +2547,7 @@ test("the inbox count leads with sessions that need you; pull requests needing a
   // Two sessions (s1 counted once) and the overlap need you; three PRs are apart.
   const badge = doc.getElementById("count-inbox")!;
   assert.equal(badge.textContent, "3");
-  assert.equal((badge as unknown as { title: string }).title, "2 sessions need you · 1 other item · 3 pull requests need attention");
+  assert.equal((badge as unknown as { title: string }).title, "2 sessions need you · 1 other item · 3 pull requests to look at");
   const tile = doc.querySelectorAll("#home-categories .home-tile").find((t) => t.textContent.includes("Needs you"))!;
   assert.equal(tile.querySelector(".home-tile-count")!.textContent, "3");
   assert.equal(tile.querySelector(".home-tile-hint")!.textContent, "and 3 pull requests");
@@ -2570,7 +2570,7 @@ test("the inbox count leads with sessions that need you; pull requests needing a
   assert.equal(quietTile.querySelector(".home-tile-hint")!.textContent, "3 pull requests");
 });
 
-test("a web notification shows once per new attention item, not for those listed at load or after a lost connection", async () => {
+test("a web notification shows each alert the daemon listed after the last graph the page saw", async () => {
   const shown: Array<{ title: string; body: string; tag: string; note: { onclick: (() => void) | null } }> = [];
   class FakeNotification {
     static permission = "granted";
@@ -2583,8 +2583,8 @@ test("a web notification shows once per new attention item, not for those listed
   }
   const store = new Map<string, string>();
   const localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) };
-  const item = (key: string, session: string) => ({ key, session, kind: "question", title: `Session ${session}`, detail: `asks ${key}`, at: 1 });
-  let g = sampleGraph({ attention: [item("a", "s1")] });
+  const alert = (key: string, session: string, at: number) => ({ key, session, kind: "question", title: `Session ${session}`, detail: `asks ${key}`, at });
+  let g: Record<string, unknown> = sampleGraph({ generatedAt: 1000, alerts: [alert("a", "s1", 900)] });
   const app = await bootApp({
     hash: "",
     fetchImpl: async (url) => {
@@ -2595,41 +2595,53 @@ test("a web notification shows once per new attention item, not for those listed
     extra: { Notification: FakeNotification, localStorage, navigator: { userAgent: "Mozilla/5.0" } },
   });
   const events = app.eventSources[0];
-  const publish = async (version: number, attention: unknown[]) => {
-    g = { ...g, version, attention };
+  const publish = async (version: number, generatedAt: number, alerts?: unknown[]) => {
+    g = { ...g, version, generatedAt, alerts };
     events.emit("version", String(version));
     await app.flushMicrotasks();
   };
+  const tags = () => shown.map((s) => s.tag);
   events.emit("open");
   await app.flushMicrotasks();
-  assert.deepEqual(shown, [], "what is listed at load is already known");
+  assert.deepEqual(tags(), [], "what is listed when the page loads is not new");
 
-  await publish(2, [item("a", "s1"), item("b", "s2")]);
+  await publish(2, 2000, [alert("a", "s1", 900), alert("b", "s2", 1500)]);
   assert.deepEqual(shown.map((s) => [s.tag, s.title, s.body]), [["b", "Session s2", "asks b"]]);
 
-  // An item that drops out and comes back alerts once.
-  await publish(3, [item("b", "s2")]);
-  await publish(4, [item("a", "s1"), item("b", "s2")]);
-  assert.equal(shown.length, 1);
+  // An alert that drops out and comes back keeps its time, so it stays quiet.
+  await publish(3, 3000, [alert("b", "s2", 1500)]);
+  await publish(4, 4000, [alert("a", "s1", 900), alert("b", "s2", 1500)]);
+  assert.deepEqual(tags(), ["b"]);
 
-  // After a lost connection, what the daemon lists first is taken as known.
+  // Across a lost connection and a daemon restart, what arose in between shows; nothing replays.
   events.emit("error");
-  g = { ...g, version: 1, attention: [item("c", "s3")] };
+  g = { ...g, version: 1, generatedAt: 5000, alerts: [alert("b", "s2", 1500), alert("c", "s2", 4500)] };
   events.emit("open");
   await app.flushMicrotasks();
-  assert.equal(shown.length, 1);
+  assert.deepEqual(tags(), ["b", "c"]);
 
-  // Clicking the notification opens its session.
+  // Clicking a notification opens its session.
   shown[0].note.onclick?.();
-  assert.equal(vm.runInContext("currentTarget()?.id", app.page), "s2");
+  assert.equal(vm.runInContext("state.slot.target?.id", app.page), "s2");
+
+  // The session on screen in a focused window gets none; another session does.
+  (app.doc as unknown as { hasFocus: () => boolean }).hasFocus = () => true;
+  await publish(2, 6000, [alert("d", "s2", 5500), alert("e", "s1", 5600)]);
+  assert.deepEqual(tags(), ["b", "c", "e"]);
+
+  // A graph without alerts (an older daemon) still moves the mark: after an upgrade,
+  // reasons that stood before it stay quiet.
+  await publish(3, 7000);
+  await publish(4, 8000, [alert("f", "s1", 6500)]);
+  assert.deepEqual(tags(), ["b", "c", "e"]);
 
   // Turned off, nothing shows.
   localStorage.setItem("switchboard.notifications", "off");
-  await publish(5, [item("c", "s3"), item("d", "s1")]);
-  assert.equal(shown.length, 1);
+  await publish(5, 9000, [alert("g", "s1", 8500)]);
+  assert.deepEqual(tags(), ["b", "c", "e"]);
 });
 
-test("inside switchboard-desktop the page leaves notifications to the app", async () => {
+test("inside the Switchboard app the page leaves notifications to the app", async () => {
   let made = 0;
   class FakeNotification {
     static permission = "granted";
@@ -2637,7 +2649,7 @@ test("inside switchboard-desktop the page leaves notifications to the app", asyn
       made += 1;
     }
   }
-  let g = sampleGraph({ attention: [] });
+  let g: Record<string, unknown> = sampleGraph({ generatedAt: 1000, alerts: [] });
   const app = await bootApp({
     hash: "",
     fetchImpl: async (url) => {
@@ -2647,7 +2659,7 @@ test("inside switchboard-desktop the page leaves notifications to the app", asyn
     },
     extra: { Notification: FakeNotification, navigator: { userAgent: "Mozilla/5.0 SwitchboardDesktop/0.3.0" } },
   });
-  g = { ...g, version: 2, attention: [{ key: "a", session: "s1", kind: "failed", title: "t", detail: "d", at: 1 }] };
+  g = { ...g, version: 2, generatedAt: 2000, alerts: [{ key: "a", session: "s1", kind: "failed", title: "t", detail: "d", at: 1500 }] };
   app.eventSources[0].emit("version", "2");
   await app.flushMicrotasks();
   assert.equal(made, 0);
