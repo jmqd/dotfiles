@@ -653,7 +653,7 @@ function buildIndexDom(doc: FakeDocument): void {
       { class: "toolbar", role: "toolbar" },
       mk("button", { type: "button", id: "btn-view-workspace", class: "tool-btn", "aria-pressed": "true" }, "Workspace"),
       mk("button", { type: "button", id: "btn-view-topology", class: "tool-btn", "aria-pressed": "false" }, "Graph"),
-      mk("button", { type: "button", id: "btn-view-record", class: "tool-btn", "aria-pressed": "false" }, "Record"),
+      mk("button", { type: "button", id: "btn-view-journal", class: "tool-btn", "aria-pressed": "false" }, "Journal"),
       mk("button", { type: "button", id: "btn-picker", class: "tool-btn" }, "Jump"),
       mk("button", { type: "button", id: "btn-spawn", class: "tool-btn" }, "+ Session"),
       mk("button", { type: "button", id: "btn-help", class: "tool-btn" }, "?"),
@@ -689,7 +689,7 @@ function buildIndexDom(doc: FakeDocument): void {
     "section",
     { id: "stage" },
     mk("div", { id: "slots" }, mk("article", { id: "slot-0", class: "slot is-focused", "data-slot": "0" })),
-    mk("div", { id: "record-view", hidden: true }),
+    mk("div", { id: "journal-view", hidden: true }),
     mk(
       "div",
       { id: "topology-view", hidden: true },
@@ -1052,7 +1052,7 @@ async function bootApp(options: {
     "entities.js",
     "finder.js",
     "graph.js",
-    "record.js",
+    "journal.js",
     "textbox.js",
     "keys.js",
     "app.js",
@@ -3095,61 +3095,111 @@ function localDayOf(ms: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-/** A graph spend row of the UTC hour holding `ms`. */
-function spendRow(ms: number, provider: string, model: string, counts: Record<string, number>) {
-  return { hourStart: Math.floor(ms / 3_600_000) * 3_600, provider, model, ...counts };
+/** A graph spend tally: every count, zero unless given. */
+function tally(counts: Record<string, number>) {
+  return { calls: 0, uncosted: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costMicros: 0, ...counts };
 }
 
-/** Open sessions spending across local midnight, and a closed one from days ago. */
-function recordFixture() {
+/** A graph spend row of the UTC hour holding `ms`, or of no known hour. */
+function spendRow(ms: number | null, provider: string, model: string, counts: Record<string, number>) {
+  return { hourStart: ms === null ? null : Math.floor(ms / 3_600_000) * 3_600, provider, model, ...tally(counts) };
+}
+
+const HISTORY_DAYS = 7;
+
+/**
+ * Open sessions spending across local midnight, one with a transcript not
+ * read and one with spend of no known hour; and closed sessions: one that
+ * ended on a failed turn, a stale copy of an open one, and one written on
+ * the partial day where the history window begins.
+ */
+function journalFixture() {
   const base = sampleGraph();
+  const edge = (object: string, kind: string, evidence?: string) => ({
+    object,
+    kind,
+    ...(evidence ? { evidence } : {}),
+    main: false,
+    count: 1,
+    anchors: [],
+    anchorDetails: [],
+  });
   const opusToday = spendRow(localAt(0, 0), "anthropic", "claude-opus-5-5", { calls: 2, input: 40, costMicros: 1_250_000 });
   const opusYesterday = spendRow(localAt(1, 23), "anthropic", "claude-opus-5-5", { calls: 1, costMicros: 500_000 });
   const gpt = spendRow(localAt(0, 0), "openai", "gpt-5", { calls: 3, uncosted: 3, input: 900 });
-  const live = sampleGraph({
-    sessions: [
-      {
-        ...base.sessions[0],
-        workstreamId: "ws-1",
-        created: new Date(localAt(1, 22)).toISOString(),
-        modified: localAt(0, 1),
-        objects: [{ object: "pr-1", kind: "created", main: true, count: 1, anchors: [], anchorDetails: [] }],
-        spend: {
-          total: { calls: 3, input: 40, costMicros: 1_750_000 },
-          rows: [opusYesterday, opusToday],
-        },
-      },
-      {
-        ...base.sessions[1],
-        modified: localAt(0, 0),
-        spend: { total: { calls: 3, uncosted: 3, input: 900 }, rows: [gpt] },
-      },
+  const haiku = spendRow(null, "anthropic", "claude-haiku", { calls: 1, costMicros: 100_000 });
+  const pr = (id: string, label: string) => ({ ...base.objects[0], id, label });
+  const primary = {
+    ...base.sessions[0],
+    workstreamId: "ws-1",
+    created: new Date(localAt(1, 22)).toISOString(),
+    modified: localAt(0, 1),
+    objects: [
+      // Changed by the session, and raised to its branch's PR since.
+      edge("pr-1", "branch", "acted"),
+      // Created by the session, and pinned since.
+      edge("pr-2", "pinned", "created"),
+      // Only pinned: the session did nothing to it.
+      edge("pr-3", "pinned"),
     ],
+    spend: {
+      total: tally({ calls: 3, input: 40, costMicros: 1_750_000 }),
+      rows: [opusYesterday, opusToday],
+      unreadTranscripts: 1,
+    },
+  };
+  const secondary = {
+    ...base.sessions[1],
+    modified: localAt(0, 0),
+    spend: { total: tally({ calls: 4, uncosted: 3, input: 900, costMicros: 100_000 }), rows: [haiku, gpt], unreadTranscripts: 0 },
+  };
+  const live = sampleGraph({
+    // Out of order: the Journal lists the last written first.
+    sessions: [secondary, primary],
+    objects: [base.objects[0], pr("pr-2", "#43 Add WAL test"), pr("pr-3", "#44 Pinned only")],
   });
+  const closed = (id: string, title: string, at: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    harness: "codex",
+    controlMode: "readOnly",
+    cwd: "/u/src/old",
+    folder: "~/src/old",
+    repository: "acme/old",
+    branch: "fix/old",
+    title,
+    activity: "closed",
+    liveness: "notLive",
+    created: new Date(at - 3_600_000).toISOString(),
+    modified: at,
+    unread: false,
+    objects: [],
+    related: [],
+    ...extra,
+  });
+  const windowEdge = Date.now() - HISTORY_DAYS * 86_400_000;
   const history = sampleGraph({
     workstreams: [],
     sessions: [
-      {
-        id: "h1",
-        harness: "codex",
-        controlMode: "readOnly",
-        cwd: "/u/src/old",
-        folder: "~/src/old",
-        repository: "acme/old",
-        branch: "fix/old",
-        title: "Closed session",
-        activity: "closed",
-        liveness: "notLive",
-        created: new Date(localAt(3, 11)).toISOString(),
-        modified: localAt(3, 12),
-        unread: false,
-        objects: [{ object: "iss-9", kind: "acted", main: false, count: 1, anchors: [], anchorDetails: [] }],
-        related: [],
+      closed("h1", "Closed session", localAt(3, 12), {
+        failure: { status: 429, message: "Rate limited" },
+        objects: [edge("iss-9", "acted", "acted")],
         spend: {
-          total: { calls: 1, costMicros: 200_000 },
+          total: tally({ calls: 1, costMicros: 200_000 }),
           rows: [spendRow(localAt(3, 12), "openai", "gpt-5", { calls: 1, costMicros: 200_000 })],
+          unreadTranscripts: 0,
         },
-      },
+      }),
+      // A closed copy of a session that is open now.
+      closed("s2", "Stale copy", localAt(2, 12)),
+      // Written within the window, on the day it begins part-way through.
+      closed("h2", "Too old", windowEdge + 1, {
+        created: new Date(windowEdge + 1).toISOString(),
+        spend: {
+          total: tally({ calls: 1, costMicros: 300_000 }),
+          rows: [spendRow(windowEdge + 1, "openai", "gpt-5", { calls: 1, costMicros: 300_000 })],
+          unreadTranscripts: 0,
+        },
+      }),
     ],
     objects: [
       {
@@ -3165,11 +3215,13 @@ function recordFixture() {
   return { live, history };
 }
 
-async function bootRecord(historyReply?: () => { ok: boolean; status: number; json: () => Promise<unknown> }) {
-  const { live, history } = recordFixture();
+type Reply = { ok: boolean; status: number; json: () => Promise<unknown> };
+
+async function bootJournal(historyReply?: () => Promise<Reply>, graph?: () => unknown) {
+  const { live, history } = journalFixture();
   return bootApp({
     fetchImpl: async (url) => {
-      if (url === "/api/graph") return { ok: true, status: 200, json: async () => live };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => graph?.() ?? live };
       if (url === "/api/history") return historyReply ? historyReply() : { ok: true, status: 200, json: async () => history };
       if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
       return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
@@ -3177,91 +3229,219 @@ async function bootRecord(historyReply?: () => { ok: boolean; status: number; js
   });
 }
 
-function pressRecord(app: Awaited<ReturnType<typeof bootApp>>) {
+function pressJournal(app: { doc: FakeDocument; fireKey: (target: FakeNode, key: string) => FakeEvent }) {
   const railList = app.doc.getElementById("rail-list")!;
-  for (const key of [" ", "v", "r"]) app.fireKey(railList, key);
+  for (const key of [" ", "v", "j"]) app.fireKey(railList, key);
 }
 
-test("the Record view lists each local day's sessions, their PRs and issues, and spend by model and workstream", async () => {
-  const app = await bootRecord();
-  pressRecord(app);
+test("the Journal lists each whole local day's sessions, what they changed or created, and spend by model and workstream", async () => {
+  const app = await bootJournal();
+  pressJournal(app);
   await app.flushMicrotasks();
-  const view = app.doc.getElementById("record-view")!;
+  const view = app.doc.getElementById("journal-view")!;
   assert.equal(view.hidden, false);
   assert.equal(app.doc.getElementById("slots")!.hidden, true);
 
-  const days = view.querySelectorAll(".record-day");
+  const days = view.querySelectorAll(".journal-day");
   const [today, yesterday, older] = [0, 1, 3].map((n) => localDayOf(localAt(n, 12)));
-  // Spend either side of local midnight lands on two days; the closed session on its own.
-  assert.deepEqual(days.map((d) => d.dataset.day), [today, yesterday, older]);
+  // Spend either side of local midnight lands on two days. The stale copy
+  // of an open session and the partial first day of the window are left out.
+  assert.deepEqual(days.map((d) => d.dataset.date), [today, yesterday, older]);
 
-  const rows = (day: FakeElement) => day.querySelectorAll(".record-row").map((r) => r.querySelector(".record-title")!.textContent);
-  assert.deepEqual(rows(days[0]), ["Primary session", "#42 Fix WAL race", "Secondary session"]);
-  assert.deepEqual(rows(days[1]), ["Primary session", "#42 Fix WAL race"]);
+  const rows = (day: FakeElement) => day.querySelectorAll(".journal-row").map((r) => r.querySelector(".journal-title")!.textContent);
+  assert.deepEqual(rows(days[0]), ["Primary session", "#42 Fix WAL race", "#43 Add WAL test", "Secondary session"]);
+  assert.deepEqual(rows(days[1]), ["Primary session", "#42 Fix WAL race", "#43 Add WAL test"]);
   assert.deepEqual(rows(days[2]), ["Closed session", "#9 Old bug"]);
-  assert.match(days[2].querySelector(".record-session")!.textContent, /codex · acme\/old · fix\/old/);
+  const tags = days[0].querySelectorAll(".journal-object .tag").map((t) => t.textContent);
+  assert.deepEqual(tags, ["changed", "created"]);
+  const closed = days[2].querySelector(".journal-session")!;
+  assert.match(closed.textContent, /codex · acme\/old · fix\/old/);
+  assert.equal(closed.querySelector(".badge")!.textContent, "closed, failed");
 
   const spend = (day: FakeElement) =>
-    day.querySelectorAll(".record-spend-list").map((list) => {
+    day.querySelectorAll(".journal-spend-list").map((list) => {
       const dts = list.querySelectorAll("dt").map((n) => n.textContent);
       const dds = list.querySelectorAll("dd").map((n) => n.textContent);
       return [list.querySelector("h4")!.textContent, dts.map((dt, i) => [dt, dds[i]])];
     });
-  // Calls with no recorded cost are counted beside the cost, never folded into it.
-  assert.equal(days[0].querySelector(".record-day-head .record-cost")!.textContent, "$1.25 + 3 uncosted calls");
-  assert.ok(days[0].querySelector(".record-day-head .record-cost")!.classList.contains("is-partial"));
+  const head = (day: FakeElement) => day.querySelector(".journal-day-head .journal-cost")!;
+  // What the cost leaves out is counted beside it, never folded into it.
+  assert.equal(head(days[0]).textContent, "$1.35 + 3 uncosted calls + 1 transcript not read");
+  assert.ok(head(days[0]).classList.contains("is-partial"));
   assert.deepEqual(spend(days[0]), [
-    ["By model", [["anthropic / claude-opus-5-5", "$1.25"], ["openai / gpt-5", "3 uncosted calls"]]],
-    ["By workstream", [["WAL Core", "$1.25"], ["No workstream", "3 uncosted calls"]]],
+    [
+      "By model",
+      [
+        ["anthropic / claude-opus-5-5", "$1.25"],
+        // Spend of no known hour counts on the day the transcript was last written.
+        ["anthropic / claude-haiku", "$0.10"],
+        ["openai / gpt-5", "3 uncosted calls"],
+      ],
+    ],
+    ["By workstream", [["WAL Core", "$1.25 + 1 transcript not read"], ["No workstream", "$0.10 + 3 uncosted calls"]]],
   ]);
-  assert.equal(days[1].querySelector(".record-day-head .record-cost")!.textContent, "$0.50");
+  assert.equal(head(days[1]).textContent, "$0.50 + 1 transcript not read");
+  assert.equal(head(days[2]).textContent, "$0.20");
+  assert.ok(!head(days[2]).classList.contains("is-partial"));
   assert.deepEqual(spend(days[2]), [
     ["By model", [["openai / gpt-5", "$0.20"]]],
     ["By workstream", [["No workstream", "$0.20"]]],
   ]);
 });
 
-test("Enter on a Record row opens its session, PR or closed session's issue", async () => {
-  const app = await bootRecord();
+test("Enter on a Journal row opens its session, PR or closed session's issue", async () => {
+  const app = await bootJournal();
   const state = app.getState();
   const railList = app.doc.getElementById("rail-list")!;
-  pressRecord(app);
+  pressJournal(app);
   await app.flushMicrotasks();
   app.fireKey(railList, "Enter");
   assert.equal(state.view, "workspace");
   assert.deepEqual({ ...state.slot.target }, { type: "session", id: "s1", scope: "live" });
 
-  pressRecord(app);
+  pressJournal(app);
   app.fireKey(railList, "j");
   app.fireKey(railList, "Enter");
   assert.deepEqual({ ...state.slot.target }, { type: "object", id: "pr-1", scope: "live" });
 
-  pressRecord(app);
+  pressJournal(app);
   app.fireKey(railList, "G");
-  const point = app.doc.querySelector("#record-view .record-row.is-point")!;
-  assert.equal(point.querySelector(".record-title")!.textContent, "#9 Old bug");
+  const point = app.doc.querySelector("#journal-view .journal-row.is-point")!;
+  assert.equal(point.querySelector(".journal-title")!.textContent, "#9 Old bug");
+  assert.equal(app.doc.querySelectorAll("#journal-view .journal-row.is-point").length, 1);
   app.fireKey(railList, "Enter");
   assert.deepEqual({ ...state.slot.target }, { type: "object", id: "iss-9", scope: "history" });
 });
 
-test("the Record view says when closed sessions could not be loaded", async () => {
-  const app = await bootRecord(() => ({ ok: false, status: 503, json: async () => ({}) }));
-  pressRecord(app);
-  await app.flushMicrotasks();
-  const note = app.doc.querySelector("#record-view .record-note")!;
-  assert.match(note.textContent, /could not be loaded \(HTTP 503\); only open sessions are listed/);
-  const days = app.doc.querySelectorAll("#record-view .record-day");
-  assert.deepEqual(days.map((d) => d.dataset.day), [localDayOf(localAt(0, 12)), localDayOf(localAt(1, 12))]);
+test("the Journal says why closed sessions could not be loaded, and keeps an older copy", async () => {
+  const note = (app: { doc: FakeDocument }) => app.doc.querySelector("#journal-view .journal-note")!.textContent;
+  const refused = await bootJournal(async () => ({ ok: false, status: 503, json: async () => ({ error: "history is rebuilding" }) }));
+  pressJournal(refused);
+  await refused.flushMicrotasks();
+  assert.equal(note(refused), "Closed sessions could not be loaded: history is rebuilding. Only open sessions are listed.");
+  const days = refused.doc.querySelectorAll("#journal-view .journal-day");
+  assert.deepEqual(days.map((d) => d.dataset.date), [localDayOf(localAt(0, 12)), localDayOf(localAt(1, 12))]);
+
+  const unanswered = await bootJournal(async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  pressJournal(unanswered);
+  await unanswered.flushMicrotasks();
+  assert.equal(note(unanswered), "Closed sessions could not be loaded: the daemon did not answer. Only open sessions are listed.");
+
+  // Loaded once, then refreshing fails: the copy stays, with when it was taken.
+  const { history } = journalFixture();
+  let up = true;
+  const graph = sampleGraph({ ...journalFixture().live, historyDigest: "d1" });
+  let shownGraph: unknown = graph;
+  const flaky = await bootJournal(
+    async () => (up ? { ok: true, status: 200, json: async () => ({ ...history, historyDigest: "d1" }) } : { ok: false, status: 500, json: async () => ({}) }),
+    () => shownGraph,
+  );
+  pressJournal(flaky);
+  await flaky.flushMicrotasks();
+  assert.match(note(flaky), /^Open sessions, and those closed in the last 7 days\.$/);
+  up = false;
+  shownGraph = { ...graph, version: 2, historyDigest: "d2" };
+  flaky.eventSources[0].emit("version", "2");
+  await flaky.flushMicrotasks();
+  assert.match(note(flaky), /^Closed sessions as of \d.*; refreshing failed: the daemon answered 500\.$/);
+  assert.ok(flaky.doc.querySelectorAll("#journal-view .journal-title").some((t) => t.textContent === "Closed session"));
 });
 
-test("a session's Details tab shows what it spent, flagging calls with no recorded cost", async () => {
-  const app = await bootRecord();
-  vm.runInContext('openTarget({ type: "session", id: "s2", scope: "live" })', app.page);
-  vm.runInContext('showSlotTab("details")', app.page);
-  const spend = app.doc.querySelectorAll("#slot-0 dl.kv dt").find((dt) => dt.textContent === "Spend")!;
-  const pairs = spend.parentElement!.children;
-  const dd = pairs[pairs.indexOf(spend) + 1];
-  assert.equal(dd.textContent, "3 uncosted calls");
-  assert.ok(dd.classList.contains("is-partial"));
-  assert.match(dd.getAttribute("title")!, /3 model calls: 900 input tokens\nThe cost leaves out 3 calls/);
+test("the Journal loads closed sessions again when the graph's history changes, even mid-load", async () => {
+  const { live, history } = journalFixture();
+  const pending: Array<(reply: Reply) => void> = [];
+  let shownGraph: unknown = { ...live, historyDigest: "d1" };
+  const app = await bootJournal(() => {
+    const { promise, resolve } = Promise.withResolvers<Reply>();
+    pending.push(resolve);
+    return promise;
+  }, () => shownGraph);
+  const historyCalls = () => app.fetchCalls.filter((c) => c.url === "/api/history").length;
+  pressJournal(app);
+  await app.flushMicrotasks();
+  assert.equal(historyCalls(), 1);
+
+  // A session closes while the first load is under way.
+  shownGraph = { ...live, version: 2, historyDigest: "d2" };
+  app.eventSources[0].emit("version", "2");
+  await app.flushMicrotasks();
+  assert.equal(historyCalls(), 1, "one load at a time");
+  pending[0]({ ok: true, status: 200, json: async () => ({ ...history, historyDigest: "d1" }) });
+  await app.flushMicrotasks();
+  assert.equal(historyCalls(), 2, "the load asked for meanwhile follows");
+
+  const justClosed = { ...history.sessions[0], id: "h4", title: "Just closed", modified: localAt(0, 0) };
+  pending[1]({ ok: true, status: 200, json: async () => ({ ...history, sessions: [...history.sessions, justClosed], historyDigest: "d2" }) });
+  await app.flushMicrotasks();
+  const titles = app.doc.querySelectorAll("#journal-view .journal-title").map((t) => t.textContent);
+  assert.ok(titles.includes("Just closed"));
+
+  // The history held is the graph's: a new graph with the same window loads nothing.
+  shownGraph = { ...live, version: 3, historyDigest: "d2" };
+  app.eventSources[0].emit("version", "3");
+  await app.flushMicrotasks();
+  assert.equal(historyCalls(), 2);
+});
+
+test("the Journal says day boundaries are approximate where the time zone is a part of an hour off UTC", async () => {
+  const zone = process.env.TZ;
+  const hoursNote = async (tz: string) => {
+    process.env.TZ = tz;
+    const app = await bootJournal();
+    pressJournal(app);
+    await app.flushMicrotasks();
+    return app.doc.querySelector("#journal-view .journal-hours")?.textContent ?? null;
+  };
+  try {
+    assert.match((await hoursNote("Asia/Kathmandu"))!, /approximate to the hour/);
+    assert.equal(await hoursNote("Europe/Berlin"), null);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test("a session's Details tab shows what it spent, flagging what the cost leaves out", async () => {
+  const app = await bootJournal();
+  const spendOf = (id: string) => {
+    vm.runInContext(`openTarget({ type: "session", id: ${JSON.stringify(id)}, scope: "live" })`, app.page);
+    vm.runInContext('showSlotTab("details")', app.page);
+    const dt = app.doc.querySelectorAll("#slot-0 dl.kv dt").find((n) => n.textContent === "Spend")!;
+    const pairs = dt.parentElement!.children;
+    return pairs[pairs.indexOf(dt) + 1];
+  };
+  const uncosted = spendOf("s2");
+  assert.equal(uncosted.textContent, "$0.10 + 3 uncosted calls");
+  assert.ok(uncosted.classList.contains("is-partial"));
+  assert.match(uncosted.getAttribute("title")!, /4 model calls: 900 input tokens\nThe cost leaves out 3 calls/);
+  const unread = spendOf("s1");
+  assert.equal(unread.textContent, "$1.75 + 1 transcript not read");
+  assert.match(unread.getAttribute("title")!, /1 transcript of the session or its subagents could not be read/);
+});
+
+test("a rail row marks a cost that leaves calls out with ≥", async () => {
+  const base = sampleGraph();
+  const at = (id: string, title: string, spend: Record<string, unknown>) => ({ ...base.sessions[1], id, title, spend });
+  const g = sampleGraph({
+    sessions: [
+      at("whole", "Whole", { total: tally({ calls: 1, costMicros: 1_200_000 }), rows: [], unreadTranscripts: 0 }),
+      at("uncosted", "Uncosted", { total: tally({ calls: 2, uncosted: 1, costMicros: 1_200_000 }), rows: [], unreadTranscripts: 0 }),
+      at("unread", "Unread", { total: tally({ calls: 1, costMicros: 1_200_000 }), rows: [], unreadTranscripts: 2 }),
+    ],
+  });
+  const { doc } = await bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  const cost = (title: string) => {
+    const row = doc.querySelectorAll("#rail-list .rail-item").find((r) => r.querySelector(".rail-title")?.textContent === title)!;
+    return row.querySelector(".rail-sub")!.textContent.split(" · ").find((bit) => bit.includes("$"));
+  };
+  assert.equal(cost("Whole"), "$1.20");
+  assert.equal(cost("Uncosted"), "≥$1.20");
+  assert.equal(cost("Unread"), "≥$1.20");
 });

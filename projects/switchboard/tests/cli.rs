@@ -1056,14 +1056,129 @@ fn a_sessions_spend_counts_its_subagents_by_hour_and_model() {
         session(&graph, "s1")["spend"],
         json!({
             "total": {"calls": 3, "uncosted": 1, "input": 30, "output": 60, "cacheRead": 300,
-                      "costMicros": 750_000},
+                      "cacheWrite": 0, "costMicros": 750_000},
             "rows": [
                 {"hourStart": 1_767_225_600, "provider": "anthropic", "model": opus,
-                 "calls": 2, "input": 20, "output": 40, "cacheRead": 200, "costMicros": 750_000},
+                 "calls": 2, "uncosted": 0, "input": 20, "output": 40, "cacheRead": 200,
+                 "cacheWrite": 0, "costMicros": 750_000},
                 {"hourStart": 1_767_229_200, "provider": "openai", "model": "gpt-5",
-                 "calls": 1, "uncosted": 1, "input": 10, "output": 20, "cacheRead": 100},
+                 "calls": 1, "uncosted": 1, "input": 10, "output": 20, "cacheRead": 100,
+                 "cacheWrite": 0, "costMicros": 0},
             ],
+            "unreadTranscripts": 0,
         })
+    );
+}
+
+#[test]
+fn a_subagent_transcript_that_cannot_be_read_marks_the_spend_as_incomplete() {
+    let world = World::new();
+    let parent = world.session(
+        "s1",
+        "Parent",
+        &[
+            user("u1", "delegate it"),
+            json!({"type": "message", "id": "a1", "timestamp": "2026-01-01T00:02:00.000Z",
+                   "message": {"role": "assistant", "stopReason": "stop",
+                               "provider": "anthropic", "model": "claude-opus-5-5",
+                               "usage": {"input": 1, "output": 2, "cost": {"total": 0.25}},
+                               "content": [{"type": "text", "text": "done"}]}}),
+        ],
+    );
+    let artifacts = parent.with_extension("");
+    fs::create_dir_all(&artifacts).unwrap();
+    let worker = artifacts.join("Worker.jsonl");
+    write_lines(&worker, &[user("u1", "do the part")]);
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o000)).unwrap();
+    world.hold(&["s1"]);
+
+    let graph = world.dump();
+    let spend = &session(&graph, "s1")["spend"];
+    assert_eq!(spend["total"]["costMicros"], 250_000);
+    assert_eq!(spend["unreadTranscripts"], 1);
+}
+
+#[test]
+fn a_link_keeps_what_the_transcript_showed_when_its_branch_or_a_pin_raises_it() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Fix",
+        &[
+            user("u1", "land it and file the follow-up"),
+            calls(
+                "a1",
+                "c1",
+                "bash",
+                json!({"command": "gh pr merge 12 --squash"}),
+            ),
+            result("r1", "c1", "bash", "merged"),
+            calls(
+                "a2",
+                "c2",
+                "bash",
+                json!({"command": "gh issue create --title x"}),
+            ),
+            result(
+                "r2",
+                "c2",
+                "bash",
+                "https://github.com/acme/widgets/issues/9",
+            ),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.branch(
+        "fix-lease",
+        json!({"data": {"repository": {"pullRequests": {"nodes": [{
+            "__typename": "PullRequest", "number": 12, "prState": "OPEN", "isDraft": false,
+            "title": "Fix lease", "url": "https://github.com/acme/widgets/pull/12",
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
+            "author": {"login": "jmq"}}]}}}}),
+    );
+    let server = world.serve();
+
+    for url in [
+        "https://github.com/acme/widgets/issues/9",
+        "https://github.com/acme/widgets/pull/4",
+    ] {
+        let pin = world.run(&["act", "pin", "s1", url]);
+        assert!(pin.status.success(), "{pin:?}");
+    }
+
+    // The daemon looks the branch's pull request up in the background.
+    let graph = server.wait_for(|graph| {
+        let edges = edges(graph, "s1");
+
+        edges.contains(&pair("#12 Fix lease", "branch"))
+            && edges.iter().filter(|(_, kind)| kind == "pinned").count() == 2
+    });
+    let labels: std::collections::HashMap<&str, &str> = graph["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["id"].as_str().unwrap(), o["label"].as_str().unwrap()))
+        .collect();
+    let mut links: Vec<(&str, &str, Option<&str>)> = session(&graph, "s1")["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                labels[e["object"].as_str().unwrap()],
+                e["kind"].as_str().unwrap(),
+                e["evidence"].as_str(),
+            )
+        })
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        [
+            ("#12 Fix lease", "branch", Some("acted")),
+            ("acme/widgets#4", "pinned", None),
+            ("acme/widgets#9", "pinned", Some("created")),
+        ]
     );
 }
 
@@ -1956,6 +2071,30 @@ fn history_lists_recent_sessions_that_are_not_open_and_nothing_older() {
 
     let wider = world.dump_with(&["--history", "--history-days", "60"]);
     assert_eq!(ids(&wider), ["arch", "old", "recent"]);
+}
+
+#[test]
+fn a_session_that_closed_on_a_failed_turn_keeps_its_failure() {
+    let world = World::new();
+    world.session(
+        "gone",
+        "Gone",
+        &[
+            user("u1", "go"),
+            fails("a1", 429, "Rate limited", false),
+            json!({"type": "custom", "id": "e1", "timestamp": "2026-01-01T00:06:00.000Z",
+                   "customType": "session_exit", "data": {"kind": "normal"}}),
+        ],
+    );
+    world.hold(&[]);
+
+    let history = world.dump_with(&["--history"]);
+    let gone = session(&history, "gone");
+    assert_eq!(gone["activity"], "closed");
+    assert_eq!(gone["failure"]["status"], 429);
+    assert_eq!(gone["failure"]["message"], "Rate limited");
+    // A session that is over needs nothing of the user.
+    assert_eq!(gone["reason"], json!(null));
 }
 
 #[test]

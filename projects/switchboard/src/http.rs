@@ -411,11 +411,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
             }),
         )
         .route(
-            "/record.js",
+            "/journal.js",
             get(|| {
                 asset(
                     "text/javascript; charset=utf-8",
-                    include_str!("../web/record.js"),
+                    include_str!("../web/journal.js"),
                 )
             }),
         )
@@ -519,7 +519,7 @@ const PUBLIC: [&str; 15] = [
     "/finder.js",
     "/entities.js",
     "/graph.js",
-    "/record.js",
+    "/journal.js",
     "/textbox.js",
     "/keys.js",
     "/app.js",

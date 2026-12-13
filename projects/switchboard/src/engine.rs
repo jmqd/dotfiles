@@ -166,8 +166,13 @@ enum Turn<'t> {
     Working,
     Idle,
     Unknown,
-    Closed,
-    Interrupted,
+    /// Ended, with the error its last turn ended in, if any.
+    Closed {
+        failure: Option<&'t TurnFailure>,
+    },
+    Interrupted {
+        failure: Option<&'t TurnFailure>,
+    },
 }
 
 impl Turn<'_> {
@@ -178,8 +183,8 @@ impl Turn<'_> {
             Turn::Working => Activity::Working,
             Turn::Idle => Activity::Idle,
             Turn::Unknown => Activity::Unknown,
-            Turn::Closed => Activity::Closed,
-            Turn::Interrupted => Activity::Interrupted,
+            Turn::Closed { .. } => Activity::Closed,
+            Turn::Interrupted { .. } => Activity::Interrupted,
         }
     }
 }
@@ -239,12 +244,16 @@ fn turn(liveness: Liveness, tail: &Tail) -> Turn<'_> {
                 }
             }
         }
-        Liveness::NotLive => match tail.exit.as_deref() {
-            Some("normal") => Turn::Closed,
-            Some(_) => Turn::Interrupted,
-            None if mid_turn => Turn::Interrupted,
-            None => Turn::Closed,
-        },
+        Liveness::NotLive => {
+            let failure = tail.failure.as_ref();
+
+            match tail.exit.as_deref() {
+                Some("normal") => Turn::Closed { failure },
+                Some(_) => Turn::Interrupted { failure },
+                None if mid_turn => Turn::Interrupted { failure },
+                None => Turn::Closed { failure },
+            }
+        }
         Liveness::Unknown => Turn::Unknown,
     }
 }
@@ -303,6 +312,11 @@ pub struct SessionEdge {
     /// Object id.
     pub object: String,
     pub kind: EdgeKind,
+    /// The strongest kind the session's transcripts gave the link, before
+    /// a pin or the session's branch raised `kind`; absent when only those
+    /// link it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EdgeKind>,
     /// The session is about this object, rather than having only come by it.
     pub main: bool,
     pub count: u32,
@@ -363,7 +377,8 @@ pub struct SessionView {
     /// What it waits on the user for, while `activity` is `WaitingOnUser`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
-    /// The error its latest turn ended in, while `activity` is `Failed`.
+    /// The error its latest turn ended in, while `activity` is `Failed`,
+    /// or once it closed or was interrupted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureView>,
     /// Why it needs the user, in a line: what it waits for, or how it failed.
@@ -392,7 +407,7 @@ pub struct SessionView {
     pub objects: Vec<SessionEdge>,
     pub related: Vec<Related>,
     /// What the model calls of the session and its subagents spent; absent
-    /// when its transcripts record none.
+    /// when its transcripts record none and every one of them was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spend: Option<SpendView>,
 }
@@ -404,44 +419,38 @@ pub struct SessionView {
 #[serde(rename_all = "camelCase")]
 pub struct SpendView {
     pub total: SpendTally,
-    pub rows: Vec<SpendHour>,
+    pub rows: Vec<SpendRowView>,
+    /// Transcripts of the session or its subagents whose facts are not
+    /// held (a scan failed, or has not run yet), so their calls are not
+    /// counted and the spend is a lower bound whenever this is not zero.
+    pub unread_transcripts: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SpendHour {
-    /// Start of the UTC hour in Unix seconds; absent when the calls had no
+pub struct SpendRowView {
+    /// Start of the UTC hour in Unix seconds; null when the calls had no
     /// time with a zone.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hour_start: Option<i64>,
-    /// Absent when the transcript does not name it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Null when the transcript does not name it.
     pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(flatten)]
     pub tally: SpendTally,
 }
 
-/// [`Tally`] as the graph writes it, zero counts left out.
+/// [`Tally`] as the graph writes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpendTally {
-    #[serde(skip_serializing_if = "is_zero")]
     pub calls: u32,
     /// Calls whose cost the transcript does not record, so `cost_micros`
     /// is a lower bound whenever this is not zero.
-    #[serde(skip_serializing_if = "is_zero")]
     pub uncosted: u32,
-    #[serde(skip_serializing_if = "is_zero")]
     pub input: u64,
-    #[serde(skip_serializing_if = "is_zero")]
     pub output: u64,
-    #[serde(skip_serializing_if = "is_zero")]
     pub cache_read: u64,
-    #[serde(skip_serializing_if = "is_zero")]
     pub cache_write: u64,
-    #[serde(skip_serializing_if = "is_zero")]
     pub cost_micros: u64,
 }
 
@@ -460,8 +469,8 @@ impl From<&Tally> for SpendTally {
 }
 
 impl SpendView {
-    fn of(spend: &Spend) -> Option<SpendView> {
-        if spend.rows.is_empty() {
+    fn of(spend: &Spend, unread_transcripts: usize) -> Option<SpendView> {
+        if spend.rows.is_empty() && unread_transcripts == 0 {
             return None;
         }
 
@@ -472,7 +481,7 @@ impl SpendView {
             .map(|row| {
                 total.add(&row.tally);
 
-                SpendHour {
+                SpendRowView {
                     hour_start: row.hour_start,
                     provider: row.provider.clone(),
                     model: row.model.clone(),
@@ -484,6 +493,7 @@ impl SpendView {
         Some(SpendView {
             total: SpendTally::from(&total),
             rows,
+            unread_transcripts,
         })
     }
 }
@@ -528,8 +538,8 @@ pub enum InferredField {
     Title,
 }
 
-fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn is_false(value: &bool) -> bool {
@@ -891,6 +901,10 @@ pub struct Graph {
     pub stalls: Vec<StallView>,
     /// Sessions that are not open and were written within the history window.
     pub history_count: usize,
+    /// Changes whenever a session enters or leaves the history window or
+    /// a closed one in it is written, so a client can tell whether the
+    /// history it holds is the one this graph counts.
+    pub history_digest: String,
     /// Days the history window reaches back.
     pub history_days: u64,
     /// Durable top-level projects grouping workstreams.
@@ -1032,6 +1046,8 @@ pub enum Republish {
 
 pub(crate) struct MergedEdge {
     pub(crate) kind: EdgeKind,
+    /// The strongest kind transcript text gave, whatever raised `kind`.
+    pub(crate) evidence: Option<EdgeKind>,
     /// The session is about the object. Decided once all its edges are known.
     pub(crate) main: bool,
     pub(crate) hint: Option<KindHint>,
@@ -1046,6 +1062,7 @@ impl MergedEdge {
     pub(crate) fn of(kind: EdgeKind) -> MergedEdge {
         MergedEdge {
             kind,
+            evidence: None,
             main: false,
             hint: None,
             count: 0,
@@ -1066,6 +1083,8 @@ pub(crate) struct Assembled {
     pub(crate) edges: BTreeMap<ObjectKey, MergedEdge>,
     pub(crate) files: BTreeSet<String>,
     pub(crate) spend: Spend,
+    /// Transcripts whose facts are not held, so `spend` leaves them out.
+    pub(crate) unread_transcripts: usize,
 }
 
 /// Which model-backed work a build may ask for.
@@ -1204,6 +1223,13 @@ pub(crate) fn unix_seconds() -> i64 {
 pub(crate) fn unix_millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The closed sessions written within the history window: how many, and a
+/// digest of which and when each was last written.
+struct HistoryWindow {
+    count: usize,
+    digest: String,
 }
 
 /// Feeds what is written to it into a SHA-256 digest, so that a value can
@@ -2231,11 +2257,12 @@ impl Engine {
     fn finalize_live_snapshot(
         &mut self,
         mut snapshot: Snapshot,
-        history_count: usize,
+        history: HistoryWindow,
         lease_error: Option<String>,
     ) -> Arc<Snapshot> {
         snapshot.graph.lease_error = lease_error;
-        snapshot.graph.history_count = history_count;
+        snapshot.graph.history_count = history.count;
+        snapshot.graph.history_digest = history.digest;
         snapshot.graph.health = self.health();
         snapshot.graph.stalls = stalls(&snapshot.graph.sessions);
         // Later than every graph handed out, even when the clock stepped
@@ -2403,9 +2430,10 @@ impl Engine {
     /// newest first. Open sessions take part only as relation targets.
     pub async fn history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
         let world = self.gather(Scope::History).await?;
-        let (participants, shown, _) = self.participants(Scope::History);
+        let (participants, shown, window) = self.participants(Scope::History);
         let participants: Vec<&Discovered> = participants.iter().collect();
         let mut snapshot = self.derive(&world, &participants, &shown, Scope::History);
+        snapshot.graph.history_digest = window.digest;
         self.mark_used(Scope::History).await?;
         self.forget_closed_sessions();
         snapshot.graph.sessions.sort_by(|a, b| {
@@ -2732,18 +2760,18 @@ impl Engine {
     /// Derives the graph of open sessions from the latest gather.
     fn derive_live(&mut self) -> Arc<Snapshot> {
         let world = std::mem::take(&mut self.world);
-        let (participants, shown, history_count) = self.participants(Scope::Live);
+        let (participants, shown, history) = self.participants(Scope::Live);
         let participants: Vec<&Discovered> = participants.iter().collect();
         self.wanted.clear();
         let snapshot = self.derive(&world, &participants, &shown, Scope::Live);
         self.world = world;
         let lease_error = self.lease_error();
-        self.finalize_live_snapshot(snapshot, history_count, lease_error)
+        self.finalize_live_snapshot(snapshot, history, lease_error)
     }
 
     /// The sessions a graph of `scope` takes part in, with hosting applied,
-    /// which of them it shows, and how many the history holds.
-    fn participants(&self, scope: Scope) -> (Vec<Discovered>, Vec<bool>, usize) {
+    /// which of them it shows, and what the history holds.
+    fn participants(&self, scope: Scope) -> (Vec<Discovered>, Vec<bool>, HistoryWindow) {
         let hosted: HashSet<&str> = self
             .hosted
             .sessions
@@ -2751,6 +2779,7 @@ impl Engine {
             .map(|s| s.session.as_str())
             .collect();
         let mut history_count = 0;
+        let mut history_digest = Sha256::new();
         let mut participants = Vec::new();
 
         for session in &self.listed {
@@ -2758,6 +2787,13 @@ impl Engine {
                 || hosted.contains(session.head.header.id.as_str());
             let in_history = !live && self.recent(session);
             history_count += usize::from(in_history);
+
+            if in_history {
+                history_digest.update(session.head.header.id.as_bytes());
+                history_digest.update(b"\0");
+                history_digest.update(unix_millis(session.file.modified).to_le_bytes());
+            }
+
             let taking_part = match scope {
                 Scope::Live => live,
                 Scope::History => live || in_history,
@@ -2783,7 +2819,13 @@ impl Engine {
             })
             .collect();
 
-        (participants, shown, history_count)
+        let window = HistoryWindow {
+            count: history_count,
+            // Eight bytes tell windows apart; the graph stays small.
+            digest: hex(&history_digest.finalize()[..8]),
+        };
+
+        (participants, shown, window)
     }
 
     /// Written within the history window.
@@ -3444,6 +3486,7 @@ impl Engine {
                 alerts: Vec::new(),
                 stalls: Vec::new(),
                 history_count: 0,
+                history_digest: String::new(),
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
                 projects,
                 initiatives: initiative_views,
@@ -3853,9 +3896,11 @@ impl Engine {
         let mut edges: BTreeMap<ObjectKey, MergedEdge> = BTreeMap::new();
         let mut files = BTreeSet::new();
         let mut spend = Spend::default();
+        let mut unread_transcripts = 0;
 
         for path in std::iter::once(&session.file.path).chain(subagents) {
             let Some(loaded) = self.transcripts.get(path) else {
+                unread_transcripts += 1;
                 continue;
             };
             files.extend(loaded.facts.files_written.iter().cloned());
@@ -3866,6 +3911,7 @@ impl Engine {
                     .entry(facts.key.clone())
                     .or_insert_with(|| MergedEdge::of(facts.kind));
                 merged.kind = merged.kind.max(facts.kind);
+                merged.evidence = merged.evidence.max(Some(facts.kind));
                 merged.hint = merged.hint.max(facts.hint);
                 merged.count += facts.count;
                 for anchor in &facts.anchors {
@@ -3912,6 +3958,7 @@ impl Engine {
             edges,
             files,
             spend,
+            unread_transcripts,
         }
     }
 
@@ -4330,6 +4377,7 @@ impl Engine {
                     SessionEdge {
                         object: key.id(),
                         kind: edge.kind,
+                        evidence: edge.evidence,
                         main: edge.main,
                         count: edge.count,
                         deep_url: edge
@@ -4404,13 +4452,22 @@ impl Engine {
             Turn::Waiting(Waiting::Question { entry: at, .. }) => Some(entry(at)),
             Turn::Waiting(Waiting::Permission) => None,
             Turn::Failed(failure) => Some(entry(&failure.entry)),
-            Turn::Working | Turn::Idle | Turn::Unknown | Turn::Closed | Turn::Interrupted => {
-                facts.tail.turn_end.as_ref().map(entry)
-            }
+            Turn::Working
+            | Turn::Idle
+            | Turn::Unknown
+            | Turn::Closed { .. }
+            | Turn::Interrupted { .. } => facts.tail.turn_end.as_ref().map(entry),
         };
         let (state_digest, state_since) = match state_entry {
             Some((id, at)) => (format!("{derived_activity:?}:{id}"), at.unwrap_or(modified)),
             None => (format!("{derived_activity:?}:{modified}"), modified),
+        };
+        let failure_view = |failure: &TurnFailure| FailureView {
+            provider: failure.provider.clone(),
+            model: failure.model.clone(),
+            status: failure.status,
+            message: failure.message.clone(),
+            at: entry_millis(&failure.entry),
         };
         let (waiting, failure, reason) = match turn {
             Turn::Waiting(waiting) => {
@@ -4418,19 +4475,16 @@ impl Engine {
                 (Some(waiting), None, Some(reason))
             }
             Turn::Failed(failure) => {
-                let failure = FailureView {
-                    provider: failure.provider.clone(),
-                    model: failure.model.clone(),
-                    status: failure.status,
-                    message: failure.message.clone(),
-                    at: entry_millis(&failure.entry),
-                };
+                let failure = failure_view(failure);
                 let reason = failure_reason(&failure);
                 (None, Some(failure), Some(reason))
             }
-            Turn::Working | Turn::Idle | Turn::Unknown | Turn::Closed | Turn::Interrupted => {
-                (None, None, None)
+            // A session that is over needs nothing of the user, so its
+            // failure is told but gives no reason.
+            Turn::Closed { failure } | Turn::Interrupted { failure } => {
+                (None, failure.map(failure_view), None)
             }
+            Turn::Working | Turn::Idle | Turn::Unknown => (None, None, None),
         };
 
         SessionView {
@@ -4471,7 +4525,7 @@ impl Engine {
             superseded_by: self.superseded.get(&session.head.header.id).cloned(),
             objects: objects.into_iter().map(|(_, edge)| edge).collect(),
             related,
-            spend: SpendView::of(&parts.spend),
+            spend: SpendView::of(&parts.spend, parts.unread_transcripts),
         }
     }
 
@@ -5297,7 +5351,9 @@ fn stalls(views: &[SessionView]) -> Vec<StallView> {
     let mut groups: BTreeMap<(&str, Option<u16>), Group> = BTreeMap::new();
 
     for view in views {
-        let Some(failure) = view.failure.as_ref() else {
+        // A closed session keeps the failure it ended on; only an open one
+        // is stopped by it.
+        let (Activity::Failed, Some(failure)) = (view.activity, view.failure.as_ref()) else {
             continue;
         };
 
@@ -6165,6 +6221,7 @@ mod tests {
                 alerts: Vec::new(),
                 stalls: Vec::new(),
                 history_count: 0,
+                history_digest: String::new(),
                 history_days: 7,
                 projects: Vec::new(),
                 initiatives: Vec::new(),

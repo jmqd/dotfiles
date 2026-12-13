@@ -455,12 +455,13 @@ within the last 7 days load in a fold-down below the open ones.
 A session's Details tab shows what its model calls and its subagents' cost,
 from the costs the transcripts record; no price is guessed, so calls with
 no recorded cost (every Codex, Gemini and Antigravity call) are counted
-beside it as `N uncosted calls`, and a rail row marks such a cost `≥`.
-`SPC v r` (**Record**) lists each local day, today first and back through
-the closed-session window: the sessions active that day with their
-repository, branch and outcome, the PRs and issues they created or
-changed, and the day's spend by provider and model and by workstream.
-`j`/`k` move through it and `Enter` opens a session or object.
+beside it as `N uncosted calls`, as are transcripts that could not be
+read, and a rail row marks such a cost `≥`. `SPC v j` (**Journal**) lists
+each whole local day the closed-session window covers, today first: the
+sessions active that day with their repository, branch and outcome, the
+PRs and issues they created or changed, and the day's spend by provider
+and model and by workstream. `j`/`k` move through it and `Enter` opens a
+session or object.
 
 A model, reached through `omp -p` with no tools, fills four gaps. It names
 sessions omp has not titled and summarizes those whose recap predates the

@@ -772,6 +772,7 @@ impl Engine {
                     .edges
                     .entry(key.clone())
                     .or_insert_with(|| MergedEdge::of(EdgeKind::Pasted));
+                edge.evidence = edge.evidence.max(Some(EdgeKind::Pasted));
                 edge.count += 1;
                 edge.sightings.push(SightingRef {
                     harness: self.cfg.roots[participants[pasted.session].file.root].harness,
