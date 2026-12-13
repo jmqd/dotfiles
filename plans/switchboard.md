@@ -818,13 +818,16 @@ offers three unforced choices:
     On macOS it is an Objective-C `WKWebView` window in an app bundle
     (`Switchboard.app`, signed ad hoc; `bin/switchboard-desktop` runs it) with
     a menu-bar count of sessions that need the user; it says when the daemon
-    does not answer and loads the dashboard once it does. It posts a native
-    notification per new key in the graph's `attention` list, grouped per
-    session; keys standing at launch or when the daemon answers after a gap
-    are a baseline, and a key stays remembered for 24 hours after it leaves,
-    so a flapping reason notifies once. A click opens `#session=<id>`. Its
-    user agent names `SwitchboardDesktop/<version>`, so the page leaves
-    notifications to it. On Linux it is a script around `switchboard open`.
+    does not answer and loads the dashboard once it does. The daemon decides
+    what is new: each entry of the graph's `alerts` carries `at`, when the
+    daemon first listed that reason, kept across restarts. The window keeps
+    one mark, the `generatedAt` of the newest graph it has read (the first
+    graph after launch only sets it), and posts a native notification, grouped
+    per session, for each alert with `at` after the mark. A failed poll or a
+    daemon restart therefore neither loses nor repeats one. A click opens
+    `#session=<id>`. Its user agent names `SwitchboardDesktop/<version>`, so
+    the page leaves notifications to it. On Linux it is a script around
+    `switchboard open`.
     The global summon hotkey is not built.
 
 ### Modal Vi + `SPC`-leader UI & configurable keymaps

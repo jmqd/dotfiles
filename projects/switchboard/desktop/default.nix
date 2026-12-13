@@ -34,7 +34,12 @@ stdenv.mkDerivation {
 
   src = lib.fileset.toSource {
     root = ./.;
-    fileset = ./macos.m;
+    fileset = lib.fileset.unions [
+      ./macos.m
+      ./alerts.h
+      ./alerts.m
+      ./alerts_test.m
+    ];
   };
 
   # Signs the bundle as a whole, binding Info.plist to the executable: the
@@ -50,7 +55,7 @@ stdenv.mkDerivation {
           $CC -O2 -Wall -Wextra -Werror -fobjc-arc \
             -DSWITCHBOARD_VERSION='"${version}"' \
             -framework Cocoa -framework WebKit -framework UserNotifications \
-            macos.m -o switchboard-desktop
+            macos.m alerts.m -o switchboard-desktop
         ''
       else
         ''
@@ -69,6 +74,15 @@ stdenv.mkDerivation {
         ''
     }
     runHook postBuild
+  '';
+
+  doCheck = stdenv.hostPlatform.isDarwin && stdenv.buildPlatform.canExecute stdenv.hostPlatform;
+  checkPhase = ''
+    runHook preCheck
+    $CC -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation \
+      alerts.m alerts_test.m -o alerts-test
+    ./alerts-test
+    runHook postCheck
   '';
 
   installPhase = ''
