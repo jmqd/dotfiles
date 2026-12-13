@@ -572,6 +572,7 @@
                     "projects/switchboard/web/entities.js"
                     "projects/switchboard/web/finder.js"
                     "projects/switchboard/web/graph.js"
+                    "projects/switchboard/web/journal.js"
                     "projects/switchboard/web/textbox.js"
                     "projects/switchboard/web/keys.js"
                     "projects/switchboard/web/app.js"
