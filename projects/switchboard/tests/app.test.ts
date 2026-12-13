@@ -2583,13 +2583,13 @@ test("failed sessions say why on their rows and in the topbar, count as needing 
     stalls: [{ provider: "acme-ai", status: 429, message: "Resource has been exhausted", sessions: ["s1", "s2"], since: 1_700_000_000_000 }],
     inbox: [
       {
-        key: "session:s1",
+        key: "session:s2",
         kind: "turnFailed",
-        stateDigest: "Failed:e1",
-        title: failed.title,
-        detail: failed.reason,
-        targetUri: "session:s1",
-        sessionId: "s1",
+        stateDigest: "Failed:e2",
+        title: base.sessions[1].title,
+        detail: reason,
+        targetUri: "session:s2",
+        sessionId: "s2",
         at: 1_700_000_000_000,
       },
     ],
@@ -2624,6 +2624,13 @@ test("failed sessions say why on their rows and in the topbar, count as needing 
   // The session still shows the failure until the daemon reads the message,
   // so R pressed again sends the same message, which the session takes once.
   assert.equal(prompts[1].id, prompts[0].id);
+
+  // In the inbox, R asks the failed session at point, not the one on show.
+  vm.runInContext('setRailMode("inbox")', app.page);
+  vm.runInContext('executeCommand("session.retry")', app.page);
+  await app.flushMicrotasks();
+  assert.equal(prompts.length, 3);
+  assert.equal(prompts[2].session, "s2");
 });
 
 test("a web notification shows each alert the daemon listed after the last graph the page saw", async () => {

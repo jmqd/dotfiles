@@ -10174,7 +10174,14 @@ function executeCommand(cmd) {
       break;
     }
     case "session.retry": {
-      const s = item?.kind === "session" ? item.session : activeSession();
+      // The session at point, in the inbox as in the session list; else the
+      // one on show.
+      const s =
+        item?.kind === "session"
+          ? item.session
+          : item?.kind === "inbox" && item.entry.sessionId
+            ? listedSession(item.entry.sessionId)?.session
+            : activeSession();
       if (s) void retrySession(s);
       break;
     }
