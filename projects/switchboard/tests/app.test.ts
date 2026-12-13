@@ -822,6 +822,7 @@ export function sampleGraph(overrides: Record<string, unknown> = {}) {
     overlaps: [],
     pendingPermissions: [],
     inbox: [],
+    attention: [] as unknown[],
     worktrees: [
       {
         id: "wt-1",
@@ -926,6 +927,8 @@ async function bootApp(options: {
   /** The page's location hash; the first session's, so the page opens on the workspace, unless given. "" opens home. */
   hash?: string;
   fetchImpl?: (url: string, init?: Record<string, unknown>) => Promise<{ ok: boolean; status: number; json?: () => Promise<unknown>; text?: () => Promise<string> }>;
+  /** More globals for the page, such as `Notification` or `navigator`. */
+  extra?: Record<string, unknown>;
 } = {}) {
   const doc = new FakeDocument();
   buildIndexDom(doc);
@@ -1036,6 +1039,7 @@ async function bootApp(options: {
     innerWidth: 1280,
     innerHeight: 800,
     console,
+    ...options.extra,
   };
   ctx.window = ctx;
   const page = vm.createContext(ctx);
@@ -2564,6 +2568,89 @@ test("the inbox count leads with sessions that need you; pull requests needing a
   const quietTile = app.doc.querySelectorAll("#home-categories .home-tile").find((t) => t.textContent.includes("Needs you"))!;
   assert.equal(quietTile.querySelector(".home-tile-count")!.textContent, "0");
   assert.equal(quietTile.querySelector(".home-tile-hint")!.textContent, "3 pull requests");
+});
+
+test("a web notification shows once per new attention item, not for those listed at load or after a lost connection", async () => {
+  const shown: Array<{ title: string; body: string; tag: string; note: { onclick: (() => void) | null } }> = [];
+  class FakeNotification {
+    static permission = "granted";
+    static requestPermission = async () => "granted";
+    onclick: (() => void) | null = null;
+    constructor(title: string, opts: { body: string; tag: string }) {
+      shown.push({ title, ...opts, note: this });
+    }
+    close() {}
+  }
+  const store = new Map<string, string>();
+  const localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) };
+  const item = (key: string, session: string) => ({ key, session, kind: "question", title: `Session ${session}`, detail: `asks ${key}`, at: 1 });
+  let g = sampleGraph({ attention: [item("a", "s1")] });
+  const app = await bootApp({
+    hash: "",
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => sampleGraph({ sessions: [], objects: [] }) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    extra: { Notification: FakeNotification, localStorage, navigator: { userAgent: "Mozilla/5.0" } },
+  });
+  const events = app.eventSources[0];
+  const publish = async (version: number, attention: unknown[]) => {
+    g = { ...g, version, attention };
+    events.emit("version", String(version));
+    await app.flushMicrotasks();
+  };
+  events.emit("open");
+  await app.flushMicrotasks();
+  assert.deepEqual(shown, [], "what is listed at load is already known");
+
+  await publish(2, [item("a", "s1"), item("b", "s2")]);
+  assert.deepEqual(shown.map((s) => [s.tag, s.title, s.body]), [["b", "Session s2", "asks b"]]);
+
+  // An item that drops out and comes back alerts once.
+  await publish(3, [item("b", "s2")]);
+  await publish(4, [item("a", "s1"), item("b", "s2")]);
+  assert.equal(shown.length, 1);
+
+  // After a lost connection, what the daemon lists first is taken as known.
+  events.emit("error");
+  g = { ...g, version: 1, attention: [item("c", "s3")] };
+  events.emit("open");
+  await app.flushMicrotasks();
+  assert.equal(shown.length, 1);
+
+  // Clicking the notification opens its session.
+  shown[0].note.onclick?.();
+  assert.equal(vm.runInContext("currentTarget()?.id", app.page), "s2");
+
+  // Turned off, nothing shows.
+  localStorage.setItem("switchboard.notifications", "off");
+  await publish(5, [item("c", "s3"), item("d", "s1")]);
+  assert.equal(shown.length, 1);
+});
+
+test("inside switchboard-desktop the page leaves notifications to the app", async () => {
+  let made = 0;
+  class FakeNotification {
+    static permission = "granted";
+    constructor() {
+      made += 1;
+    }
+  }
+  let g = sampleGraph({ attention: [] });
+  const app = await bootApp({
+    hash: "",
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => sampleGraph({ sessions: [], objects: [] }) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    extra: { Notification: FakeNotification, navigator: { userAgent: "Mozilla/5.0 SwitchboardDesktop/0.3.0" } },
+  });
+  g = { ...g, version: 2, attention: [{ key: "a", session: "s1", kind: "failed", title: "t", detail: "d", at: 1 }] };
+  app.eventSources[0].emit("version", "2");
+  await app.flushMicrotasks();
+  assert.equal(made, 0);
 });
 
 test("openSheet resets #sheet-modal scrollTop and focuses with preventScroll so long sheets open at the top", async () => {

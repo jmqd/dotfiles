@@ -80,6 +80,7 @@ const COMMAND_TITLES = {
   "sidebar.reviews": "Work to read, and PRs awaiting my review",
   "sidebar.objects": "Objects (Slack, Issues, Worktrees, Artifacts)",
   "sidebar.watches": "Watches & Reactions sidebar",
+  "notify.toggle": "Turn notifications on or off",
   "sidebar.overlaps": "Overlaps, in the Triage Inbox",
   "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
@@ -190,6 +191,7 @@ const DEFAULT_KEYMAP = {
     "v h": "view.home",
     "v m": "view.workspace",
     "v g": "view.topology",
+    N: "notify.toggle",
     "?": "help.toggle",
   },
 };
@@ -9278,6 +9280,9 @@ function executeCommand(cmd) {
     case "sidebar.watches":
       setRailMode("watches");
       break;
+    case "notify.toggle":
+      void toggleNotifications();
+      break;
     case "inbox.snooze":
       if (item?.kind === "inbox") void markTriageItem(item.entry, "snoozed");
       break;
@@ -10686,6 +10691,94 @@ function setGraphStatus(text) {
   if (!state.graph) render();
 }
 
+/**
+ * Web notifications for what newly needs the user, from the daemon's
+ * `attention` list. switchboard-desktop posts native ones itself, so the page
+ * stays quiet there. The keys listed when the page first sees a graph, and
+ * first again after losing the daemon, are taken as known: a restart of
+ * either side must not replay old alerts. A key stays known for a day after
+ * it was last listed, so one that drops out and comes back alerts once.
+ */
+const NOTIFY_PREF = "switchboard.notifications";
+const ATTENTION_MEMORY_MS = 24 * 60 * 60 * 1000;
+const ATTENTION_KEYS_MAX = 2000;
+/** Attention key to when it was last listed, in Unix ms. */
+const attentionSeen = new Map();
+let attentionBaselined = false;
+
+function insideDesktopApp() {
+  return typeof navigator !== "undefined" && /\bSwitchboardDesktop\//.test(navigator.userAgent ?? "");
+}
+
+function notificationsSupported() {
+  return typeof Notification !== "undefined" && !insideDesktopApp();
+}
+
+function notificationsWanted() {
+  return (
+    notificationsSupported() &&
+    Notification.permission === "granted" &&
+    globalThis.localStorage?.getItem(NOTIFY_PREF) !== "off"
+  );
+}
+
+function noteAttention(graph) {
+  const items = graph.attention ?? [];
+  const now = Date.now();
+  const fresh = attentionBaselined ? items.filter((item) => !attentionSeen.has(item.key)) : [];
+  attentionBaselined = true;
+  for (const item of items) attentionSeen.set(item.key, now);
+  for (const [key, at] of attentionSeen) {
+    if (now - at > ATTENTION_MEMORY_MS) attentionSeen.delete(key);
+  }
+  if (attentionSeen.size > ATTENTION_KEYS_MAX) {
+    const oldest = [...attentionSeen].sort((a, b) => a[1] - b[1]);
+    for (const [key] of oldest.slice(0, attentionSeen.size - ATTENTION_KEYS_MAX)) attentionSeen.delete(key);
+  }
+  if (!notificationsWanted()) return;
+  const showing = currentTarget();
+  for (const item of fresh) {
+    if (document.hasFocus?.() && showing?.type === "session" && showing.id === item.session) continue;
+    const note = new Notification(item.title, { body: item.detail, tag: item.key });
+    note.onclick = () => {
+      globalThis.focus?.();
+      openTarget({ type: "session", id: item.session, scope: "live" });
+      note.close();
+    };
+  }
+}
+
+/** Turns web notifications on (asking the browser once) or off. */
+async function toggleNotifications() {
+  if (!notificationsSupported()) {
+    showNotice(
+      "notify",
+      insideDesktopApp()
+        ? "switchboard-desktop shows notifications itself; turn them off in its menu."
+        : "This browser cannot show notifications.",
+      { ttl: 6000 },
+    );
+    return;
+  }
+  if (Notification.permission === "denied") {
+    showNotice("notify", "Notifications are blocked for this page in the browser's site settings.", { error: true, ttl: 8000 });
+    return;
+  }
+  if (Notification.permission !== "granted") {
+    const answer = await Notification.requestPermission();
+    if (answer !== "granted") {
+      showNotice("notify", "Notifications stay off: the browser was not allowed to show them.", { ttl: 6000 });
+      return;
+    }
+    globalThis.localStorage?.setItem(NOTIFY_PREF, "on");
+    showNotice("notify", "Notifications on: a session that starts waiting on you or fails will say so.", { ttl: 6000 });
+    return;
+  }
+  const on = globalThis.localStorage?.getItem(NOTIFY_PREF) !== "off";
+  globalThis.localStorage?.setItem(NOTIFY_PREF, on ? "off" : "on");
+  showNotice("notify", on ? "Notifications off." : "Notifications on.", { ttl: 4000 });
+}
+
 async function loadGraph() {
   const seq = ++state.graphLoadSeq;
   let response;
@@ -10694,6 +10787,7 @@ async function loadGraph() {
   } catch {
     if (seq === state.graphLoadSeq) {
       state.offline = true;
+      attentionBaselined = false;
       setGraphStatus("Reconnecting to daemon…");
       showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     }
@@ -10726,6 +10820,7 @@ async function loadGraph() {
   clearNotice("connection");
   const beforeHist = state.graph?.historyCount;
   state.graph = nextGraph;
+  noteAttention(nextGraph);
   if (
     !state.folded.has("sec:history") &&
     beforeHist !== undefined &&
@@ -11032,6 +11127,7 @@ function connectEvents() {
     if (eventSource !== events) return;
     sseHadDisconnect = true;
     state.offline = true;
+    attentionBaselined = false;
     if ($("status")) $("status").textContent = "Reconnecting to daemon…";
     showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     const closedState = typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
