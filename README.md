@@ -538,17 +538,22 @@ switchboard act pin <session-id> https://github.com/owner/repo/pull/1
 ```
 
 `SPC a t` (or **Tidy Worktrees** on a worktree) lists every worktree of its
-repository and what tidying would do with each: keep it (the main worktree,
-a locked one, one a session works in, one whose untracked files are too
-large to commit), prune the record of a directory that is gone, move a clean
-one to the Trash, or first commit its uncommitted work to a new
-`rescue/<directory>` branch and then move it. Clean ones start ticked,
-rescues do not, and **Apply** reads each ticked worktree again and skips it
-if anything changed. Nothing is deleted: the directory, ignored files
-included, goes to `~/.Trash` (the XDG trash on Linux) by a rename on the same
-volume, and the result names where it went, its branch and its commit. Only
-a branch already merged into the default branch is deleted, with
-`git branch -d`.
+repository and what tidying would do with each. It keeps the main worktree
+and any that is locked, has a session that may be running in it, holds
+another worktree, has a rebase, merge or bisect under way, keeps submodule
+repositories in its git metadata, has unresolved conflicts, or has untracked
+files too large to commit. It moves a clean one to the Trash, first commits
+the uncommitted work of the others to a new `rescue/<directory>` branch the
+way `git stash` does (staged and unstaged versions both kept), and moves the
+record of a directory that is gone to the Trash, rescuing its commit when no
+branch or tag holds it. Moves and prunes start ticked, rescues do not, and
+**Apply** reads each ticked worktree again and skips it if anything changed.
+Nothing is deleted: the folder, ignored files included, and its git metadata
+(`.git/worktrees/<name>`) go to `~/.Trash` (the XDG trash on Linux) by
+renames on the same volume, and moving both back restores the worktree. No
+`git worktree prune` runs, so other records are left alone. The only branch
+deleted is a merged one that is not the default branch, and only at the
+commit the plan showed.
 
 Home Manager runs `switchboard serve` at login when `services.switchboard.enable`
 is set; it defaults to `jmq.packageSets.customCli.enable`. State lives in a

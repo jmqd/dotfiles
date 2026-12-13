@@ -853,25 +853,45 @@ Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
 - **Tidying a repository's worktrees** (`src/tidy.rs`, `SPC a t`, the
   worktree view's **Tidy Worktrees** button, `GET`/`POST
   /api/worktrees/tidy`): a previewed plan, then an apply of the entries the
-  user ticks. The plan reads `git worktree list --porcelain -z`, and for each
-  linked worktree `git status --porcelain=v2 -z --untracked-files=all` (its
-  digest pins the plan), the ignored files that would go to the Trash, and
-  whether HEAD is in the default branch (`origin/HEAD`, else `main`, else
-  `master`) or, when detached, in any branch or tag; four worktrees are read
-  at once. It keeps the main worktree, a bare repository, a locked worktree,
-  one where a session that may be running works, one whose state cannot be
-  read, and one whose untracked files pass 50 MB, 10 MB in one file, or
-  10,000 files. It prunes records of missing directories, removes clean
-  worktrees (deleting a merged branch with `git branch -d`), and rescues the
-  rest first: a scratch `GIT_INDEX_FILE`, `read-tree`, `add -A`,
-  `write-tree`, `commit-tree --no-gpg-sign`, and a create-only `update-ref`
-  of `rescue/<directory>` (numbered when taken), so no hook runs and the
-  worktree's branch and index stay as they were. Removing is one
-  `rename(2)` into `~/.Trash` or the XDG trash (with its `.trashinfo`),
-  never a copy, then `git worktree prune --expire now`. Apply reads each
-  entry again and skips it when HEAD, the status digest, liveness or the
-  action changed; entries run one at a time and each reports done, skipped
-  or the failed step with git's message.
+  user ticks. The plan reads `git worktree list --porcelain -z`, finds each
+  linked worktree's administrative directory by the `gitdir` files under
+  the common directory, and for each linked worktree reads
+  `git status --porcelain=v2 -z --untracked-files=all` (its digest pins the
+  plan), the ignored files that would go to the Trash (counted within one
+  filesystem and a time limit), and whether HEAD is in the default branch
+  (`origin/HEAD`, else `main`, else `master`) or, when detached, in any
+  branch or tag; four worktrees are read at once. It keeps the main
+  worktree, a bare repository, a locked worktree, one where a session that
+  may be running works, one holding another listed worktree, one with a
+  rebase, merge, cherry-pick, revert or bisect under way, one whose
+  administrative directory holds submodule repositories (`modules/`), one
+  with unresolved conflicts, one whose state cannot be read, and one whose
+  untracked files pass 50 MB, 10 MB in one file, or 10,000 files.
+- Removing moves the folder, then the administrative directory (as
+  `<folder's Trash name>.git-worktree`), into `~/.Trash` or the XDG trash
+  (with `.trashinfo` in local time) by `rename(2)` with `RENAME_NOREPLACE`
+  after checking both are on the Trash's volume; moving both back restores
+  the worktree without `git worktree repair`. A record whose directory is
+  gone has only its administrative directory moved. `git worktree prune`
+  never runs: it would delete every prunable record's index, reflog,
+  per-worktree refs and submodule repositories, not just the chosen one's.
+- A rescue builds what `git stash` would from a uniquely named copy of the
+  worktree's index (a copy keeps file stamps, so only changed files are
+  hashed): `write-tree` and `commit-tree` of the index when it differs from
+  HEAD, then `add -A`, `write-tree` and `commit-tree -p HEAD -p <index
+  commit>`, and a create-only `update-ref` of the planned
+  `rescue/<directory>` (numbered when taken). No hook runs and the
+  worktree's branch and index stay as they were. A record of a missing
+  directory detached at a commit no ref holds is rescued the same way, at
+  that commit. A merged branch that is not the default and is checked out
+  nowhere else is deleted with `update-ref -d` at the planned commit.
+- Apply runs in its own task, so a closed tab does not stop it. It reads
+  the repository once by the plan's main worktree, then reads each entry
+  again and skips it when HEAD, the branch, the status digest, liveness,
+  the action, the branch deletion or the rescue name changed; liveness is
+  checked again right before the move. Entries run one at a time; each
+  reports done, skipped or the failed step with git's message, and every
+  rescue, move and deletion is logged at info.
 
 ### Workstreams, graded overlaps, and consolidation
 

@@ -2894,7 +2894,7 @@ test("SPC a t on a worktree previews its repository's tidy plan and Apply posts 
     trash: "~/.Trash",
     entries: [
       entry("/u/src/turso", "keep"),
-      entry("/u/src/turso-done", "remove", { branch: "done", deleteBranch: "done" }),
+      entry("/u/src/turso-done", "trash", { branch: "done", deleteBranch: "done" }),
       entry("/u/src/turso-gone", "prune", { head: undefined, statusDigest: "" }),
       entry("/u/src/turso-wip", "rescue", {
         rescueBranch: "rescue/turso-wip",
@@ -2923,7 +2923,15 @@ test("SPC a t on a worktree previews its repository's tidy plan and Apply posts 
           status: 200,
           json: async () => ({
             results: [
-              { path: "/u/src/turso-done", outcome: "done", trashedTo: "/u/.Trash/turso-done 1", branch: "done", deletedBranch: true },
+              {
+                path: "/u/src/turso-done",
+                outcome: "done",
+                trashedTo: "/u/.Trash/turso-done 1",
+                metadataTrashedTo: "/u/.Trash/turso-done 1.git-worktree",
+                branch: "done",
+                head: "trash0000000000000000",
+                deletedBranch: true,
+              },
               { path: "/u/src/turso-gone", outcome: "skipped", skip: { kind: "gone" }, why: "the repository no longer lists it" },
             ],
           }),
@@ -2944,7 +2952,7 @@ test("SPC a t on a worktree previews its repository's tidy plan and Apply posts 
   const row = (path: string) => app.doc.querySelector(`#sheet-modal li[data-path="${path}"]`)!;
   const box = (path: string) => row(path).querySelector("input")!;
   assert.match(app.doc.getElementById("sheet-modal")!.textContent, /Tidy Worktrees of ~\/src\/turso/);
-  assert.equal(box("/u/src/turso-done").checked, true, "a clean removal starts chosen");
+  assert.equal(box("/u/src/turso-done").checked, true, "a clean move to the Trash starts chosen");
   assert.equal(box("/u/src/turso-gone").checked, true, "a missing directory's record starts chosen");
   assert.equal(box("/u/src/turso-wip").checked, false, "a rescue starts unchosen");
   assert.equal(box("/u/src/turso").disabled, true, "what is kept cannot be chosen");
@@ -2958,14 +2966,33 @@ test("SPC a t on a worktree previews its repository's tidy plan and Apply posts 
 
   assert.deepEqual(posts, [
     {
-      worktree: "wt-1",
+      worktree: "/u/src/turso",
       entries: [
-        { path: "/u/src/turso-done", head: "remove0000000000000000", statusDigest: "digest-remove", action: "remove" },
-        { path: "/u/src/turso-gone", head: null, statusDigest: "", action: "prune" },
+        {
+          path: "/u/src/turso-done",
+          head: "trash0000000000000000",
+          statusDigest: "digest-trash",
+          action: "trash",
+          branch: "done",
+          deleteBranch: "done",
+          rescueBranch: null,
+        },
+        {
+          path: "/u/src/turso-gone",
+          head: null,
+          statusDigest: "",
+          action: "prune",
+          branch: null,
+          deleteBranch: null,
+          rescueBranch: null,
+        },
       ],
     },
   ]);
-  assert.match(row("/u/src/turso-done").textContent, /moved to \/u\/\.Trash\/turso-done 1, deleted branch done/);
+  assert.match(
+    row("/u/src/turso-done").textContent,
+    /moved to \/u\/\.Trash\/turso-done 1, its git metadata to \/u\/\.Trash\/turso-done 1\.git-worktree, deleted branch done · was done at trash0000000/,
+  );
   assert.match(row("/u/src/turso-gone").textContent, /Skipped: the repository no longer lists it/);
   assert.equal(box("/u/src/turso-done").disabled, true, "what was done cannot be chosen again");
   assert.equal(apply.textContent, "Apply to 1 worktree");
