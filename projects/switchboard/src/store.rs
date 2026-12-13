@@ -874,9 +874,11 @@ impl Store {
             .query("SELECT key, first_at_ms FROM alerts", ())
             .await?;
         let mut out = Vec::new();
+
         while let Some(row) = rows.next().await? {
             out.push((row.get(0)?, row.get(1)?));
         }
+
         Ok(out)
     }
 
@@ -890,6 +892,7 @@ impl Store {
                 (key, first_at_ms, now),
             )
             .await?;
+
         Ok(())
     }
 

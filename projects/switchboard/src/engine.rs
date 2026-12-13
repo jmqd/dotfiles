@@ -1223,12 +1223,14 @@ impl Engine {
             .filter_map(|(_, raw)| serde_json::from_str::<WatchEvent>(&raw).ok())
             .collect();
         self.reviews.load(&self.store).await?;
+
         for (key, first_ms) in self.store.alerts().await? {
             self.alerts.entry(key).or_insert(AlertMemo {
                 first_ms: u64::try_from(first_ms).unwrap_or(0),
                 saved_at: None,
             });
         }
+
         Ok(())
     }
 
@@ -2031,6 +2033,7 @@ impl Engine {
         self.alerts.retain(|key, memo| {
             listed.contains(key.as_str()) || memo.saved_at.is_some_and(|at| at >= alert_cutoff)
         });
+
         if pruned.total() > 0 {
             tracing::info!(
                 transcripts = pruned.transcripts,
@@ -2113,6 +2116,87 @@ impl Engine {
                 Err(err)
             }
         }
+    }
+
+    /// Notes that the graph made at `generated_at` went to the page; an
+    /// alert first listed after it is new to a client that saw that graph.
+    pub fn published(&mut self, generated_at: u64) {
+        self.last_published = Some(generated_at);
+    }
+
+    /// The alerts the graph's inbox raises, each with when it was first
+    /// listed. A reason not listed before gets the later of when it began
+    /// (as the transcript dates it) and the latest graph the page was given,
+    /// so a client that saw that graph shows it even when it began before
+    /// that graph was made. Before any graph went out, as after a restart,
+    /// when it began is enough: what stood before the restart is older than
+    /// what a client last saw, and what began while the daemon was down is
+    /// newer.
+    fn alerts_of(&mut self, graph: &Graph) -> Vec<AlertView> {
+        let now = unix_millis(SystemTime::now());
+        let views: HashMap<&str, &SessionView> =
+            graph.sessions.iter().map(|v| (v.id.as_str(), v)).collect();
+        let floor = self.last_published.map_or(0, |at| at + 1);
+        let mut alerts = Vec::new();
+
+        for item in &graph.inbox {
+            let Some(session) = item.session_id.as_deref() else {
+                continue;
+            };
+
+            let kind = match item.kind {
+                InboxKind::Permission => AlertKind::Approval,
+                InboxKind::AgentWaiting => {
+                    match views.get(session).and_then(|v| v.waiting.as_ref()) {
+                        Some(Waiting::Permission | Waiting::Approval { .. }) => AlertKind::Approval,
+                        Some(Waiting::Ask | Waiting::Question { .. }) | None => AlertKind::Question,
+                    }
+                }
+                InboxKind::TurnFailed => AlertKind::Failed,
+                InboxKind::TurnUnread => AlertKind::Finished,
+                // Not about a session needing the user now.
+                InboxKind::PrAttention
+                | InboxKind::WatchFired
+                | InboxKind::ReviewDue
+                | InboxKind::CriticalOverlap => continue,
+            };
+            let key = format!("{}:{}", item.key, item.state_digest);
+            let memo = self.alerts.entry(key.clone()).or_insert_with(|| AlertMemo {
+                first_ms: item.at.max(floor).min(now),
+                saved_at: None,
+            });
+            alerts.push(AlertView {
+                key,
+                session: session.to_owned(),
+                kind,
+                title: item.title.clone(),
+                detail: item.detail.clone(),
+                at: memo.first_ms,
+            });
+        }
+
+        self.listed_alerts = alerts.iter().map(|alert| alert.key.clone()).collect();
+        alerts
+    }
+
+    /// Writes down alerts first listed since the last write, and marks the
+    /// listed ones used at most once a day, so a restart keeps their times.
+    async fn save_alerts(&mut self) -> Result<(), store::Error> {
+        let now = unix_seconds();
+
+        for key in &self.listed_alerts {
+            let Some(memo) = self.alerts.get_mut(key) else {
+                continue;
+            };
+
+            if memo.saved_at.is_none_or(|at| now - at >= MARK_EVERY) {
+                let first = i64::try_from(memo.first_ms).unwrap_or(i64::MAX);
+                self.store.put_alert(key, first, now).await?;
+                memo.saved_at = Some(now);
+            }
+        }
+
+        Ok(())
     }
 
     /// What the page is told is failing.
@@ -4106,6 +4190,7 @@ impl Engine {
             Some((id, at)) => (format!("{derived_activity:?}:{id}"), at.unwrap_or(modified)),
             None => (format!("{derived_activity:?}:{modified}"), modified),
         };
+
         SessionView {
             resume_command: harness.resume_command(&id),
             id,
@@ -4575,8 +4660,13 @@ fn build_inbox(
         if v.liveness != Liveness::Live || v.superseded_by.is_some() {
             continue;
         }
-        if v.activity == Activity::WaitingOnUser && !perm_sessions.contains(v.id.as_str()) {
+
+        let waiting =
+            v.activity == Activity::WaitingOnUser && !perm_sessions.contains(v.id.as_str());
+
+        if waiting || v.activity == Activity::Failed {
             let key = format!("session:{}", v.id);
+
             if !is_dismissed(&key, &v.state_digest) {
                 let (kind, detail) = if waiting {
                     let detail = v.reason.clone().or_else(|| {
@@ -4584,6 +4674,7 @@ fn build_inbox(
                             .clone()
                             .or_else(|| v.summary.as_ref().map(|s| s.text.clone()))
                     });
+
                     (InboxKind::AgentWaiting, detail)
                 } else {
                     (InboxKind::TurnFailed, v.reason.clone())
@@ -4910,9 +5001,11 @@ fn stalls(views: &[SessionView]) -> Vec<StallView> {
         let Some(failure) = view.failure.as_ref() else {
             continue;
         };
+
         if view.superseded_by.is_some() {
             continue;
         }
+
         let Group { stall, newest } = groups
             .entry((failure.provider.as_deref(), failure.status))
             .or_insert_with(|| Group {
@@ -4926,10 +5019,12 @@ fn stalls(views: &[SessionView]) -> Vec<StallView> {
                 newest: failure.at,
             });
         stall.sessions.push(view.id.clone());
+
         if failure.at > *newest {
             *newest = failure.at;
             stall.message.clone_from(&failure.message);
         }
+
         stall.since = match (stall.since, failure.at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -4960,6 +5055,7 @@ fn failure_reason(failure: &FailureView) -> String {
         (Some(name), None) | (None, Some(name)) => format!(" ({name})"),
         (None, None) => String::new(),
     };
+
     format!("Failed: {status}{}{by}", failure.message)
 }
 

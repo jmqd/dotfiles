@@ -761,11 +761,161 @@ fn fails(id: &str, status: u16, message: &str, retried: bool) -> Value {
            "message": {"role": "assistant", "stopReason": "error", "provider": "acme-ai",
                        "model": "big-1", "errorStatus": status, "errorMessage": message,
                        "content": []}});
+
     if retried {
         entry["message"]["retryRecovery"] =
             json!({"kind": "auto-retry", "status": "superseded", "attempt": 1});
     }
+
     entry
+}
+
+#[test]
+fn a_failed_turn_a_question_in_plain_text_and_a_retry_are_told_apart() {
+    let world = World::new();
+    world.session(
+        "quota",
+        "Out of quota",
+        &[
+            user("u1", "go"),
+            fails("a1", 429, "Resource has been exhausted", false),
+        ],
+    );
+    world.session(
+        "down",
+        "Also out",
+        &[
+            user("u1", "go"),
+            fails("a1", 429, "Resource has been exhausted", false),
+        ],
+    );
+    world.session(
+        "asks",
+        "Asks",
+        &[
+            user("u1", "go"),
+            says("a1", "I found two options.\n\nShall I delete the old rows?"),
+        ],
+    );
+    world.session(
+        "retrying",
+        "Retrying",
+        &[user("u1", "go"), fails("a1", 503, "overloaded", true)],
+    );
+    world.session(
+        "recovered",
+        "Recovered",
+        &[
+            user("u1", "go"),
+            fails("a1", 503, "overloaded", true),
+            says("a2", "done"),
+        ],
+    );
+    world.hold(&["quota", "down", "asks", "retrying", "recovered"]);
+
+    let graph = world.dump();
+    let session = |id: &str| {
+        graph["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(session("quota")["activity"], "failed");
+    assert_eq!(session("quota")["failure"]["status"], 429);
+    assert_eq!(
+        session("quota")["failure"]["message"],
+        "Resource has been exhausted"
+    );
+    assert_eq!(session("asks")["activity"], "waitingOnUser");
+    assert_eq!(
+        session("asks")["waiting"],
+        json!({"kind": "question", "text": "Shall I delete the old rows?"})
+    );
+    assert_eq!(session("retrying")["activity"], "working");
+    assert_eq!(session("recovered")["activity"], "idle");
+
+    // The inbox says why each needs the user.
+    let inbox: Vec<(&str, &str, &str)> = graph["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["sessionId"].as_str().unwrap(),
+                i["kind"].as_str().unwrap(),
+                i["detail"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert!(
+        inbox.contains(&("asks", "agentWaiting", "Asks: Shall I delete the old rows?")),
+        "{inbox:?}"
+    );
+    assert!(
+        inbox.contains(&(
+            "quota",
+            "turnFailed",
+            "Failed: 429 Resource has been exhausted (acme-ai/big-1)"
+        )),
+        "{inbox:?}"
+    );
+
+    // Both failed sessions stall on one provider's 429.
+    assert_eq!(graph["stalls"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["stalls"][0]["provider"], "acme-ai");
+    assert_eq!(graph["stalls"][0]["status"], 429);
+    let mut stalled: Vec<&str> = graph["stalls"][0]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    stalled.sort_unstable();
+    assert_eq!(stalled, ["down", "quota"]);
+
+    // Alerts: the question, the failures and the finished turn; not the retry.
+    let alerts: Vec<(&str, &str)> = graph["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["session"].as_str().unwrap(), a["kind"].as_str().unwrap()))
+        .collect();
+    assert!(alerts.contains(&("asks", "question")), "{alerts:?}");
+    assert!(alerts.contains(&("quota", "failed")), "{alerts:?}");
+    assert!(alerts.contains(&("recovered", "finished")), "{alerts:?}");
+    assert!(!alerts.iter().any(|(s, _)| *s == "retrying"), "{alerts:?}");
+}
+
+#[test]
+fn an_alert_keeps_its_first_time_across_restarts_and_side_records() {
+    let world = World::new();
+    let path = world.session(
+        "asks",
+        "Asks",
+        &[user("u1", "go"), says("a1", "Delete the old rows?")],
+    );
+    world.hold(&["asks"]);
+    let first = world.dump();
+    let alert = &first["alerts"][0];
+    assert_eq!(alert["kind"], "question");
+    // Before any graph went out, an alert is as old as the entry it stands at.
+    assert_eq!(alert["at"], json!(1_767_225_720_000_u64));
+
+    // omp appends side records after a turn; the alert is the same one.
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(
+        &json!({"type": "model_usage", "id": "m1", "timestamp": "2026-01-01T00:09:00.000Z",
+                "purpose": "recap"})
+        .to_string(),
+    );
+    text.push('\n');
+    fs::write(&path, text).unwrap();
+    let second = world.dump();
+    assert_eq!(second["alerts"][0]["key"], alert["key"]);
+    assert_eq!(second["alerts"][0]["at"], alert["at"]);
 }
 
 #[test]
