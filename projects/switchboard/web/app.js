@@ -102,6 +102,7 @@ const COMMAND_TITLES = {
   "workstream.new": "Create or curate durable workstream",
   "acp.spawn": "New session",
   "acp.spawnWorktree": "New sibling worktree + ACP session",
+  "worktree.tidy": "Tidy the worktrees of a repository",
   "acp.fork": "Fork session via ACP",
   "acp.resume": "Connect session via ACP",
   "acp.abort": "Stop active turn",
@@ -124,7 +125,7 @@ const COMMAND_TITLES = {
 
 const LEADER_GROUPS = {
   g: { title: "Graph & Streams", hint: "Link nodes, consolidate, streams" },
-  a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
+  a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork, tidy" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
   v: { title: "Views", hint: "Home, Workspace, Graph" },
   s: { title: "Sessions", hint: "List, new session, review, work to read" },
@@ -175,6 +176,7 @@ const DEFAULT_KEYMAP = {
     "g w": "workstream.new",
     "a n": "acp.spawn",
     "a w": "acp.spawnWorktree",
+    "a t": "worktree.tidy",
     "a f": "acp.fork",
     "a x": "acp.abort",
     "s s": "sidebar.sessions",
@@ -5823,6 +5825,16 @@ async function renderWorktreeInPane(container, target) {
           {
             type: "button",
             class: "btn",
+            title: "Preview, then trash or rescue this repository's worktrees (SPC a t)",
+            onclick: () => openTidySheet(wt),
+          },
+          "Tidy Worktrees",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
             onclick: () => openEditorPath(wt.path, null),
           },
           "Open in Emacs",
@@ -7859,6 +7871,9 @@ function openActOnUri(uri) {
       openTarget({ type: "worktree", id: wt.id, scope: "live" }),
     );
     add("b", "Spawn Sibling Worktree + ACP Session", wt.path, () => newWorktreeSession(wt.path));
+    add("t", "Tidy Worktrees of This Repository…", "Preview, then trash or rescue (SPC a t)", () =>
+      openTidySheet(wt),
+    );
     add("l", "Link to Another Object / PR…", "Bidirectional graph edge (SPC g l)", () =>
       openLinkNodesSheet(`worktree:${wt.id}`),
     );
@@ -8277,6 +8292,237 @@ function openConsolidateSheet(seedSessionIds) {
         distillBtn,
         muteBtn,
         el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    null,
+    sheetTag,
+  );
+}
+
+/** The worktree a tidy command is about: the one on show, at point, or the open session's. */
+function worktreeInView() {
+  const worktrees = state.graph?.worktrees ?? [];
+  const byId = (id) => worktrees.find((wt) => wt.id === id) ?? null;
+  const target = currentTarget();
+  if (state.focusPane === "stage" && target?.type === "worktree") return byId(target.id);
+  const item = pointItem();
+  if (item?.kind === "worktree") return item.worktree;
+  if (target?.type === "worktree") return byId(target.id);
+  const path = activeSession()?.worktree?.path;
+  return path ? (worktrees.find((wt) => wt.path === path) ?? null) : null;
+}
+
+/** The order a tidy plan's actions are listed in, and what each group is called. */
+const TIDY_GROUPS = [
+  ["remove", "Remove to the Trash"],
+  ["prune", "Drop records of missing directories"],
+  ["rescue", "Rescue to a branch, then remove"],
+  ["keep", "Keep"],
+];
+
+function formatBytes(bytes) {
+  if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
+  return `${Math.ceil(bytes / 1024)} KB`;
+}
+
+/** What is uncommitted in a planned worktree, and what goes to the Trash with it. */
+function tidyUncommitted(uncommitted) {
+  if (!uncommitted) return null;
+  const { tracked, untracked, ignored } = uncommitted;
+  const atLeast = (tally) => (tally.complete ? "" : "at least ");
+  const parts = [];
+  if (tracked > 0) parts.push(plural(tracked, "changed file"));
+  if (untracked.files > 0) {
+    parts.push(`${atLeast(untracked)}${plural(untracked.files, "untracked file")} (${formatBytes(untracked.bytes)})`);
+  }
+  if (ignored.files > 0) {
+    parts.push(`${atLeast(ignored)}${plural(ignored.files, "ignored file")} (${formatBytes(ignored.bytes)}) go to the Trash`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** What became of an applied entry, in words. */
+function tidyOutcomeText(result) {
+  if (result.outcome === "skipped") return `Skipped: ${result.why}`;
+  const did = [
+    result.rescueBranch && `rescued to ${result.rescueBranch}`,
+    result.trashedTo && `moved to ${result.trashedTo}`,
+    result.deletedBranch && `deleted branch ${result.branch}`,
+  ].filter(Boolean);
+  // What restoring it from the Trash needs.
+  const was = result.head ? ` · was ${result.branch ?? "detached"} at ${result.head.slice(0, 12)}` : "";
+  if (result.outcome === "failed") {
+    return `Failed at ${result.step}: ${result.error}${did.length > 0 ? ` (already ${did.join(", ")})` : ""}${was}`;
+  }
+  return did.length > 0 ? `Done: ${did.join(", ")}${was}` : "Done: record dropped";
+}
+
+/**
+ * Shows the plan for tidying the repository of worktree `wt` and applies
+ * the entries chosen. Removals and prunes start chosen; rescues start
+ * unchosen; what is kept cannot be chosen.
+ */
+async function openTidySheet(wt) {
+  if (!wt) {
+    notifyError("Open a worktree, or point at one, to tidy its repository.");
+    return;
+  }
+  const sheetTag = `tidy:${crypto.randomUUID()}`;
+  const heading = el("h3", { class: "m0" }, "Tidy Worktrees");
+  openSheet([heading, el("p", { class: "muted m0" }, `Reading the worktrees of ${wt.folder}…`)], null, sheetTag);
+  const stillOpen = () => state.mode === "sheet" && state.sheetTag === sheetTag;
+  let plan = null;
+  let error = null;
+  try {
+    const resp = await fetch(`/api/worktrees/tidy?worktree=${encodeURIComponent(wt.id)}`);
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) plan = data;
+    else error = data.error ?? `Could not read the worktrees (${resp.status}).`;
+  } catch {
+    error = "Switchboard daemon did not answer.";
+  }
+  if (!stillOpen()) return;
+  if (!plan) {
+    openSheet(
+      [
+        heading,
+        el("p", { class: "sheet-status is-error", role: "status" }, error),
+        el("div", { class: "chips mt6" }, el("button", { type: "button", class: "btn", onclick: closeSheet }, "Close")),
+      ],
+      null,
+      sheetTag,
+    );
+    return;
+  }
+
+  const status = createSheetStatus();
+  const rows = plan.entries.map((entry) => {
+    const box = el("input", {
+      type: "checkbox",
+      checked: entry.action === "remove" || entry.action === "prune",
+      disabled: entry.action === "keep",
+      "aria-label": `Apply to ${entry.folder}`,
+    });
+    const result = el("div", { class: "tidy-result", role: "status", hidden: true });
+    const uncommitted = tidyUncommitted(entry.uncommitted);
+    const node = el(
+      "li",
+      { class: "tidy-entry", "data-action": entry.action, "data-path": entry.path },
+      el(
+        "label",
+        { class: "check-row" },
+        box,
+        el("strong", { class: "mono" }, entry.folder),
+        entry.branch && el("span", { class: "grey-pill" }, entry.branch),
+        entry.head && el("span", { class: "grey-pill mono" }, entry.head.slice(0, 12)),
+      ),
+      el("div", { class: "muted" }, entry.reason),
+      uncommitted && el("div", { class: "muted" }, uncommitted),
+      entry.commands.length > 0 &&
+        el(
+          "details",
+          { class: "tidy-commands" },
+          el("summary", {}, plural(entry.commands.length, "command")),
+          el("pre", {}, el("code", {}, entry.commands.join("\n"))),
+        ),
+      result,
+    );
+    box.addEventListener("change", () => updateApply());
+    return { entry, box, result, node };
+  });
+
+  let busy = false;
+  const applyBtn = el("button", { type: "button", class: "btn primary" }, "Apply");
+  const chosenRows = () => rows.filter((row) => row.box.checked && !row.box.disabled);
+  const updateApply = () => {
+    const count = chosenRows().length;
+    applyBtn.textContent = `Apply to ${plural(count, "worktree")}`;
+    applyBtn.disabled = busy || count === 0;
+  };
+  applyBtn.addEventListener("click", async () => {
+    const chosen = chosenRows();
+    if (busy || chosen.length === 0) return;
+    busy = true;
+    updateApply();
+    status.set(`Applying to ${plural(chosen.length, "worktree")}…`);
+    let results = null;
+    try {
+      const resp = await fetch("/api/worktrees/tidy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          worktree: wt.id,
+          entries: chosen.map(({ entry }) => ({
+            path: entry.path,
+            head: entry.head ?? null,
+            statusDigest: entry.statusDigest,
+            action: entry.action,
+          })),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) results = data.results ?? [];
+      else status.set(data.error ?? `Could not apply (${resp.status}).`, true);
+    } catch {
+      status.set("Switchboard daemon did not answer.", true);
+    }
+    busy = false;
+    if (results) {
+      const byPath = new Map(rows.map((row) => [row.entry.path, row]));
+      for (const result of results) {
+        const row = byPath.get(result.path);
+        if (!row) continue;
+        row.result.hidden = false;
+        row.result.textContent = tidyOutcomeText(result);
+        row.result.className = `tidy-result is-${result.outcome}`;
+        if (result.outcome !== "skipped") {
+          row.box.checked = false;
+          row.box.disabled = true;
+        }
+      }
+      const failed = results.filter((r) => r.outcome === "failed").length;
+      const skipped = results.filter((r) => r.outcome === "skipped").length;
+      const done = results.length - failed - skipped;
+      status.set(
+        [plural(done, "worktree") + " done", skipped > 0 && `${skipped} skipped`, failed > 0 && `${failed} failed`]
+          .filter(Boolean)
+          .join(", "),
+        failed > 0,
+      );
+    }
+    updateApply();
+  });
+  updateApply();
+
+  const groups = TIDY_GROUPS.map(([action, title]) => {
+    const members = rows.filter((row) => row.entry.action === action);
+    return (
+      members.length > 0 &&
+      el(
+        "section",
+        { class: "tidy-group" },
+        el("h4", { class: "m0" }, `${title} (${members.length})`),
+        el("ul", { class: "plain" }, members.map((row) => row.node)),
+      )
+    );
+  });
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `Tidy Worktrees of ${plan.folder}`),
+      el(
+        "p",
+        { class: "muted m0" },
+        `Removing moves a worktree, ignored files included, to ${plan.trash}; nothing is deleted. ` +
+          "A rescue first commits uncommitted work to a new rescue/ branch. " +
+          "Each chosen worktree is read again before anything is done to it.",
+      ),
+      groups,
+      status.node,
+      el(
+        "div",
+        { class: "chips mt6" },
+        applyBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Close"),
       ),
     ],
     null,
@@ -9460,6 +9706,9 @@ function executeCommand(cmd) {
       break;
     case "acp.spawnWorktree":
       newWorktreeSession();
+      break;
+    case "worktree.tidy":
+      void openTidySheet(worktreeInView());
       break;
     case "watch.add":
       openWatchSheet();

@@ -2718,3 +2718,98 @@ test("home says why it has nothing to show while the graph cannot load", async (
   assert.equal(doc.getElementById("home")!.hidden, false);
   assert.match(doc.getElementById("home-categories")!.textContent, /Could not load graph \(500\)/);
 });
+
+test("SPC a t on a worktree previews its repository's tidy plan and Apply posts what is chosen", async () => {
+  const entry = (path: string, action: string, extra: Record<string, unknown> = {}) => ({
+    path,
+    folder: path.replace("/u/", "~/"),
+    head: `${action}0000000000000000`,
+    statusDigest: `digest-${action}`,
+    state: { kind: "x" },
+    action,
+    reason: `why ${action}`,
+    commands: action === "keep" ? [] : [`git -C ${path} worktree prune --expire now`],
+    ...extra,
+  });
+  const plan = {
+    repository: "/u/src/turso",
+    folder: "~/src/turso",
+    trash: "~/.Trash",
+    entries: [
+      entry("/u/src/turso", "keep"),
+      entry("/u/src/turso-done", "remove", { branch: "done", deleteBranch: "done" }),
+      entry("/u/src/turso-gone", "prune", { head: undefined, statusDigest: "" }),
+      entry("/u/src/turso-wip", "rescue", {
+        rescueBranch: "rescue/turso-wip",
+        uncommitted: {
+          tracked: 2,
+          untracked: { files: 1, bytes: 2048, largest: 2048, complete: true },
+          ignored: { files: 0, bytes: 0, largest: 0, complete: true },
+        },
+      }),
+    ],
+  };
+  const posts: Array<Record<string, unknown>> = [];
+  const g = sampleGraph();
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/worktrees/wt-1/diff") return { ok: true, status: 200, json: async () => ({ files: [] }) };
+      if (url === "/api/worktrees/tidy?worktree=wt-1") return { ok: true, status: 200, json: async () => plan };
+      if (url === "/api/worktrees/tidy" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        posts.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            results: [
+              { path: "/u/src/turso-done", outcome: "done", trashedTo: "/u/.Trash/turso-done 1", branch: "done", deletedBranch: true },
+              { path: "/u/src/turso-gone", outcome: "skipped", skip: { kind: "gone" }, why: "the repository no longer lists it" },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  vm.runInContext('openTarget({ type: "worktree", id: "wt-1", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+
+  const railList = app.doc.getElementById("rail-list")!;
+  app.fireKey(railList, " ");
+  app.fireKey(railList, "a");
+  app.fireKey(railList, "t");
+  await app.flushMicrotasks();
+
+  const row = (path: string) => app.doc.querySelector(`#sheet-modal li[data-path="${path}"]`)!;
+  const box = (path: string) => row(path).querySelector("input")!;
+  assert.match(app.doc.getElementById("sheet-modal")!.textContent, /Tidy Worktrees of ~\/src\/turso/);
+  assert.equal(box("/u/src/turso-done").checked, true, "a clean removal starts chosen");
+  assert.equal(box("/u/src/turso-gone").checked, true, "a missing directory's record starts chosen");
+  assert.equal(box("/u/src/turso-wip").checked, false, "a rescue starts unchosen");
+  assert.equal(box("/u/src/turso").disabled, true, "what is kept cannot be chosen");
+  assert.match(row("/u/src/turso-wip").textContent, /2 changed files · 1 untracked file \(2 KB\)/);
+  assert.match(row("/u/src/turso-done").textContent, /worktree prune --expire now/);
+
+  const apply = app.doc.querySelector("#sheet-modal .btn.primary")!;
+  assert.equal(apply.textContent, "Apply to 2 worktrees");
+  apply.click();
+  await app.flushMicrotasks();
+
+  assert.deepEqual(posts, [
+    {
+      worktree: "wt-1",
+      entries: [
+        { path: "/u/src/turso-done", head: "remove0000000000000000", statusDigest: "digest-remove", action: "remove" },
+        { path: "/u/src/turso-gone", head: null, statusDigest: "", action: "prune" },
+      ],
+    },
+  ]);
+  assert.match(row("/u/src/turso-done").textContent, /moved to \/u\/\.Trash\/turso-done 1, deleted branch done/);
+  assert.match(row("/u/src/turso-gone").textContent, /Skipped: the repository no longer lists it/);
+  assert.equal(box("/u/src/turso-done").disabled, true, "what was done cannot be chosen again");
+  assert.equal(apply.textContent, "Apply to 1 worktree");
+});

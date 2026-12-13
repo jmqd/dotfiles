@@ -67,6 +67,7 @@ impl KeymapConfig {
             ("g w".into(), "workstream.new".into()),
             ("a n".into(), "acp.spawn".into()),
             ("a w".into(), "acp.spawnWorktree".into()),
+            ("a t".into(), "worktree.tidy".into()),
             ("a f".into(), "acp.fork".into()),
             ("a x".into(), "acp.abort".into()),
             ("s n".into(), "acp.spawn".into()),

@@ -1520,6 +1520,12 @@ ul.plain li:first-child { border-top: 0; }
 .m0 { margin: 0; }
 .mt6 { margin-top: 6px; }
 .check-row { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+.tidy-entry > div { font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+.tidy-commands summary { font-size: 12px; color: var(--muted); cursor: pointer; }
+.tidy-commands pre { margin: 4px 0 0; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tidy-result.is-done { color: var(--ok-text); }
+.tidy-result.is-skipped { color: var(--warn-text); }
+.tidy-result.is-failed { color: var(--bad-text); font-weight: 500; }
 
 /* Triage Inbox, @-Entity Composer Autocomplete, Transform Preview & Diff Buffers */
 .rail-actions-bar {
