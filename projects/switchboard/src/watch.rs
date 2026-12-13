@@ -10,10 +10,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{ObjectDetail, ObjectKind, OverlapView, SessionView, Snapshot, StateView};
+use crate::engine::{ObjectDetail, ObjectKind, SessionView, Snapshot, StateView};
 use crate::github::{CiState, ReviewDecision};
 use crate::model::{self, Runner};
 use crate::object::{AnchorKind, EdgeKind, hex};
+use crate::relate::Overlap;
 use crate::transcript::clip;
 use crate::worktree::{WorktreeNodeView, WorktreeView};
 
@@ -598,7 +599,7 @@ struct WatchScope<'a> {
     sessions: Vec<&'a SessionView>,
     worktree_nodes: Vec<&'a WorktreeNodeView>,
     session_worktrees: Vec<&'a WorktreeView>,
-    overlaps: Vec<&'a OverlapView>,
+    overlaps: Vec<&'a Overlap>,
     absent_notes: Vec<String>,
 }
 
@@ -722,8 +723,10 @@ impl<'a> WatchScope<'a> {
         }
         for ov in &self.overlaps {
             sections.push(format!(
-                "overlap {:?} ({:?}): {:?}",
-                ov.sessions, ov.severity, ov.details
+                "overlap of {} ({:?}): {}",
+                ov.sessions.as_slice().join(", "),
+                ov.severity,
+                serde_json::to_string(&ov.details).unwrap_or_default()
             ));
         }
         for sess in &self.sessions {
@@ -1080,7 +1083,7 @@ mod tests {
                 initiatives: Vec::new(),
                 workstreams: Vec::new(),
                 overlaps: Vec::new(),
-                muted_overlaps: Vec::new(),
+                overlap_mutes: Vec::new(),
                 pending_permissions: Vec::new(),
                 inbox: Vec::new(),
                 worktrees: Vec::new(),
@@ -1253,8 +1256,8 @@ mod tests {
             "fallback evaluator must not substring-match titles"
         );
 
-        // A real OverlapView involving the target session DOES trigger.
-        snap.graph.overlaps.push(OverlapView {
+        // A real overlap involving the target session DOES trigger.
+        snap.graph.overlaps.push(Overlap {
             id: "ov1".into(),
             sessions: vec!["s1".to_owned(), "s2".to_owned()].try_into().unwrap(),
             severity: crate::relate::OverlapSeverity::High,

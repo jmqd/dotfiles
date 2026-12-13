@@ -2899,7 +2899,7 @@ test("sessions colliding in one worktree show as one overlap that names who edit
   assert.match(doc.getElementById("status")!.textContent, /(^| · )1 overlap( · |$)/);
   const pane = doc.getElementById("slot-0")!;
   assert.equal(pane.querySelector("h2")!.textContent, "Primary session ↔ Secondary session ↔ Third session");
-  assert.match(pane.textContent, /3 sessions edited src\/lib\.rs and 1 more \(uncommitted\)/);
+  assert.match(pane.textContent, /3 sessions edited 2 uncommitted files: src\/lib\.rs, src\/main\.rs/);
   const files = pane
     .querySelectorAll(".detail-section")
     .find((section: { textContent: string }) => section.textContent.startsWith("Uncommitted Files"))!
@@ -2910,6 +2910,40 @@ test("sessions colliding in one worktree show as one overlap that names who edit
   pane.querySelectorAll("button").find((b: { textContent: string }) => b.textContent === "Mute Overlap")!.click();
   await flushMicrotasks();
   assert.deepEqual(actions, [{ type: "muteOverlap", sessions: ["s1", "s2", "s3"] }]);
+});
+
+test("consolidating offers to mute only the exact sessions of an overlap", async () => {
+  const base = sampleGraph();
+  const g = sampleGraph({
+    sessions: [...base.sessions, { ...base.sessions[1], id: "s3", title: "Third session" }],
+    overlaps: [
+      {
+        id: "wt1",
+        sessions: ["s1", "s3"],
+        severity: "high",
+        details: [{ kind: "sameWorktree", worktree: "/w", files: [{ path: "src/lib.rs", sessions: ["s1", "s3"] }] }],
+      },
+    ],
+  });
+  const { doc, page } = await bootApp({
+    hash: "#overlap=wt1",
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  const pane = doc.getElementById("slot-0")!;
+  assert.match(pane.textContent, /Collision reason: both edited src\/lib\.rs \(uncommitted\)/);
+  const offersMute = () =>
+    doc
+      .getElementById("sheet-modal")!
+      .querySelectorAll("button")
+      .some((b: { textContent: string }) => b.textContent === "3. Mute Intentional Overlap");
+
+  pane.querySelectorAll("button").find((b: { textContent: string }) => b.textContent === "Consolidate…")!.click();
+  assert.equal(offersMute(), true);
+  vm.runInContext('openConsolidateSheet(["s1", "s2", "s3"])', page);
+  assert.equal(offersMute(), false);
 });
 
 test("home says why it has nothing to show while the graph cannot load", async () => {

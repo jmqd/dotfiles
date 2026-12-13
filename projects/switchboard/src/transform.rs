@@ -512,10 +512,10 @@ pub async fn build_neighborhood_context(
                     })
                     .collect();
                 sections.push(format!(
-                    "Overlapping live sessions: {} | severity {:?} | details {:?}",
+                    "Overlapping live sessions: {} | severity {:?} | details {}",
                     others.join(", "),
                     ov.severity,
-                    ov.details
+                    serde_json::to_string(&ov.details).unwrap_or_default()
                 ));
             }
         }
@@ -771,7 +771,7 @@ mod tests {
                 initiatives: Vec::new(),
                 workstreams: Vec::new(),
                 overlaps: Vec::new(),
-                muted_overlaps: Vec::new(),
+                overlap_mutes: Vec::new(),
                 pending_permissions: Vec::new(),
                 inbox: Vec::new(),
                 worktrees: Vec::new(),

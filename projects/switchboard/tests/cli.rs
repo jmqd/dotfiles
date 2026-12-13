@@ -3434,6 +3434,44 @@ fn review_threads_still_open_are_counted_among_the_newest() {
 }
 
 #[test]
+fn sessions_in_one_checkout_on_a_feature_branch_form_one_workstream() {
+    let world = World::new();
+    world.branch("feat/wal", json!({ "data": {} }));
+    let pr_url = "https://github.com/acme/widgets/pull/42";
+    // Both work in `proj` on `feat/wal` and pasted PR #42: no collision, but
+    // one piece of work.
+    world.session(
+        "s1",
+        "Author",
+        &[user("u1", &format!("implement {pr_url}"))],
+    );
+    world.session(
+        "s2",
+        "Second",
+        &[user("u1", &format!("also edit {pr_url}"))],
+    );
+    world.hold(&["s1", "s2"]);
+
+    let graph = world.dump_with(&["--no-network"]);
+    assert_eq!(graph["overlaps"], json!([]));
+    let workstreams = graph["workstreams"].as_array().unwrap();
+    assert_eq!(workstreams.len(), 1, "{workstreams:?}");
+    let mut members: Vec<&str> = workstreams[0]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members, ["s1", "s2"]);
+
+    // On a trunk, one checkout is where unrelated work starts.
+    world.branch("main", json!({ "data": {} }));
+    let graph = world.dump_with(&["--no-network"]);
+    assert_eq!(graph["workstreams"], json!([]));
+}
+
+#[test]
 fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for_summaries() {
     let world = World::new();
     let pr_url = "https://github.com/acme/widgets/pull/42";
@@ -3593,18 +3631,30 @@ fn sessions_sharing_a_dirty_worktree_overlap_once_only_on_files_two_left_uncommi
     );
     let id = overlaps[0]["id"].clone();
 
-    // Muted, it stays hidden until another session joins it.
-    let muted = world.run(&["act", "mute-overlap", "s5", "s1"]);
-    assert!(muted.status.success(), "{muted:?}");
+    // Muted, it stays hidden until another session joins it. A mute names
+    // two or more distinct, well-formed session ids; one of a session that
+    // is not listed is not shown.
+    for refused in [["s5", "s1/../x"], ["s1", "s1"]] {
+        let run = world.run(&["act", "mute-overlap", refused[0], refused[1]]);
+        assert!(!run.status.success(), "{refused:?}: {run:?}");
+    }
+
+    for sessions in [["s5", "s1"], ["s1", "s9"]] {
+        let run = world.run(&["act", "mute-overlap", sessions[0], sessions[1]]);
+        assert!(run.status.success(), "{sessions:?}: {run:?}");
+    }
+
     let graph = world.dump_with(&["--no-network"]);
     assert_eq!(graph["overlaps"], json!([]));
-    assert_eq!(graph["mutedOverlaps"], json!([["s1", "s5"]]));
+    assert_eq!(graph["overlapMutes"], json!([["s1", "s5"]]));
+
+    // `s3` edits `src/e.rs`, which `s5` edited too.
     world.session(
         "s3",
         "Charlie",
         &[
             writes("a1", "c1", file("c").to_str().unwrap()),
-            writes("a2", "c2", file("a").to_str().unwrap()),
+            writes("a2", "c2", file("e").to_str().unwrap()),
         ],
     );
     let graph = world.dump_with(&["--no-network"]);
@@ -3612,6 +3662,60 @@ fn sessions_sharing_a_dirty_worktree_overlap_once_only_on_files_two_left_uncommi
     assert_eq!(overlaps.len(), 1, "{overlaps:?}");
     assert_eq!(overlaps[0]["id"], id);
     assert_eq!(overlaps[0]["sessions"], json!(["s1", "s3", "s5"]));
+    let critical: Vec<&str> = graph["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "criticalOverlap")
+        .map(|item| item["detail"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        critical,
+        ["3 sessions edited 2 uncommitted files: src/a.rs, src/e.rs"]
+    );
+    // The map links the sessions that edited one file, not every two.
+    let overlap_edges: Vec<(&str, &str)> = graph["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["kind"] == "overlap")
+        .map(|edge| (edge["from"].as_str().unwrap(), edge["to"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        overlap_edges,
+        [("session:s1", "session:s5"), ("session:s3", "session:s5")]
+    );
+    // Its sessions form one workstream, which holds the whole overlap.
+    let streams: Vec<(Vec<&str>, &Value)> = graph["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ws| {
+            let mut sessions: Vec<&str> = ws["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap())
+                .collect();
+            sessions.sort_unstable();
+            (sessions, &ws["overlaps"])
+        })
+        .collect();
+    assert_eq!(streams, [(vec!["s1", "s3", "s5"], &json!(1))]);
+
+    // A workstream holding only part of the overlap does not count it.
+    world.model(
+        "initiatives",
+        r#"{"initiatives": [{"name": "Alpha and Charlie", "summary": "Two of them.", "sessions": ["s1", "s3"]}]}"#,
+    );
+    let graph = world.dump_with(&["--no-network"]);
+    let partial = graph["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ws| ws["name"] == "Alpha and Charlie")
+        .unwrap_or_else(|| panic!("{}", graph["workstreams"]));
+    assert_eq!(partial["overlaps"], 0);
 }
 
 #[test]
@@ -4138,8 +4242,17 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
     );
     let curated = world.dump();
     assert_eq!(curated["overlaps"].as_array().unwrap().len(), 0);
-    assert_eq!(curated["mutedOverlaps"], json!([["s1", "s2"]]));
+    assert_eq!(curated["overlapMutes"], json!([["s1", "s2"]]));
     assert_eq!(session(&curated, "s2")["supersededBy"], "s1");
+
+    // A mute names two or more distinct, well-formed session ids.
+    for sessions in [json!(["s1"]), json!(["s1", "s1"]), json!(["s1", "s2/x"])] {
+        let (status, _) = server.post(
+            "/api/actions",
+            json!({"type": "muteOverlap", "sessions": sessions}),
+        );
+        assert_eq!(status, 400, "{sessions}");
+    }
 
     // Host OpenUrl strictly allows https:// and slack:// and rejects file:// / javascript:.
     let (code_ok, _) = server.post(

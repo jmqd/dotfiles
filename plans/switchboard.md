@@ -955,7 +955,8 @@ Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
 Session relationships split into two orthogonal layers:
 
 1. **Workstreams (grouping & summarization)**: deterministic seed groups (shared
-   PR stack, session lineage, or pinned group) merged by the model into named
+   PR stack, session lineage, an overlap, sessions in one checkout on one
+   non-trunk branch, or pinned group) merged by the model into named
    workstreams, each with a 1–2 sentence cross-session summary. Every live
    session belongs to a workstream or an explicit ungrouped list; `think::group`
    waits for initial per-session summaries before caching and tolerates
