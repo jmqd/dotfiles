@@ -854,8 +854,9 @@ function mdLink(url, children) {
 
 // --- Entity Index ---
 
-function overlapId(ov) {
-  return `${ov.sessions[0]}:${ov.sessions[1]}`;
+/** An overlap's name: its sessions' titles. */
+function overlapTitle(ov, sessions) {
+  return ov.sessions.map((id) => sessions.find((s) => s.id === id)?.title ?? id).join(" ↔ ");
 }
 
 function rebuildEntityIndex() {
@@ -889,8 +890,7 @@ function rebuildEntityIndex() {
     state.entities.set(`workstream:${ws.id}`, { kind: "workstream", scope: "live", data: ws });
   }
   for (const ov of graph.overlaps ?? []) {
-    const key = `overlap:${overlapId(ov)}`;
-    state.entities.set(key, { kind: "overlap", scope: "live", data: ov });
+    state.entities.set(`overlap:${ov.id}`, { kind: "overlap", scope: "live", data: ov });
   }
   for (const wt of graph.worktrees ?? []) {
     state.entities.set(`worktree:${wt.id}`, { kind: "worktree", scope: "live", data: wt });
@@ -960,9 +960,9 @@ function targetLabel(target) {
     return data?.workstreams?.find((w) => w.id === target.id)?.name ?? target.id;
   }
   if (target.type === "overlap") {
-    const ov = data?.overlaps?.find((o) => overlapId(o) === target.id);
+    const ov = data?.overlaps?.find((o) => o.id === target.id);
     if (!ov) return "Overlap";
-    return ov.sessions.map((id) => data.sessions.find((s) => s.id === id)?.title ?? id).join(" ↔ ");
+    return overlapTitle(ov, data.sessions);
   }
   return target.id;
 }
@@ -2263,9 +2263,11 @@ function objectRailTitle(o) {
 function overlapLabel(d) {
   switch (d.kind) {
     case "sameWorktree": {
-      const [file, ...rest] = d.bothEdited;
+      const [file, ...rest] = d.files;
       if (!file) return "same worktree";
-      return `both edited ${file}${rest.length > 0 ? ` and ${rest.length} more` : ""} (uncommitted)`;
+      const editors = new Set(d.files.flatMap((f) => f.sessions)).size;
+      const who = editors === 2 ? "both" : `${editors} sessions`;
+      return `${who} edited ${file.path}${rest.length > 0 ? ` and ${rest.length} more` : ""} (uncommitted)`;
     }
     case "sharedPullRequest":
       return "same active PR";
@@ -5596,9 +5598,7 @@ function renderWorkstreamInPane(container, target) {
   const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
   const members = ws.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
-  const wsOverlaps = (graph.overlaps ?? []).filter(
-    (ov) => ws.sessions.includes(ov.sessions[0]) && ws.sessions.includes(ov.sessions[1]),
-  );
+  const wsOverlaps = (graph.overlaps ?? []).filter((ov) => ov.sessions.every((id) => ws.sessions.includes(id)));
 
   fill(
     container,
@@ -5688,17 +5688,13 @@ function renderWorkstreamInPane(container, target) {
                 "div",
                 {
                   class: "entity-card is-clickable",
-                  onclick: () => openTarget({ type: "overlap", id: overlapId(ov), scope: "live" }),
+                  onclick: () => openOverlap(ov),
                 },
                 el(
                   "div",
                   { class: "rail-row" },
                   el("span", { class: `badge ${ov.severity === "high" ? "bad" : "warn"}` }, ov.severity),
-                  el(
-                    "strong",
-                    {},
-                    `${sessionsById.get(ov.sessions[0])?.title ?? ov.sessions[0]} ↔ ${sessionsById.get(ov.sessions[1])?.title ?? ov.sessions[1]}`,
-                  ),
+                  el("strong", {}, overlapTitle(ov, graph.sessions)),
                 ),
                 el("div", { class: "muted" }, ov.details.map(overlapLabel).join(" · ")),
               ),
@@ -6208,7 +6204,7 @@ function renderWatchInPane(container, target) {
 
 function renderOverlapInPane(container, target) {
   const graph = state.graph;
-  const ov = (graph?.overlaps ?? []).find((o) => overlapId(o) === target.id);
+  const ov = (graph?.overlaps ?? []).find((o) => o.id === target.id);
   const sig = `overlap:${target.id}:${graph?.version ?? 0}:${state.navStack.length}`;
   if (container.dataset.kind === sig) return;
   container.dataset.kind = sig;
@@ -6221,6 +6217,7 @@ function renderOverlapInPane(container, target) {
   const objectsById = new Map(graph.objects.map((o) => [o.id, o]));
   const members = ov.sessions.map((id) => sessionsById.get(id)).filter(Boolean);
   const why = ov.details.map(overlapLabel).join(" · ");
+  const colliding = ov.details.flatMap((d) => (d.kind === "sameWorktree" ? d.files : []));
 
   fill(
     container,
@@ -6232,7 +6229,7 @@ function renderOverlapInPane(container, target) {
         "div",
         { class: "slot-head-top" },
         el("span", { class: `badge ${ov.severity === "high" ? "bad" : "warn"}` }, ov.severity),
-        el("h2", {}, members.map((m) => m.title).join(" ↔ ")),
+        el("h2", {}, overlapTitle(ov, graph.sessions)),
         el(
           "button",
           { type: "button", class: "btn primary", onclick: () => openConsolidateSheet(ov.sessions) },
@@ -6257,6 +6254,20 @@ function renderOverlapInPane(container, target) {
     el(
       "div",
       { class: "slot-body" },
+      colliding.length > 0 &&
+        el(
+          "div",
+          { class: "detail-section" },
+          el("h3", {}, "Uncommitted Files Edited by More Than One"),
+          colliding.map((file) =>
+            el(
+              "div",
+              { class: "rail-row" },
+              el("span", { class: "mono grow" }, file.path),
+              el("span", { class: "muted" }, file.sessions.map((id) => sessionsById.get(id)?.title ?? id).join(", ")),
+            ),
+          ),
+        ),
       el(
         "div",
         { class: "detail-section" },
@@ -7431,7 +7442,6 @@ let sheetReturnFocus = null;
 function openPicker(kind = "all") {
   const graph = state.graph;
   if (!graph) return;
-  const sessionsById = new Map(graph.sessions.map((s) => [s.id, s]));
   const items = [];
 
   if (kind === "sessions" || kind === "all") {
@@ -7469,7 +7479,7 @@ function openPicker(kind = "all") {
         run: () => openTarget({ type: "workstream", id: ws.id, scope: "live" }),
       });
     }
-    for (const ov of graph.overlaps ?? []) items.push(overlapPickerItem(ov, sessionsById));
+    for (const ov of graph.overlaps ?? []) items.push(overlapPickerItem(ov));
     for (const wt of graph.worktrees ?? []) {
       items.push({
         badge: "worktree",
@@ -7511,11 +7521,11 @@ function openPicker(kind = "all") {
 }
 
 function openOverlap(ov) {
-  openTarget({ type: "overlap", id: overlapId(ov), scope: "live" });
+  openTarget({ type: "overlap", id: ov.id, scope: "live" });
 }
 
-function overlapPickerItem(ov, sessionsById, act = openOverlap) {
-  const title = `${sessionsById.get(ov.sessions[0])?.title ?? ov.sessions[0]} ↔ ${sessionsById.get(ov.sessions[1])?.title ?? ov.sessions[1]}`;
+function overlapPickerItem(ov, act = openOverlap) {
+  const title = overlapTitle(ov, state.graph?.sessions ?? []);
   const why = ov.details.map(overlapLabel).join(" · ");
   return { badge: "overlap", label: title, sub: why, hay: `overlap ${title} ${why}`.toLowerCase(), run: () => act(ov) };
 }
@@ -7526,11 +7536,10 @@ function chooseOverlap(overlaps, act = openOverlap) {
     act(overlaps[0]);
     return;
   }
-  const sessionsById = new Map((state.graph?.sessions ?? []).map((s) => [s.id, s]));
   showPickerItems(
     "OVERLAP",
     `Choose one of ${plural(overlaps.length, "overlap")}…`,
-    overlaps.map((ov) => overlapPickerItem(ov, sessionsById, act)),
+    overlaps.map((ov) => overlapPickerItem(ov, act)),
   );
 }
 
@@ -8262,35 +8271,33 @@ function openConsolidateSheet(seedSessionIds) {
     },
     "2. Distill into Fresh ACP Session",
   );
-  const muteBtn =
-    members.length === 2
-      ? el(
-          "button",
-          {
-            type: "button",
-            class: "btn warn",
-            onclick: async () => {
-              if (busy) return;
-              setBusy(true);
-              status.set("Muting overlap…");
-              const muted = await daemonAction(
-                {
-                  type: "muteOverlap",
-                  sessions: [members[0].id, members[1].id],
-                },
-                { quiet: true },
-              );
-              if (muted.ok) {
-                if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
-              } else {
-                setBusy(false);
-                status.set(muted.error ?? "Could not mute overlap.", true);
-              }
-            },
+  // Muting names the exact sessions of an overlap, so it is offered only for one.
+  const memberIds = members.map((m) => m.id).sort();
+  const overlap = (graph.overlaps ?? []).find(
+    (ov) => ov.sessions.length === memberIds.length && ov.sessions.every((id, i) => id === memberIds[i]),
+  );
+  const muteBtn = overlap
+    ? el(
+        "button",
+        {
+          type: "button",
+          class: "btn warn",
+          onclick: async () => {
+            if (busy) return;
+            setBusy(true);
+            status.set("Muting overlap…");
+            const muted = await daemonAction({ type: "muteOverlap", sessions: overlap.sessions }, { quiet: true });
+            if (muted.ok) {
+              if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+            } else {
+              setBusy(false);
+              status.set(muted.error ?? "Could not mute overlap.", true);
+            }
           },
-          "3. Mute Intentional Overlap",
-        )
-      : null;
+        },
+        "3. Mute Intentional Overlap",
+      )
+    : null;
   actionButtons.push(handoffBtn, distillBtn);
   if (muteBtn) actionButtons.push(muteBtn);
 
@@ -9747,7 +9754,7 @@ function executeCommand(cmd) {
     case "group.consolidate": {
       const cur = currentTarget();
       if (cur?.type === "overlap") {
-        const ov = (state.graph?.overlaps ?? []).find((o) => overlapId(o) === cur.id);
+        const ov = (state.graph?.overlaps ?? []).find((o) => o.id === cur.id);
         openConsolidateSheet(ov?.sessions ?? null);
       } else {
         openConsolidateSheet(null);
@@ -9762,7 +9769,7 @@ function executeCommand(cmd) {
     }
     case "group.muteOverlap": {
       if (currentTarget()?.type === "overlap") {
-        const ov = (state.graph?.overlaps ?? []).find((o) => overlapId(o) === currentTarget().id);
+        const ov = (state.graph?.overlaps ?? []).find((o) => o.id === currentTarget().id);
         if (ov) void daemonAction({ type: "muteOverlap", sessions: ov.sessions });
       }
       break;
@@ -10250,7 +10257,7 @@ function homeRecency(millis, now) {
  * Every node the finder searches, and the edges between them: the
  * graph's own, the closed sessions' when loaded, and the links the page
  * knows besides (a repository to what is in it, a project to its
- * streams, a watch to its session, an overlap to its two sessions).
+ * streams, a watch to its session, an overlap to its sessions).
  * Live things come first, so a closed copy never hides a live one.
  */
 function buildHomeNodes(graph, history) {
@@ -10452,23 +10459,21 @@ function buildHomeNodes(graph, history) {
     });
     edges.push({ from: uri, to: `session:${w.targetSession}`, weight: 5 });
   }
-  const titles = new Map(graph.sessions.map((s) => [s.id, s.title]));
   for (const ov of graph.overlaps ?? []) {
-    const id = overlapId(ov);
-    const uri = `overlap:${id}`;
+    const uri = `overlap:${ov.id}`;
     add({
       uri,
       type: "overlap",
       data: ov,
       categories: ["overlaps"],
-      label: `${titles.get(ov.sessions[0]) ?? ov.sessions[0]} ↔ ${titles.get(ov.sessions[1]) ?? ov.sessions[1]}`,
+      label: overlapTitle(ov, graph.sessions),
       // Its name is its sessions' names: it should not outrank them for their own words.
       labelWeight: 0.6,
       kind: "overlap",
       sub: ov.details.map(overlapLabel).join(" · "),
       also: [["overlap", 0.5]],
       prior: ov.severity === "high" ? 0.4 : 0.1,
-      target: { type: "overlap", id, scope: "live" },
+      target: { type: "overlap", id: ov.id, scope: "live" },
     });
     for (const sid of ov.sessions) edges.push({ from: uri, to: `session:${sid}`, weight: 4 });
   }

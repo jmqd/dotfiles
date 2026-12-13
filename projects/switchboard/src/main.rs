@@ -404,15 +404,16 @@ enum ActCommand {
     },
     /// Remove a pinned object from a session.
     Unpin { session: String, object: String },
-    /// Mute overlap warnings between two intentionally paired sessions.
+    /// Mute the overlap of exactly these sessions, working together on
+    /// purpose; it shows again once a session joins or leaves it.
     MuteOverlap {
-        session_a: String,
-        session_b: String,
+        #[arg(num_args = 2.., required = true)]
+        sessions: Vec<String>,
     },
-    /// Restore overlap warnings between two sessions.
+    /// Restore the overlap of exactly these sessions.
     UnmuteOverlap {
-        session_a: String,
-        session_b: String,
+        #[arg(num_args = 2.., required = true)]
+        sessions: Vec<String>,
     },
     /// Record that `donor` was consolidated into `survivor`.
     Supersede { donor: String, survivor: String },
@@ -1017,17 +1018,11 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
             note,
         },
         ActCommand::Unpin { session, object } => DaemonAction::UnpinObject { session, object },
-        ActCommand::MuteOverlap {
-            session_a,
-            session_b,
-        } => DaemonAction::MuteOverlap {
-            sessions: [session_a, session_b],
+        ActCommand::MuteOverlap { sessions } => DaemonAction::MuteOverlap {
+            sessions: sessions.try_into()?,
         },
-        ActCommand::UnmuteOverlap {
-            session_a,
-            session_b,
-        } => DaemonAction::UnmuteOverlap {
-            sessions: [session_a, session_b],
+        ActCommand::UnmuteOverlap { sessions } => DaemonAction::UnmuteOverlap {
+            sessions: sessions.try_into()?,
         },
         ActCommand::Supersede { donor, survivor } => {
             DaemonAction::MarkSuperseded { donor, survivor }
@@ -1204,24 +1199,20 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             Ok(())
         }
         DaemonAction::MuteOverlap { sessions } => {
-            require_valid_id(&sessions[0], "session id")?;
-            require_valid_id(&sessions[1], "session id")?;
-            if sessions[0] == sessions[1] {
-                return Err("expected two distinct session ids".into());
+            for session in sessions.iter() {
+                require_valid_id(session, "session id")?;
             }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-            engine.mute_overlap(&sessions[0], &sessions[1]).await?;
+            engine.mute_overlap(sessions).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
         DaemonAction::UnmuteOverlap { sessions } => {
-            require_valid_id(&sessions[0], "session id")?;
-            require_valid_id(&sessions[1], "session id")?;
-            if sessions[0] == sessions[1] {
-                return Err("expected two distinct session ids".into());
+            for session in sessions.iter() {
+                require_valid_id(session, "session id")?;
             }
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
-            let _ = engine.unmute_overlap(&sessions[0], &sessions[1]).await?;
+            let _ = engine.unmute_overlap(&sessions).await?;
             println!("{}", actions::ok_response(None, None));
             Ok(())
         }
@@ -1943,11 +1934,11 @@ async fn apply_mutation(
             ))
         }
         http::Mutation::MuteOverlap { sessions } => {
-            engine.mute_overlap(&sessions[0], &sessions[1]).await?;
+            engine.mute_overlap(sessions).await?;
             Ok(actions::ok_response(None, None))
         }
         http::Mutation::UnmuteOverlap { sessions } => {
-            let _ = engine.unmute_overlap(&sessions[0], &sessions[1]).await?;
+            let _ = engine.unmute_overlap(&sessions).await?;
             Ok(actions::ok_response(None, None))
         }
         http::Mutation::MarkSuperseded { donor, survivor } => {

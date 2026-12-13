@@ -430,7 +430,8 @@ GitHub answers. When GitHub fails, lookups pause for 5 s, doubling up to
 5 minutes, and ask for fewer objects at a time.
 
 The page has a rail on the left and a workspace of one or two slots beside
-it. The rail lists what needs you, overlaps between sessions, the
+it. The rail lists what needs you, overlaps between sessions (in one
+worktree, only sessions that edited the same uncommitted file), the
 workstreams sessions fall into, and the open sessions; a slot shows a
 session's conversation and details, or an object. `Board` lays the
 workstreams out as cards and `Topology` draws sessions and objects as a

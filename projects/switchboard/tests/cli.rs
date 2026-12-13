@@ -3371,20 +3371,28 @@ fn review_threads_still_open_are_counted_among_the_newest() {
 fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for_summaries() {
     let world = World::new();
     let pr_url = "https://github.com/acme/widgets/pull/42";
-    // `s1` and `s2` both pasted PR #42; `s3` only viewed it.
+    // `s1` and `s2` both pasted PR #42; `s3` only viewed it. Each works in
+    // a checkout of its own.
     world.session(
         "s1",
         "Author",
         &[user("u1", &format!("implement {pr_url}"))],
     );
-    world.session(
+
+    for checkout in ["second", "reader"] {
+        fs::create_dir_all(world.path(checkout)).unwrap();
+    }
+
+    world.session_with_header(
         "s2",
         "Second",
+        json!({"cwd": world.path("second")}),
         &[user("u1", &format!("also edit {pr_url}"))],
     );
-    world.session(
+    world.session_with_header(
         "s3",
         "Reader",
+        json!({"cwd": world.path("reader")}),
         &[
             calls("a1", "c1", "bash", json!({"command": "gh pr view 42"})),
             result("r1", "c1", "bash", pr_url),
@@ -3396,9 +3404,7 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
     let overlaps = graph["overlaps"].as_array().unwrap();
     assert_eq!(overlaps.len(), 1);
     assert_eq!(overlaps[0]["sessions"], json!(["s1", "s2"]));
-    // Both work in the one checkout `proj`, where the pull request is the
-    // checkout's: shown, but no collision until they edit the same file.
-    assert_eq!(overlaps[0]["severity"], "medium");
+    assert_eq!(overlaps[0]["severity"], "high");
     assert_eq!(overlaps[0]["details"][0]["kind"], "sharedPullRequest");
     // Deterministic workstream forms around `s1` and `s2` even with `--no-llm`.
     assert_eq!(graph["workstreams"].as_array().unwrap().len(), 1);
@@ -3431,17 +3437,20 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
 }
 
 #[test]
-fn sessions_sharing_a_worktree_need_you_only_for_files_both_left_uncommitted() {
+fn sessions_sharing_a_dirty_worktree_overlap_once_only_on_files_two_left_uncommitted() {
     let world = World::new();
     fs::create_dir_all(world.path("proj/src")).unwrap();
     let status = world.path("wt-status.bin");
-    fs::write(
-        &status,
-        "# branch.oid 1111222233334444\0# branch.head main\0\
-         1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/a.rs\0\
-         1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/b.rs\0",
-    )
-    .unwrap();
+    let names = ["a", "b", "c", "d", "e"];
+    let mut porcelain = String::from("# branch.oid 1111222233334444\0# branch.head main\0");
+
+    for name in names {
+        porcelain.push_str(&format!(
+            "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb src/{name}.rs\0"
+        ));
+    }
+
+    fs::write(&status, porcelain).unwrap();
     world.program(
         "git",
         &format!(
@@ -3455,35 +3464,50 @@ fn sessions_sharing_a_worktree_need_you_only_for_files_both_left_uncommitted() {
             status.display()
         ),
     );
-    let a = world.path("proj/src/a.rs");
-    let b = world.path("proj/src/b.rs");
-    // All three work in `proj` on `main`; `s1` and `s3` both edited `src/a.rs`.
-    world.session("s1", "Alpha", &[writes("a1", "c1", a.to_str().unwrap())]);
-    world.session("s2", "Bravo", &[writes("a1", "c1", b.to_str().unwrap())]);
-    world.session("s3", "Charlie", &[writes("a1", "c1", a.to_str().unwrap())]);
-    world.hold(&["s1", "s2", "s3"]);
+    let file = |name: &str| world.path(&format!("proj/src/{name}.rs"));
+    let sessions = [
+        ("s1", "Alpha"),
+        ("s2", "Bravo"),
+        ("s3", "Charlie"),
+        ("s4", "Delta"),
+        ("s5", "Echo"),
+    ];
+
+    // All five work in `proj`, each on an uncommitted file of its own.
+    for ((id, title), name) in sessions.iter().zip(names) {
+        world.session(
+            id,
+            title,
+            &[writes("a1", "c1", file(name).to_str().unwrap())],
+        );
+    }
+
+    world.hold(&sessions.map(|(id, _)| id));
 
     let graph = world.dump_with(&["--no-network"]);
-    let mut severities: Vec<(&str, &str, &str)> = graph["overlaps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|ov| {
-            (
-                ov["sessions"][0].as_str().unwrap(),
-                ov["sessions"][1].as_str().unwrap(),
-                ov["severity"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    severities.sort_unstable();
+    assert_eq!(graph["overlaps"], json!([]));
+
+    // `s5` edits `src/a.rs` too, which `s1` edited and is still uncommitted.
+    world.session(
+        "s5",
+        "Echo",
+        &[
+            writes("a1", "c1", file("e").to_str().unwrap()),
+            writes("a2", "c2", file("a").to_str().unwrap()),
+        ],
+    );
+    let graph = world.dump_with(&["--no-network"]);
+    let overlaps = graph["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1, "{overlaps:?}");
+    assert_eq!(overlaps[0]["sessions"], json!(["s1", "s5"]));
+    assert_eq!(overlaps[0]["severity"], "high");
     assert_eq!(
-        severities,
-        [
-            ("s1", "s2", "medium"),
-            ("s1", "s3", "high"),
-            ("s2", "s3", "medium"),
-        ]
+        overlaps[0]["details"],
+        json!([{
+            "kind": "sameWorktree",
+            "worktree": world.path("proj"),
+            "files": [{"path": "src/a.rs", "sessions": ["s1", "s5"]}],
+        }])
     );
     let needs_you: Vec<(&str, &str)> = graph["inbox"]
         .as_array()
@@ -3499,8 +3523,29 @@ fn sessions_sharing_a_worktree_need_you_only_for_files_both_left_uncommitted() {
         .collect();
     assert_eq!(
         needs_you,
-        [("Alpha ↔ Charlie", "both edited src/a.rs (uncommitted)")]
+        [("Alpha ↔ Echo", "both edited src/a.rs (uncommitted)")]
     );
+    let id = overlaps[0]["id"].clone();
+
+    // Muted, it stays hidden until another session joins it.
+    let muted = world.run(&["act", "mute-overlap", "s5", "s1"]);
+    assert!(muted.status.success(), "{muted:?}");
+    let graph = world.dump_with(&["--no-network"]);
+    assert_eq!(graph["overlaps"], json!([]));
+    assert_eq!(graph["mutedOverlaps"], json!([["s1", "s5"]]));
+    world.session(
+        "s3",
+        "Charlie",
+        &[
+            writes("a1", "c1", file("c").to_str().unwrap()),
+            writes("a2", "c2", file("a").to_str().unwrap()),
+        ],
+    );
+    let graph = world.dump_with(&["--no-network"]);
+    let overlaps = graph["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1, "{overlaps:?}");
+    assert_eq!(overlaps[0]["id"], id);
+    assert_eq!(overlaps[0]["sessions"], json!(["s1", "s3", "s5"]));
 }
 
 #[test]
@@ -3603,7 +3648,10 @@ printf '[{"sessionId":"c-live"}]\n'
 "#,
     );
 
-    // 3. Antigravity session editing `src/wal.rs` and pasting PR #99, with an open lockfile.
+    // 3. Antigravity session editing `src/wal.rs` and pasting PR #99, with an
+    //    open lockfile, in a checkout of its own.
+    let polish = world.path("proj-polish");
+    fs::create_dir_all(&polish).unwrap();
     let agy_dir = world.path("agy");
     let agy_logs = agy_dir.join("brain/a-live/.system_generated/logs");
     let agy_presence = agy_dir.join("presence");
@@ -3617,7 +3665,7 @@ printf '[{"sessionId":"c-live"}]\n'
             "{}\n",
             json!({
                 "conversationId": "a-live",
-                "workspace": proj_str,
+                "workspace": polish.to_str().unwrap(),
                 "display": "Polish PR 99",
                 "timestamp": 1_765_000_000_000_u64
             })
@@ -3844,7 +3892,7 @@ printf '[{"sessionId":"c-live"}]\n'
     assert_eq!(a_view["title"], format!("Polish {pr_url}"));
     assert_eq!(a_view["titleOrigin"], "prompt");
 
-    // Cross-harness shared PR #99 overlap is detected between omp, claude, and agy.
+    // Cross-harness shared PR #99 overlap is detected between checkouts.
     let overlaps = graph["overlaps"].as_array().unwrap();
     assert!(
         overlaps.iter().any(|ov| {
@@ -3946,7 +3994,14 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
     );
     let pr_url = "https://github.com/acme/widgets/pull/55";
     world.session("s1", "Author", &[user("u1", &format!("work on {pr_url}"))]);
-    world.session("s2", "Reviewer", &[user("u1", &format!("review {pr_url}"))]);
+    // The reviewer checked the pull request out apart from the author.
+    fs::create_dir_all(world.path("review")).unwrap();
+    world.session_with_header(
+        "s2",
+        "Reviewer",
+        json!({"cwd": world.path("review")}),
+        &[user("u1", &format!("review {pr_url}"))],
+    );
     world.hold(&["s1", "s2"]);
 
     let open_bin = world.path("bin/opener");

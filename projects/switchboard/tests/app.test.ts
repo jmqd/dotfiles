@@ -1160,8 +1160,8 @@ test("SVG focus-graph node keyboard Enter pivots without bubbling to rail entity
 test("an overlap's breadcrumb names its sessions, not their ids", async () => {
   const { page } = await bootApp();
   const label = vm.runInContext(
-    `state.graph.overlaps = [{ sessions: ["s1", "s2"], severity: "high", details: [] }];
-     targetLabel({ type: "overlap", id: "s1:s2", scope: "live" })`,
+    `state.graph.overlaps = [{ id: "ov1", sessions: ["s1", "s2"], severity: "high", details: [] }];
+     targetLabel({ type: "overlap", id: "ov1", scope: "live" })`,
     page,
   );
   assert.equal(label, "Primary session ↔ Secondary session");
@@ -2835,8 +2835,8 @@ test("a session's overlaps button lets the user choose among several overlaps", 
   const g = sampleGraph({
     sessions: [...base.sessions, { ...base.sessions[1], id: "s3", title: "Third session" }],
     overlaps: [
-      { sessions: ["s1", "s2"], severity: "high", details: [{ kind: "sharedPullRequest" }] },
-      { sessions: ["s1", "s3"], severity: "low", details: [{ kind: "sameBranch", branch: "feat/wal" }] },
+      { id: "ov12", sessions: ["s1", "s2"], severity: "high", details: [{ kind: "sharedPullRequest" }] },
+      { id: "ov13", sessions: ["s1", "s3"], severity: "medium", details: [{ kind: "sameBranch", branch: "feat/wal" }] },
     ],
   });
   const { doc, page, getState } = await bootApp({
@@ -2856,7 +2856,57 @@ test("a session's overlaps button lets the user choose among several overlaps", 
     ["Primary session ↔ Secondary session", "Primary session ↔ Third session"],
   );
   doc.getElementById("picker-opt-1")!.click();
-  assert.deepEqual({ ...getState().slot.target }, { type: "overlap", id: "s1:s3", scope: "live" });
+  assert.deepEqual({ ...getState().slot.target }, { type: "overlap", id: "ov13", scope: "live" });
+});
+
+test("sessions colliding in one worktree show as one overlap that names who edited each file and mutes as one", async () => {
+  const base = sampleGraph();
+  const g = sampleGraph({
+    sessions: [...base.sessions, { ...base.sessions[1], id: "s3", title: "Third session" }],
+    overlaps: [
+      {
+        id: "wt1",
+        sessions: ["s1", "s2", "s3"],
+        severity: "high",
+        details: [
+          {
+            kind: "sameWorktree",
+            worktree: "/w",
+            files: [
+              { path: "src/lib.rs", sessions: ["s1", "s3"] },
+              { path: "src/main.rs", sessions: ["s2", "s3"] },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  const actions: Array<Record<string, unknown>> = [];
+  const { doc, flushMicrotasks } = await bootApp({
+    hash: "#overlap=wt1",
+    fetchImpl: async (url, init) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url === "/api/actions") {
+        actions.push(JSON.parse(String(init?.body ?? "{}")));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  assert.match(doc.getElementById("status")!.textContent, /(^| · )1 overlap( · |$)/);
+  const pane = doc.getElementById("slot-0")!;
+  assert.equal(pane.querySelector("h2")!.textContent, "Primary session ↔ Secondary session ↔ Third session");
+  assert.match(pane.textContent, /3 sessions edited src\/lib\.rs and 1 more \(uncommitted\)/);
+  const files = pane
+    .querySelectorAll(".detail-section")
+    .find((section: { textContent: string }) => section.textContent.startsWith("Uncommitted Files"))!
+    .querySelectorAll(".rail-row")
+    .map((row: { textContent: string }) => row.textContent);
+  assert.deepEqual(files, ["src/lib.rsPrimary session, Third session", "src/main.rsSecondary session, Third session"]);
+
+  pane.querySelectorAll("button").find((b: { textContent: string }) => b.textContent === "Mute Overlap")!.click();
+  await flushMicrotasks();
+  assert.deepEqual(actions, [{ type: "muteOverlap", sessions: ["s1", "s2", "s3"] }]);
 });
 
 test("home says why it has nothing to show while the graph cannot load", async () => {

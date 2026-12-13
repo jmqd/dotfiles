@@ -29,7 +29,7 @@ use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
-use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
+use crate::relate::{self, OverlapDetail, OverlapMembers, OverlapSeverity, Reason, Subject};
 use crate::review::Writer;
 use crate::review_queue::{self, ReviewQueue};
 use crate::store::{
@@ -597,7 +597,9 @@ pub struct InitiativeView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlapView {
-    pub sessions: [String; 2],
+    /// Stays while the overlap lasts, though its sessions may change.
+    pub id: String,
+    pub sessions: OverlapMembers,
     pub severity: OverlapSeverity,
     pub details: Vec<OverlapDetail>,
 }
@@ -810,10 +812,13 @@ pub struct Graph {
     pub initiatives: Vec<InitiativeView>,
     /// Groups of related sessions (durable workstreams merged with model & PR/branch clusters).
     pub workstreams: Vec<WorkstreamView>,
-    /// Live session pairs working on overlapping pull requests, branches, worktrees or files.
+    /// Live sessions stepping on each other: those of one worktree that
+    /// edited the same uncommitted files, and pairs in separate checkouts
+    /// on one pull request, branch or set of files.
     pub overlaps: Vec<OverlapView>,
+    /// The sessions of each muted overlap whose sessions are all listed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub muted_overlaps: Vec<[String; 2]>,
+    pub muted_overlaps: Vec<OverlapMembers>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_permissions: Vec<acp::PermissionView>,
     /// Unified actionable triage items awaiting disposition.
@@ -1033,7 +1038,7 @@ pub struct Engine {
     pub(crate) last_main: HashMap<String, Vec<ObjectKey>>,
     pinned: Vec<PinnedEdge>,
     node_edges: Vec<NodeEdgeRecord>,
-    muted_overlaps: BTreeSet<[String; 2]>,
+    muted_overlaps: BTreeSet<OverlapMembers>,
     superseded: BTreeMap<String, String>,
     pub(crate) projects: BTreeMap<String, ProjectRecord>,
     pub(crate) durable_workstreams: BTreeMap<String, DurableWorkstream>,
@@ -1521,35 +1526,24 @@ impl Engine {
         Ok(removed)
     }
 
-    pub async fn mute_overlap(&mut self, a: &str, b: &str) -> Result<(), String> {
-        if a == b || a.is_empty() || b.is_empty() {
-            return Err("expected two distinct session ids".into());
-        }
-        let pair = if a <= b {
-            [a.to_owned(), b.to_owned()]
-        } else {
-            [b.to_owned(), a.to_owned()]
-        };
+    /// Hides the overlap of exactly these sessions until one joins or leaves
+    /// it.
+    pub async fn mute_overlap(&mut self, sessions: OverlapMembers) -> Result<(), String> {
         self.store
-            .put_muted_overlap(&pair[0], &pair[1], unix_seconds())
+            .put_muted_overlap(&sessions, unix_seconds())
             .await
             .map_err(|e| e.to_string())?;
-        self.muted_overlaps.insert(pair);
+        self.muted_overlaps.insert(sessions);
         Ok(())
     }
 
-    pub async fn unmute_overlap(&mut self, a: &str, b: &str) -> Result<bool, String> {
-        let pair = if a <= b {
-            [a.to_owned(), b.to_owned()]
-        } else {
-            [b.to_owned(), a.to_owned()]
-        };
+    pub async fn unmute_overlap(&mut self, sessions: &OverlapMembers) -> Result<bool, String> {
         let removed = self
             .store
-            .delete_muted_overlap(&pair[0], &pair[1])
+            .delete_muted_overlap(sessions)
             .await
             .map_err(|e| e.to_string())?;
-        self.muted_overlaps.remove(&pair);
+        self.muted_overlaps.remove(sessions);
         Ok(removed)
     }
 
@@ -3129,36 +3123,25 @@ impl Engine {
         }
 
         let all_shown_overlaps: Vec<OverlapView> = raw_overlaps
-            .iter()
-            .filter(|ov| shown[ov.a] && shown[ov.b])
+            .into_iter()
+            .filter(|ov| ov.members.iter().all(|&member| shown[member]))
             .map(|ov| OverlapView {
-                sessions: [
-                    participants[ov.a].head.header.id.clone(),
-                    participants[ov.b].head.header.id.clone(),
-                ],
+                id: ov.id,
+                sessions: ov.sessions,
                 severity: ov.severity,
-                details: ov.details.clone(),
+                details: ov.details,
             })
             .collect();
         let overlaps: Vec<OverlapView> = all_shown_overlaps
             .iter()
-            .filter(|ov| {
-                let pair = if ov.sessions[0] <= ov.sessions[1] {
-                    [ov.sessions[0].clone(), ov.sessions[1].clone()]
-                } else {
-                    [ov.sessions[1].clone(), ov.sessions[0].clone()]
-                };
-                !self.muted_overlaps.contains(&pair)
-            })
+            .filter(|ov| !self.muted_overlaps.contains(&ov.sessions))
             .cloned()
             .collect();
         let shown_ids: HashSet<&str> = views.iter().map(|v| v.id.as_str()).collect();
-        let muted_overlaps: Vec<[String; 2]> = self
+        let muted_overlaps: Vec<OverlapMembers> = self
             .muted_overlaps
             .iter()
-            .filter(|pair| {
-                shown_ids.contains(pair[0].as_str()) && shown_ids.contains(pair[1].as_str())
-            })
+            .filter(|sessions| sessions.iter().all(|id| shown_ids.contains(id.as_str())))
             .cloned()
             .collect();
 
@@ -4583,7 +4566,7 @@ fn build_workstreams(
     let count_overlaps = |members: &[String]| -> usize {
         overlaps
             .iter()
-            .filter(|ov| members.contains(&ov.sessions[0]) && members.contains(&ov.sessions[1]))
+            .filter(|ov| ov.sessions.iter().all(|id| members.contains(id)))
             .count()
     };
 
@@ -4701,12 +4684,13 @@ fn build_workstreams(
         x
     }
     for ov in overlaps {
-        if let (Some(&a), Some(&b)) = (
-            idx_of.get(ov.sessions[0].as_str()),
-            idx_of.get(ov.sessions[1].as_str()),
-        ) {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            parent[ra.max(rb)] = ra.min(rb);
+        let mut members = ov.sessions.iter().filter_map(|id| idx_of.get(id.as_str()));
+
+        if let Some(&first) = members.next() {
+            for &other in members {
+                let (ra, rb) = (find(&mut parent, first), find(&mut parent, other));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
         }
     }
     for (i, v) in unassigned.iter().enumerate() {
@@ -4767,16 +4751,26 @@ fn build_workstreams(
     workstreams
 }
 
-/// Why two sessions overlap, in the words the page uses for it.
+/// Why sessions overlap, in the words the page uses for it.
 fn overlap_reason(detail: &OverlapDetail) -> String {
     match detail {
-        OverlapDetail::SameWorktree { both_edited, .. } => match both_edited.as_slice() {
-            [] => "same worktree".into(),
-            [file] => format!("both edited {file} (uncommitted)"),
-            [file, rest @ ..] => {
-                format!("both edited {file} and {} more (uncommitted)", rest.len())
+        OverlapDetail::SameWorktree { files, .. } => {
+            let editors: BTreeSet<&String> = files.iter().flat_map(|file| &file.sessions).collect();
+            let who = match editors.len() {
+                2 => "both".to_owned(),
+                n => format!("{n} sessions"),
+            };
+
+            match files.as_slice() {
+                [] => "same worktree".into(),
+                [file] => format!("{who} edited {} (uncommitted)", file.path),
+                [file, rest @ ..] => format!(
+                    "{who} edited {} and {} more (uncommitted)",
+                    file.path,
+                    rest.len()
+                ),
             }
-        },
+        }
         OverlapDetail::SharedPullRequest { .. } => "same active PR".into(),
         OverlapDetail::SameBranch { branch } => format!("branch {branch}"),
         OverlapDetail::CrossBranchFiles { shared, .. } => format!("{shared} shared edited files"),
@@ -4862,38 +4856,42 @@ fn build_inbox(
         }
     }
 
-    // 3. High-severity worktree overlaps, once per pair of open, current sessions
-    let mut overlap_keys = HashSet::new();
+    // 3. High-severity overlaps among two or more open, current sessions.
+    // A dismissed one comes back once its sessions or what they collide on
+    // change.
     for ov in overlaps {
         if ov.severity != OverlapSeverity::High {
             continue;
         }
-        let (Some(a), Some(b)) = (
-            by_id.get(ov.sessions[0].as_str()),
-            by_id.get(ov.sessions[1].as_str()),
-        ) else {
-            continue;
-        };
-        if a.superseded_by.is_some() || b.superseded_by.is_some() {
-            continue;
-        }
-        let (sa, sb) = if a.id <= b.id { (a, b) } else { (b, a) };
-        let key = format!("overlap:{}:{}", sa.id, sb.id);
-        let digest = serde_json::to_string(&ov.details).unwrap_or_default();
-        if is_dismissed(&key, &digest) || !overlap_keys.insert(key.clone()) {
+
+        let mut members: Vec<&SessionView> = ov
+            .sessions
+            .iter()
+            .filter_map(|id| by_id.get(id.as_str()).copied())
+            .filter(|s| s.superseded_by.is_none())
+            .collect();
+
+        if members.len() < 2 {
             continue;
         }
-        // Titles in a fixed order, so one pair reads the same however it was found.
-        let (first, second) = if (&a.title, &a.id) <= (&b.title, &b.id) {
-            (a, b)
-        } else {
-            (b, a)
-        };
+
+        let key = format!("overlap:{}", ov.id);
+        let digest = serde_json::to_string(&(&ov.sessions, &ov.details)).unwrap_or_default();
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        members.sort_unstable_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
         items.push(InboxItemView {
             key,
             kind: InboxKind::CriticalOverlap,
             state_digest: digest,
-            title: format!("{} ↔ {}", first.title, second.title),
+            title: members
+                .iter()
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>()
+                .join(" ↔ "),
             detail: Some(
                 ov.details
                     .iter()
@@ -4901,12 +4899,12 @@ fn build_inbox(
                     .collect::<Vec<_>>()
                     .join(" · "),
             ),
-            target_uri: format!("overlap:{}:{}", ov.sessions[0], ov.sessions[1]),
-            session_id: Some(ov.sessions[0].clone()),
+            target_uri: format!("overlap:{}", ov.id),
+            session_id: Some(members[0].id.clone()),
             object_id: None,
             request_id: None,
             options: Vec::new(),
-            at: a.modified.max(b.modified),
+            at: members.iter().map(|s| s.modified).max().unwrap_or_default(),
         });
     }
 
@@ -5337,21 +5335,27 @@ fn build_graph_edges(
         }
     }
 
-    // 2. Session <-> Session Overlaps
+    // 2. Session <-> Session Overlaps, between every two sessions of one
     for ov in overlaps {
-        push(GraphEdge {
-            from: format!("session:{}", ov.sessions[0]),
-            to: format!("session:{}", ov.sessions[1]),
-            kind: RelationKind::Overlap,
-            main: ov.severity == OverlapSeverity::High,
-            weight: if ov.severity == OverlapSeverity::High {
-                5
-            } else {
-                3
-            },
-            label: Some(format!("{:?} overlap", ov.severity).to_lowercase()),
-            manual: false,
-        });
+        let sessions: Vec<&String> = ov.sessions.iter().collect();
+
+        for (i, a) in sessions.iter().enumerate() {
+            for b in &sessions[i + 1..] {
+                push(GraphEdge {
+                    from: format!("session:{a}"),
+                    to: format!("session:{b}"),
+                    kind: RelationKind::Overlap,
+                    main: ov.severity == OverlapSeverity::High,
+                    weight: if ov.severity == OverlapSeverity::High {
+                        5
+                    } else {
+                        3
+                    },
+                    label: Some(format!("{:?} overlap", ov.severity).to_lowercase()),
+                    manual: false,
+                });
+            }
+        }
     }
 
     // 3. PR <-> PR (StackedOn within the SAME repo), PR <-> Issue (Closes), PR <-> Worktree (CheckedOutIn)
@@ -6257,43 +6261,81 @@ mod tests {
     }
 
     #[test]
-    fn inbox_lists_an_overlapping_pair_once_with_its_reason() {
+    fn inbox_lists_a_worktree_overlap_once_by_its_current_sessions() {
         let mut old_b = live_view("s0", "Bravo");
         old_b.superseded_by = Some("s2".into());
-        let views = vec![live_view("s1", "Alpha"), live_view("s2", "Bravo"), old_b];
-        let overlap = |a: &str, b: &str| OverlapView {
-            sessions: [a.to_owned(), b.to_owned()],
+        let views = vec![
+            live_view("s1", "Charlie"),
+            live_view("s2", "Bravo"),
+            live_view("s3", "Alpha"),
+            old_b,
+        ];
+        let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|&id| id.to_owned()).collect() };
+        let overlap = |sessions: &[&str], files: Vec<relate::CollidingFile>| OverlapView {
+            id: "wt1".into(),
+            sessions: ids(sessions).try_into().unwrap(),
             severity: OverlapSeverity::High,
             details: vec![OverlapDetail::SameWorktree {
                 worktree: "/work/repo".into(),
-                both_edited: vec!["src/lib.rs".into()],
+                files,
             }],
         };
-        let overlaps = [
-            overlap("s2", "s1"),
-            overlap("s1", "s2"),
-            overlap("s1", "s0"),
-        ];
-        let inbox = build_inbox(
-            &views,
-            &BTreeMap::new(),
-            &overlaps,
-            &[],
-            &[],
-            &[],
-            &BTreeMap::new(),
+        let lib = |sessions: &[&str]| relate::CollidingFile {
+            path: "src/lib.rs".into(),
+            sessions: ids(sessions),
+        };
+        let pair = overlap(&["s1", "s2"], vec![lib(&["s1", "s2"])]);
+        let group = overlap(
+            &["s1", "s2", "s3"],
+            vec![
+                lib(&["s1", "s2"]),
+                relate::CollidingFile {
+                    path: "src/main.rs".into(),
+                    sessions: ids(&["s1", "s3"]),
+                },
+            ],
         );
-        let rows: Vec<(&str, Option<&str>)> = inbox
+        let lone = overlap(&["s0", "s2"], vec![lib(&["s0", "s2"])]);
+        let rows = |overlaps: &[OverlapView], triage: &BTreeMap<String, TriageRecord>| {
+            build_inbox(&views, &BTreeMap::new(), overlaps, &[], &[], &[], triage)
+        };
+
+        let listed = rows(&[group.clone(), lone], &BTreeMap::new());
+        let said: Vec<(&str, Option<&str>, &str)> = listed
             .iter()
-            .map(|item| (item.title.as_str(), item.detail.as_deref()))
+            .map(|item| {
+                (
+                    item.title.as_str(),
+                    item.detail.as_deref(),
+                    item.target_uri.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
-            rows,
+            said,
             [(
-                "Alpha ↔ Bravo",
-                Some("both edited src/lib.rs (uncommitted)")
+                "Alpha ↔ Bravo ↔ Charlie",
+                Some("3 sessions edited src/lib.rs and 1 more (uncommitted)"),
+                "overlap:wt1",
             )]
         );
+
+        // Dismissed, it stays away until its sessions change.
+        let dismissed = |item: &InboxItemView| {
+            BTreeMap::from([(
+                item.key.clone(),
+                TriageRecord {
+                    item_key: item.key.clone(),
+                    disposition: TriageDisposition::Seen,
+                    state_digest: item.state_digest.clone(),
+                    updated_at: 0,
+                },
+            )])
+        };
+        let seen = rows(std::slice::from_ref(&pair), &BTreeMap::new());
+        assert_eq!(rows(std::slice::from_ref(&pair), &dismissed(&seen[0])), []);
+        let again = rows(std::slice::from_ref(&group), &dismissed(&seen[0]));
+        assert_eq!(again.len(), 1);
     }
 
     #[test]
@@ -6321,11 +6363,15 @@ mod tests {
             options: Vec::new(),
         };
         let overlap = OverlapView {
-            sessions: ["s5".into(), "s6".into()],
+            id: "wt1".into(),
+            sessions: vec!["s5".to_owned(), "s6".to_owned()].try_into().unwrap(),
             severity: OverlapSeverity::High,
             details: vec![OverlapDetail::SameWorktree {
                 worktree: "/work/repo".into(),
-                both_edited: vec!["src/lib.rs".into()],
+                files: vec![relate::CollidingFile {
+                    path: "src/lib.rs".into(),
+                    sessions: vec!["s5".into(), "s6".into()],
+                }],
             }],
         };
         let inbox = build_inbox(
