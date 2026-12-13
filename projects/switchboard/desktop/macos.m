@@ -1,7 +1,114 @@
 #import <Cocoa/Cocoa.h>
+#import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #include <stdio.h>
 #include <string.h>
+
+static NSString *const NotificationsEnabledKey = @"NotificationsEnabled";
+static NSString *const NotificationSessionKey = @"session";
+/// How long a key that left `attention` still counts as notified, so a reason
+/// that flaps out and back (a transient error on the daemon side) notifies
+/// once.
+static const NSTimeInterval SeenAttentionLifetime = 24 * 60 * 60;
+/// Bounds what is remembered should the daemon mint many keys in a day.
+static const NSUInteger SeenAttentionLimit = 4096;
+
+/// What JavaScript's `encodeURIComponent` produces, so a deep link matches the
+/// hash the page writes. Nil for a string with a lone surrogate.
+static NSString *encodeURIComponent(NSString *raw) {
+  static NSCharacterSet *unreserved;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    unreserved = [NSCharacterSet
+        characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                           @"0123456789-_.!~*'()"];
+  });
+  return [raw stringByAddingPercentEncodingWithAllowedCharacters:unreserved];
+}
+
+/// One reason a session wants the user, from the daemon's `attention` list.
+@interface SwitchboardAttention : NSObject
+/// Stable while the reason stands; a new reason gets a new key.
+@property(nonatomic, copy, readonly) NSString *key;
+@property(nonatomic, copy, readonly) NSString *session;
+@property(nonatomic, copy, readonly) NSString *title;
+@property(nonatomic, copy, readonly) NSString *detail;
+@end
+
+@implementation SwitchboardAttention
+
+- (instancetype)initWithKey:(NSString *)key
+                    session:(NSString *)session
+                      title:(NSString *)title
+                     detail:(NSString *)detail {
+  if ((self = [super init])) {
+    _key = [key copy];
+    _session = [session copy];
+    _title = [title copy];
+    _detail = [detail copy];
+  }
+  return self;
+}
+
+/// Nil for an entry this window cannot notify about or link to. `kind` and
+/// `at` are not read: the title and detail already say what happened, and a
+/// kind added later must still notify.
++ (instancetype)attentionFromJSON:(id)json {
+  if (![json isKindOfClass:[NSDictionary class]]) return nil;
+  NSDictionary *entry = json;
+  NSString *key = entry[@"key"];
+  NSString *session = entry[@"session"];
+  NSString *title = entry[@"title"];
+  NSString *detail = entry[@"detail"];
+  if (![key isKindOfClass:[NSString class]] || key.length == 0 ||
+      ![session isKindOfClass:[NSString class]] || encodeURIComponent(session).length == 0 ||
+      ![title isKindOfClass:[NSString class]] || ![detail isKindOfClass:[NSString class]]) {
+    return nil;
+  }
+  return [[self alloc] initWithKey:key session:session title:title detail:detail];
+}
+
+@end
+
+/// The graph's `attention` entries, or nil when the daemon is older and sends
+/// none.
+static NSArray<SwitchboardAttention *> *parseAttention(NSDictionary *graph) {
+  NSArray *raw = graph[@"attention"];
+  if (![raw isKindOfClass:[NSArray class]]) return nil;
+  NSMutableArray<SwitchboardAttention *> *items = [NSMutableArray arrayWithCapacity:raw.count];
+  for (id entry in raw) {
+    SwitchboardAttention *item = [SwitchboardAttention attentionFromJSON:entry];
+    if (item) [items addObject:item];
+  }
+  return items;
+}
+
+/// Sessions that wait, each once, excluding superseded copies, for a daemon
+/// that sends no `attention`.
+static NSUInteger legacyWaitingCount(NSDictionary *graph) {
+  NSMutableSet<NSString *> *waitingSessions = [NSMutableSet set];
+  NSArray *sessions = graph[@"sessions"];
+  if ([sessions isKindOfClass:[NSArray class]]) {
+    for (id item in sessions) {
+      if ([item isKindOfClass:[NSDictionary class]] &&
+          [item[@"activity"] isEqual:@"waitingOnUser"] &&
+          (item[@"supersededBy"] == nil || item[@"supersededBy"] == [NSNull null]) &&
+          [item[@"id"] isKindOfClass:[NSString class]]) {
+        [waitingSessions addObject:item[@"id"]];
+      }
+    }
+  }
+  NSArray *perms = graph[@"pendingPermissions"];
+  if ([perms isKindOfClass:[NSArray class]]) {
+    for (id perm in perms) {
+      if ([perm isKindOfClass:[NSDictionary class]] &&
+          [perm[@"session"] isKindOfClass:[NSString class]]) {
+        [waitingSessions addObject:perm[@"session"]];
+      }
+    }
+  }
+  return waitingSessions.count;
+}
 
 static NSString *resolveStateDir(NSString *overrideDir) {
   if (overrideDir.length > 0) return overrideDir;
@@ -43,25 +150,45 @@ static NSString *readToken(NSString *stateDir) {
   return trimmed.length > 0 ? trimmed : nil;
 }
 
-@interface SwitchboardAppDelegate : NSObject <NSApplicationDelegate, WKNavigationDelegate>
+@interface SwitchboardAppDelegate
+    : NSObject <NSApplicationDelegate, WKNavigationDelegate, UNUserNotificationCenterDelegate>
 @property(nonatomic, copy) NSString *stateDir;
 @property(nonatomic, assign) NSUInteger explicitPort;
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, strong) NSMenuItem *notificationsItem;
 @property(nonatomic, strong) NSTimer *pollTimer;
 /// The window does not show the dashboard signed in: the daemon did not
 /// answer, or there was no token yet. The poll loads it again once it can.
 @property(nonatomic, assign) BOOL awaitingDaemon;
+/// The session a clicked notification asked for, kept until the dashboard
+/// shows it: the daemon may be down when the click arrives.
+@property(nonatomic, copy) NSString *requestedSession;
+/// Attention keys already notified or present at a baseline, with when each
+/// was last present.
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *seenAttention;
+/// Whether `seenAttention` holds what the daemon reported since it last
+/// answered after a gap. Until then nothing is new: the items were there
+/// before this window could see them.
+@property(nonatomic, assign) BOOL attentionBaselined;
 @end
 
 @implementation SwitchboardAppDelegate
 
+/// The dashboard, deep-linked to `requestedSession` when there is one.
 - (NSURL *)dashboardURL {
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
-  NSString *urlStr =
-      [NSString stringWithFormat:@"http://switchboard.localhost:%lu/", (unsigned long)port];
+  NSString *encoded = self.requestedSession ? encodeURIComponent(self.requestedSession) : nil;
+  NSString *fragment = encoded ? [@"#session=" stringByAppendingString:encoded] : @"";
+  NSString *urlStr = [NSString
+      stringWithFormat:@"http://switchboard.localhost:%lu/%@", (unsigned long)port, fragment];
   return [NSURL URLWithString:urlStr];
+}
+
+- (BOOL)isDashboardURL:(NSURL *)url {
+  return url && [url.host.lowercaseString isEqualToString:@"switchboard.localhost"] &&
+         url.port.unsignedIntegerValue == resolvePort(self.stateDir, self.explicitPort);
 }
 
 - (void)loadDashboardWithCookie {
@@ -87,9 +214,15 @@ static NSString *readToken(NSString *stateDir) {
     [store setCookie:cookie
         completionHandler:^{
           dispatch_async(dispatch_get_main_queue(), ^{
-            NSURL *cur = self.webView.URL;
-            if (cur && [cur.host.lowercaseString isEqualToString:@"switchboard.localhost"] &&
-                cur.port.unsignedIntegerValue == port) {
+            BOOL onDashboard = [self isDashboardURL:self.webView.URL];
+            if (self.requestedSession) {
+              // Read now, not when the cookie was asked for: a click may have
+              // come in since.
+              [self.webView loadRequest:[NSURLRequest requestWithURL:[self dashboardURL]]];
+              // On the loaded dashboard this only changes the hash, a
+              // same-document navigation that reports no finish.
+              if (onDashboard) self.requestedSession = nil;
+            } else if (onDashboard) {
               [self.webView reload];
             } else {
               [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
@@ -110,6 +243,14 @@ static NSString *readToken(NSString *stateDir) {
   [appMenu addItemWithTitle:@"Reload Dashboard"
                      action:@selector(reloadPage:)
               keyEquivalent:@"r"];
+  self.notificationsItem = [appMenu addItemWithTitle:@"Notifications"
+                                              action:@selector(toggleNotifications:)
+                                       keyEquivalent:@""];
+  self.notificationsItem.target = self;
+  self.notificationsItem.state = [NSUserDefaults.standardUserDefaults
+                                     boolForKey:NotificationsEnabledKey]
+                                     ? NSControlStateValueOn
+                                     : NSControlStateValueOff;
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Hide Switchboard"
                      action:@selector(hide:)
@@ -178,6 +319,144 @@ static NSString *readToken(NSString *stateDir) {
   [self loadDashboardWithCookie];
 }
 
+- (void)toggleNotifications:(id)sender {
+  (void)sender;
+  BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:NotificationsEnabledKey];
+  [NSUserDefaults.standardUserDefaults setBool:enabled forKey:NotificationsEnabledKey];
+  self.notificationsItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+  if (enabled) [self requestNotificationAuthorization];
+}
+
+/// The system asks the user only the first time; later calls report the
+/// standing decision, which the log then shows.
+- (void)requestNotificationAuthorization {
+  [UNUserNotificationCenter.currentNotificationCenter
+      requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                    completionHandler:^(BOOL granted, NSError *error) {
+                      if (error) {
+                        NSLog(@"notification authorization failed: %@", error);
+                      } else {
+                        NSLog(@"notification authorization %@", granted ? @"granted" : @"denied");
+                      }
+                    }];
+}
+
+/// Notes what the daemon reports now and notifies about each reason that is
+/// new since the baseline.
+- (void)noteAttention:(NSArray<SwitchboardAttention *> *)items {
+  NSDate *now = [NSDate date];
+  NSMutableArray<SwitchboardAttention *> *fresh = [NSMutableArray array];
+  for (SwitchboardAttention *item in items) {
+    if (!self.seenAttention[item.key]) [fresh addObject:item];
+    self.seenAttention[item.key] = now;
+  }
+  [self forgetAttentionBefore:[now dateByAddingTimeInterval:-SeenAttentionLifetime]];
+  if (!self.attentionBaselined) {
+    self.attentionBaselined = YES;
+    return;
+  }
+  if (fresh.count == 0 ||
+      ![NSUserDefaults.standardUserDefaults boolForKey:NotificationsEnabledKey]) {
+    return;
+  }
+  [self postAttention:fresh];
+}
+
+- (void)forgetAttentionBefore:(NSDate *)cutoff {
+  NSMutableArray<NSString *> *stale = [NSMutableArray array];
+  [self.seenAttention enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSDate *last, BOOL *stop) {
+    (void)stop;
+    if ([last compare:cutoff] == NSOrderedAscending) [stale addObject:key];
+  }];
+  [self.seenAttention removeObjectsForKeys:stale];
+  if (self.seenAttention.count <= SeenAttentionLimit) return;
+  NSArray<NSString *> *oldestFirst =
+      [self.seenAttention keysSortedByValueUsingSelector:@selector(compare:)];
+  [self.seenAttention
+      removeObjectsForKeys:[oldestFirst subarrayWithRange:NSMakeRange(0, oldestFirst.count -
+                                                                             SeenAttentionLimit)]];
+}
+
+/// Without authorization the menu-bar count is all the user gets; the
+/// settings are read each time because the user can change them in System
+/// Settings at any moment.
+- (void)postAttention:(NSArray<SwitchboardAttention *> *)items {
+  UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+  [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+    UNAuthorizationStatus status = settings.authorizationStatus;
+    if (status != UNAuthorizationStatusAuthorized && status != UNAuthorizationStatusProvisional) {
+      NSLog(@"notifications not authorized (status %ld); %lu not posted", (long)status,
+            (unsigned long)items.count);
+      return;
+    }
+    for (SwitchboardAttention *item in items) {
+      UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+      content.title = item.title;
+      content.body = item.detail;
+      content.sound = UNNotificationSound.defaultSound;
+      content.threadIdentifier = item.session;
+      content.userInfo = @{NotificationSessionKey : item.session};
+      UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:item.key
+                                                                            content:content
+                                                                            trigger:nil];
+      [center addNotificationRequest:request
+               withCompletionHandler:^(NSError *error) {
+                 if (error) {
+                   NSLog(@"notification %@ failed: %@", item.key, error);
+                 } else {
+                   NSLog(@"notification %@ posted for session %@", item.key, item.session);
+                 }
+               }];
+    }
+  }];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+  (void)center;
+  NSString *session = notification.request.content.userInfo[NotificationSessionKey];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    // The page writes `#session=<id>` for the session it shows.
+    BOOL showing = NSApp.isActive && self.window.isKeyWindow &&
+                   [session isKindOfClass:[NSString class]] &&
+                   [self isDashboardURL:self.webView.URL] &&
+                   [self.webView.URL.fragment.stringByRemovingPercentEncoding
+                       isEqualToString:[@"session=" stringByAppendingString:session]];
+    completionHandler(showing ? UNNotificationPresentationOptionNone
+                              : UNNotificationPresentationOptionBanner |
+                                    UNNotificationPresentationOptionList |
+                                    UNNotificationPresentationOptionSound);
+  });
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+  (void)center;
+  NSString *session = response.notification.request.content.userInfo[NotificationSessionKey];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if ([session isKindOfClass:[NSString class]]) self.requestedSession = session;
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.window makeKeyAndOrderFront:nil];
+    [self loadDashboardWithCookie];
+    completionHandler();
+  });
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+  (void)navigation;
+  if ([self isDashboardURL:webView.URL]) self.requestedSession = nil;
+}
+
+/// The daemon did not answer, so what it reports when it does again is a new
+/// baseline.
+- (void)lostDaemon {
+  self.awaitingDaemon = YES;
+  self.attentionBaselined = NO;
+  self.statusItem.button.title = @"SB";
+}
+
 /// Says why the window is empty, where it used to stay white: the daemon is
 /// not up yet, or launchd is restarting it.
 - (void)webView:(WKWebView *)webView
@@ -229,10 +508,10 @@ static NSString *readToken(NSString *stateDir) {
   [self webView:webView didFailProvisionalNavigation:navigation withError:error];
 }
 
-- (void)pollWaitingCount {
+- (void)pollGraph {
   NSString *token = readToken(self.stateDir);
   if (!token) {
-    self.awaitingDaemon = YES;
+    [self lostDaemon];
     return;
   }
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
@@ -252,40 +531,27 @@ static NSString *readToken(NSString *stateDir) {
           if (error || !data || ![response isKindOfClass:[NSHTTPURLResponse class]] ||
               ((NSHTTPURLResponse *)response).statusCode != 200) {
             dispatch_async(dispatch_get_main_queue(), ^{
-              self.awaitingDaemon = YES;
-              self.statusItem.button.title = @"SB";
+              [self lostDaemon];
             });
             return;
           }
           id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-          if (![json isKindOfClass:[NSDictionary class]]) return;
-          // Sessions that wait, each once, excluding superseded copies.
-          NSMutableSet<NSString *> *waitingSessions = [NSMutableSet set];
-          NSArray *sessions = json[@"sessions"];
-          if ([sessions isKindOfClass:[NSArray class]]) {
-            for (id item in sessions) {
-              if ([item isKindOfClass:[NSDictionary class]] &&
-                  [item[@"activity"] isEqual:@"waitingOnUser"] &&
-                  (item[@"supersededBy"] == nil || item[@"supersededBy"] == [NSNull null]) &&
-                  [item[@"id"] isKindOfClass:[NSString class]]) {
-                [waitingSessions addObject:item[@"id"]];
-              }
-            }
+          if (![json isKindOfClass:[NSDictionary class]]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+              [self lostDaemon];
+            });
+            return;
           }
-          NSArray *perms = json[@"pendingPermissions"];
-          if ([perms isKindOfClass:[NSArray class]]) {
-            for (id perm in perms) {
-              if ([perm isKindOfClass:[NSDictionary class]] &&
-                  [perm[@"session"] isKindOfClass:[NSString class]]) {
-                [waitingSessions addObject:perm[@"session"]];
-              }
-            }
-          }
-          NSUInteger waiting = waitingSessions.count;
+          NSArray<SwitchboardAttention *> *attention = parseAttention(json);
+          // Sessions, not reasons: one session can want the user twice.
+          NSUInteger waiting =
+              attention ? [NSSet setWithArray:[attention valueForKey:@"session"]].count
+                        : legacyWaitingCount(json);
           dispatch_async(dispatch_get_main_queue(), ^{
             self.statusItem.button.title =
                 waiting > 0 ? [NSString stringWithFormat:@"SB · %lu", (unsigned long)waiting]
                             : @"SB";
+            [self noteAttention:attention ?: @[]];
             // The daemon answers now, so the dashboard can be shown.
             if (self.awaitingDaemon) [self reloadPage:nil];
           });
@@ -295,6 +561,8 @@ static NSString *readToken(NSString *stateDir) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
+  [NSUserDefaults.standardUserDefaults registerDefaults:@{NotificationsEnabledKey : @YES}];
+  self.seenAttention = [NSMutableDictionary dictionary];
   [self buildMenu];
   [self buildStatusItem];
 
@@ -312,6 +580,8 @@ static NSString *readToken(NSString *stateDir) {
   [self.window setFrameAutosaveName:@"SwitchboardMainWindow"];
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+  // The page leaves notifications to this app when it sees the name.
+  cfg.applicationNameForUserAgent = @"SwitchboardDesktop/" SWITCHBOARD_VERSION;
   self.webView = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
   self.webView.navigationDelegate = self;
   self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -321,10 +591,16 @@ static NSString *readToken(NSString *stateDir) {
   [NSApp activateIgnoringOtherApps:YES];
   [self.window makeKeyAndOrderFront:nil];
 
-  [self pollWaitingCount];
+  // Set before launching ends, so a click that launched the app is delivered.
+  UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+  if ([NSUserDefaults.standardUserDefaults boolForKey:NotificationsEnabledKey]) {
+    [self requestNotificationAuthorization];
+  }
+
+  [self pollGraph];
   self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
                                                     target:self
-                                                  selector:@selector(pollWaitingCount)
+                                                  selector:@selector(pollGraph)
                                                   userInfo:nil
                                                    repeats:YES];
 }
@@ -373,7 +649,7 @@ int main(int argc, const char *argv[]) {
     NSUInteger explicitPort = 0;
     for (int i = 1; i < argc; i++) {
       if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-        printf("switchboard-desktop 0.2.0\n");
+        printf("switchboard-desktop %s\n", SWITCHBOARD_VERSION);
         return 0;
       }
       if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {

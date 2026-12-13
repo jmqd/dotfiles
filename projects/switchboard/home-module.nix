@@ -103,7 +103,7 @@ in
     enableDesktop = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Install switchboard-desktop onto PATH alongside the daemon.";
+      description = "Install switchboard-desktop onto PATH (and Switchboard.app on macOS) alongside the daemon.";
     };
     desktopPackage = lib.mkOption {
       type = lib.types.package;

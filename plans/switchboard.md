@@ -780,9 +780,16 @@ offers three unforced choices:
     in by a one-time ticket (`--class=switchboard` on Linux i3).
   - **Step 2**: `switchboard-desktop`, its own Nix derivation installed into
     `home.packages` (`PATH`) by `services.switchboard` alongside `switchboard`.
-    On macOS it is an Objective-C `WKWebView` window with a menu-bar count of
-    waiting sessions; it says when the daemon does not answer and loads the
-    dashboard once it does. On Linux it is a script around `switchboard open`.
+    On macOS it is an Objective-C `WKWebView` window in an app bundle
+    (`Switchboard.app`, signed ad hoc; `bin/switchboard-desktop` runs it) with
+    a menu-bar count of sessions that need the user; it says when the daemon
+    does not answer and loads the dashboard once it does. It posts a native
+    notification per new key in the graph's `attention` list, grouped per
+    session; keys standing at launch or when the daemon answers after a gap
+    are a baseline, and a key stays remembered for 24 hours after it leaves,
+    so a flapping reason notifies once. A click opens `#session=<id>`. Its
+    user agent names `SwitchboardDesktop/<version>`, so the page leaves
+    notifications to it. On Linux it is a script around `switchboard open`.
     The global summon hotkey is not built.
 
 ### Modal Vi + `SPC`-leader UI & configurable keymaps
