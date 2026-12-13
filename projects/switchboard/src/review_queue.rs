@@ -882,6 +882,7 @@ mod tests {
             superseded_by: None,
             objects: Vec::new(),
             related: Vec::new(),
+            spend: None,
         }
     }
 

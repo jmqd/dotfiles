@@ -221,7 +221,7 @@ impl Tally {
         }
     }
 
-    fn add(&mut self, other: &Tally) {
+    pub(crate) fn add(&mut self, other: &Tally) {
         self.calls = self.calls.saturating_add(other.calls);
         self.uncosted = self.uncosted.saturating_add(other.uncosted);
         self.input = self.input.saturating_add(other.input);
@@ -251,6 +251,19 @@ impl Tally {
 }
 
 impl Spend {
+    /// Adds every row of `other`, merging rows of the same hour, provider
+    /// and model.
+    pub(crate) fn merge(&mut self, other: &Spend) {
+        for row in &other.rows {
+            self.add(
+                row.hour_start,
+                row.provider.as_deref(),
+                row.model.as_deref(),
+                &row.tally,
+            );
+        }
+    }
+
     fn add(
         &mut self,
         hour: Option<i64>,

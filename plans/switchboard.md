@@ -271,6 +271,25 @@ counts as uncosted, and no price is guessed:
   including messages a rewind later removed: they were billed.
 - **The Antigravity CLI** records tokens on each reply and compaction.
 
+A session's spend on the graph (`/api/graph`, `/api/history`, `dump`) adds
+its subagents' transcripts to its own, merging rows of the same hour,
+provider and model. It is absent when the transcripts record no call:
+
+```json
+"spend": {
+  "total": {"calls": 3, "uncosted": 1, "input": 30, "output": 60,
+            "cacheRead": 300, "costMicros": 750000},
+  "rows": [{"hourStart": 1767225600, "provider": "anthropic",
+            "model": "claude-opus-5-5", "calls": 2, "input": 20,
+            "output": 40, "cacheRead": 200, "costMicros": 750000}]
+}
+```
+
+Rows are sorted by hour, provider and model; `hourStart` is the start of
+the UTC hour in Unix seconds. Zero counts, and an unknown hour, provider or
+model, are left out. `costMicros` is a lower bound whenever `uncosted` is
+not zero, so the page shows the uncosted calls beside every cost it sums.
+
 ### Objects
 
 An object's identity is one of:
@@ -540,6 +559,23 @@ links.
 - **Conversation.** A session opens to its conversation, with a reply box
   under it. The details are a second tab, and "Only this session" hides the
   map. On a narrow screen, opening a session scrolls to it.
+- **Spend.** The Details tab shows a session's cost with its subagents',
+  then `+ N uncosted calls` when any call had no recorded cost; a rail row
+  adds the cost to its foot, as `≥$1.20` when calls are uncosted.
+- **Record** (`SPC v r`). One section per local day, newest first: today,
+  and every day since the start of the history window on which a session
+  made a model call, began, or last wrote its transcript. An hourly spend
+  row counts on the local day its UTC hour starts on (a time zone offset by
+  :30 or :45 puts a straddling hour on the day it starts), and a row with
+  no hour on the day the transcript was last written. Each day sums its
+  spend by provider and model and by workstream, and lists its sessions,
+  last written first, with harness, repository and branch, activity
+  (`closed, failed` for a closed session that ended in an error), its spend
+  that day, and under it the PRs and issues it `created` or `acted` on.
+  Open sessions come from the graph; closed ones from `/api/history`,
+  loaded when the view opens, with a note while it loads or when it
+  failed. With the stage focused, `j`/`k`/`gg`/`G` move a cursor over the
+  session and object rows and `Enter` or `l` opens one in the workspace.
 
 About 1000 lines of plain JavaScript add selection, the two filters, the
 history fold-down, the conversation, and live refresh over server-sent

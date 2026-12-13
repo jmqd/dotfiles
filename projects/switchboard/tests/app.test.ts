@@ -653,6 +653,7 @@ function buildIndexDom(doc: FakeDocument): void {
       { class: "toolbar", role: "toolbar" },
       mk("button", { type: "button", id: "btn-view-workspace", class: "tool-btn", "aria-pressed": "true" }, "Workspace"),
       mk("button", { type: "button", id: "btn-view-topology", class: "tool-btn", "aria-pressed": "false" }, "Graph"),
+      mk("button", { type: "button", id: "btn-view-record", class: "tool-btn", "aria-pressed": "false" }, "Record"),
       mk("button", { type: "button", id: "btn-picker", class: "tool-btn" }, "Jump"),
       mk("button", { type: "button", id: "btn-spawn", class: "tool-btn" }, "+ Session"),
       mk("button", { type: "button", id: "btn-help", class: "tool-btn" }, "?"),
@@ -688,6 +689,7 @@ function buildIndexDom(doc: FakeDocument): void {
     "section",
     { id: "stage" },
     mk("div", { id: "slots" }, mk("article", { id: "slot-0", class: "slot is-focused", "data-slot": "0" })),
+    mk("div", { id: "record-view", hidden: true }),
     mk(
       "div",
       { id: "topology-view", hidden: true },
@@ -1050,6 +1052,7 @@ async function bootApp(options: {
     "entities.js",
     "finder.js",
     "graph.js",
+    "record.js",
     "textbox.js",
     "keys.js",
     "app.js",
@@ -3041,4 +3044,190 @@ test("SPC a t on a worktree previews its repository's tidy plan and Apply posts 
   assert.match(row("/u/src/turso-gone").textContent, /Skipped: the repository no longer lists it/);
   assert.equal(box("/u/src/turso-done").disabled, true, "what was done cannot be chosen again");
   assert.equal(apply.textContent, "Apply to 1 worktree");
+});
+
+/** Unix ms of local time `hour`:50 on the day `daysAgo` days before today. */
+function localAt(daysAgo: number, hour: number): number {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  // At :50 the UTC hour holding it starts on the same local day in every
+  // time zone, the ones offset by :30 and :45 too.
+  d.setHours(hour, 50, 0, 0);
+  return d.getTime();
+}
+
+function localDayOf(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** A graph spend row of the UTC hour holding `ms`. */
+function spendRow(ms: number, provider: string, model: string, counts: Record<string, number>) {
+  return { hourStart: Math.floor(ms / 3_600_000) * 3_600, provider, model, ...counts };
+}
+
+/** Open sessions spending across local midnight, and a closed one from days ago. */
+function recordFixture() {
+  const base = sampleGraph();
+  const opusToday = spendRow(localAt(0, 0), "anthropic", "claude-opus-5-5", { calls: 2, input: 40, costMicros: 1_250_000 });
+  const opusYesterday = spendRow(localAt(1, 23), "anthropic", "claude-opus-5-5", { calls: 1, costMicros: 500_000 });
+  const gpt = spendRow(localAt(0, 0), "openai", "gpt-5", { calls: 3, uncosted: 3, input: 900 });
+  const live = sampleGraph({
+    sessions: [
+      {
+        ...base.sessions[0],
+        workstreamId: "ws-1",
+        created: new Date(localAt(1, 22)).toISOString(),
+        modified: localAt(0, 1),
+        objects: [{ object: "pr-1", kind: "created", main: true, count: 1, anchors: [], anchorDetails: [] }],
+        spend: {
+          total: { calls: 3, input: 40, costMicros: 1_750_000 },
+          rows: [opusYesterday, opusToday],
+        },
+      },
+      {
+        ...base.sessions[1],
+        modified: localAt(0, 0),
+        spend: { total: { calls: 3, uncosted: 3, input: 900 }, rows: [gpt] },
+      },
+    ],
+  });
+  const history = sampleGraph({
+    workstreams: [],
+    sessions: [
+      {
+        id: "h1",
+        harness: "codex",
+        controlMode: "readOnly",
+        cwd: "/u/src/old",
+        folder: "~/src/old",
+        repository: "acme/old",
+        branch: "fix/old",
+        title: "Closed session",
+        activity: "closed",
+        liveness: "notLive",
+        created: new Date(localAt(3, 11)).toISOString(),
+        modified: localAt(3, 12),
+        unread: false,
+        objects: [{ object: "iss-9", kind: "acted", main: false, count: 1, anchors: [], anchorDetails: [] }],
+        related: [],
+        spend: {
+          total: { calls: 1, costMicros: 200_000 },
+          rows: [spendRow(localAt(3, 12), "openai", "gpt-5", { calls: 1, costMicros: 200_000 })],
+        },
+      },
+    ],
+    objects: [
+      {
+        id: "iss-9",
+        kind: "issue",
+        label: "#9 Old bug",
+        url: "https://github.com/acme/old/issues/9",
+        repository: "acme/old",
+        state: "closed",
+      },
+    ],
+  });
+  return { live, history };
+}
+
+async function bootRecord(historyReply?: () => { ok: boolean; status: number; json: () => Promise<unknown> }) {
+  const { live, history } = recordFixture();
+  return bootApp({
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => live };
+      if (url === "/api/history") return historyReply ? historyReply() : { ok: true, status: 200, json: async () => history };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    },
+  });
+}
+
+function pressRecord(app: Awaited<ReturnType<typeof bootApp>>) {
+  const railList = app.doc.getElementById("rail-list")!;
+  for (const key of [" ", "v", "r"]) app.fireKey(railList, key);
+}
+
+test("the Record view lists each local day's sessions, their PRs and issues, and spend by model and workstream", async () => {
+  const app = await bootRecord();
+  pressRecord(app);
+  await app.flushMicrotasks();
+  const view = app.doc.getElementById("record-view")!;
+  assert.equal(view.hidden, false);
+  assert.equal(app.doc.getElementById("slots")!.hidden, true);
+
+  const days = view.querySelectorAll(".record-day");
+  const [today, yesterday, older] = [0, 1, 3].map((n) => localDayOf(localAt(n, 12)));
+  // Spend either side of local midnight lands on two days; the closed session on its own.
+  assert.deepEqual(days.map((d) => d.dataset.day), [today, yesterday, older]);
+
+  const rows = (day: FakeElement) => day.querySelectorAll(".record-row").map((r) => r.querySelector(".record-title")!.textContent);
+  assert.deepEqual(rows(days[0]), ["Primary session", "#42 Fix WAL race", "Secondary session"]);
+  assert.deepEqual(rows(days[1]), ["Primary session", "#42 Fix WAL race"]);
+  assert.deepEqual(rows(days[2]), ["Closed session", "#9 Old bug"]);
+  assert.match(days[2].querySelector(".record-session")!.textContent, /codex · acme\/old · fix\/old/);
+
+  const spend = (day: FakeElement) =>
+    day.querySelectorAll(".record-spend-list").map((list) => {
+      const dts = list.querySelectorAll("dt").map((n) => n.textContent);
+      const dds = list.querySelectorAll("dd").map((n) => n.textContent);
+      return [list.querySelector("h4")!.textContent, dts.map((dt, i) => [dt, dds[i]])];
+    });
+  // Calls with no recorded cost are counted beside the cost, never folded into it.
+  assert.equal(days[0].querySelector(".record-day-head .record-cost")!.textContent, "$1.25 + 3 uncosted calls");
+  assert.ok(days[0].querySelector(".record-day-head .record-cost")!.classList.contains("is-partial"));
+  assert.deepEqual(spend(days[0]), [
+    ["By model", [["anthropic / claude-opus-5-5", "$1.25"], ["openai / gpt-5", "3 uncosted calls"]]],
+    ["By workstream", [["WAL Core", "$1.25"], ["No workstream", "3 uncosted calls"]]],
+  ]);
+  assert.equal(days[1].querySelector(".record-day-head .record-cost")!.textContent, "$0.50");
+  assert.deepEqual(spend(days[2]), [
+    ["By model", [["openai / gpt-5", "$0.20"]]],
+    ["By workstream", [["No workstream", "$0.20"]]],
+  ]);
+});
+
+test("Enter on a Record row opens its session, PR or closed session's issue", async () => {
+  const app = await bootRecord();
+  const state = app.getState();
+  const railList = app.doc.getElementById("rail-list")!;
+  pressRecord(app);
+  await app.flushMicrotasks();
+  app.fireKey(railList, "Enter");
+  assert.equal(state.view, "workspace");
+  assert.deepEqual({ ...state.slot.target }, { type: "session", id: "s1", scope: "live" });
+
+  pressRecord(app);
+  app.fireKey(railList, "j");
+  app.fireKey(railList, "Enter");
+  assert.deepEqual({ ...state.slot.target }, { type: "object", id: "pr-1", scope: "live" });
+
+  pressRecord(app);
+  app.fireKey(railList, "G");
+  const point = app.doc.querySelector("#record-view .record-row.is-point")!;
+  assert.equal(point.querySelector(".record-title")!.textContent, "#9 Old bug");
+  app.fireKey(railList, "Enter");
+  assert.deepEqual({ ...state.slot.target }, { type: "object", id: "iss-9", scope: "history" });
+});
+
+test("the Record view says when closed sessions could not be loaded", async () => {
+  const app = await bootRecord(() => ({ ok: false, status: 503, json: async () => ({}) }));
+  pressRecord(app);
+  await app.flushMicrotasks();
+  const note = app.doc.querySelector("#record-view .record-note")!;
+  assert.match(note.textContent, /could not be loaded \(HTTP 503\); only open sessions are listed/);
+  const days = app.doc.querySelectorAll("#record-view .record-day");
+  assert.deepEqual(days.map((d) => d.dataset.day), [localDayOf(localAt(0, 12)), localDayOf(localAt(1, 12))]);
+});
+
+test("a session's Details tab shows what it spent, flagging calls with no recorded cost", async () => {
+  const app = await bootRecord();
+  vm.runInContext('openTarget({ type: "session", id: "s2", scope: "live" })', app.page);
+  vm.runInContext('showSlotTab("details")', app.page);
+  const spend = app.doc.querySelectorAll("#slot-0 dl.kv dt").find((dt) => dt.textContent === "Spend")!;
+  const pairs = spend.parentElement!.children;
+  const dd = pairs[pairs.indexOf(spend) + 1];
+  assert.equal(dd.textContent, "3 uncosted calls");
+  assert.ok(dd.classList.contains("is-partial"));
+  assert.match(dd.getAttribute("title")!, /3 model calls: 900 input tokens\nThe cost leaves out 3 calls/);
 });

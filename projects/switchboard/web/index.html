@@ -18,6 +18,7 @@
   <div class="toolbar" role="toolbar" aria-label="Workspace controls">
     <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Main workspace (SPC v m)">Workspace</button>
     <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Interactive object graph (SPC v g)">Graph</button>
+    <button type="button" id="btn-view-record" class="tool-btn" aria-pressed="false" title="Sessions, PRs and spend by day (SPC v r)">Record</button>
     <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
     <button type="button" id="btn-spawn" class="tool-btn" title="Start a session (SPC s n)">+ Session</button>
     <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
@@ -81,6 +82,7 @@
     <div id="slots">
       <article id="slot-0" class="slot is-focused" data-slot="0"></article>
     </div>
+    <div id="record-view" hidden></div>
     <div id="topology-view" hidden>
       <div class="topology-bar">
         <div class="seg-group" role="group" aria-label="Graph mode">
@@ -150,6 +152,7 @@
 <script src="/entities.js"></script>
 <script src="/finder.js"></script>
 <script src="/graph.js"></script>
+<script src="/record.js"></script>
 <script src="/textbox.js"></script>
 <script src="/keys.js"></script>
 <script src="/app.js"></script>

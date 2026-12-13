@@ -1192,6 +1192,49 @@ button.grey-pill:hover {
 .leverage-ask { margin: 6px 0 0; font-size: 13px; font-weight: 650; line-height: 1.45; }
 .leverage-settled { margin: 0 0 10px; padding-left: 18px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
 
+/* Record View: per local day, its spend and its sessions. */
+#record-view {
+  flex: 1;
+  overflow: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.record-bar { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.record-bar h2 { margin: 0; font-size: 15px; }
+.record-note { font-size: 12px; color: var(--muted); }
+.record-note.is-error { color: var(--bad-text); }
+.record-day {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.record-day-head { display: flex; align-items: baseline; gap: 10px; }
+.record-day-head h3 { margin: 0; font-size: 13px; }
+.record-cost { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.record-spend { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 6px 0; }
+.record-spend-list h4 { margin: 0; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.record-sessions { display: flex; flex-direction: column; }
+.record-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 48%, transparent);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.record-row:hover { background: var(--surface-alt); }
+.record-row.is-point { outline: 2px solid var(--accent); outline-offset: -2px; }
+.record-object { padding-left: 24px; border-top: none; }
+.record-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.record-object .record-title { font-weight: 450; }
+.record-meta, .record-kind { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.record-session .record-cost { margin-left: auto; }
+
 /* SVG Topology View */
 #topology-view {
   flex: 1;
@@ -1511,6 +1554,8 @@ dl.kv {
 }
 dl.kv dt { color: var(--muted); font-weight: 500; }
 dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+/* A cost that leaves out calls with no recorded cost. */
+dl.kv dd.is-partial, .record-cost.is-partial { color: var(--warn-text); }
 ul.plain { list-style: none; padding: 0; margin: 6px 0; }
 ul.plain li { padding: 6px 0; border-top: 1px solid var(--border); }
 ul.plain li:first-child { border-top: 0; }

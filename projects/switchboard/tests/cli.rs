@@ -1002,6 +1002,72 @@ fn subagent_work_belongs_to_its_session_and_its_task_text_is_not_a_paste() {
 }
 
 #[test]
+fn a_sessions_spend_counts_its_subagents_by_hour_and_model() {
+    let world = World::new();
+    let reply = |id: &str, at: &str, provider: &str, model: &str, cost: Option<f64>| {
+        let mut usage = json!({"input": 10, "output": 20, "cacheRead": 100, "cacheWrite": 0});
+
+        if let Some(dollars) = cost {
+            usage["cost"] = json!({"total": dollars});
+        }
+
+        json!({"type": "message", "id": id, "timestamp": at,
+               "message": {"role": "assistant", "stopReason": "stop", "provider": provider,
+                           "model": model, "usage": usage,
+                           "content": [{"type": "text", "text": "done"}]}})
+    };
+    let opus = "claude-opus-5-5";
+    let parent = world.session(
+        "s1",
+        "Parent",
+        &[
+            user("u1", "delegate it"),
+            reply(
+                "a1",
+                "2026-01-01T00:02:00.000Z",
+                "anthropic",
+                opus,
+                Some(0.25),
+            ),
+        ],
+    );
+    let artifacts = parent.with_extension("");
+    fs::create_dir_all(&artifacts).unwrap();
+    write_lines(
+        &artifacts.join("Worker.jsonl"),
+        &[
+            json!({"type": "session", "version": 3, "id": "child", "cwd": world.path("proj")}),
+            user("u1", "do the part"),
+            reply(
+                "a1",
+                "2026-01-01T00:30:00.000Z",
+                "anthropic",
+                opus,
+                Some(0.5),
+            ),
+            // A call whose cost the transcript does not record.
+            reply("a2", "2026-01-01T01:10:00.000Z", "openai", "gpt-5", None),
+        ],
+    );
+    world.hold(&["s1"]);
+
+    let graph = world.dump();
+    assert_eq!(
+        session(&graph, "s1")["spend"],
+        json!({
+            "total": {"calls": 3, "uncosted": 1, "input": 30, "output": 60, "cacheRead": 300,
+                      "costMicros": 750_000},
+            "rows": [
+                {"hourStart": 1_767_225_600, "provider": "anthropic", "model": opus,
+                 "calls": 2, "input": 20, "output": 40, "cacheRead": 200, "costMicros": 750_000},
+                {"hourStart": 1_767_229_200, "provider": "openai", "model": "gpt-5",
+                 "calls": 1, "uncosted": 1, "input": 10, "output": 20, "cacheRead": 100},
+            ],
+        })
+    );
+}
+
+#[test]
 fn a_slack_reply_link_names_its_thread_and_keeps_the_reply_as_an_anchor() {
     let world = World::new();
     let reply = "https://acme.slack.com/archives/C0123ABCD/p1773312180000300?thread_ts=1773312120.000200&cid=C0123ABCD";
