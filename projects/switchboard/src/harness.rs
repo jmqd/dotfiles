@@ -6,7 +6,7 @@
 //! map their on-disk transcripts onto the same [`Facts`], [`Conversation`],
 //! and [`EntryText`] types without ever writing to their directories.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
@@ -24,7 +24,8 @@ use crate::object::hex;
 use crate::run::run;
 use crate::transcript::{
     Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Line, Place, Sighting, Tally,
-    TurnFailure, cap_entry_text, clip, failure_message, full_cursor, read_line, scan_jsonl,
+    TurnFailure, cap_entry_text, clip, code_status, failure_message, full_cursor, read_line,
+    scan_jsonl,
 };
 
 const HEAD_LIMIT: u64 = 2 << 20;
@@ -476,7 +477,52 @@ fn is_gemini_jsonl(path: &Path) -> bool {
 #[derive(Default)]
 struct GeminiSession {
     messages: Vec<Value>,
+    /// Every model call by message id, at its final value, including
+    /// messages a rewind or patch later removed: they were billed.
+    calls: BTreeMap<String, GeminiCall>,
     skipped_lines: u32,
+}
+
+struct GeminiCall {
+    at: Option<String>,
+    model: Option<String>,
+    tally: Tally,
+}
+
+impl GeminiCall {
+    /// The call a model message records. Gemini's prompt count includes
+    /// cached and tool-use prompt tokens; its output leaves out thoughts.
+    fn of(message: &Value) -> Option<GeminiCall> {
+        if !matches!(
+            message.get("type").and_then(Value::as_str),
+            Some("gemini" | "model")
+        ) {
+            return None;
+        }
+
+        let tokens = message.get("tokens")?;
+        let count = |name: &str| tokens.get(name).and_then(Value::as_u64).unwrap_or(0);
+        let cached = count("cached");
+
+        Some(GeminiCall {
+            at: message
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            model: message
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            tally: Tally::uncosted(
+                count("input")
+                    .saturating_add(count("tool"))
+                    .saturating_sub(cached),
+                count("output").saturating_add(count("thoughts")),
+                cached,
+                0,
+            ),
+        })
+    }
 }
 
 fn read_gemini_session(path: &Path) -> io::Result<GeminiSession> {
@@ -486,6 +532,14 @@ fn read_gemini_session(path: &Path) -> io::Result<GeminiSession> {
         match serde_json::from_slice::<Value>(&raw) {
             Ok(mut doc) => {
                 if let Some(Value::Array(messages)) = doc.get_mut("messages").map(Value::take) {
+                    for (index, message) in messages.iter().enumerate() {
+                        if let Some(call) = GeminiCall::of(message) {
+                            let id = gemini_message_id(message)
+                                .map_or_else(|| format!("msg-{index}"), str::to_owned);
+                            session.calls.insert(id, call);
+                        }
+                    }
+
                     session.messages = messages;
                 }
             }
@@ -540,6 +594,14 @@ impl GeminiSession {
                 .into_iter()
                 .filter(|m| gemini_message_id(m).is_some())
                 .collect();
+
+            for message in &self.messages {
+                if let (Some(id), Some(call)) =
+                    (gemini_message_id(message), GeminiCall::of(message))
+                {
+                    self.calls.insert(id.to_owned(), call);
+                }
+            }
         } else if record.get("sessionId").is_some_and(Value::is_string)
             && record.get("projectHash").is_some_and(Value::is_string)
             && let Some(Value::Array(messages)) = record.get_mut("messages").map(Value::take)
@@ -553,6 +615,10 @@ impl GeminiSession {
     }
 
     fn upsert(&mut self, message: Value) {
+        if let (Some(id), Some(call)) = (gemini_message_id(&message), GeminiCall::of(&message)) {
+            self.calls.insert(id.to_owned(), call);
+        }
+
         let id = gemini_message_id(&message);
         match self
             .messages
@@ -792,6 +858,11 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
         .map(str::to_owned)
         .unwrap_or_else(|| format!("off-{offset}"));
     let at_ts = val.get("timestamp").and_then(Value::as_str);
+
+    if let Some(at) = at_ts {
+        facts.note_claude_time(at);
+    }
+
     let place = Place {
         entry_id: &entry_id,
         offset,
@@ -874,11 +945,11 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                     count("cache_read_input_tokens"),
                     count("cache_creation_input_tokens"),
                 );
-                facts.add_reply_spend(id, at_ts, Some(CLAUDE_PROVIDER), Some(model), tally);
+                facts.add_claude_reply_spend(id, at_ts, CLAUDE_PROVIDER, model, tally);
             }
 
             if model.is_some() {
-                facts.set_model(Some(CLAUDE_PROVIDER), model);
+                facts.set_provider_model(Some(CLAUDE_PROVIDER), model);
             }
 
             let mut saw_tool_use = false;
@@ -957,6 +1028,31 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                 facts.title = Some(title.trim().to_owned());
             }
         }
+        // Claude Code's running cost per model, written when a run ends.
+        "cost-state" => {
+            let Some(models) = val.get("modelUsage").and_then(Value::as_object) else {
+                return;
+            };
+
+            let readings = models.iter().map(|(model, usage)| {
+                let dollars = usage
+                    .get("costUSD")
+                    .and_then(Value::as_f64)
+                    .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
+                    .unwrap_or(0.0);
+                let has_tokens = [
+                    "inputTokens",
+                    "outputTokens",
+                    "cacheReadInputTokens",
+                    "cacheCreationInputTokens",
+                ]
+                .iter()
+                .any(|name| usage.get(name).and_then(Value::as_u64).unwrap_or(0) > 0);
+
+                (model.as_str(), (dollars * 1e6).round() as u64, has_tokens)
+            });
+            facts.add_claude_cost_state(CLAUDE_PROVIDER, readings);
+        }
         _ => {}
     }
 }
@@ -996,7 +1092,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
         "PLANNER_RESPONSE" => {
             let model = val.get("model").and_then(Value::as_str);
             agy_spend(facts, &val, at_ts, model);
-            facts.set_model(Some(AGY_PROVIDER), model);
+            facts.set_provider_model(Some(AGY_PROVIDER), model);
             let content = val
                 .get("content")
                 .and_then(Value::as_str)
@@ -1029,14 +1125,10 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
         // tool result clears it.
         "ERROR_MESSAGE" => {
             let error = val.get("error").and_then(Value::as_str).unwrap_or_default();
-            let status = error.split_once("(code ").and_then(|(_, rest)| {
-                let (digits, _) = rest.split_once(')')?;
-                digits.parse::<u16>().ok()
-            });
             facts.record_failure(TurnFailure {
                 provider: Some(AGY_PROVIDER.to_owned()),
                 model: facts.model.clone(),
-                status,
+                status: code_status(error),
                 message: failure_message(error),
                 entry: place.entry(),
             });
@@ -1170,6 +1262,16 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
     let mut facts = Facts::default();
     facts.cursor = cursor;
     facts.skipped_lines = session.skipped_lines;
+
+    for call in session.calls.values() {
+        facts.add_spend(
+            call.at.as_deref(),
+            Some(GEMINI_PROVIDER),
+            call.model.as_deref(),
+            &call.tally,
+        );
+    }
+
     for (idx, msg) in session.messages.iter().enumerate() {
         let entry_id = msg
             .get("id")
@@ -1191,22 +1293,7 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
             }
             Some("gemini" | "model") => {
                 let model = msg.get("model").and_then(Value::as_str);
-
-                if let Some(tokens) = msg.get("tokens") {
-                    // Gemini's prompt count includes cached and tool-use
-                    // prompt tokens; its output leaves out thoughts.
-                    let count = |name: &str| tokens.get(name).and_then(Value::as_u64).unwrap_or(0);
-                    let cached = count("cached");
-                    let tally = Tally::uncosted(
-                        (count("input") + count("tool")).saturating_sub(cached),
-                        count("output") + count("thoughts"),
-                        cached,
-                        0,
-                    );
-                    facts.add_spend(at_ts, Some(GEMINI_PROVIDER), model, &tally);
-                }
-
-                facts.set_model(Some(GEMINI_PROVIDER), model);
+                facts.set_provider_model(Some(GEMINI_PROVIDER), model);
                 let text = collect_value_texts(msg.get("content")).join("\n");
 
                 if !text.is_empty() {
@@ -1342,11 +1429,18 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
             let provider = val
                 .pointer("/payload/model_provider")
                 .and_then(Value::as_str);
-            facts.set_model(provider, None);
+            facts.set_provider_model(provider, None);
+
+            if val
+                .pointer("/payload/forked_from_id")
+                .is_some_and(Value::is_string)
+            {
+                facts.codex_replaying = true;
+            }
         }
         "turn_context" => {
             let model = val.pointer("/payload/model").and_then(Value::as_str);
-            facts.set_model(None, model);
+            facts.set_provider_model(None, model);
         }
         "event_msg" => {
             let Some(payload) = val.get("payload") else {
@@ -1354,6 +1448,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
             };
 
             match payload.get("type").and_then(Value::as_str) {
+                Some("task_started") => facts.codex_replaying = false,
                 Some("task_complete") => {
                     facts.tail.pending_tools.clear();
                     facts.end_turn("stop".to_owned(), &place);
@@ -1363,23 +1458,34 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                     facts.tail.question = None;
                     facts.end_turn("aborted".to_owned(), &place);
                 }
-                // Codex reports the session's running totals, OpenAI style:
-                // cached tokens are part of the input and reasoning part of
-                // the output.
+                // A token count names the session's running total and the
+                // call it adds, OpenAI style: cached tokens are part of the
+                // input and reasoning part of the output.
                 Some("token_count") => {
-                    let Some(total) = payload.pointer("/info/total_token_usage") else {
+                    let (Some(total), Some(last)) = (
+                        payload.pointer("/info/total_token_usage"),
+                        payload.pointer("/info/last_token_usage"),
+                    ) else {
                         return;
                     };
 
-                    let count = |name: &str| total.get(name).and_then(Value::as_u64).unwrap_or(0);
-                    let cached = count("cached_input_tokens");
-                    let tally = Tally::uncosted(
-                        count("input_tokens").saturating_sub(cached),
-                        count("output_tokens"),
+                    let count = |usage: &Value, name: &str| {
+                        usage.get(name).and_then(Value::as_u64).unwrap_or(0)
+                    };
+                    let reading = [
+                        count(total, "input_tokens"),
+                        count(total, "cached_input_tokens"),
+                        count(total, "output_tokens"),
+                        count(total, "total_tokens"),
+                    ];
+                    let cached = count(last, "cached_input_tokens");
+                    let call = Tally::uncosted(
+                        count(last, "input_tokens").saturating_sub(cached),
+                        count(last, "output_tokens"),
                         cached,
-                        count("cache_write_input_tokens"),
+                        count(last, "cache_write_input_tokens"),
                     );
-                    facts.add_running_spend(at_ts, tally);
+                    facts.add_codex_usage(at_ts, reading, call);
                 }
                 _ => {}
             }
@@ -3289,7 +3395,7 @@ mod tests {
         let facts = scan(HarnessKind::Claude, &path, None, &human()).unwrap();
         assert_eq!(facts.spend.rows.len(), 1);
         // 2026-12-05T01:00Z.
-        assert_eq!(facts.spend.rows[0].hour, Some(1_796_432_400));
+        assert_eq!(facts.spend.rows[0].hour_start, Some(1_796_432_400));
         assert_eq!(facts.spend.rows[0].provider.as_deref(), Some("anthropic"));
         assert_eq!(facts.spend.rows[0].tally, uncosted(1, 2, 50, 900, 30));
         let question = facts.tail.question.clone().unwrap();
@@ -3297,7 +3403,7 @@ mod tests {
             (question.text.as_str(), question.entry.entry_id.as_str()),
             ("Renamed. Shall I commit?", "a2")
         );
-        assert_eq!(facts.tail.reply.as_ref().unwrap().entry_id, "a2");
+        assert_eq!(facts.tail.turn_end.as_ref().unwrap().entry_id, "a2");
 
         append(
             &path,
@@ -3326,15 +3432,35 @@ mod tests {
         assert_eq!(facts.spend.rows[0].tally, uncosted(1, 2, 50, 900, 30));
     }
 
+    /// A Codex `token_count` event: the running total and the call it adds,
+    /// each as input, cached input and output tokens.
+    fn codex_tokens(total: [u64; 3], last: [u64; 3]) -> Value {
+        let usage = |[input, cached, output]: [u64; 3]| {
+            json!({"input_tokens": input, "cached_input_tokens": cached,
+                "output_tokens": output, "total_tokens": input + output})
+        };
+
+        json!({"timestamp": "2026-03-02T15:36:00Z", "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": usage(total),
+                "last_token_usage": usage(last)}}})
+    }
+
+    fn codex_event(kind: &str) -> Value {
+        json!({"timestamp": "2026-03-02T15:36:33Z", "type": "event_msg", "payload": {"type": kind}})
+    }
+
+    fn codex_reply(text: &str) -> Value {
+        json!({"timestamp": "2026-03-02T15:36:30Z", "type": "response_item", "payload": {
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]}})
+    }
+
     #[test]
-    fn codex_running_totals_count_each_growth_once_under_the_turns_model() {
+    fn codex_token_counts_add_each_distinct_reading_once_under_the_turns_model() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rollout.jsonl");
-        let total = |input: u64, cached: u64, output: u64| {
-            json!({"timestamp": "2026-03-02T15:36:00Z", "type": "event_msg", "payload": {
-                "type": "token_count", "info": {"total_token_usage": {"input_tokens": input,
-                    "cached_input_tokens": cached, "output_tokens": output}}}})
-        };
+        // Parallel turns of `codex exec` interleave their running totals,
+        // as in a real rollout; a reading also repeats.
         let lines = [
             json!({"timestamp": "2026-03-02T15:35:59Z", "type": "session_meta",
                 "payload": {"id": "x1", "cwd": "/work/proj", "model_provider": "openai"}}),
@@ -3342,14 +3468,14 @@ mod tests {
                 "payload": {"model": "gpt-5.3-codex"}}),
             json!({"timestamp": "2026-03-02T15:35:59Z", "type": "event_msg",
                 "payload": {"type": "token_count", "info": null}}),
-            total(8724, 6656, 361),
-            total(8724, 6656, 361),
-            total(20000, 16000, 500),
-            json!({"timestamp": "2026-03-02T15:36:30Z", "type": "response_item", "payload": {
-                "type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": "Added the backlog. Start on section 1?"}]}}),
-            json!({"timestamp": "2026-03-02T15:36:33Z", "type": "event_msg",
-                "payload": {"type": "task_complete"}}),
+            codex_tokens([16132, 3456, 45], [16132, 3456, 45]),
+            codex_tokens([16132, 3456, 45], [16132, 3456, 45]),
+            codex_tokens([33003, 19200, 89], [16871, 15744, 44]),
+            codex_tokens([16132, 3456, 45], [16132, 3456, 45]),
+            codex_tokens([33618, 20224, 107], [17486, 16768, 62]),
+            codex_tokens([33003, 19200, 89], [16871, 15744, 44]),
+            codex_reply("Added the backlog. Start on section 1?"),
+            codex_event("task_complete"),
         ];
         let offsets = write_jsonl(&path, &lines);
         let facts = scan(HarnessKind::Codex, &path, None, &human()).unwrap();
@@ -3359,16 +3485,39 @@ mod tests {
             (row.provider.as_deref(), row.model.as_deref()),
             (Some("openai"), Some("gpt-5.3-codex"))
         );
-        assert_eq!(row.tally, uncosted(2, 4000, 500, 16000, 0));
+        assert_eq!(row.tally, uncosted(3, 14521, 151, 35968, 0));
         assert_eq!(
-            facts.tail.question.map(|q| q.text).as_deref(),
+            facts.tail.question.as_ref().map(|q| q.text.as_str()),
             Some("Added the backlog. Start on section 1?")
         );
         // Codex entries have no ids; the line's offset stands in.
         assert_eq!(
-            facts.tail.reply.map(|r| r.entry_id),
-            Some(format!("off-{}", offsets[7]))
+            facts.tail.turn_end.as_ref().map(|r| r.entry_id.clone()),
+            Some(format!("off-{}", offsets[10]))
         );
+
+        append(&path, &format!("{}\n", codex_event("turn_aborted")));
+        let facts = scan(HarnessKind::Codex, &path, Some(facts), &human()).unwrap();
+        assert_eq!(facts.tail.question, None);
+    }
+
+    #[test]
+    fn a_forked_codex_rollout_does_not_spend_its_parents_replayed_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let lines = [
+            json!({"timestamp": "2026-06-24T03:58:47Z", "type": "session_meta", "payload": {
+                "id": "x2", "cwd": "/work/proj", "model_provider": "openai",
+                "forked_from_id": "x1"}}),
+            codex_tokens([75_052_880, 72_253_824, 223_991], [0, 0, 0]),
+            codex_tokens([75_060_000, 72_260_000, 224_000], [7120, 6176, 9]),
+            codex_event("task_started"),
+            codex_tokens([75_094_437, 72_285_472, 224_492], [34437, 25472, 492]),
+        ];
+        write_jsonl(&path, &lines);
+        let facts = scan(HarnessKind::Codex, &path, None, &human()).unwrap();
+        assert_eq!(facts.spend.rows.len(), 1);
+        assert_eq!(facts.spend.rows[0].tally, uncosted(1, 8965, 492, 25472, 0));
     }
 
     #[test]
@@ -3385,6 +3534,10 @@ mod tests {
         let lines = [
             json!({"type": "USER_INPUT", "step_index": 0, "content": "Check"}),
             planner(1),
+            // A compaction is a model call of its own.
+            json!({"type": "CHECKPOINT", "step_index": 2, "created_at": "2026-11-30T20:30:00Z",
+                "input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 300,
+                "content": "# Resuming from a compaction"}),
             json!({"type": "ERROR_MESSAGE", "step_index": 2, "created_at": "2026-11-30T20:46:13Z",
                 "error": "API error (attempt 1): UNAVAILABLE (code 503): No capacity available\nfor model"}),
         ];
@@ -3397,13 +3550,261 @@ mod tests {
             "API error (attempt 1): UNAVAILABLE (code 503): No capacity available for model"
         );
         assert_eq!(failure.model.as_deref(), Some("gemini-4-neon-high"));
-        assert_eq!(failure.entry.entry_id, format!("2:{}", offsets[2]));
+        assert_eq!(failure.entry.entry_id, format!("2:{}", offsets[3]));
 
         append(&path, &format!("{}\n", planner(3)));
         let facts = scan(HarnessKind::Antigravity, &path, Some(facts), &human()).unwrap();
         assert_eq!(facts.tail.failure, None);
         assert_eq!(facts.spend.rows.len(), 1);
-        assert_eq!(facts.spend.rows[0].tally, uncosted(2, 200, 14, 80, 0));
+        assert_eq!(facts.spend.rows[0].tally, uncosted(3, 1200, 314, 5080, 0));
+    }
+
+    #[test]
+    fn gemini_spend_counts_each_model_message_once_at_its_last_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("widgets/chats/session-2026-12-05T02-03-g2.jsonl");
+        let model = |id: &str, input: u64| {
+            json!({"id": id, "timestamp": "2026-12-05T02:03:02Z", "type": "gemini",
+                "model": "gemini-2.5-flash", "content": "Reading it.",
+                "tokens": {"input": input, "output": 110, "cached": 6439, "thoughts": 763,
+                    "tool": 0, "total": input + 873}})
+        };
+        let user = |id: &str| {
+            json!({"id": id, "timestamp": "2026-12-05T02:03:01Z", "type": "user",
+                "content": [{"text": "Look"}]})
+        };
+        write_jsonl(
+            &path,
+            &[
+                json!({"sessionId": "g2", "projectHash": "h1",
+                    "startTime": "2026-12-05T02:03:00Z", "kind": "main"}),
+                user("u1"),
+                model("m1", 10000),
+                // The CLI rewrites a message as it streams; the last write
+                // stands.
+                model("m1", 15539),
+                user("u2"),
+                model("m2", 20000),
+                // A rewind drops the turn from the conversation, but its
+                // call was billed.
+                json!({"$rewindTo": "u2"}),
+            ],
+        );
+        let facts = scan(HarnessKind::Gemini, &path, None, &human()).unwrap();
+        assert_eq!(facts.spend.rows.len(), 1);
+        let row = &facts.spend.rows[0];
+        assert_eq!(
+            (row.provider.as_deref(), row.model.as_deref()),
+            (Some("google-gemini-cli"), Some("gemini-2.5-flash"))
+        );
+        assert_eq!(row.tally, uncosted(2, 9100 + 13561, 2 * 873, 2 * 6439, 0));
+    }
+
+    #[test]
+    fn claude_cost_states_cost_the_replies_they_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c2.jsonl");
+        let reply = |uuid: &str, id: &str, at: &str| {
+            json!({"type": "assistant", "uuid": uuid, "timestamp": at,
+                "message": {"id": id, "model": "claude-opus-5-5", "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 2, "output_tokens": 10,
+                        "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0},
+                    "content": [{"type": "text", "text": "Done."}]}})
+        };
+        let cost_state = |opus: f64, haiku: f64, unpriced_tokens: u64| {
+            json!({"type": "cost-state", "sessionId": "c2", "totalCostUSD": opus + haiku,
+                "hasUnknownModelCost": unpriced_tokens > 0, "modelUsage": {
+                    "claude-opus-5-5": {"inputTokens": 4, "outputTokens": 20, "costUSD": opus},
+                    "claude-haiku": {"inputTokens": 50, "outputTokens": 5, "costUSD": haiku},
+                    "mystery-model": {"inputTokens": unpriced_tokens, "costUSD": 0}}})
+        };
+        let unpriced = json!({"type": "assistant", "uuid": "a9", "timestamp": "2026-12-05T01:30:00Z",
+            "message": {"id": "msg_9", "model": "mystery-model", "role": "assistant",
+                "stop_reason": "end_turn", "usage": {"input_tokens": 7, "output_tokens": 1},
+                "content": [{"type": "text", "text": "Hm."}]}});
+        write_jsonl(
+            &path,
+            &[
+                reply("a1", "msg_1", "2026-12-05T01:00:02Z"),
+                unpriced,
+                reply("a2", "msg_2", "2026-12-05T02:10:00Z"),
+                cost_state(0.79, 0.01, 7),
+            ],
+        );
+        let facts = scan(HarnessKind::Claude, &path, None, &human()).unwrap();
+        let tally = |model: &str, hour: i64| {
+            facts
+                .spend
+                .rows
+                .iter()
+                .find(|row| row.model.as_deref() == Some(model) && row.hour_start == Some(hour))
+                .map(|row| row.tally)
+        };
+        // 2026-12-05T01:00Z and 02:00Z; the cost-state is charged to the
+        // hour of the entry before it.
+        let (one, two) = (1_796_432_400, 1_796_436_000);
+        assert_eq!(
+            tally("claude-opus-5-5", one),
+            Some(Tally {
+                uncosted: 0,
+                ..uncosted(1, 2, 10, 100, 0)
+            })
+        );
+        assert_eq!(
+            tally("claude-opus-5-5", two),
+            Some(Tally {
+                uncosted: 0,
+                cost_micros: 790_000,
+                ..uncosted(1, 2, 10, 100, 0)
+            })
+        );
+        // A side call Claude Code made without writing a reply.
+        assert_eq!(
+            tally("claude-haiku", two),
+            Some(Tally {
+                cost_micros: 10_000,
+                ..Tally::default()
+            })
+        );
+        // Tokens with no price stay uncosted.
+        assert_eq!(tally("mystery-model", one), Some(uncosted(1, 7, 1, 0, 0)));
+
+        // A later cost-state adds what the running cost grew by.
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                reply("a3", "msg_3", "2026-12-05T02:20:00Z"),
+                cost_state(1.0, 0.01, 7)
+            ),
+        );
+        let facts = scan(HarnessKind::Claude, &path, Some(facts), &human()).unwrap();
+        let row = facts
+            .spend
+            .rows
+            .iter()
+            .find(|row| {
+                row.model.as_deref() == Some("claude-opus-5-5") && row.hour_start == Some(two)
+            })
+            .unwrap();
+        assert_eq!(
+            row.tally,
+            Tally {
+                uncosted: 0,
+                cost_micros: 1_000_000,
+                ..uncosted(2, 4, 20, 200, 0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_claude_api_error_keeps_its_http_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c3.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({"type": "assistant", "uuid": "a1", "timestamp": "2026-12-05T01:01:01Z",
+                "error": "overloaded", "isApiErrorMessage": true,
+                "message": {"id": "s1", "model": "<synthetic>", "role": "assistant",
+                    "stop_reason": "stop_sequence", "content": [{"type": "text",
+                    "text": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"}]}}),
+            ],
+        );
+        let failure = scan(HarnessKind::Claude, &path, None, &human())
+            .unwrap()
+            .tail
+            .failure
+            .unwrap();
+        assert_eq!(
+            (failure.status, failure.message.as_str()),
+            (Some(529), "Overloaded")
+        );
+    }
+
+    fn reload(facts: Facts) -> Facts {
+        serde_json::from_str(&serde_json::to_string(&facts).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn claude_and_codex_scans_split_anywhere_equal_one_full_scan() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self, bound: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % bound as u64) as usize
+            }
+        }
+        let mut rng = Rng(0x0dd5_eed5_1234_5678);
+        let claude_line = |rng: &mut Rng, n: usize| -> Value {
+            let at = format!("2026-12-05T0{}:00:{:02}Z", rng.next(3), n % 60);
+            let reply = format!("msg_{}", n / 3);
+            let usage = json!({"input_tokens": 2, "output_tokens": 10 + rng.next(3),
+                "cache_read_input_tokens": 100, "cache_creation_input_tokens": rng.next(2)});
+
+            match rng.next(4) {
+                0 => json!({"type": "user", "uuid": format!("u{n}"), "timestamp": at,
+                    "message": {"role": "user", "content": "go on"}}),
+                1 => json!({"type": "cost-state", "modelUsage": {"claude-opus-5-5":
+                    {"inputTokens": n, "costUSD": n as f64 / 100.0}}}),
+                _ => json!({"type": "assistant", "uuid": format!("a{n}"), "timestamp": at,
+                    "message": {"id": reply, "model": "claude-opus-5-5", "role": "assistant",
+                        "stop_reason": "end_turn", "usage": usage,
+                        "content": [{"type": "text", "text": "Done?"}]}}),
+            }
+        };
+        let codex_line = |rng: &mut Rng, _: usize| -> Value {
+            match rng.next(5) {
+                0 => codex_event(["task_started", "task_complete", "turn_aborted"][rng.next(3)]),
+                1 => codex_reply("Next?"),
+                _ => {
+                    let input = 1000 * (1 + rng.next(6) as u64);
+                    codex_tokens([input, input / 2, 10], [input / 4, input / 8, 5])
+                }
+            }
+        };
+        let header = |harness: HarnessKind| match harness {
+            HarnessKind::Codex => json!({"timestamp": "2026-03-02T15:35:59Z",
+                "type": "session_meta", "payload": {"id": "x1", "model_provider": "openai",
+                    "forked_from_id": "x0"}}),
+            _ => json!({"type": "custom-title", "customTitle": "t"}),
+        };
+
+        for harness in [HarnessKind::Claude, HarnessKind::Codex] {
+            for _ in 0..30 {
+                let mut content = format!("{}\n", header(harness));
+
+                for n in 0..rng.next(50) {
+                    let line = match harness {
+                        HarnessKind::Codex => codex_line(&mut rng, n),
+                        _ => claude_line(&mut rng, n),
+                    };
+                    content.push_str(&format!("{line}\n"));
+                }
+
+                let bytes = content.as_bytes();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("t.jsonl");
+                let mut file = File::create(&path).unwrap();
+                let mut written = 0;
+                let mut facts = None;
+
+                while written < bytes.len() {
+                    let chunk = 1 + rng.next(400).min(bytes.len() - written - 1);
+                    std::io::Write::write_all(&mut file, &bytes[written..written + chunk]).unwrap();
+                    written += chunk;
+                    facts = Some(scan(harness, &path, facts.map(reload), &human()).unwrap());
+                }
+
+                let full = scan(harness, &path, None, &human()).unwrap();
+                assert_eq!(facts.unwrap(), full, "{harness:?}");
+            }
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 7;
+pub const FACTS_VERSION: i64 = 8;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -113,13 +113,17 @@ pub struct Tail {
     pub last: Last,
     /// Kind of the `session_exit` record, when nothing followed it.
     pub exit: Option<String>,
-    /// The entry that ended the latest reply, while `last` is
-    /// [`Last::Assistant`]. Side records appended after a turn do not move
+    /// The entry that ended the latest turn while `last` is
+    /// [`Last::Assistant`]: the final reply, or Codex's `task_complete` or
+    /// `turn_aborted` event. Side records appended after a turn do not move
     /// it, so it keys "finished a turn" where the file's mtime cannot.
-    pub reply: Option<EntryRef>,
+    pub turn_end: Option<EntryRef>,
     /// The latest turn ended in an error; a later user message, tool result
     /// or reply clears it.
     pub failure: Option<TurnFailure>,
+    /// The latest reply failed and omp is retrying it on its own; the reply
+    /// that recovers follows. The session is working, not failed or idle.
+    pub retrying: Option<EntryRef>,
     /// The final reply asks the user something.
     pub question: Option<TurnQuestion>,
 }
@@ -168,15 +172,18 @@ pub struct SpendRow {
     /// Start of the UTC hour, in Unix seconds, so the page can group hours
     /// into the user's local days; `None` when the entry had no timestamp
     /// with a time zone.
-    pub hour: Option<i64>,
+    pub hour_start: Option<i64>,
     /// Absent when the transcript does not name it.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub tally: Tally,
 }
 
-/// Totals over model calls. Only omp records cost; a call without one adds
-/// its tokens and counts as `uncosted`, so a price is never guessed.
+/// Totals over model calls. omp records the cost of each call, and Claude
+/// Code running costs per model in `cost-state` entries. A call whose cost
+/// is not recorded adds its tokens and counts as `uncosted`, so a price is
+/// never guessed. Claude Code's costs include side calls it makes without
+/// writing them as replies; their cost adds no call and no tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tally {
     pub calls: u32,
@@ -216,8 +223,8 @@ impl Tally {
         self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
     }
 
-    /// The tokens added since `earlier`, a previous reading of the same
-    /// running count; `None` when a count went down.
+    /// The tokens added since `earlier`, an earlier reading of the same
+    /// reply's usage; `None` when a count went down.
     fn since(&self, earlier: &Tally) -> Option<Tally> {
         Some(Tally {
             calls: 0,
@@ -243,22 +250,36 @@ impl Spend {
         model: Option<&str>,
         tally: &Tally,
     ) {
-        let key = (hour, provider, model);
-
-        match self.rows.binary_search_by(|row| {
-            (row.hour, row.provider.as_deref(), row.model.as_deref()).cmp(&key)
-        }) {
+        match self.find(hour, provider, model) {
             Ok(index) => self.rows[index].tally.add(tally),
             Err(index) => self.rows.insert(
                 index,
                 SpendRow {
-                    hour,
+                    hour_start: hour,
                     provider: provider.map(str::to_owned),
                     model: model.map(str::to_owned),
                     tally: *tally,
                 },
             ),
         }
+    }
+
+    fn find(
+        &self,
+        hour: Option<i64>,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<usize, usize> {
+        let key = (hour, provider, model);
+
+        self.rows.binary_search_by(|row| {
+            (
+                row.hour_start,
+                row.provider.as_deref(),
+                row.model.as_deref(),
+            )
+                .cmp(&key)
+        })
     }
 }
 
@@ -268,6 +289,29 @@ struct ReplyUsage {
     id: String,
     tally: Tally,
 }
+
+/// What Claude Code's `cost-state` entries have covered so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ClaudeCosts {
+    /// Hour of the latest entry with a time; a `cost-state` has none.
+    last_hour: Option<i64>,
+    /// The latest running cost per model, in millionths of a dollar.
+    seen: BTreeMap<String, u64>,
+    /// Replies counted as uncosted that no `cost-state` has covered yet.
+    pending: Vec<PendingUncosted>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingUncosted {
+    hour_start: Option<i64>,
+    provider: String,
+    model: String,
+    calls: u32,
+}
+
+/// Codex `total_token_usage` readings kept to tell a repeated reading from
+/// a new one.
+const CODEX_TOTALS_KEPT: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingGh {
@@ -310,15 +354,21 @@ pub struct Facts {
     #[serde(default)]
     pub title: Option<String>,
     pub skipped_lines: u32,
-    /// Provider and model of the latest reply in the conversation.
+    /// The provider and model the conversation last named.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub spend: Spend,
     /// Claude Code writes each content block of a reply as its own entry,
     /// all carrying the reply's usage.
-    last_reply: Option<ReplyUsage>,
-    /// Codex reports a session's running token totals, sometimes twice.
-    running_total: Option<Tally>,
+    last_reply_usage: Option<ReplyUsage>,
+    claude_costs: ClaudeCosts,
+    /// Codex totals read lately, newest last. Parallel turns of `codex
+    /// exec` interleave their running totals, which go up and down, and a
+    /// reading can repeat.
+    codex_totals: std::collections::VecDeque<[u64; 4]>,
+    /// A forked Codex rollout replays its parent's history, token counts
+    /// included, before its own first turn starts.
+    pub(crate) codex_replaying: bool,
 }
 
 pub struct Context<'a> {
@@ -441,7 +491,9 @@ impl Facts {
             }
             "custom" => self.take_custom(entry.custom_type.as_deref(), entry.data.as_ref()),
             "model_usage" => {
-                if let Some(usage) = &entry.usage {
+                if let Some(usage) = &entry.usage
+                    && !self.copied_from_parent(at.at)
+                {
                     self.add_spend(
                         at.at,
                         entry.provider.as_deref(),
@@ -511,12 +563,22 @@ impl Facts {
                 let model = message.model.as_deref();
                 let usage = message.usage.as_ref().map(omp_tally);
 
-                if let Some(tally) = &usage {
+                if let Some(tally) = &usage
+                    && !self.copied_from_parent(at.at)
+                {
                     self.add_spend(at.at, provider, model, tally);
                 }
 
-                self.set_model(provider, model);
-                let failure = if stop_reason == "error" {
+                self.set_provider_model(provider, model);
+                let auto_retry = message
+                    .retry_recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("auto-retry");
+                let failure = if stop_reason == "error" && auto_retry {
+                    None
+                } else if stop_reason == "error" {
                     Some((
                         message
                             .error_status
@@ -537,7 +599,12 @@ impl Facts {
                     message: text,
                     entry: at.entry(),
                 });
+                let retrying = stop_reason == "error" && auto_retry;
                 self.finish_reply(stop_reason, &reply, failure, at);
+
+                if retrying {
+                    self.tail.retrying = Some(at.entry());
+                }
             }
             "toolResult" => {
                 let call_id = message.tool_call_id.as_deref().unwrap_or_default();
@@ -598,6 +665,27 @@ impl Facts {
         self.clear_turn_end();
     }
 
+    /// Spend of an entry a continuation or fork copied from its parent:
+    /// such a file starts with the parent's entries verbatim, ids, times and
+    /// usage included, all from before the file's own header.
+    fn copied_from_parent(&self, at: Option<&str>) -> bool {
+        let Some(header) = &self.header else {
+            return false;
+        };
+
+        if header.parent_session.is_none() && header.continuation_of.is_none() {
+            return false;
+        }
+
+        match (
+            at.and_then(unix_millis),
+            header.created.as_deref().and_then(unix_millis),
+        ) {
+            (Some(at), Some(created)) => at < created,
+            _ => false,
+        }
+    }
+
     /// Ends a reply read at `at`: `text` is all of its text, whose last line
     /// may ask the user something, and `failure` the error it ended in.
     pub(crate) fn finish_reply(
@@ -617,6 +705,7 @@ impl Facts {
                 None
             };
         self.tail.failure = failure;
+        self.tail.retrying = None;
         self.end_turn(stop_reason, at);
     }
 
@@ -625,14 +714,15 @@ impl Facts {
     /// and failure stand.
     pub(crate) fn end_turn(&mut self, stop_reason: String, at: &Place<'_>) {
         self.tail.last = Last::Assistant { stop_reason };
-        self.tail.reply = Some(at.entry());
+        self.tail.turn_end = Some(at.entry());
         self.tail.exit = None;
     }
 
     fn clear_turn_end(&mut self) {
         self.tail.exit = None;
-        self.tail.reply = None;
+        self.tail.turn_end = None;
         self.tail.failure = None;
+        self.tail.retrying = None;
         self.tail.question = None;
     }
 
@@ -640,10 +730,13 @@ impl Facts {
     /// the end of a reply.
     pub(crate) fn record_failure(&mut self, failure: TurnFailure) {
         self.tail.failure = Some(failure);
+        self.tail.retrying = None;
         self.tail.question = None;
     }
 
-    pub(crate) fn set_model(&mut self, provider: Option<&str>, model: Option<&str>) {
+    /// Records the provider and model the conversation last named; `None`
+    /// leaves the one named before.
+    pub(crate) fn set_provider_model(&mut self, provider: Option<&str>, model: Option<&str>) {
         for (slot, value) in [(&mut self.provider, provider), (&mut self.model, model)] {
             if let Some(value) = value
                 && slot.as_deref() != Some(value)
@@ -653,7 +746,7 @@ impl Facts {
         }
     }
 
-    /// Adds one call's tokens and cost to the day of `at`.
+    /// Adds one call's tokens and cost to the UTC hour of `at`.
     pub(crate) fn add_spend(
         &mut self,
         at: Option<&str>,
@@ -665,29 +758,47 @@ impl Facts {
             .add(at.and_then(hour_start), provider, model, tally);
     }
 
-    /// Adds the usage of reply `id`. An entry that repeats the reply's
-    /// usage adds only what grew since, and no call.
-    pub(crate) fn add_reply_spend(
+    /// Adds the uncosted usage of Claude Code reply `id`. An entry that
+    /// repeats the reply's usage adds only what grew since, and no call.
+    pub(crate) fn add_claude_reply_spend(
         &mut self,
         id: &str,
         at: Option<&str>,
-        provider: Option<&str>,
-        model: Option<&str>,
+        provider: &str,
+        model: &str,
         tally: Tally,
     ) {
-        let added = match &self.last_reply {
+        let added = match &self.last_reply_usage {
             Some(last) if last.id == id => tally.since(&last.tally).filter(Tally::has_tokens),
             _ => Some(tally),
         };
 
         if let Some(added) = added {
-            self.add_spend(at, provider, model, &added);
+            let hour = at.and_then(hour_start);
+            self.spend.add(hour, Some(provider), Some(model), &added);
+
+            if added.uncosted > 0 {
+                let pending = &mut self.claude_costs.pending;
+
+                match pending
+                    .iter_mut()
+                    .find(|p| p.hour_start == hour && p.provider == provider && p.model == model)
+                {
+                    Some(entry) => entry.calls += added.uncosted,
+                    None => pending.push(PendingUncosted {
+                        hour_start: hour,
+                        provider: provider.to_owned(),
+                        model: model.to_owned(),
+                        calls: added.uncosted,
+                    }),
+                }
+            }
         }
 
-        match &mut self.last_reply {
+        match &mut self.last_reply_usage {
             Some(last) if last.id == id => last.tally = tally,
             _ => {
-                self.last_reply = Some(ReplyUsage {
+                self.last_reply_usage = Some(ReplyUsage {
                     id: id.to_owned(),
                     tally,
                 });
@@ -695,31 +806,96 @@ impl Facts {
         }
     }
 
-    /// Adds what a running total of uncosted tokens grew by, as one call of
-    /// the current provider and model. A total lower than the last one
-    /// starts a new count.
-    pub(crate) fn add_running_spend(&mut self, at: Option<&str>, total: Tally) {
-        let grown = self
-            .running_total
-            .and_then(|last| total.since(&last))
-            .unwrap_or(total);
+    /// Notes the time of a Claude Code entry, which a following `cost-state`
+    /// is charged to.
+    pub(crate) fn note_claude_time(&mut self, at: &str) {
+        if let Some(hour) = hour_start(at) {
+            self.claude_costs.last_hour = Some(hour);
+        }
+    }
 
-        if grown.has_tokens() {
-            let call = Tally::uncosted(
-                grown.input,
-                grown.output,
-                grown.cache_read,
-                grown.cache_write,
-            );
-            self.spend.add(
-                at.and_then(hour_start),
-                self.provider.as_deref(),
-                self.model.as_deref(),
-                &call,
-            );
+    /// Applies a Claude Code `cost-state`: per model, its running cost in
+    /// millionths of a dollar and whether it counted any tokens. What a
+    /// model's cost grew by is charged to the hour of the entry before, and
+    /// the replies of that model counted so far stop counting as uncosted.
+    /// A model with tokens and no cost has no price; its replies stay
+    /// uncosted. A cost lower than the last one is a new baseline, so
+    /// nothing is counted twice.
+    pub(crate) fn add_claude_cost_state<'a>(
+        &mut self,
+        provider: &str,
+        readings: impl IntoIterator<Item = (&'a str, u64, bool)>,
+    ) {
+        for (model, cost, has_tokens) in readings {
+            if cost == 0 && has_tokens {
+                continue;
+            }
+
+            let grown = match self.claude_costs.seen.get(model) {
+                Some(&last) => cost.checked_sub(last),
+                None => Some(cost),
+            };
+
+            match self.claude_costs.seen.get_mut(model) {
+                Some(last) => *last = cost,
+                None => {
+                    self.claude_costs.seen.insert(model.to_owned(), cost);
+                }
+            }
+
+            let Some(grown) = grown else {
+                continue;
+            };
+
+            if grown > 0 {
+                let tally = Tally {
+                    cost_micros: grown,
+                    ..Tally::default()
+                };
+                let hour = self.claude_costs.last_hour;
+                self.spend.add(hour, Some(provider), Some(model), &tally);
+            }
+
+            let spend = &mut self.spend;
+            self.claude_costs.pending.retain(|pending| {
+                if pending.provider != provider || pending.model != model {
+                    return true;
+                }
+
+                if let Ok(index) = spend.find(pending.hour_start, Some(provider), Some(model)) {
+                    let tally = &mut spend.rows[index].tally;
+                    tally.uncosted = tally.uncosted.saturating_sub(pending.calls);
+                }
+
+                false
+            });
+        }
+    }
+
+    /// Adds a Codex token count: `total` identifies the reading and `last`
+    /// holds the tokens of the call it reports. A reading seen lately, or
+    /// one a forked rollout replays from its parent, adds nothing.
+    pub(crate) fn add_codex_usage(&mut self, at: Option<&str>, total: [u64; 4], last: Tally) {
+        if self.codex_totals.contains(&total) {
+            return;
         }
 
-        self.running_total = Some(total);
+        if self.codex_totals.len() == CODEX_TOTALS_KEPT {
+            self.codex_totals.pop_front();
+        }
+
+        self.codex_totals.push_back(total);
+
+        if self.codex_replaying || !last.has_tokens() {
+            return;
+        }
+
+        self.spend.add(
+            at.and_then(hour_start),
+            self.provider.as_deref(),
+            self.model.as_deref(),
+            &last,
+        );
     }
 
     pub(crate) fn ingest_assistant_text(&mut self, text: &str, at: &Place<'_>) {
@@ -993,29 +1169,12 @@ fn push_line(into: &mut String, text: &str) {
     into.push_str(text);
 }
 
-/// `text` with each run of whitespace, newlines included, as one space,
-/// clipped to `max` characters.
-pub(crate) fn one_line(text: &str, max: usize) -> String {
-    let mut line = String::new();
-
-    for word in text.split_whitespace() {
-        if !line.is_empty() {
-            line.push(' ');
-        }
-
-        line.push_str(word);
-
-        if line.len() >= max * 4 {
-            break;
-        }
-    }
-
-    clip(&line, max)
-}
-
-/// A failed call's error for one line. Providers wrap the useful sentence
-/// in a JSON body (`429 {"type":"error","error":{"message":…}}`) or an HTML
-/// page, so the sentence is taken from inside when it can be found.
+/// A failed call's error on one line. Providers wrap the useful sentence in
+/// a JSON body (`429 {"type":"error","error":{"message":…}}`) or an HTML
+/// page, so the sentence is taken from inside when it can be found. Go
+/// error chains name the request before the cause (`Post "https://…": read
+/// tcp …`), so quoted URLs are dropped, and a message still too long keeps
+/// its head and its tail, where the cause is.
 pub(crate) fn failure_message(raw: &str) -> String {
     let from_json = || {
         let start = raw.find('{')?;
@@ -1045,10 +1204,77 @@ pub(crate) fn failure_message(raw: &str) -> String {
         })
     };
 
-    match from_json().or_else(from_html) {
-        Some(text) => one_line(&text, FAILURE_CHARS),
-        None => one_line(raw, FAILURE_CHARS),
+    let text = from_json().or_else(from_html);
+    let line = text
+        .as_deref()
+        .unwrap_or(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    clip_middle(without_quoted_urls(&line).trim(), FAILURE_CHARS)
+}
+
+/// `line` without quoted URLs, each with the request method before it and
+/// the `: ` after it, as Go writes `Post "https://…": cause`.
+fn without_quoted_urls(line: &str) -> String {
+    const METHODS: [&str; 6] = ["Get", "Post", "Put", "Patch", "Delete", "Head"];
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+
+    while let Some(start) = rest.find("\"http") {
+        let Some(length) = rest[start + 1..].find('"') else {
+            break;
+        };
+
+        let mut head = &rest[..start];
+        let trimmed = head.trim_end();
+
+        if let Some(before) = METHODS.iter().find_map(|method| {
+            trimmed
+                .strip_suffix(method)
+                .filter(|before| before.is_empty() || before.ends_with(' '))
+        }) {
+            head = before;
+        }
+
+        out.push_str(head);
+        let after = &rest[start + 1 + length + 1..];
+        rest = after.strip_prefix(':').unwrap_or(after).trim_start();
     }
+
+    out.push_str(rest);
+    out
+}
+
+/// `text` cut to at most `max` characters by keeping its head and tail
+/// around an ellipsis.
+fn clip_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+
+    if count <= max {
+        return text.to_owned();
+    }
+
+    let head = (max - 1) / 2;
+    let tail = max - 1 - head;
+    let tail_start = text
+        .char_indices()
+        .nth(count - tail)
+        .map_or(text.len(), |(index, _)| index);
+
+    format!(
+        "{}…{}",
+        clip(text, head).trim_end(),
+        text[tail_start..].trim_start()
+    )
+}
+
+/// The status in an Antigravity error such as `UNAVAILABLE (code 503): …`.
+pub(crate) fn code_status(text: &str) -> Option<u16> {
+    let (_, rest) = text.split_once("(code ")?;
+    let (digits, _) = rest.split_once(')')?;
+    digits.parse().ok()
 }
 
 /// The status and message of a reply that is only a warning banner. The
@@ -1065,12 +1291,7 @@ fn banner_failure(text: &str) -> Option<(Option<u16>, String)> {
     }
 
     let banner = last?;
-    let status = banner.split_once("(code ").and_then(|(_, rest)| {
-        let (digits, _) = rest.split_once(')')?;
-        digits.parse::<u16>().ok()
-    });
-
-    Some((status, one_line(banner, FAILURE_CHARS)))
+    Some((code_status(banner), failure_message(banner)))
 }
 
 /// The final line of `text`, clipped, when it asks the user something: it is
@@ -1106,7 +1327,9 @@ fn trailing_question(text: &str) -> Option<String> {
     (bare.ends_with('?') || bare.ends_with('？')).then(|| clip(line, QUESTION_CHARS))
 }
 
-/// The tally of one omp call from its recorded `usage`.
+/// The tally of one omp call from its recorded `usage`. omp writes a cost
+/// of 0 when it has no price for the model, so a call with tokens and no
+/// cost is uncosted.
 fn omp_tally(usage: &serde_json::Value) -> Tally {
     let count = |name: &str| {
         usage
@@ -1114,26 +1337,36 @@ fn omp_tally(usage: &serde_json::Value) -> Tally {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
     };
-    let cost = usage
+    let dollars = usage
         .pointer("/cost/total")
         .and_then(serde_json::Value::as_f64)
-        .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
-        .map(|dollars| (dollars * 1e6).round() as u64);
-
-    Tally {
+        .filter(|dollars| dollars.is_finite() && *dollars >= 0.0);
+    let cost = dollars.map(|dollars| (dollars * 1e6).round() as u64);
+    let mut tally = Tally {
         calls: 1,
-        uncosted: u32::from(cost.is_none()),
+        uncosted: 0,
         input: count("input"),
         output: count("output"),
         cache_read: count("cacheRead"),
         cache_write: count("cacheWrite"),
         cost_micros: cost.unwrap_or(0),
+    };
+
+    if dollars.is_none_or(|dollars| dollars == 0.0 && tally.has_tokens()) {
+        tally.uncosted = 1;
     }
+
+    tally
 }
 
-/// The start of the UTC hour of an RFC 3339 timestamp, in Unix seconds. A
-/// timestamp without a zone names no hour.
+/// The start of the UTC hour of an RFC 3339 timestamp, in Unix seconds.
 fn hour_start(timestamp: &str) -> Option<i64> {
+    unix_millis(timestamp).map(|millis| millis.div_euclid(3_600_000) * 3_600)
+}
+
+/// An RFC 3339 timestamp in Unix milliseconds. A timestamp without a zone
+/// names no instant.
+fn unix_millis(timestamp: &str) -> Option<i64> {
     let digits = |text: Option<&str>| -> Option<i64> {
         let text = text?;
 
@@ -1170,31 +1403,54 @@ fn hour_start(timestamp: &str) -> Option<i64> {
     }
 
     let (month, day) = (digits(timestamp.get(5..7))?, digits(timestamp.get(8..10))?);
-    let (hour, minute) = (
+    let (hour, minute, second) = (
         digits(timestamp.get(11..13))?,
         digits(timestamp.get(14..16))?,
+        digits(timestamp.get(17..19))?,
     );
 
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
 
-    let days = days_from_civil(digits(timestamp.get(..4))?, month, day);
-    let local_minute = hour * 60 + minute;
-    let offset_minutes = if timestamp.ends_with(['Z', 'z']) {
-        0
-    } else {
-        let zone = timestamp.get(timestamp.len().checked_sub(6)?..)?;
-        let sign = match zone.as_bytes() {
-            [b'+', _, _, b':', _, _] => 1,
-            [b'-', _, _, b':', _, _] => -1,
-            _ => return None,
-        };
+    let mut zone = timestamp.get(19..)?;
+    let mut millis = 0;
 
-        sign * (digits(zone.get(1..3))? * 60 + digits(zone.get(4..6))?)
+    if let Some(fraction) = zone.strip_prefix('.') {
+        let length = fraction.bytes().take_while(u8::is_ascii_digit).count();
+
+        if length == 0 {
+            return None;
+        }
+
+        for (place, digit) in fraction
+            .bytes()
+            .take(3)
+            .take_while(u8::is_ascii_digit)
+            .enumerate()
+        {
+            millis += i64::from(digit - b'0') * [100, 10, 1][place];
+        }
+
+        zone = &fraction[length..];
+    }
+
+    let offset_minutes = match zone.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let minutes = digits(zone.get(1..3))? * 60 + digits(zone.get(4..6))?;
+            if *sign == b'+' { minutes } else { -minutes }
+        }
+        _ => return None,
     };
-    let minute = days * 24 * 60 + local_minute - offset_minutes;
-    Some(minute.div_euclid(60) * 3600)
+    let days = days_from_civil(digits(timestamp.get(..4))?, month, day);
+    let minutes = days * 24 * 60 + hour * 60 + minute - offset_minutes;
+    Some((minutes * 60 + second) * 1000 + millis)
 }
 
 // Howard Hinnant's `days_from_civil`: days since 1970-01-01 in the
@@ -1549,6 +1805,7 @@ pub(crate) struct RawMessage {
     usage: Option<serde_json::Value>,
     error_message: Option<String>,
     error_status: Option<serde_json::Value>,
+    retry_recovery: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1651,7 +1908,7 @@ mod tests {
         let model = ["claude-a", "gpt-b"][rng.next(2)];
         let status = (rng.next(2) == 0).then_some(429);
         let text = ["Shall I merge it?", "```\nwhy?\n```", "Done."][rng.next(3)];
-        let entry = match rng.next(12) {
+        let entry = match rng.next(13) {
             0 => {
                 json!({"type": "message", "id": format!("u{n}"), "timestamp": format!("2026-01-01T00:00:{:02}.000Z", n % 60),
                 "message": {"role": "user", "content": format!("look at {url} please")}})
@@ -1689,6 +1946,10 @@ mod tests {
                 json!({"type": "model_usage", "id": format!("m{n}"), "timestamp": at, "purpose": "title",
                 "provider": "p", "model": model, "usage": usage(rng)})
             }
+            11 => json!({"type": "message", "id": format!("t{n}"), "timestamp": at,
+                "message": {"role": "assistant", "stopReason": "error", "provider": "p", "model": model,
+                    "usage": usage(rng), "errorMessage": "Connection error.", "content": [],
+                    "retryRecovery": {"kind": "auto-retry", "status": "superseded", "attempt": 1}}}),
             _ => return "{not json".to_owned(),
         };
         entry.to_string()
@@ -1703,9 +1964,15 @@ mod tests {
         };
         let mut rng = Rng(0x5eed_1234_abcd_ef01);
         for _ in 0..40 {
-            let mut content = json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w"})
-                .to_string()
-                + "\n";
+            // Half the files continue a parent and start with its entries.
+            let header = if rng.next(2) == 0 {
+                json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w"})
+            } else {
+                json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+                    "parentSession": "s0", "timestamp": "2026-01-02T12:00:00.000Z"})
+            };
+            let mut content = header.to_string() + "\n";
+
             for n in 0..rng.next(60) {
                 content.push_str(&random_line(&mut rng, n));
                 content.push('\n');
@@ -1722,12 +1989,107 @@ mod tests {
                 file.write_all(&bytes[written..written + chunk]).unwrap();
                 file.flush().unwrap();
                 written += chunk;
-                facts = Some(scan(&path, facts, &ctx).unwrap());
+                // The daemon reloads facts from the store between scans.
+                facts = Some(scan(&path, facts.map(reload), &ctx).unwrap());
             }
             let full = scan(&path, None, &ctx).unwrap();
             assert_eq!(facts.unwrap(), full);
             assert_eq!(full.cursor.offset, bytes.len() as u64);
         }
+    }
+
+    fn reload(facts: Facts) -> Facts {
+        serde_json::from_str(&serde_json::to_string(&facts).unwrap()).unwrap()
+    }
+
+    fn failure_of(error_message: &str) -> TurnFailure {
+        let mut line = rate_limited("e1");
+        line["message"]["errorMessage"] = json!(error_message);
+        line["message"]["errorStatus"] = json!(null);
+        scan_lines(&[user("u1"), line]).tail.failure.unwrap()
+    }
+
+    #[test]
+    fn a_failure_message_keeps_the_cause_on_one_line() {
+        assert_eq!(
+            failure_of(
+                "API error (attempt 3): request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": read tcp 192.168.1.9:52555->172.217.112.4:443:\nread: connection reset by peer"
+            )
+            .message,
+            "API error (attempt 3): request failed: read tcp 192.168.1.9:52555->172.217.112.4:443: read: connection reset by peer"
+        );
+        let long = format!(
+            "stream failed: {} (code=server_error)",
+            "context ".repeat(60)
+        );
+        let message = failure_of(&long).message;
+        assert!((190..=200).contains(&message.chars().count()));
+        assert!(message.starts_with("stream failed: context context"));
+        assert!(message.ends_with("context (code=server_error)"));
+        assert!(message.contains('…'));
+        assert_eq!(
+            failure_of(
+                "<html>\n<head><title>522: Connection timed out</title></head><body>…</body></html>"
+            )
+            .message,
+            "522: Connection timed out"
+        );
+        assert_eq!(
+            failure_of(
+                "{\"detail\":\"The model is not supported.\"}\nraw-http-request=/tmp/x.json"
+            )
+            .message,
+            "The model is not supported."
+        );
+    }
+
+    #[test]
+    fn an_error_omp_is_retrying_is_work_in_progress_not_a_failure() {
+        let mut retried = rate_limited("e1");
+        retried["message"]["retryRecovery"] =
+            json!({"kind": "auto-retry", "status": "superseded", "attempt": 1});
+        let facts = scan_lines(&[user("u1"), retried.clone()]);
+        assert_eq!(facts.tail.failure, None);
+        assert_eq!(
+            facts.tail.retrying,
+            Some(entry("e1", "2026-03-01T10:02:00.000Z"))
+        );
+
+        let recovered = scan_lines(&[user("u1"), retried, reply("a2", "Done.")]);
+        assert_eq!(recovered.tail.retrying, None);
+        assert_eq!(recovered.tail.failure, None);
+    }
+
+    #[test]
+    fn a_continuation_does_not_spend_again_what_its_parent_spent() {
+        let header = json!({"type": "session", "version": 3, "id": "s2", "cwd": "/w",
+            "continuationOf": "s1", "timestamp": "2026-03-01T10:00:30.000+00:00"});
+        let mut copied = reply("a1", "Copied from the parent.");
+        copied["timestamp"] = json!("2026-03-01T10:00:29.999Z");
+        let facts = scan_lines(&[header.clone(), copied.clone(), reply("a2", "Mine.")]);
+        let calls: u32 = facts.spend.rows.iter().map(|row| row.tally.calls).sum();
+        assert_eq!(calls, 1);
+        // The copied entries still make up the conversation.
+        assert_eq!(facts.last_assistant.as_deref(), Some("Mine."));
+
+        let mut own = header;
+        own.as_object_mut().unwrap().remove("continuationOf");
+        let fresh = scan_lines(&[own, copied, reply("a2", "Mine.")]);
+        let calls: u32 = fresh.spend.rows.iter().map(|row| row.tally.calls).sum();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn spend_of_an_entry_without_a_valid_zoned_time_has_no_hour() {
+        let at = |timestamp: &str| {
+            let mut line = reply("a1", "Done.");
+            line["timestamp"] = json!(timestamp);
+            scan_lines(&[line]).spend.rows[0].hour_start
+        };
+        assert_eq!(at("2026-03-01T10:59:59.999Z"), Some(1_772_359_200));
+        assert_eq!(at("2026-03-01T10:00:00"), None);
+        assert_eq!(at("2026-13-01T10:00:00Z"), None);
+        assert_eq!(at("2026-03-01T24:00:00Z"), None);
     }
 
     fn scan_lines(lines: &[serde_json::Value]) -> Facts {
@@ -1904,10 +2266,10 @@ mod tests {
             "usage": {"input": 1, "output": 1, "cost": {"total": 0.0001}}});
         let facts = scan_lines(&[user("u1"), reply("a1", "Done."), recap]);
         assert_eq!(
-            facts.tail.reply,
+            facts.tail.turn_end,
             Some(entry("a1", "2026-03-01T10:01:00.000Z"))
         );
-        assert_eq!(scan_lines(&[user("u1")]).tail.reply, None);
+        assert_eq!(scan_lines(&[user("u1")]).tail.turn_end, None);
     }
 
     #[test]
@@ -1941,9 +2303,16 @@ mod tests {
                 "claude-haiku",
                 json!(null),
             ),
+            // omp writes 0 when it has no price, which is no cost either.
+            side(
+                "m4",
+                "2026-03-02T00:20:00.000Z",
+                "claude-haiku",
+                json!({"total": 0}),
+            ),
         ]);
         let row = |hour: i64, model: &str, tally: Tally| SpendRow {
-            hour: Some(hour),
+            hour_start: Some(hour),
             provider: Some("anthropic".to_owned()),
             model: Some(model.to_owned()),
             tally,
@@ -1982,12 +2351,12 @@ mod tests {
                     1_772_409_600,
                     "claude-haiku",
                     Tally {
-                        calls: 1,
-                        uncosted: 1,
-                        input: 10,
-                        output: 2,
+                        calls: 2,
+                        uncosted: 2,
+                        input: 20,
+                        output: 4,
                         cache_read: 0,
-                        cache_write: 5,
+                        cache_write: 10,
                         cost_micros: 0,
                     }
                 ),

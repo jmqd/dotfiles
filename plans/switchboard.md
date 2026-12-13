@@ -202,7 +202,8 @@ and attributed to the session. Advisor transcripts are not.
 
 The tail of each transcript also records, with no model:
 
-- **The reply that ended the turn**, by entry id and time. omp appends side
+- **The entry that ended the turn**, by entry id and time: the final reply,
+  or for Codex its `task_complete` or `turn_aborted` event. omp appends side
   records such as `model_usage` after a turn, so the file's modification time
   cannot say when the turn ended. Codex entries have no id and Antigravity
   step numbers repeat, so for them the id is built from the line's byte
@@ -219,7 +220,13 @@ The tail of each transcript also records, with no model:
   `ERROR_MESSAGE` steps. No Codex or Gemini CLI transcript on this machine
   records a failed call, so theirs is never set. The failure keeps provider,
   model, HTTP status when known, the error on one line (the sentence inside a
-  JSON body or the heading of an HTML page), and the entry.
+  JSON body or the heading of an HTML page), and the entry. Go error chains
+  name the request before the cause (`Post "https://…": read tcp …`), so
+  quoted URLs are dropped, and a message still longer than 200 characters
+  keeps its head and its tail.
+- **A retry in progress**: an omp error reply that carries `retryRecovery`
+  with `kind: "auto-retry"` is no failure; omp is retrying, and the reply
+  that recovers follows. The session is working.
 - **A trailing question**: the turn ended normally with no tool call pending
   and the last line of the reply, past trailing emphasis, backticks, quotes
   and closing brackets, ends in `?`. A reply that ends in a fenced block ends
@@ -229,11 +236,32 @@ The tail of each transcript also records, with no model:
 Each transcript also sums the tokens and cost of its model calls, side calls
 such as titles and recaps included, by UTC hour, provider, and model, so the
 page can group the hours into the user's local days. Cost is kept in
-millionths of a dollar so sums are exact. Only omp records cost. Claude Code, Codex,
-Gemini CLI and the Antigravity CLI record tokens only: their calls count as
-uncosted, and no price is guessed. Claude Code writes each content block of
-a reply as its own entry with the reply's usage, and Codex reports running
-totals, sometimes twice; each call is counted once.
+millionths of a dollar so sums are exact. A call whose cost is not recorded
+counts as uncosted, and no price is guessed:
+
+- **omp** records each call's cost. It writes a cost of 0 when it has no
+  price for the model (54,338 `openai-codex` calls and 893 Anthropic calls
+  here), so a call with tokens and a cost of 0 is uncosted. A continuation
+  or fork starts with its parent's entries copied verbatim, ids, times and
+  usage included; their spend is the parent's, so entries older than the
+  file's header are not counted again.
+- **Claude Code** writes each content block of a reply as its own entry with
+  the reply's usage; each reply counts once. When a run ends it writes a
+  `cost-state` with the session's running cost per model. What a model's
+  cost grew by since the last one is charged to the hour of the entry before
+  it (a `cost-state` has no time), and a lower cost starts a new baseline, so
+  nothing counts twice. The replies of that model it covers stop counting as
+  uncosted. Its cost includes side calls Claude Code makes without writing a
+  reply, which add cost but no calls or tokens. A model with tokens and no
+  cost has no price, and its replies stay uncosted.
+- **Codex** reports a running total and the call it adds. Parallel turns of
+  `codex exec` interleave their totals, which go up and down, and a reading
+  can repeat, so each call's own count is added once per distinct total,
+  remembering the last 256. A forked rollout replays its parent's counts
+  before its first turn starts; those add nothing.
+- **Gemini CLI** counts each model message once at its last written value,
+  including messages a rewind later removed: they were billed.
+- **The Antigravity CLI** records tokens on each reply and compaction.
 
 ### Objects
 
