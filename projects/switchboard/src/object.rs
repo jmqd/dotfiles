@@ -194,15 +194,24 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// `12 Mar 10:42` in UTC.
-pub(crate) fn utc_day_minute(unix_seconds: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
+/// A moment as a UTC calendar date and time of day.
+pub(crate) struct Civil {
+    pub year: i64,
+    /// 1 to 12.
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+}
+
+pub(crate) fn utc_civil(unix_seconds: i64) -> Civil {
     let days = unix_seconds.div_euclid(86_400);
     let second_of_day = unix_seconds.rem_euclid(86_400);
     // Civil-from-days, after Howard Hinnant's `civil_from_days`.
-    let day_of_era = (days + 719_468).rem_euclid(146_097);
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
@@ -213,11 +222,30 @@ pub(crate) fn utc_day_minute(unix_seconds: i64) -> String {
     } else {
         month_index - 9
     };
+
+    Civil {
+        year: year_of_era + era * 400 + i64::from(month <= 2),
+        month,
+        day,
+        hour: second_of_day / 3_600,
+        minute: second_of_day % 3_600 / 60,
+        second: second_of_day % 60,
+    }
+}
+
+/// `12 Mar 10:42` in UTC.
+pub(crate) fn utc_day_minute(unix_seconds: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let at = utc_civil(unix_seconds);
+
     format!(
-        "{day} {} {:02}:{:02}",
-        MONTHS[(month - 1) as usize],
-        second_of_day / 3_600,
-        second_of_day % 3_600 / 60
+        "{} {} {:02}:{:02}",
+        at.day,
+        MONTHS[(at.month - 1) as usize],
+        at.hour,
+        at.minute
     )
 }
 

@@ -27,6 +27,7 @@ mod run;
 mod store;
 mod svg;
 mod think;
+mod tidy;
 mod transcript;
 mod transform;
 mod watch;
@@ -1587,6 +1588,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let open_bin = cfg.open.clone();
     let editor_bin = cfg.editor.clone();
     let git_bin = cfg.git.clone();
+    let home = cfg.home.clone();
+    let trash = tidy::Trash::of_user(&cfg.home);
     let trueflow_bin = cfg.trueflow.clone();
     let keymap = cfg.keymap.clone();
     let transforms = cfg.transforms.clone();
@@ -1640,6 +1643,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         open_bin,
         editor_bin,
         git_bin,
+        home,
+        trash,
         trueflow_bin,
         runner: runner.clone(),
         suggester,
@@ -2023,6 +2028,7 @@ async fn apply_mutation(
             engine.reviews.touch(&worktree);
             Ok(actions::ok_response(None, None))
         }
+        http::Mutation::WorktreesTidied => Ok(actions::ok_response(None, None)),
     }
 }
 
@@ -2030,7 +2036,8 @@ fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
     match mutation {
         http::Mutation::PinObject { .. }
         | http::Mutation::PinObjects { .. }
-        | http::Mutation::LinkNodes { .. } => true,
+        | http::Mutation::LinkNodes { .. }
+        | http::Mutation::WorktreesTidied => true,
         http::Mutation::CreateWatch { evaluate_now, .. }
         | http::Mutation::PatchWatch { evaluate_now, .. } => *evaluate_now,
         http::Mutation::UnpinObject { .. }

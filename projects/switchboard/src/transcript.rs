@@ -641,7 +641,7 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
-fn shell_quote_arg(arg: &str) -> String {
+pub(crate) fn shell_quote_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_owned();
     }
