@@ -11279,21 +11279,24 @@ function render() {
   const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
   const waitingCount = countSessionsWaitingOnYou(graph);
   const overlaps = (graph.overlaps ?? []).length;
-  // What asks for action leads, so a narrow topbar cuts the rest first.
+  // What asks for action leads, so a narrow topbar cuts the rest first:
+  // sessions waiting on you, then sessions a provider stopped, which `R`
+  // asks to try again.
+  const urgent = (text) => ({ text, class: "status-urgent" });
+  const trouble = ([text, title]) => ({ text, title, class: "status-trouble" });
   const facts = [
-    state.offline && ["Offline (reconnecting…)", true],
-    waitingCount > 0 && [`${plural(waitingCount, "session")} waiting on you`, true],
-    overlaps > 0 && [plural(overlaps, "overlap"), true],
-    [plural(activeSessions.length, "live session"), false],
-    (graph.workstreams?.length ?? 0) > 0 && [plural(graph.workstreams.length, "workstream"), false],
+    state.offline && urgent("Offline (reconnecting…)"),
+    waitingCount > 0 && urgent(`${plural(waitingCount, "session")} waiting on you`),
+    ...stallFacts(graph.stalls).map(trouble),
+    overlaps > 0 && urgent(plural(overlaps, "overlap")),
+    { text: plural(activeSessions.length, "live session") },
+    (graph.workstreams?.length ?? 0) > 0 && { text: plural(graph.workstreams.length, "workstream") },
+    ...healthFacts(graph.health).map(trouble),
   ].filter(Boolean);
-  fill($("status"), [
-    facts.map(([text, urgent], i) => [i > 0 && " · ", el("span", { class: urgent && "status-urgent" }, text)]),
-    [...healthFacts(graph.health), ...stallFacts(graph.stalls)].map(([text, title]) => [
-      " · ",
-      el("span", { class: "status-trouble", title }, text),
-    ]),
-  ]);
+  fill(
+    $("status"),
+    facts.map((fact, i) => [i > 0 && " · ", el("span", { class: fact.class, title: fact.title }, fact.text)]),
+  );
 
   if (graph.leaseError) showNotice("lease", `Cannot query session leases: ${graph.leaseError}`, { error: true });
   else clearNotice("lease");
