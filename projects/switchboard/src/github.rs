@@ -188,11 +188,7 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), LookupE
         GRAPHQL_LIMIT,
     )
     .await
-    .map_err(|err| match err {
-        // `gh` is missing: no smaller request gets through.
-        RunError::Start(why) => LookupError::Failed(why),
-        RunError::Timeout(why) | RunError::Io(why) => LookupError::Transient(why),
-    })?;
+    .map_err(run_failure)?;
     // `gh` exits non-zero when any node failed but still prints the partial
     // data, so the body decides.
     let mut body: Value = serde_json::from_str(&output.stdout).map_err(|_| {
@@ -232,6 +228,15 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), LookupE
                 LookupError::Failed(message)
             })
         }
+    }
+}
+
+/// Why a run of `gh` gave nothing back. A missing `gh` stays missing, so
+/// no smaller request gets through; one that timed out may.
+fn run_failure(err: RunError) -> LookupError {
+    match err {
+        RunError::Start(why) => LookupError::Failed(why),
+        RunError::Timeout(why) | RunError::Io(why) => LookupError::Transient(why),
     }
 }
 
@@ -912,5 +917,16 @@ mod tests {
         let gateway = failure("HTTP 502: Bad Gateway (https://api.github.com/graphql)");
         let err = resolve_batch(&gateway, &lookups).await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
+
+        // A `gh` that dies saying nothing left a body cut short.
+        let silent = dir.path().join("silent-gh");
+        std::fs::write(&silent, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = resolve_batch(&silent, &lookups).await.unwrap_err();
+        assert!(err.is_transient(), "{err:?}");
+
+        // A run that hit the time limit (20 s, too long to wait for here).
+        let timed_out = run_failure(RunError::Timeout("gh did not finish within 20s".into()));
+        assert!(timed_out.is_transient(), "{timed_out:?}");
     }
 }

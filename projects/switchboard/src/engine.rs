@@ -5282,27 +5282,181 @@ mod tests {
     /// Gives `engine` an omp root holding one session, `s1`, in `proj`,
     /// whose user names pull request acme/widgets#5.
     fn one_session(dir: &Path, engine: &mut Engine) -> PathBuf {
+        session_in(dir, engine, "s1", "proj")
+    }
+
+    /// Adds session `id`, in directory `folder` of `dir`, to the omp root
+    /// of `engine`, and returns that directory. Its user names pull request
+    /// acme/widgets#5.
+    fn session_in(dir: &Path, engine: &mut Engine, id: &str, folder: &str) -> PathBuf {
         let agent = dir.join("agent");
         let sessions = agent.join("sessions/-proj");
-        let proj = dir.join("proj");
+        let cwd = dir.join(folder);
         std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
         let lines = [
             r#"{"type": "title", "v": 1, "title": "Five", "source": "auto", "pad": "    "}"#.to_owned(),
             format!(
-                r#"{{"type": "session", "version": 3, "id": "s1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "{}"}}"#,
-                proj.display()
+                r#"{{"type": "session", "version": 3, "id": "{id}", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "{}"}}"#,
+                cwd.display()
             ),
             r#"{"type": "message", "id": "u1", "timestamp": "2026-01-01T00:01:00.000Z", "message": {"role": "user", "content": "see https://github.com/acme/widgets/pull/5"}}"#.to_owned(),
         ];
         std::fs::write(
-            sessions.join("2026-01-01T00-00-00-000Z_s1.jsonl"),
+            sessions.join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl")),
             lines.join("\n") + "\n",
         )
         .unwrap();
         engine.cfg.roots = vec![Root::of_agent_dir("omp".into(), &agent, true)];
 
-        proj
+        cwd
+    }
+
+    /// The fetch of `kind` among `fetches`.
+    fn fetch_of(fetches: Vec<Fetch>, kind: FetchKind) -> Option<Fetch> {
+        fetches.into_iter().find(|fetch| fetch.kind() == kind)
+    }
+
+    #[tokio::test]
+    async fn an_open_sessions_worktree_is_sampled_again_soon_and_a_closed_ones_is_not() {
+        let (dir, mut engine) = test_engine().await;
+        let open = session_in(dir.path(), &mut engine, "s1", "open");
+        let closed = session_in(dir.path(), &mut engine, "s2", "closed");
+        engine.refresh().await.unwrap();
+        let reading = leases(&["s1", "s2"], &["s1"]);
+        engine.fetched(Fetched::Liveness(reading)).await.unwrap();
+        engine.refresh().await.unwrap();
+        let (open, closed) = (open.to_str().unwrap(), closed.to_str().unwrap());
+        let identity = |root: &str| worktree::Identity {
+            root: Some(root.to_owned()),
+            repository: Some("acme/widgets".into()),
+        };
+        let probed = worktree::Reading {
+            identities: vec![
+                (open.to_owned(), identity(open)),
+                (closed.to_owned(), identity(closed)),
+            ],
+            samples: vec![(open.to_owned(), worktree::Sample::default())],
+            siblings: vec![(open.to_owned(), Vec::new())],
+            ..Default::default()
+        };
+        engine.fetched(Fetched::Worktrees(probed)).await.unwrap();
+        assert!(fetch_of(engine.due(Instant::now(), false), FetchKind::Worktrees).is_none());
+
+        let later = Instant::now() + Duration::from_secs(30);
+
+        let Some(Fetch::Worktrees(request)) =
+            fetch_of(engine.due(later, false), FetchKind::Worktrees)
+        else {
+            panic!("the open session's worktree is not sampled again");
+        };
+
+        assert_eq!(request.sample, [open.to_owned()]);
+        assert!(request.identify.is_empty() && request.list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_the_latest_reading_does_not_cover_is_asked_about_at_once() {
+        let (dir, mut engine) = test_engine().await;
+        one_session(dir.path(), &mut engine);
+        engine.refresh().await.unwrap();
+        engine
+            .fetched(Fetched::Liveness(leases(&[], &[])))
+            .await
+            .unwrap();
+
+        let Some(Fetch::Liveness(request)) =
+            fetch_of(engine.due(Instant::now(), false), FetchKind::Liveness)
+        else {
+            panic!("a session no reading covers is not asked about");
+        };
+
+        assert_eq!(request.leased, ["s1"]);
+
+        engine
+            .fetched(Fetched::Liveness(leases(&["s1"], &[])))
+            .await
+            .unwrap();
+        assert!(fetch_of(engine.due(Instant::now(), false), FetchKind::Liveness).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_github_fetch_that_stopped_runs_again_after_a_pause() {
+        let (dir, mut engine) = test_engine().await;
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            "#!/bin/sh\necho '{\"data\": {\"authored\": {\"nodes\": [{\"number\": 7, \
+             \"updatedAt\": \"2026-06-01T00:00:00Z\", \"repository\": {\"nameWithOwner\": \
+             \"acme/widgets\"}}]}}}'\n",
+        );
+        read_locally(&mut engine).await;
+        let start = Instant::now();
+        let request = github_fetch(&mut engine, start).unwrap();
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert_eq!(request.lookups.len(), 1);
+
+        // Its task stopped before it reported back.
+        let stopped = engine.fetched(Fetched::Stopped(FetchKind::GitHub));
+        assert_eq!(stopped.await.unwrap(), Republish::Nothing);
+        assert!(github_fetch(&mut engine, Instant::now()).is_none());
+        let later = Instant::now() + Duration::from_secs(5);
+        assert_eq!(github_fetch(&mut engine, later).unwrap().lookups.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_pass_stops_at_the_first_failed_request_and_keeps_the_earlier_ones() {
+        let (dir, mut engine) = test_engine().await;
+        let listed: Vec<String> = (1..=12)
+            .map(|n| {
+                format!(
+                    r#"{{"number": {n}, "updatedAt": "2026-06-01T00:00:00Z", "repository": {{"nameWithOwner": "acme/widgets"}}}}"#
+                )
+            })
+            .collect();
+        let discovery = dir.path().join("discovery.json");
+        std::fs::write(
+            &discovery,
+            format!(
+                r#"{{"data": {{"authored": {{"nodes": [{}]}}, "reviewRequested": {{"nodes": []}}}}}}"#,
+                listed.join(",")
+            ),
+        )
+        .unwrap();
+        let calls = dir.path().join("calls");
+        // The second lookup request meets a gateway error.
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'search('*) exec cat '{}' ;;\nesac\n\
+                 echo call >>'{calls}'\n\
+                 [ \"$(wc -l <'{calls}' | tr -d ' ')\" != 2 ] || \
+                 {{ echo 'HTTP 502: Bad Gateway' >&2; exit 1; }}\n\
+                 echo '{{\"data\": {{}}}}'\n",
+                discovery.display(),
+                calls = calls.display()
+            ),
+        );
+        read_locally(&mut engine).await;
+        let start = Instant::now();
+        let request = github_fetch(&mut engine, start).unwrap();
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+
+        engine.github_health.batch = 4;
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert_eq!(request.lookups.len(), 12);
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        assert_eq!(engine.resolutions.len(), 4);
+        let health = &engine.github_health;
+        assert_eq!((health.lookups.failures, health.batch), (1, 2));
     }
 
     #[tokio::test]

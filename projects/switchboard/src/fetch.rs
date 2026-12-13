@@ -468,6 +468,28 @@ mod tests {
     }
 
     #[test]
+    fn lookups_grow_no_larger_than_the_most_github_answers_in_time() {
+        let mut health = GitHubHealth::default();
+
+        for _ in 0..20 {
+            health.succeeded(GitHubCall::Lookup {
+                items: health.batch,
+            });
+        }
+
+        assert_eq!(health.batch, MAX_BATCH);
+
+        // Discoveries that get through grow nothing.
+        let mut health = GitHubHealth::default();
+
+        for _ in 0..3 {
+            health.succeeded(GitHubCall::Discovery);
+        }
+
+        assert_eq!(health.batch, FIRST_BATCH);
+    }
+
+    #[test]
     fn a_discovery_that_gets_through_does_not_end_the_pause_of_failing_lookups() {
         let mut health = GitHubHealth::default();
         let start = Instant::now();
@@ -484,11 +506,13 @@ mod tests {
         assert!(health.lookups.ready(start + Duration::from_secs(20)));
         assert!(health.trouble().is_some());
 
-        // And a failing discovery pauses only discovery.
+        // And a failing discovery pauses only discovery, and leaves the
+        // lookup batch as it was.
         let mut health = GitHubHealth::default();
         health.failed(start, GitHubCall::Discovery, &gave_out);
         assert!(health.lookups.ready(start));
         assert!(!health.discovery.ready(start));
+        assert_eq!(health.batch, FIRST_BATCH);
         let trouble = health.trouble().unwrap();
         assert!(trouble.error.starts_with("Listing your open pull requests"));
     }
