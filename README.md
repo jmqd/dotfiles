@@ -494,11 +494,12 @@ The page can read transcripts and type into agents, so it requires a
 sign-in. `switchboard open` opens it signed in: in a Chromium app window
 where one is installed, otherwise in the default browser. On macOS
 `switchboard-desktop` (also `Switchboard.app`) is a window of its own, with
-a count of waiting sessions in the menu bar. It posts a macOS notification
-when a session newly needs you; clicking it opens that session. Notifications
-already standing when it starts, or when the daemon comes back, are not
-posted. Allow them when macOS asks, or later in System Settings >
-Notifications; the Notifications item in the Switchboard menu turns them off.
+a count of sessions that need you in the menu bar. It posts a macOS
+notification when a session newly needs you; clicking it opens that session.
+What already stood when it started is not posted, and nothing is posted twice
+when the daemon restarts. Allow notifications when macOS asks; the
+Notifications item in the Switchboard menu turns them off, and says when
+System Settings blocks them, with a way to open that setting.
 To sign in a browser you opened yourself:
 
 ```sh
