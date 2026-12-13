@@ -61,6 +61,33 @@ enum Past {
     Counted,
 }
 
+/// Why a run gave nothing back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// The program could not be started: it is missing or not executable.
+    Start(String),
+    /// It did not finish within the limit and was killed.
+    Timeout(String),
+    /// Its pipes failed, or it printed more than is read.
+    Io(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Start(why) | RunError::Timeout(why) | RunError::Io(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<RunError> for String {
+    fn from(err: RunError) -> String {
+        match err {
+            RunError::Start(why) | RunError::Timeout(why) | RunError::Io(why) => why,
+        }
+    }
+}
+
 struct Raw {
     status: ExitStatus,
     /// At most the bytes asked for.
@@ -80,7 +107,34 @@ pub async fn run<S: AsRef<OsStr>>(
     cwd: Option<&Path>,
     limit: Duration,
 ) -> Result<Output, String> {
-    run_env(program, args, &[], stdin, cwd, limit).await
+    Ok(try_run(program, args, stdin, cwd, limit).await?)
+}
+
+/// As [`run`], saying why a run failed.
+pub async fn try_run<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    stdin: Option<&str>,
+    cwd: Option<&Path>,
+    limit: Duration,
+) -> Result<Output, RunError> {
+    let raw = execute(
+        program,
+        args,
+        &[],
+        stdin,
+        cwd,
+        limit,
+        STDOUT_BYTES,
+        Past::Fails,
+    )
+    .await?;
+
+    Ok(Output {
+        success: raw.status.success(),
+        stdout: text(raw.stdout),
+        stderr: text(raw.stderr),
+    })
 }
 
 /// As [`run`], with `env` set in the child's environment besides what it
@@ -173,7 +227,7 @@ async fn execute<S: AsRef<OsStr>>(
     limit: Duration,
     keep: usize,
     past: Past,
-) -> Result<Raw, String> {
+) -> Result<Raw, RunError> {
     let name = program.display();
     let mut command = Command::new(program);
     command
@@ -192,10 +246,10 @@ async fn execute<S: AsRef<OsStr>>(
     }
     let mut child = command
         .spawn()
-        .map_err(|err| format!("cannot start {name}: {err}"))?;
+        .map_err(|err| RunError::Start(format!("cannot start {name}: {err}")))?;
     let stdin_pipe = child.stdin.take();
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err(format!("cannot read from {name}"));
+        return Err(RunError::Io(format!("cannot read from {name}")));
     };
     let read_failed = |err: std::io::Error| format!("cannot read from {name}: {err}");
     let run_io = async {
@@ -273,9 +327,14 @@ async fn execute<S: AsRef<OsStr>>(
             stderr,
         })
     };
-    tokio::time::timeout(limit, run_io)
-        .await
-        .map_err(|_| format!("{name} did not finish within {}s", limit.as_secs()))?
+
+    match tokio::time::timeout(limit, run_io).await {
+        Ok(ran) => ran.map_err(RunError::Io),
+        Err(_) => Err(RunError::Timeout(format!(
+            "{name} did not finish within {}s",
+            limit.as_secs()
+        ))),
+    }
 }
 
 /// `bytes` as text, copied only when they are not valid UTF-8.
@@ -320,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_fails_rather_than_give_back_output_cut_short() {
-        async fn run(script: &str) -> Result<Raw, String> {
+        async fn run(script: &str) -> Result<Raw, RunError> {
             execute(
                 Path::new(SH),
                 &["-c", script],
@@ -335,7 +394,10 @@ mod tests {
         }
         match run("head -c 4097 /dev/zero").await {
             Ok(raw) => panic!("{} bytes came back", raw.stdout.len()),
-            Err(why) => assert_eq!(why, "/bin/sh printed more than 4096 bytes"),
+            Err(why) => assert_eq!(
+                why,
+                RunError::Io("/bin/sh printed more than 4096 bytes".into())
+            ),
         }
         match run("head -c 4096 /dev/zero").await {
             Ok(raw) => assert_eq!((raw.stdout.len(), raw.status.success()), (4096, true)),

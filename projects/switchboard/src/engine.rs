@@ -21,10 +21,10 @@ use crate::actions;
 use crate::artifact::{self, ArtifactView};
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::fetch::{
-    self, Fetch, FetchKind, Fetched, GitHubHealth, GitHubReading, GitHubRequest, LivenessReading,
-    LivenessRequest, Lookup, Tools,
+    self, Fetch, FetchKind, Fetched, GitHubCall, GitHubHealth, GitHubReading, GitHubRequest,
+    LivenessReading, LivenessRequest, Tools,
 };
-use crate::github::{CiState, Resolution, ReviewDecision, SourceKind, State};
+use crate::github::{CiState, Lookup, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::links::Links;
@@ -91,6 +91,8 @@ const PR_DISCOVERY_TTL: Duration = Duration::from_secs(180);
 /// discovered pull requests, with room for lookups that take more than one
 /// fetch.
 const SETTLE_ROUNDS: usize = 8;
+/// How long a kind of local fetch whose task stopped waits to run again.
+const STOPPED_PAUSE: Duration = Duration::from_secs(30);
 /// Seconds between two marks of one stored row as used. Cleaning counts in
 /// days, so a row is not written on every build.
 const MARK_EVERY: i64 = 24 * 60 * 60;
@@ -843,7 +845,7 @@ struct World {
     /// session id.
     candidates: HashMap<String, Vec<artifact::Candidate>>,
     /// What each candidate's file holds, by path.
-    files: HashMap<String, artifact::FileFacts>,
+    files: HashMap<String, artifact::ArtifactFile>,
     /// The canonical path of each worktree, artifact and written file.
     canon: HashMap<String, PathBuf>,
 }
@@ -869,7 +871,7 @@ struct Dirs {
 
 /// What a derive wanted looked up on GitHub.
 #[derive(Default)]
-struct Wants {
+struct LookupWants {
     keys: Vec<ObjectKey>,
     branches: Vec<(String, String)>,
 }
@@ -877,11 +879,12 @@ struct Wants {
 /// What an applied fetch calls for before the page sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Republish {
-    /// Gather again: which sessions are open, or which can be scanned,
-    /// changed.
+    /// Gather again: a session opened, or one can be scanned.
     Gather,
     /// Derive from what is held.
     Derive,
+    /// Nothing the page shows changed.
+    Nothing,
 }
 
 pub(crate) struct MergedEdge {
@@ -1019,16 +1022,20 @@ pub struct Engine {
     /// What the harnesses last said about which sessions are open.
     liveness: Option<LivenessReading>,
     /// The poll asked for a new liveness reading.
-    liveness_due: bool,
+    liveness_asked: bool,
+    /// Whether a worktree reading has landed: lookups wait for the first.
+    worktrees_read: bool,
+    /// Kinds of fetch whose task stopped, and when they may run again.
+    stopped_until: HashMap<FetchKind, Instant>,
     /// What the latest derive of open sessions, and of the history, wanted
     /// looked up.
-    wants: Wants,
-    history_wants: Wants,
+    lookup_wants: LookupWants,
+    history_lookup_wants: LookupWants,
     /// Discovered pull requests whose held lookup is missing or older than
     /// the discovery says they are.
     hydrate: BTreeSet<ObjectKey>,
     /// How GitHub lookups have been going.
-    pub github: GitHubHealth,
+    pub github_health: GitHubHealth,
 }
 
 /// When each stored row was last marked as used, in Unix seconds.
@@ -1141,11 +1148,13 @@ impl Engine {
             dirs: Dirs::default(),
             fetching: HashSet::new(),
             liveness: None,
-            liveness_due: false,
-            wants: Wants::default(),
-            history_wants: Wants::default(),
+            liveness_asked: false,
+            worktrees_read: false,
+            stopped_until: HashMap::new(),
+            lookup_wants: LookupWants::default(),
+            history_lookup_wants: LookupWants::default(),
             hydrate: BTreeSet::new(),
-            github: GitHubHealth::default(),
+            github_health: GitHubHealth::default(),
         };
         engine.load().await?;
         Ok(engine)
@@ -2202,7 +2211,7 @@ impl Engine {
     /// What the page is told is failing.
     fn health(&self) -> Health {
         Health {
-            github: self.github.trouble(),
+            github: self.github_health.trouble(),
             refresh: self
                 .refresh_failing
                 .as_ref()
@@ -2222,6 +2231,7 @@ impl Engine {
         let derived = started.elapsed();
         self.mark_used(Scope::Live).await?;
         self.save_alerts().await?;
+        let marked = started.elapsed();
         let sessions = std::mem::take(&mut self.listed);
         let pruned = self.prune(&sessions).await;
         self.listed = sessions;
@@ -2230,7 +2240,8 @@ impl Engine {
         tracing::debug!(
             gather_ms = gathered.as_millis() as u64,
             derive_ms = (derived - gathered).as_millis() as u64,
-            mark_ms = (started.elapsed() - derived).as_millis() as u64,
+            mark_ms = (marked - derived).as_millis() as u64,
+            prune_ms = (started.elapsed() - marked).as_millis() as u64,
             "refreshed"
         );
 
@@ -2267,46 +2278,95 @@ impl Engine {
     /// The graph of open sessions once every fetch it waits on has run, for
     /// commands that have no daemon to fetch in the background.
     pub async fn settle(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        self.settle_in(Scope::Live, true).await
+        self.settle_in(Scope::Live).await
     }
 
     /// As [`Engine::settle`], for the history.
     pub async fn settle_history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        self.settle_in(Scope::History, true).await
+        self.settle_in(Scope::History).await
     }
 
-    /// The graph of open sessions once what local programs say has been
-    /// fetched: which sessions are open and the worktrees they are in, so
-    /// that a daemon's first graph shows what is open, scanned. GitHub is
-    /// left to the background; it may not answer.
-    pub async fn settle_local(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        self.settle_in(Scope::Live, false).await
-    }
-
-    async fn settle_in(
-        &mut self,
-        scope: Scope,
-        github: bool,
-    ) -> Result<Arc<Snapshot>, store::Error> {
-        let tools = Arc::clone(&self.tools);
+    async fn settle_in(&mut self, scope: Scope) -> Result<Arc<Snapshot>, store::Error> {
         let mut snapshot = self.build(scope).await?;
 
         for _ in 0..SETTLE_ROUNDS {
-            let fetches = self.due(Instant::now(), github);
+            let now = Instant::now();
+            // Which sessions are open and which branches they are on decide
+            // what is looked up, so GitHub waits until nothing local is due:
+            // one request then holds what the graph wants.
+            let mut fetches = self.due(now, false);
+
+            if fetches.is_empty() {
+                fetches = self.due(now, true);
+            }
 
             if fetches.is_empty() {
                 break;
             }
 
-            for fetch in fetches {
-                let fetched = fetch::run(&tools, fetch).await;
-                self.fetched(fetched).await?;
-            }
-
+            self.run_inline(fetches).await?;
             snapshot = self.build(scope).await?;
         }
 
         Ok(snapshot)
+    }
+
+    /// The graph of open sessions once the harnesses have said which are
+    /// open and their directories are identified and scanned, so that a
+    /// daemon's first graph shows what is open, scanned. The history's
+    /// directories, idle sibling worktrees and GitHub are left to the
+    /// background; GitHub may not answer.
+    pub async fn settle_local(&mut self) -> Result<Arc<Snapshot>, store::Error> {
+        let mut snapshot = self.refresh().await?;
+        let closed = BTreeSet::new();
+
+        for _ in 0..SETTLE_ROUNDS {
+            let mut fetches = Vec::new();
+
+            if let Some(request) = self.take_liveness_request() {
+                fetches.push(Fetch::Liveness(request));
+            }
+
+            if let Some(request) =
+                self.worktrees
+                    .due(Instant::now(), &self.dirs.live, &closed, false)
+            {
+                fetches.push(Fetch::Worktrees(request));
+            }
+
+            if fetches.is_empty() {
+                break;
+            }
+
+            self.run_inline(fetches).await?;
+            snapshot = self.refresh().await?;
+        }
+
+        Ok(snapshot)
+    }
+
+    /// Runs `fetches` side by side and applies what they came to.
+    async fn run_inline(&mut self, fetches: Vec<Fetch>) -> Result<(), store::Error> {
+        let running: Vec<_> = fetches
+            .into_iter()
+            .map(|fetch| {
+                let (kind, tools) = (fetch.kind(), Arc::clone(&self.tools));
+                (
+                    kind,
+                    tokio::spawn(async move { fetch::run(&tools, fetch).await }),
+                )
+            })
+            .collect();
+
+        for (kind, task) in running {
+            let found = task.await.unwrap_or_else(|err| {
+                tracing::error!(?kind, error = %err, "a fetch stopped");
+                Fetched::Stopped(kind)
+            });
+            self.fetched(found).await?;
+        }
+
+        Ok(())
     }
 
     async fn build(&mut self, scope: Scope) -> Result<Arc<Snapshot>, store::Error> {
@@ -2325,7 +2385,7 @@ impl Engine {
     /// and when a session's link or hosting changed, as sessions open and
     /// close then.
     pub fn poll(&mut self) {
-        self.liveness_due = true;
+        self.liveness_asked = true;
     }
 
     /// Fetches that are due and not under way, marked under way.
@@ -2336,34 +2396,41 @@ impl Engine {
     /// As [`Engine::due_fetches`], as of `now`; GitHub only when `github`.
     fn due(&mut self, now: Instant, github: bool) -> Vec<Fetch> {
         let mut fetches = Vec::new();
+        let ready = |engine: &Engine, kind: FetchKind| {
+            !engine.fetching.contains(&kind)
+                && engine
+                    .stopped_until
+                    .get(&kind)
+                    .is_none_or(|until| now >= *until)
+        };
 
-        if !self.fetching.contains(&FetchKind::Liveness)
-            && let Some(request) = self.liveness_wanted()
+        if ready(self, FetchKind::Liveness)
+            && let Some(request) = self.take_liveness_request()
         {
             fetches.push(Fetch::Liveness(request));
         }
 
-        if !self.fetching.contains(&FetchKind::Worktrees) {
-            let live: BTreeSet<&str> = self.dirs.live.iter().map(String::as_str).collect();
-            let closed: BTreeSet<&str> = self.dirs.closed.iter().map(String::as_str).collect();
-
-            if let Some(request) = self.worktrees.wants(now, &live, &closed) {
-                fetches.push(Fetch::Worktrees(request));
-            }
+        if ready(self, FetchKind::Worktrees)
+            && let Some(request) = self
+                .worktrees
+                .due(now, &self.dirs.live, &self.dirs.closed, true)
+        {
+            fetches.push(Fetch::Worktrees(request));
         }
 
         self.fetching.extend(fetches.iter().map(Fetch::kind));
         // Which sessions are open and which branches they are on decide
         // what is wanted, so lookups wait for the first liveness reading
-        // and for worktree probes, which TTLs keep rare. Later readings
-        // may come with every event of a hosted session; lookups would
-        // starve waiting on them.
-        let local = self.liveness.is_none() || self.fetching.contains(&FetchKind::Worktrees);
+        // and the first worktree reading under way. Not for later ones:
+        // liveness may be asked with every event of a hosted session, and
+        // probes of many worktrees take a while; lookups would starve.
+        let waiting_on_local = self.liveness.is_none()
+            || (!self.worktrees_read && self.fetching.contains(&FetchKind::Worktrees));
 
         if github
-            && !local
-            && !self.fetching.contains(&FetchKind::GitHub)
-            && let Some(request) = self.github_wanted(now)
+            && !waiting_on_local
+            && ready(self, FetchKind::GitHub)
+            && let Some(request) = self.take_github_request(now)
         {
             self.fetching.insert(FetchKind::GitHub);
             fetches.push(Fetch::GitHub(request));
@@ -2375,18 +2442,18 @@ impl Engine {
     /// A liveness request when the poll asked for one, when none has been
     /// made, or when a session was listed that the latest reading does not
     /// cover: a new session then shows within one reading.
-    fn liveness_wanted(&mut self) -> Option<LivenessRequest> {
+    fn take_liveness_request(&mut self) -> Option<LivenessRequest> {
         let uncovered = |reading: &LivenessReading| {
             self.listed
                 .iter()
                 .any(|session| !reading.covered.contains(&session.head.header.id))
         };
 
-        if !self.liveness_due && self.liveness.as_ref().is_some_and(|r| !uncovered(r)) {
+        if !self.liveness_asked && self.liveness.as_ref().is_some_and(|r| !uncovered(r)) {
             return None;
         }
 
-        self.liveness_due = false;
+        self.liveness_asked = false;
         let mut request = LivenessRequest::default();
 
         for session in &self.listed {
@@ -2430,16 +2497,15 @@ impl Engine {
         match fetched {
             Fetched::Liveness(reading) => {
                 self.fetching.remove(&FetchKind::Liveness);
-                self.liveness = Some(reading);
-                Ok(Republish::Gather)
+                Ok(self.apply_liveness(reading))
             }
             Fetched::Worktrees(reading) => {
                 self.fetching.remove(&FetchKind::Worktrees);
-                let identified = reading.identified();
-                self.worktrees.apply(Instant::now(), reading);
+                self.worktrees_read = true;
 
-                // An identity lets the sessions in that directory be scanned.
-                Ok(if identified {
+                // An identity new or changed lets or makes the sessions in
+                // that directory be scanned.
+                Ok(if self.worktrees.apply(Instant::now(), reading) {
                     Republish::Gather
                 } else {
                     Republish::Derive
@@ -2454,19 +2520,57 @@ impl Engine {
                 self.fetching.remove(&kind);
 
                 match kind {
-                    FetchKind::GitHub => self.github.failed(
+                    FetchKind::GitHub => self.github_health.failed(
                         Instant::now(),
-                        &crate::github::LookupError::Transient(
+                        GitHubCall::Lookup { items: 0 },
+                        &crate::github::LookupError::Failed(
                             "the lookup stopped before it ended".to_owned(),
                         ),
-                        None,
                     ),
-                    FetchKind::Liveness | FetchKind::Worktrees => {}
+                    // A fetch that stopped would most likely stop again.
+                    FetchKind::Liveness | FetchKind::Worktrees => {
+                        self.stopped_until
+                            .insert(kind, Instant::now() + STOPPED_PAUSE);
+                    }
                 }
 
-                Ok(Republish::Derive)
+                Ok(Republish::Nothing)
             }
         }
+    }
+
+    /// Keeps a liveness reading and applies it to the sessions listed.
+    /// A session that opened needs a gather, to be scanned; one that
+    /// closed, or a lease error that came or went, needs a derive.
+    fn apply_liveness(&mut self, reading: LivenessReading) -> Republish {
+        let lease_error = self.lease_error();
+        self.liveness = Some(reading);
+        let now: Vec<Liveness> = self
+            .listed
+            .iter()
+            .map(|session| self.liveness_of(&session.head.header.id, &session.file))
+            .collect();
+        let mut republish = if self.lease_error() == lease_error {
+            Republish::Nothing
+        } else {
+            Republish::Derive
+        };
+
+        for (session, liveness) in self.listed.iter_mut().zip(now) {
+            if session.liveness == liveness {
+                continue;
+            }
+
+            session.liveness = liveness;
+            republish = match (republish, liveness) {
+                (_, Liveness::Live) | (Republish::Gather, _) => Republish::Gather,
+                (Republish::Derive | Republish::Nothing, Liveness::NotLive | Liveness::Unknown) => {
+                    Republish::Derive
+                }
+            };
+        }
+
+        republish
     }
 
     fn hosted_now(&self) -> Arc<acp::AcpStateView> {
@@ -2556,8 +2660,8 @@ impl Engine {
         self.mark_replies().await?;
         let now = unix_seconds();
         let wants = match scope {
-            Scope::Live => &self.wants,
-            Scope::History => &self.history_wants,
+            Scope::Live => &self.lookup_wants,
+            Scope::History => &self.history_lookup_wants,
         };
         let discovered = match scope {
             Scope::Live => Some(self.authored_prs.iter().chain(&self.review_requested_prs)),
@@ -2678,14 +2782,14 @@ impl Engine {
             }
         }
 
-        let wants = Wants {
+        let wants = LookupWants {
             keys: wanted,
             branches: wanted_branches,
         };
 
         match scope {
-            Scope::Live => self.wants = wants,
-            Scope::History => self.history_wants = wants,
+            Scope::Live => self.lookup_wants = wants,
+            Scope::History => self.history_lookup_wants = wants,
         }
 
         for (session, parts) in participants.iter().zip(&mut assembled) {
@@ -3455,7 +3559,7 @@ impl Engine {
 
                 for candidate in &found {
                     if !files.contains_key(&candidate.path)
-                        && let Some(facts) = artifact::read_file(candidate)
+                        && let Some(facts) = artifact::stat_candidate(candidate)
                     {
                         files.insert(candidate.path.clone(), facts);
                     }
@@ -3830,52 +3934,63 @@ impl Engine {
     }
 
     fn may_resolve(&self) -> bool {
-        self.cfg.network && self.github.ready(Instant::now())
+        self.cfg.network && self.github_health.lookups.ready(Instant::now())
     }
 
     /// The GitHub requests due at `now`: the discovery of the user's open
     /// pull requests every few minutes, then lookups of discovered pull
     /// requests that changed, of objects whose held answer has aged, and of
-    /// branches' pull requests, as many as one fetch sends.
-    fn github_wanted(&mut self, now: Instant) -> Option<GitHubRequest> {
-        if !self.cfg.network || !self.github.ready(now) {
+    /// branches' pull requests, as many as one fetch sends. What the latest
+    /// history wanted is taken: one history build causes one round.
+    fn take_github_request(&mut self, now: Instant) -> Option<GitHubRequest> {
+        if !self.cfg.network {
             return None;
         }
 
-        let discover = self
-            .pr_discovery_at
-            .is_none_or(|at| now.saturating_duration_since(at) >= PR_DISCOVERY_TTL);
-        let mut lookups: Vec<Lookup> = self.hydrate.iter().cloned().map(Lookup::Object).collect();
-        let mut keys = self.due_keys(
-            self.wants
-                .keys
+        let discover = self.github_health.discovery.ready(now)
+            && self
+                .pr_discovery_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= PR_DISCOVERY_TTL);
+        let mut lookups: Vec<Lookup> = Vec::new();
+
+        if self.github_health.lookups.ready(now) {
+            let history = std::mem::take(&mut self.history_lookup_wants);
+            lookups.extend(self.hydrate.iter().cloned().map(Lookup::Object));
+            // Discovered pull requests no session links age as linked ones
+            // do: checks and mergeability change without `updatedAt`.
+            let mut keys = self.due_keys(
+                self.lookup_wants
+                    .keys
+                    .iter()
+                    .chain(&history.keys)
+                    .chain(&self.authored_prs)
+                    .chain(&self.review_requested_prs)
+                    .filter(|key| !self.hydrate.contains(*key)),
+            );
+            keys.sort();
+            keys.dedup();
+            lookups.extend(keys.into_iter().map(Lookup::Object));
+            let mut branches: Vec<(String, String)> = self
+                .lookup_wants
+                .branches
                 .iter()
-                .chain(&self.history_wants.keys)
-                .filter(|key| !self.hydrate.contains(*key)),
-        );
-        keys.sort();
-        keys.dedup();
-        lookups.extend(keys.into_iter().map(Lookup::Object));
-        let mut branches: Vec<(String, String)> = self
-            .wants
-            .branches
-            .iter()
-            .chain(&self.history_wants.branches)
-            .filter(|pair| {
-                self.branch_prs
-                    .get(*pair)
-                    .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= BRANCH_PR_TTL)
-            })
-            .cloned()
-            .collect();
-        branches.sort();
-        branches.dedup();
-        lookups.extend(
-            branches
-                .into_iter()
-                .map(|(repo, branch)| Lookup::Branch(repo, branch)),
-        );
-        lookups.truncate(self.github.batch * fetch::GITHUB_REQUESTS);
+                .chain(&history.branches)
+                .filter(|pair| {
+                    self.branch_prs
+                        .get(*pair)
+                        .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= BRANCH_PR_TTL)
+                })
+                .cloned()
+                .collect();
+            branches.sort();
+            branches.dedup();
+            lookups.extend(
+                branches
+                    .into_iter()
+                    .map(|(repo, branch)| Lookup::Branch(repo, branch)),
+            );
+            lookups.truncate(self.github_health.batch * fetch::GITHUB_REQUESTS);
+        }
 
         if !discover && lookups.is_empty() {
             return None;
@@ -3890,7 +4005,7 @@ impl Engine {
         Some(GitHubRequest {
             discover,
             lookups,
-            batch: self.github.batch,
+            batch: self.github_health.batch,
         })
     }
 
@@ -3971,9 +4086,9 @@ impl Engine {
                     .into_iter()
                     .map(|l| l.key)
                     .collect();
-                self.github.succeeded(false);
+                self.github_health.succeeded(GitHubCall::Discovery);
             }
-            Some(Err(error)) => self.github.failed(at, &error, None),
+            Some(Err(error)) => self.github_health.failed(at, GitHubCall::Discovery, &error),
             None => {}
         }
 
@@ -3981,10 +4096,14 @@ impl Engine {
             let batch = match lookup {
                 Ok(batch) => batch,
                 Err(failure) => {
-                    self.github.failed(at, &failure.error, Some(failure.items));
+                    let call = GitHubCall::Lookup {
+                        items: failure.items,
+                    };
+                    self.github_health.failed(at, call, &failure.error);
                     continue;
                 }
             };
+            let items = batch.objects.len() + batch.branches.len();
 
             for (key, resolution) in batch.objects {
                 self.hydrate.remove(&key);
@@ -4003,7 +4122,7 @@ impl Engine {
                 self.branch_prs.insert(pair, (at, key));
             }
 
-            self.github.succeeded(true);
+            self.github_health.succeeded(GitHubCall::Lookup { items });
         }
 
         Ok(())
@@ -5440,8 +5559,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_lookup_github_cuts_short_is_sent_again_smaller_after_a_pause() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (dir, mut engine) = test_engine().await;
         // Discovery lists twelve pull requests; a lookup of more than eight
         // items runs out of time at GitHub's gateway.
@@ -5461,36 +5578,19 @@ mod tests {
             ),
         )
         .unwrap();
-        let gh = dir.path().join("gh");
-        std::fs::write(
-            &gh,
-            format!(
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            &format!(
                 "#!/bin/sh\ncase \"$*\" in\n*'search('*) exec cat '{}' ;;\nesac\n\
                  n=$(printf '%s' \"$*\" | grep -o issueOrPullRequest | wc -l | tr -d ' ')\n\
                  [ \"$n\" -le 8 ] || {{ echo 'HTTP 504: Gateway Timeout' >&2; exit 1; }}\n\
                  echo '{{\"data\": {{}}}}'\n",
                 discovery.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        engine.cfg.network = true;
-        let tools = Arc::new(Tools {
-            omp: engine.cfg.omp.clone(),
-            claude: engine.cfg.claude.clone(),
-            lsof: engine.cfg.lsof.clone(),
-            git: engine.cfg.git.clone(),
-            gh,
-        });
-        engine.tools = Arc::clone(&tools);
-        let reading = LivenessReading {
-            covered: HashSet::new(),
-            leases: Ok(HashSet::new()),
-            claude: None,
-            antigravity: None,
-            transcripts: HashMap::new(),
-        };
-        engine.fetched(Fetched::Liveness(reading)).await.unwrap();
+        );
+        let tools = engine.tools();
+        read_locally(&mut engine).await;
 
         let start = Instant::now();
         let request = github_fetch(&mut engine, start).unwrap();
@@ -5503,7 +5603,7 @@ mod tests {
         assert_eq!((request.lookups.len(), request.batch), (12, 16));
         let found = fetch::run(&tools, Fetch::GitHub(request)).await;
         engine.fetched(found).await.unwrap();
-        assert_eq!(engine.github.failures, 1);
+        assert_eq!(engine.github_health.lookups.failures, 1);
         assert!(github_fetch(&mut engine, start + Duration::from_secs(1)).is_none());
         // The page is told lookups fail, with what GitHub said and when the
         // next try is.
@@ -5517,8 +5617,8 @@ mod tests {
         assert_eq!((request.lookups.len(), request.batch), (12, 6));
         let found = fetch::run(&tools, Fetch::GitHub(request)).await;
         engine.fetched(found).await.unwrap();
-        assert_eq!(engine.github.failures, 0);
-        assert!(engine.github.batch > 6);
+        assert_eq!(engine.github_health.lookups.failures, 0);
+        assert!(engine.github_health.batch > 6);
         assert_eq!(engine.rederive().graph.health, Health::default());
 
         for number in 1..=12 {
@@ -5530,6 +5630,322 @@ mod tests {
         }
 
         assert!(github_fetch(&mut engine, start + Duration::from_secs(30)).is_none());
+    }
+
+    /// A liveness reading that holds the leases of `held`, covering `ids`.
+    fn leases(ids: &[&str], held: &[&str]) -> LivenessReading {
+        LivenessReading {
+            covered: ids.iter().map(|id| (*id).to_owned()).collect(),
+            leases: Ok(held.iter().map(|id| (*id).to_owned()).collect()),
+            claude: None,
+            antigravity: None,
+            transcripts: HashMap::new(),
+        }
+    }
+
+    /// Applies a first liveness and worktree reading, which lookups wait on.
+    async fn read_locally(engine: &mut Engine) {
+        let liveness = Fetched::Liveness(leases(&[], &[]));
+        engine.fetched(liveness).await.unwrap();
+        let worktrees = Fetched::Worktrees(worktree::Reading::default());
+        engine.fetched(worktrees).await.unwrap();
+    }
+
+    /// Points `engine` at a stand-in `gh` that runs `script`.
+    fn stand_in_gh(dir: &Path, engine: &mut Engine, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let gh = dir.join("gh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        engine.cfg.network = true;
+        engine.tools = Arc::new(Tools {
+            omp: engine.cfg.omp.clone(),
+            claude: engine.cfg.claude.clone(),
+            lsof: engine.cfg.lsof.clone(),
+            git: engine.cfg.git.clone(),
+            gh,
+        });
+    }
+
+    /// Gives `engine` an omp root holding one session, `s1`, in `proj`,
+    /// whose user names pull request acme/widgets#5.
+    fn one_session(dir: &Path, engine: &mut Engine) -> PathBuf {
+        session_in(dir, engine, "s1", "proj")
+    }
+
+    /// Adds session `id`, in directory `folder` of `dir`, to the omp root
+    /// of `engine`, and returns that directory. Its user names pull request
+    /// acme/widgets#5.
+    fn session_in(dir: &Path, engine: &mut Engine, id: &str, folder: &str) -> PathBuf {
+        let agent = dir.join("agent");
+        let sessions = agent.join("sessions/-proj");
+        let cwd = dir.join(folder);
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let lines = [
+            r#"{"type": "title", "v": 1, "title": "Five", "source": "auto", "pad": "    "}"#.to_owned(),
+            format!(
+                r#"{{"type": "session", "version": 3, "id": "{id}", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "{}"}}"#,
+                cwd.display()
+            ),
+            r#"{"type": "message", "id": "u1", "timestamp": "2026-01-01T00:01:00.000Z", "message": {"role": "user", "content": "see https://github.com/acme/widgets/pull/5"}}"#.to_owned(),
+        ];
+        std::fs::write(
+            sessions.join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        engine.cfg.roots = vec![Root::of_agent_dir("omp".into(), &agent, true)];
+
+        cwd
+    }
+
+    /// The fetch of `kind` among `fetches`.
+    fn fetch_of(fetches: Vec<Fetch>, kind: FetchKind) -> Option<Fetch> {
+        fetches.into_iter().find(|fetch| fetch.kind() == kind)
+    }
+
+    #[tokio::test]
+    async fn an_open_sessions_worktree_is_sampled_again_soon_and_a_closed_ones_is_not() {
+        let (dir, mut engine) = test_engine().await;
+        let open = session_in(dir.path(), &mut engine, "s1", "open");
+        let closed = session_in(dir.path(), &mut engine, "s2", "closed");
+        engine.refresh().await.unwrap();
+        let reading = leases(&["s1", "s2"], &["s1"]);
+        engine.fetched(Fetched::Liveness(reading)).await.unwrap();
+        engine.refresh().await.unwrap();
+        let (open, closed) = (open.to_str().unwrap(), closed.to_str().unwrap());
+        let identity = |root: &str| worktree::Identity {
+            root: Some(root.to_owned()),
+            repository: Some("acme/widgets".into()),
+        };
+        let probed = worktree::Reading {
+            identities: vec![
+                (open.to_owned(), identity(open)),
+                (closed.to_owned(), identity(closed)),
+            ],
+            samples: vec![(open.to_owned(), worktree::Sample::default())],
+            siblings: vec![(open.to_owned(), Vec::new())],
+            ..Default::default()
+        };
+        engine.fetched(Fetched::Worktrees(probed)).await.unwrap();
+        assert!(fetch_of(engine.due(Instant::now(), false), FetchKind::Worktrees).is_none());
+
+        let later = Instant::now() + Duration::from_secs(30);
+
+        let Some(Fetch::Worktrees(request)) =
+            fetch_of(engine.due(later, false), FetchKind::Worktrees)
+        else {
+            panic!("the open session's worktree is not sampled again");
+        };
+
+        assert_eq!(request.sample, [open.to_owned()]);
+        assert!(request.identify.is_empty() && request.list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_the_latest_reading_does_not_cover_is_asked_about_at_once() {
+        let (dir, mut engine) = test_engine().await;
+        one_session(dir.path(), &mut engine);
+        engine.refresh().await.unwrap();
+        engine
+            .fetched(Fetched::Liveness(leases(&[], &[])))
+            .await
+            .unwrap();
+
+        let Some(Fetch::Liveness(request)) =
+            fetch_of(engine.due(Instant::now(), false), FetchKind::Liveness)
+        else {
+            panic!("a session no reading covers is not asked about");
+        };
+
+        assert_eq!(request.leased, ["s1"]);
+
+        engine
+            .fetched(Fetched::Liveness(leases(&["s1"], &[])))
+            .await
+            .unwrap();
+        assert!(fetch_of(engine.due(Instant::now(), false), FetchKind::Liveness).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_github_fetch_that_stopped_runs_again_after_a_pause() {
+        let (dir, mut engine) = test_engine().await;
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            "#!/bin/sh\necho '{\"data\": {\"authored\": {\"nodes\": [{\"number\": 7, \
+             \"updatedAt\": \"2026-06-01T00:00:00Z\", \"repository\": {\"nameWithOwner\": \
+             \"acme/widgets\"}}]}}}'\n",
+        );
+        read_locally(&mut engine).await;
+        let start = Instant::now();
+        let request = github_fetch(&mut engine, start).unwrap();
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert_eq!(request.lookups.len(), 1);
+
+        // Its task stopped before it reported back.
+        let stopped = engine.fetched(Fetched::Stopped(FetchKind::GitHub));
+        assert_eq!(stopped.await.unwrap(), Republish::Nothing);
+        assert!(github_fetch(&mut engine, Instant::now()).is_none());
+        let later = Instant::now() + Duration::from_secs(5);
+        assert_eq!(github_fetch(&mut engine, later).unwrap().lookups.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_pass_stops_at_the_first_failed_request_and_keeps_the_earlier_ones() {
+        let (dir, mut engine) = test_engine().await;
+        let listed: Vec<String> = (1..=12)
+            .map(|n| {
+                format!(
+                    r#"{{"number": {n}, "updatedAt": "2026-06-01T00:00:00Z", "repository": {{"nameWithOwner": "acme/widgets"}}}}"#
+                )
+            })
+            .collect();
+        let discovery = dir.path().join("discovery.json");
+        std::fs::write(
+            &discovery,
+            format!(
+                r#"{{"data": {{"authored": {{"nodes": [{}]}}, "reviewRequested": {{"nodes": []}}}}}}"#,
+                listed.join(",")
+            ),
+        )
+        .unwrap();
+        let calls = dir.path().join("calls");
+        // The second lookup request meets a gateway error.
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'search('*) exec cat '{}' ;;\nesac\n\
+                 echo call >>'{calls}'\n\
+                 [ \"$(wc -l <'{calls}' | tr -d ' ')\" != 2 ] || \
+                 {{ echo 'HTTP 502: Bad Gateway' >&2; exit 1; }}\n\
+                 echo '{{\"data\": {{}}}}'\n",
+                discovery.display(),
+                calls = calls.display()
+            ),
+        );
+        read_locally(&mut engine).await;
+        let start = Instant::now();
+        let request = github_fetch(&mut engine, start).unwrap();
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+
+        engine.github_health.batch = 4;
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert_eq!(request.lookups.len(), 12);
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        assert_eq!(engine.resolutions.len(), 4);
+        let health = &engine.github_health;
+        assert_eq!((health.lookups.failures, health.batch), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn a_liveness_reading_asks_for_a_gather_only_when_a_session_opened() {
+        let (dir, mut engine) = test_engine().await;
+        one_session(dir.path(), &mut engine);
+        engine.refresh().await.unwrap();
+
+        let opened = engine.fetched(Fetched::Liveness(leases(&["s1"], &["s1"])));
+        assert_eq!(opened.await.unwrap(), Republish::Gather);
+        engine.refresh().await.unwrap();
+        let same = engine.fetched(Fetched::Liveness(leases(&["s1"], &["s1"])));
+        assert_eq!(same.await.unwrap(), Republish::Nothing);
+        let closed = engine.fetched(Fetched::Liveness(leases(&["s1"], &[])));
+        assert_eq!(closed.await.unwrap(), Republish::Derive);
+        assert!(engine.rederive().graph.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_history_asks_for_its_lookups_once() {
+        let (dir, mut engine) = test_engine().await;
+        let proj = one_session(dir.path(), &mut engine);
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            "#!/bin/sh\ncase \"$*\" in\n*'search('*) echo '{\"data\": {}}' ;;\n\
+             *) echo '{\"data\": {}}' ;;\nesac\n",
+        );
+        read_locally(&mut engine).await;
+        // `s1` is not open; its directory is known to be outside a
+        // repository, so the history scans it.
+        let identified = worktree::Reading {
+            identities: vec![(proj.to_str().unwrap().to_owned(), Default::default())],
+            ..Default::default()
+        };
+        engine
+            .fetched(Fetched::Worktrees(identified))
+            .await
+            .unwrap();
+        let history = engine.history().await.unwrap();
+        assert_eq!(history.graph.sessions.len(), 1);
+
+        let key = ObjectKey::GitHub {
+            repo: "acme/widgets".into(),
+            number: 5,
+        };
+        let start = Instant::now();
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert_eq!(request.lookups, [Lookup::Object(key.clone())]);
+        let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+        engine.fetched(found).await.unwrap();
+
+        // Long after the answer aged, nothing asks for it again until the
+        // history is built again.
+        engine.resolutions.get_mut(&key).unwrap().0 -= UNRESOLVED_TTL;
+        assert!(github_fetch(&mut engine, start).is_none());
+        engine.history().await.unwrap();
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert_eq!(request.lookups, [Lookup::Object(key)]);
+    }
+
+    #[tokio::test]
+    async fn a_discovered_pull_request_is_looked_up_again_once_its_answer_ages() {
+        let (dir, mut engine) = test_engine().await;
+        let pull_request = r#"{"__typename": "PullRequest", "number": 7, "title": "Seven", "prState": "OPEN", "isDraft": false, "url": "https://github.com/acme/widgets/pull/7", "updatedAt": "2026-06-01T00:00:00Z"}"#;
+        stand_in_gh(
+            dir.path(),
+            &mut engine,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'search('*) cat <<'EOF'\n\
+                 {{\"data\": {{\"authored\": {{\"nodes\": [{{\"number\": 7, \"updatedAt\": \"2026-06-01T00:00:00Z\", \"repository\": {{\"nameWithOwner\": \"acme/widgets\"}}}}]}}, \"reviewRequested\": {{\"nodes\": []}}}}}}\n\
+                 EOF\n;;\n*) cat <<'EOF'\n{{\"data\": {{\"r0\": {{\"t7\": {pull_request}}}}}}}\nEOF\n;;\nesac\n"
+            ),
+        );
+        read_locally(&mut engine).await;
+        let key = ObjectKey::GitHub {
+            repo: "acme/widgets".into(),
+            number: 7,
+        };
+
+        // Discovered, then looked up because it was not held.
+        let start = Instant::now();
+
+        for _ in 0..2 {
+            let request = github_fetch(&mut engine, start).unwrap();
+            let found = fetch::run(&engine.tools(), Fetch::GitHub(request)).await;
+            engine.fetched(found).await.unwrap();
+        }
+
+        assert!(matches!(
+            engine.resolutions.get(&key),
+            Some((_, Resolution::Resolved(_)))
+        ));
+        assert!(github_fetch(&mut engine, start).is_none());
+
+        // Its `updatedAt` has not moved, but its checks may have.
+        engine.resolutions.get_mut(&key).unwrap().0 -= OPEN_TTL;
+        let request = github_fetch(&mut engine, start).unwrap();
+        assert!(!request.discover);
+        assert_eq!(request.lookups, [Lookup::Object(key)]);
     }
 
     fn empty_snapshot() -> Snapshot {

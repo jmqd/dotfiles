@@ -1754,7 +1754,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     Ok(_) => {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish_cached(&mut engine, &shared, &fetch_tx);
+                        publish_rederived(&mut engine, &shared, &fetch_tx);
                         refresh_at.get_or_insert_with(|| {
                             tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
                         });
@@ -1814,20 +1814,29 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 // for the next.
                 let started = start_reviews(&mut engine, &shared, &review_tx);
                 if changed || started {
-                    publish_cached(&mut engine, &shared, &fetch_tx);
+                    publish_rederived(&mut engine, &shared, &fetch_tx);
                     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                 }
             }
             Some(found) = fetched.recv() => {
                 let republish = engine.fetched(found).await;
+                // What a fetch changes, the history shows too: lookups,
+                // identities that let sessions be scanned, sessions that
+                // closed.
+                if matches!(republish, Ok(Republish::Gather | Republish::Derive)) {
+                    shared.invalidate_history();
+                }
                 start_reviews(&mut engine, &shared, &review_tx);
                 match republish {
                     Ok(Republish::Gather) => {
                         refresh_at = None;
                         publish(&mut engine, &shared, &fetch_tx).await;
                     }
-                    Ok(Republish::Derive) => publish_cached(&mut engine, &shared, &fetch_tx),
+                    Ok(Republish::Derive) => publish_rederived(&mut engine, &shared, &fetch_tx),
+                    // Something else may be due now, such as lookups that
+                    // waited on the first reading.
+                    Ok(Republish::Nothing) => start_fetches(&mut engine, &fetch_tx),
                     Err(err) => {
                         tracing::error!(error = %err, "cannot store what a fetch found");
                         start_fetches(&mut engine, &fetch_tx);
@@ -1850,7 +1859,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     if outcome.is_ok() {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish_cached(&mut engine, &shared, &fetch_tx);
+                        publish_rederived(&mut engine, &shared, &fetch_tx);
                         if needs_full_refresh {
                             refresh_at.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
@@ -2122,7 +2131,7 @@ async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sen
 }
 
 /// As [`publish`], deriving from what the engine holds.
-fn publish_cached(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
+fn publish_rederived(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
     let snapshot = engine.rederive();
     store_snapshot(engine, shared, snapshot);
     start_fetches(engine, fetches);

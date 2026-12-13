@@ -384,9 +384,15 @@ impl Server {
 
     /// The graph once `ready` holds; the daemon asks the model in the background.
     fn wait_for(&self, ready: impl Fn(&Value) -> bool) -> Value {
+        self.wait_for_at("/api/graph", ready)
+    }
+
+    /// The graph `path` serves once `ready` holds.
+    fn wait_for_at(&self, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let graph = self.get("/api/graph");
+            let graph = self.get(path);
+
             if ready(&graph) {
                 return graph;
             }
@@ -1952,7 +1958,9 @@ fn history_objects_open_to_their_evidence_like_open_ones() {
     let server = world.serve();
 
     assert_eq!(server.get("/api/graph")["sessions"], json!([]));
-    let history = server.get("/api/history");
+    // The daemon probes the directories of closed sessions, and so scans
+    // them, in the background.
+    let history = server.wait_for_at("/api/history", |h| h["objects"][0]["id"].is_string());
     assert_eq!(history["sessions"][0]["id"], "past");
     let id = history["objects"][0]["id"].as_str().unwrap();
     // The open list does not know the object; the history list does.
@@ -7497,6 +7505,19 @@ fn discovery_looks_up_only_the_pull_requests_that_changed() {
     }}}));
     let first = world.dump();
     let calls = fs::read_to_string(&log).unwrap();
+    // Discovery asks for none of the fields that ran it into GitHub's time
+    // limit.
+    let search = calls.lines().find(|call| call.contains("search(")).unwrap();
+
+    for heavy in [
+        "statusCheckRollup",
+        "reviewThreads",
+        "mergeStateStatus",
+        "reviewDecision",
+    ] {
+        assert!(!search.contains(heavy), "{heavy} in {search}");
+    }
+
     let asked = lookups(&calls);
     assert_eq!(asked.len(), 1, "{calls}");
     assert!(
@@ -7531,6 +7552,56 @@ fn discovery_looks_up_only_the_pull_requests_that_changed() {
     assert_eq!(title(&second, 1), "#1 One");
     assert_eq!(title(&second, 2), "#2 Two, reworked");
     assert_eq!(second["objects"][0]["authored"], true);
+}
+
+#[test]
+fn a_session_opened_while_the_daemon_runs_is_scanned_once_its_directory_is_known() {
+    let world = World::new();
+    world.session("s1", "Open", &[user("u1", "edit the api")]);
+    world.hold(&["s1"]);
+    // git is slow to say what `other` is, so the session there is listed
+    // and open well before its directory is identified.
+    world.program(
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*'/other '*) sleep 1 ;;\nesac\n\
+             case \"$*\" in\n*rev-parse*) exec cat '{}' ;;\n*) exec cat '{}' ;;\nesac\n",
+            world.path("branch").display(),
+            world.path("remote").display()
+        ),
+    );
+    let server = world.serve();
+
+    fs::create_dir_all(world.path("other")).unwrap();
+    // A bare number resolves against the repository of the session's
+    // directory; a scan made before it is known would lose the reference.
+    world.session_with_header(
+        "s2",
+        "Elsewhere",
+        json!({"cwd": world.path("other")}),
+        &[calls(
+            "a1",
+            "c1",
+            "bash",
+            json!({"command": "gh pr view 42"}),
+        )],
+    );
+    world.hold(&["s1", "s2"]);
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    server.events().next("links", |links| {
+        links.as_array().is_some_and(|l| l.len() == 1)
+    });
+    extension.say(json!({"type": "changed"}));
+
+    let graph = server.wait_for(|g| {
+        g["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["url"] == "https://github.com/acme/widgets/pull/42")
+    });
+    assert_eq!(session(&graph, "s2")["repository"], "acme/widgets");
 }
 
 #[test]
@@ -8879,9 +8950,10 @@ fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
     world.hold(&["s1", "s2"]);
     let server = world.serve();
 
-    // Replace `omp` and `gh` after startup with slow stand-ins (1.5s sleep) so
-    // any HTTP mutation that synchronously awaited a full `Engine::refresh()`
-    // would blow well past the 500ms budget.
+    // Replace `omp` and `gh` after startup with slow stand-ins (1.5s sleep)
+    // so a mutation that waited on a program, such as by settling fetches,
+    // would blow well past the 500ms budget. Whether it gathers or only
+    // derives cannot be told from here: a gather reads local disk only.
     world.program(
         "omp",
         &format!(
