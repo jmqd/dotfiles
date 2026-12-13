@@ -225,6 +225,8 @@ impl World {
         command
             .env("HOME", self.dir.path())
             .env_remove("XDG_STATE_HOME")
+            // The daemon's Trash is under `HOME` then, not the user's.
+            .env_remove("XDG_DATA_HOME")
             .arg("--agent-dir")
             .arg(self.path("agent"))
             .arg("--archive-dir")
@@ -8921,5 +8923,118 @@ fn cli_validates_pipelines_offline_ids_watch_check_and_resolves_relative_paths()
         logged_editor.contains(canon_target.to_str().unwrap()),
         "expected canonical path {} in {logged_editor:?}",
         canon_target.display()
+    );
+}
+
+#[test]
+fn the_daemon_plans_a_worktree_tidy_and_moves_the_chosen_worktree_to_the_trash() {
+    let world = World::new();
+    let repo = world.path("tidy-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+    let repo = fs::canonicalize(&repo).unwrap();
+    let finished = repo.with_file_name("finished");
+    let busy = repo.with_file_name("busy");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            finished.to_str().unwrap(),
+            "-b",
+            "finished",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            busy.to_str().unwrap(),
+            "-b",
+            "busy",
+        ],
+    );
+    fs::write(finished.join("local.env"), "SECRET=1\n").unwrap();
+    fs::write(busy.join("notes.txt"), "draft\n").unwrap();
+    let server = world.serve_with(&["--git-bin", on_path("git").to_str().unwrap()]);
+
+    let plan = server.get(&format!("/api/worktrees/tidy?worktree={}", repo.display()));
+
+    let entry = |path: &Path| {
+        plan["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == path.to_str().unwrap())
+            .unwrap_or_else(|| panic!("{} is not in {plan}", path.display()))
+            .clone()
+    };
+    let done = entry(&finished);
+    assert_eq!(done["action"], "remove", "{done}");
+    assert_eq!(done["deleteBranch"], "finished");
+    assert_eq!(done["uncommitted"]["ignored"]["files"], 1);
+    assert_eq!(entry(&busy)["action"], "rescue");
+    assert_eq!(entry(&repo)["action"], "keep");
+    let body = json!({
+        "worktree": repo,
+        "entries": [{
+            "path": done["path"],
+            "head": done["head"],
+            "statusDigest": done["statusDigest"],
+            "action": done["action"],
+        }],
+    });
+    let bearer = format!("Bearer {}", server.token);
+    let reply = server.send(
+        "POST",
+        "/api/worktrees/tidy",
+        &[("Authorization", bearer.as_str())],
+        &body.to_string(),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let results: Value = serde_json::from_str(&reply.body).unwrap();
+    let result = &results["results"][0];
+    assert_eq!(result["outcome"], "done", "{result}");
+    assert_eq!(result["deletedBranch"], true);
+    let trashed = PathBuf::from(result["trashedTo"].as_str().unwrap());
+    let home = world.dir.path();
+    assert!(
+        trashed.starts_with(home.join(".Trash"))
+            || trashed.starts_with(home.join(".local/share/Trash/files")),
+        "{} is not in the home's Trash",
+        trashed.display()
+    );
+    assert_eq!(
+        fs::read_to_string(trashed.join("local.env")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert!(!finished.exists());
+    assert_eq!(
+        fs::read_to_string(busy.join("notes.txt")).unwrap(),
+        "draft\n"
     );
 }

@@ -80,7 +80,31 @@ pub async fn run<S: AsRef<OsStr>>(
     cwd: Option<&Path>,
     limit: Duration,
 ) -> Result<Output, String> {
-    let raw = execute(program, args, stdin, cwd, limit, STDOUT_BYTES, Past::Fails).await?;
+    run_env(program, args, &[], stdin, cwd, limit).await
+}
+
+/// As [`run`], with `env` set in the child's environment besides what it
+/// inherits.
+pub async fn run_env<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    env: &[(&str, &OsStr)],
+    stdin: Option<&str>,
+    cwd: Option<&Path>,
+    limit: Duration,
+) -> Result<Output, String> {
+    let raw = execute(
+        program,
+        args,
+        env,
+        stdin,
+        cwd,
+        limit,
+        STDOUT_BYTES,
+        Past::Fails,
+    )
+    .await?;
+
     Ok(Output {
         success: raw.status.success(),
         stdout: text(raw.stdout),
@@ -98,7 +122,7 @@ pub async fn run_prefix<S: AsRef<OsStr>>(
     limit: Duration,
     keep: usize,
 ) -> Result<Prefix, String> {
-    let raw = execute(program, args, stdin, cwd, limit, keep, Past::Killed).await?;
+    let raw = execute(program, args, &[], stdin, cwd, limit, keep, Past::Killed).await?;
     let (stdout, end) = if raw.printed > keep {
         (prefix_text(raw.stdout), End::Cut)
     } else {
@@ -122,7 +146,7 @@ pub async fn run_measured<S: AsRef<OsStr>>(
     limit: Duration,
     keep: usize,
 ) -> Result<Measured, String> {
-    let raw = execute(program, args, stdin, cwd, limit, keep, Past::Counted).await?;
+    let raw = execute(program, args, &[], stdin, cwd, limit, keep, Past::Counted).await?;
     let stdout = if raw.printed > keep {
         prefix_text(raw.stdout)
     } else {
@@ -136,9 +160,14 @@ pub async fn run_measured<S: AsRef<OsStr>>(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each run function passes its own subset straight through"
+)]
 async fn execute<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
+    env: &[(&str, &OsStr)],
     stdin: Option<&str>,
     cwd: Option<&Path>,
     limit: Duration,
@@ -149,6 +178,7 @@ async fn execute<S: AsRef<OsStr>>(
     let mut command = Command::new(program);
     command
         .args(args)
+        .envs(env.iter().copied())
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -294,6 +324,7 @@ mod tests {
             execute(
                 Path::new(SH),
                 &["-c", script],
+                &[],
                 None,
                 None,
                 LIMIT,

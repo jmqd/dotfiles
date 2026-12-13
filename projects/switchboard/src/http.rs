@@ -33,7 +33,7 @@ use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::catalog::{CommandProbe, ProbeFailed};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
-use crate::engine::{SessionView, Snapshot};
+use crate::engine::{Liveness, SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, Reading};
 use crate::keymap::KeymapConfig;
@@ -46,6 +46,7 @@ use crate::review::{
 };
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
+use crate::tidy::{self, Tidy, Trash};
 use crate::transcript::EvidenceError;
 use crate::transform::{self, TransformConfig};
 use crate::watch::{self as watch_mod, EventTrigger, Watch, WatchRepeat, WatchStatus};
@@ -156,6 +157,9 @@ pub enum Mutation {
     ReviewMarked {
         worktree: String,
     },
+    /// Worktrees were moved to the Trash or pruned: the graph lists ones
+    /// that are gone.
+    WorktreesTidied,
 }
 
 /// Work only the engine's owner can do, asked for by a request handler.
@@ -206,6 +210,9 @@ pub struct Shared {
     pub editor_bin: std::path::PathBuf,
     /// Asked which commits are a session's and what in them needs review.
     pub git_bin: std::path::PathBuf,
+    pub home: std::path::PathBuf,
+    /// Where tidying moves removed worktrees.
+    pub trash: Trash,
     pub trueflow_bin: std::path::PathBuf,
     pub runner: Option<Arc<crate::model::Runner>>,
     /// The model asked what might be typed into a box: a quicker one, since
@@ -462,6 +469,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
         .route("/api/worktrees/{id}/diff", get(worktree_diff))
+        .route("/api/worktrees/tidy", get(tidy_plan).post(tidy_apply))
         .route("/api/artifacts/{id}", get(artifact_detail))
         .route("/api/watches", get(list_watches).post(post_watch))
         .route(
@@ -814,6 +822,88 @@ async fn worktree_diff(
         Ok(diff) => Json(diff).into_response(),
         Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
     }
+}
+
+#[derive(Deserialize)]
+struct TidyQuery {
+    /// A worktree node's id, or the path of any worktree of the repository.
+    worktree: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TidyRequest {
+    worktree: String,
+    entries: Vec<tidy::Chosen>,
+}
+
+/// The directory `worktree` names: a worktree node of the live graph, or
+/// an existing absolute path.
+fn tidy_dir(shared: &Shared, worktree: &str) -> Option<std::path::PathBuf> {
+    if let Some(node) = shared.live().worktrees.get(worktree) {
+        return Some(std::path::PathBuf::from(&node.path));
+    }
+
+    let path = std::path::Path::new(worktree);
+    (path.is_absolute() && path.is_dir()).then(|| path.to_owned())
+}
+
+/// The directories that sessions which may be running work in.
+fn live_dirs(shared: &Shared) -> Vec<std::path::PathBuf> {
+    shared
+        .live()
+        .graph
+        .sessions
+        .iter()
+        .filter(|session| session.liveness != Liveness::NotLive)
+        .map(|session| {
+            let dir = session
+                .worktree
+                .as_ref()
+                .map_or(&session.cwd, |worktree| &worktree.path);
+
+            std::path::PathBuf::from(dir)
+        })
+        .collect()
+}
+
+fn tidy_of(shared: &Shared) -> Tidy<'_> {
+    Tidy {
+        git: &shared.git_bin,
+        home: &shared.home,
+        trash: &shared.trash,
+    }
+}
+
+async fn tidy_plan(State(shared): State<Arc<Shared>>, Query(query): Query<TidyQuery>) -> Response {
+    let Some(dir) = tidy_dir(&shared, &query.worktree) else {
+        return failure(StatusCode::NOT_FOUND, "unknown worktree");
+    };
+
+    match tidy_of(&shared).plan(&dir, &live_dirs(&shared)).await {
+        Ok(plan) => Json(plan).into_response(),
+        Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
+async fn tidy_apply(State(shared): State<Arc<Shared>>, Json(body): Json<TidyRequest>) -> Response {
+    let Some(dir) = tidy_dir(&shared, &body.worktree) else {
+        return failure(StatusCode::NOT_FOUND, "unknown worktree");
+    };
+
+    let results = tidy_of(&shared)
+        .apply(&dir, &body.entries, || live_dirs(&shared))
+        .await;
+    let changed = results.iter().any(|applied| match applied.outcome {
+        tidy::Outcome::Done(_) | tidy::Outcome::Failed { .. } => true,
+        tidy::Outcome::Skipped { .. } => false,
+    });
+
+    if changed && mutate(&shared, Mutation::WorktreesTidied).await.is_err() {
+        tracing::warn!("cannot refresh the graph after tidying worktrees");
+    }
+
+    Json(json!({ "results": results })).into_response()
 }
 
 async fn artifact_detail(

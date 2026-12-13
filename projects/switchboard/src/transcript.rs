@@ -1208,7 +1208,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-fn shell_quote_arg(arg: &str) -> String {
+pub(crate) fn shell_quote_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_owned();
     }

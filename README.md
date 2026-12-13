@@ -526,6 +526,19 @@ curl -s -H "Authorization: Bearer $(switchboard login-url | sed 's/.*#token=//')
 switchboard act pin <session-id> https://github.com/owner/repo/pull/1
 ```
 
+`SPC a t` (or **Tidy Worktrees** on a worktree) lists every worktree of its
+repository and what tidying would do with each: keep it (the main worktree,
+a locked one, one a session works in, one whose untracked files are too
+large to commit), prune the record of a directory that is gone, move a clean
+one to the Trash, or first commit its uncommitted work to a new
+`rescue/<directory>` branch and then move it. Clean ones start ticked,
+rescues do not, and **Apply** reads each ticked worktree again and skips it
+if anything changed. Nothing is deleted: the directory, ignored files
+included, goes to `~/.Trash` (the XDG trash on Linux) by a rename on the same
+volume, and the result names where it went, its branch and its commit. Only
+a branch already merged into the default branch is deleted, with
+`git branch -d`.
+
 Home Manager runs `switchboard serve` at login when `services.switchboard.enable`
 is set; it defaults to `jmq.packageSets.customCli.enable`. State lives in a
 [Turso](https://github.com/tursodatabase/turso) database under

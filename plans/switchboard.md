@@ -763,6 +763,28 @@ Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
   alongside thread roots; linkify URLs, `owner/repo#N`, commit SHAs, and file
   paths inside conversation turns; add `EdgeKind::Pinned` stored in Turso and
   writable from both the UI (`SPC g l`) and `/link <url>`.
+- **Tidying a repository's worktrees** (`src/tidy.rs`, `SPC a t`, the
+  worktree view's **Tidy Worktrees** button, `GET`/`POST
+  /api/worktrees/tidy`): a previewed plan, then an apply of the entries the
+  user ticks. The plan reads `git worktree list --porcelain -z`, and for each
+  linked worktree `git status --porcelain=v2 -z --untracked-files=all` (its
+  digest pins the plan), the ignored files that would go to the Trash, and
+  whether HEAD is in the default branch (`origin/HEAD`, else `main`, else
+  `master`) or, when detached, in any branch or tag; four worktrees are read
+  at once. It keeps the main worktree, a bare repository, a locked worktree,
+  one where a session that may be running works, one whose state cannot be
+  read, and one whose untracked files pass 50 MB, 10 MB in one file, or
+  10,000 files. It prunes records of missing directories, removes clean
+  worktrees (deleting a merged branch with `git branch -d`), and rescues the
+  rest first: a scratch `GIT_INDEX_FILE`, `read-tree`, `add -A`,
+  `write-tree`, `commit-tree --no-gpg-sign`, and a create-only `update-ref`
+  of `rescue/<directory>` (numbered when taken), so no hook runs and the
+  worktree's branch and index stay as they were. Removing is one
+  `rename(2)` into `~/.Trash` or the XDG trash (with its `.trashinfo`),
+  never a copy, then `git worktree prune --expire now`. Apply reads each
+  entry again and skips it when HEAD, the status digest, liveness or the
+  action changed; entries run one at a time and each reports done, skipped
+  or the failed step with git's message.
 
 ### Workstreams, graded overlaps, and consolidation
 
