@@ -493,8 +493,13 @@ list, it refuses every `/word` this way. omp's terminal-only commands such as
 The page can read transcripts and type into agents, so it requires a
 sign-in. `switchboard open` opens it signed in: in a Chromium app window
 where one is installed, otherwise in the default browser. On macOS
-`switchboard-desktop` is a window of its own, with a count of waiting
-sessions in the menu bar. To sign in a browser you opened yourself:
+`switchboard-desktop` (also `Switchboard.app`) is a window of its own, with
+a count of waiting sessions in the menu bar. It posts a macOS notification
+when a session newly needs you; clicking it opens that session. Notifications
+already standing when it starts, or when the daemon comes back, are not
+posted. Allow them when macOS asks, or later in System Settings >
+Notifications; the Notifications item in the Switchboard menu turns them off.
+To sign in a browser you opened yourself:
 
 ```sh
 open "$(switchboard login-url)"   # xdg-open on Linux
