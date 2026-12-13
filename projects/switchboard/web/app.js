@@ -1105,6 +1105,41 @@ function countOtherObjects(graph) {
   );
 }
 
+/**
+ * What the inbox asks of the user. Sessions count once each, whatever they
+ * wait on; overlaps and fired watches count with them. Pull requests that
+ * need attention are counted apart: the PRs tab shows them too, and a dozen
+ * failing checks would otherwise bury the one session blocked on you.
+ */
+function inboxNeeds(inbox) {
+  const sessions = new Set();
+  let other = 0;
+  let prs = 0;
+  for (const item of inbox ?? []) {
+    switch (item.kind) {
+      case "permission":
+      case "agentWaiting":
+      case "turnUnread":
+      case "reviewDue":
+        sessions.add(item.sessionId ?? item.key);
+        break;
+      case "prAttention":
+        prs += 1;
+        break;
+      // An overlap, a fired watch, or a kind this page does not know yet.
+      default:
+        other += 1;
+    }
+  }
+  const you = sessions.size + other;
+  const parts = [
+    sessions.size > 0 && `${plural(sessions.size, "session")} need${sessions.size === 1 ? "s" : ""} you`,
+    other > 0 && plural(other, "other item"),
+    prs > 0 && `${plural(prs, "pull request")} need${prs === 1 ? "s" : ""} attention`,
+  ].filter(Boolean);
+  return { you, prs, summary: parts.length > 0 ? parts.join(" · ") : "Inbox zero" };
+}
+
 /** How many live sessions wait on you: for a reply, or to grant a permission. */
 function countSessionsWaitingOnYou(graph) {
   return new Set([
@@ -1145,7 +1180,7 @@ function updateModeBar() {
   if (graph) {
     const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
     const waiting = countSessionsWaitingOnYou(graph);
-    const inboxCount = (graph.inbox ?? []).length;
+    const needs = inboxNeeds(graph.inbox);
     const myPrs = filterMyPrs(graph);
     const prWarn = myPrs.some(
       (o) =>
@@ -1157,9 +1192,9 @@ function updateModeBar() {
 
     const ci = $("count-inbox");
     if (ci) {
-      ci.textContent = String(inboxCount);
-      ci.title = plural(inboxCount, "inbox item");
-      ci.classList.toggle("has-warn", inboxCount > 0);
+      ci.textContent = String(needs.you > 0 ? needs.you : needs.prs);
+      ci.title = needs.summary;
+      ci.classList.toggle("has-warn", needs.you > 0);
     }
     const cs = $("count-sessions");
     if (cs) {
@@ -10442,11 +10477,18 @@ function renderHomeCategories() {
   const live = graph.sessions.filter((s) => !s.supersededBy);
   const waiting = countSessionsWaitingOnYou(graph);
   const working = live.filter((s) => s.activity === "working").length;
+  const needs = inboxNeeds(graph.inbox);
+  counts.set("needs", needs.you);
   const prs = graph.objects.filter((o) => OBJECT_CATEGORY[o.kind] === "prs" && (o.state === "open" || o.state === "draft"));
   const failing = prs.filter((o) => o.ciState === "failure").length;
   const toReview = prs.filter((o) => o.reviewRequested).length;
   const hints = {
-    needs: (counts.get("needs") ?? 0) === 0 ? "all clear" : plural((graph.inbox ?? []).length, "inbox item"),
+    needs:
+      needs.prs > 0
+        ? `${needs.you > 0 ? "and " : ""}${plural(needs.prs, "pull request")}`
+        : needs.you === 0
+          ? "all clear"
+          : null,
     sessions: waiting > 0 ? `${waiting} waiting on you` : working > 0 ? `${working} working` : graph.historyCount > 0 ? `${graph.historyCount} closed` : null,
     prs: failing > 0 ? `${failing} failing CI` : toReview > 0 ? `${toReview} to review` : prs.length > 0 ? `${prs.length} open` : null,
     projects: null,

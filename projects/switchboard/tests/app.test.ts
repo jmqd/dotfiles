@@ -2512,6 +2512,60 @@ test("the topbar and the Sessions tile count the same sessions waiting on you, a
   assert.equal(sessionsTile.querySelector(".home-tile-hint")!.textContent, "2 waiting on you");
 });
 
+test("the inbox count leads with sessions that need you; pull requests needing attention are counted apart", async () => {
+  const item = (kind: string, n: number, sessionId?: string) => ({
+    key: `${kind}:${n}`,
+    kind,
+    stateDigest: "d",
+    title: `${kind} ${n}`,
+    targetUri: sessionId ? `session:${sessionId}` : `object:pr-${n}`,
+    ...(sessionId ? { sessionId } : { objectId: `pr-${n}` }),
+    at: 1_700_000_000_000,
+  });
+  const g = sampleGraph({
+    inbox: [
+      item("permission", 1, "s1"),
+      item("turnUnread", 2, "s1"),
+      item("turnUnread", 3, "s2"),
+      item("prAttention", 4),
+      item("prAttention", 5),
+      item("prAttention", 6),
+      item("criticalOverlap", 7),
+    ],
+  });
+  const { doc } = await bootApp({
+    hash: "",
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  // Two sessions (s1 counted once) and the overlap need you; three PRs are apart.
+  const badge = doc.getElementById("count-inbox")!;
+  assert.equal(badge.textContent, "3");
+  assert.equal((badge as unknown as { title: string }).title, "2 sessions need you · 1 other item · 3 pull requests need attention");
+  const tile = doc.querySelectorAll("#home-categories .home-tile").find((t) => t.textContent.includes("Needs you"))!;
+  assert.equal(tile.querySelector(".home-tile-count")!.textContent, "3");
+  assert.equal(tile.querySelector(".home-tile-hint")!.textContent, "and 3 pull requests");
+
+  // With only pull requests left, nothing is shown as needing you.
+  g.inbox = g.inbox.filter((i: { kind: string }) => i.kind === "prAttention");
+  g.version += 1;
+  const app = await bootApp({
+    hash: "",
+    fetchImpl: async (url) => {
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  const quiet = app.doc.getElementById("count-inbox")!;
+  assert.equal(quiet.textContent, "3");
+  assert.equal(quiet.classList.contains("has-warn"), false);
+  const quietTile = app.doc.querySelectorAll("#home-categories .home-tile").find((t) => t.textContent.includes("Needs you"))!;
+  assert.equal(quietTile.querySelector(".home-tile-count")!.textContent, "0");
+  assert.equal(quietTile.querySelector(".home-tile-hint")!.textContent, "3 pull requests");
+});
+
 test("openSheet resets #sheet-modal scrollTop and focuses with preventScroll so long sheets open at the top", async () => {
   const { doc, page } = await bootApp();
   const sheetModal = doc.getElementById("sheet-modal")!;
