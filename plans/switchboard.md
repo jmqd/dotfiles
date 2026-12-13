@@ -165,17 +165,25 @@ kind at a time, whose result the task applies before the next build:
 - **Worktrees**: `git rev-parse` and `git remote get-url` for the directory
   of each session shown, `git status` for open sessions' worktrees every
   30 s, and `git worktree list` and the status of idle sibling worktrees
-  every 5 minutes, four git processes at a time.
+  every 5 minutes, at most 16 idle ones per fetch, four git processes at a
+  time.
 - **GitHub**: see Objects.
 
-A transcript is scanned only once its directory has been probed, found in a
-repository or not: bare `#123` refs resolve against that repository, and
-facts are kept by byte cursor, so a scan made before would lose them. Until
-then the session shows the facts the database holds. The daemon's first
-graph comes after one liveness reading, the probes of the open sessions'
-directories and their scans, so an open session never shows as `unknown`
-first and reappears. `switchboard dump` and the commands that work without
-a daemon run every fetch the graph waits on before they print it.
+A liveness reading is applied to the sessions listed; only a session that
+opened calls for a new gather, so an unchanged reading costs nothing. A
+fetch whose task stops is not run again for 30 s.
+
+A transcript is scanned only once git has said whether its directory is in
+a repository: bare `#123` refs resolve against that repository, and facts
+are kept by byte cursor, so a scan made before would lose them. A git that
+did not start or finish has said nothing; the directory is asked again
+after 30 s. Until then the session shows the facts the database holds. The
+daemon's first graph comes after one liveness reading, the probes of the
+open sessions' directories and their scans, run side by side, so an open
+session never shows as `unknown` first and reappears; the history's
+directories and idle sibling worktrees follow in the background.
+`switchboard dump` and the commands that work without a daemon run every
+fetch the graph waits on before they print it, GitHub last.
 
 ### Scope
 
@@ -290,10 +298,15 @@ Lookups go in requests of 16 items at first and never more than 32, three
 requests per fetch, through `gh` with a 20 s limit (GitHub stops a query at
 10 s). A request that fails because GitHub gave out (a server error, a
 timeout, a body that is not JSON, a rate limit) halves the next request;
-any failure pauses requests for 5 s, doubling up to 5 minutes; a success
-grows the requests by 4 items again. Requests that succeeded before one
-failed are kept. The engine keeps the lookups' health (last success,
-failures in a row, last error, next try) for the page.
+`gh` missing or signed out does not. Any failure pauses lookups for 5 s,
+doubling up to 5 minutes; a lookup that succeeds ends the pause and grows
+the requests by 4 items again. Discovery is paced apart: it is light, and
+its success says nothing of lookups. Requests that succeeded before one
+failed are kept. Discovered pull requests are looked up again on the same
+schedule as linked objects, since checks and mergeability change without
+`updatedAt`. A history build's lookups are asked for once. The engine
+keeps the health of lookups and of discovery (last success, failures in a
+row, last error, next try) for the page.
 
 ### Edges from a session to an object
 
