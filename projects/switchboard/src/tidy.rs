@@ -32,7 +32,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::object::{Civil, hex, utc_civil};
+use crate::calendar::{Civil, utc_civil};
+use crate::object::hex;
 use crate::run::run_env;
 use crate::transcript::{clip, shell_quote_arg};
 

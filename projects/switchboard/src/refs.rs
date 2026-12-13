@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::object::{AnchorKind, KindHint, ObjectAnchor, ObjectKey, utc_day_minute};
+use crate::calendar::utc_day_minute;
+use crate::object::{AnchorKind, KindHint, ObjectAnchor, ObjectKey};
 
 /// A reference found in text.
 #[derive(Clone, Debug, PartialEq, Eq)]

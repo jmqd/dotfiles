@@ -5,6 +5,7 @@ mod acp;
 mod actions;
 mod artifact;
 mod auth;
+mod calendar;
 mod catalog;
 mod control;
 mod conversation;

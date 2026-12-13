@@ -14,6 +14,7 @@ use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::calendar::rfc3339_millis;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex};
 use crate::refs::{self, Intent};
 
@@ -696,8 +697,8 @@ impl Facts {
         }
 
         match (
-            at.and_then(timestamp_millis),
-            header.created.as_deref().and_then(timestamp_millis),
+            at.and_then(rfc3339_millis),
+            header.created.as_deref().and_then(rfc3339_millis),
         ) {
             (Some(at), Some(created)) => at < created,
             _ => false,
@@ -1396,107 +1397,7 @@ fn omp_tally(usage: &serde_json::Value) -> Tally {
 
 /// The start of the UTC hour of an RFC 3339 timestamp, in Unix seconds.
 fn hour_start(timestamp: &str) -> Option<i64> {
-    timestamp_millis(timestamp).map(|millis| millis.div_euclid(3_600_000) * 3_600)
-}
-
-/// An RFC 3339 timestamp in Unix milliseconds. A timestamp without a zone
-/// names no instant.
-pub(crate) fn timestamp_millis(timestamp: &str) -> Option<i64> {
-    let digits = |text: Option<&str>| -> Option<i64> {
-        let text = text?;
-
-        text.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| text.parse().ok())
-            .flatten()
-    };
-    let bytes = timestamp.as_bytes();
-
-    if !matches!(
-        bytes.get(..17)?,
-        [
-            _,
-            _,
-            _,
-            _,
-            b'-',
-            _,
-            _,
-            b'-',
-            _,
-            _,
-            b'T' | b't' | b' ',
-            _,
-            _,
-            b':',
-            _,
-            _,
-            b':'
-        ]
-    ) {
-        return None;
-    }
-
-    let (month, day) = (digits(timestamp.get(5..7))?, digits(timestamp.get(8..10))?);
-    let (hour, minute, second) = (
-        digits(timestamp.get(11..13))?,
-        digits(timestamp.get(14..16))?,
-        digits(timestamp.get(17..19))?,
-    );
-
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-
-    let mut zone = timestamp.get(19..)?;
-    let mut millis = 0;
-
-    if let Some(fraction) = zone.strip_prefix('.') {
-        let length = fraction.bytes().take_while(u8::is_ascii_digit).count();
-
-        if length == 0 {
-            return None;
-        }
-
-        for (place, digit) in fraction
-            .bytes()
-            .take(3)
-            .take_while(u8::is_ascii_digit)
-            .enumerate()
-        {
-            millis += i64::from(digit - b'0') * [100, 10, 1][place];
-        }
-
-        zone = &fraction[length..];
-    }
-
-    let offset_minutes = match zone.as_bytes() {
-        [b'Z' | b'z'] => 0,
-        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
-            let minutes = digits(zone.get(1..3))? * 60 + digits(zone.get(4..6))?;
-            if *sign == b'+' { minutes } else { -minutes }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(digits(timestamp.get(..4))?, month, day);
-    let minutes = days * 24 * 60 + hour * 60 + minute - offset_minutes;
-    Some((minutes * 60 + second) * 1000 + millis)
-}
-
-// Howard Hinnant's `days_from_civil`: days since 1970-01-01 in the
-// proleptic Gregorian calendar.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    rfc3339_millis(timestamp).map(|millis| millis.div_euclid(3_600_000) * 3_600)
 }
 
 pub(crate) fn shell_quote_arg(arg: &str) -> String {

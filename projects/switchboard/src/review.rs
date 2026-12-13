@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::rfc3339_millis;
 use crate::relate::TRUNKS;
 use crate::run::{Output, run};
 use crate::transcript::clip;
@@ -538,63 +539,6 @@ impl Git<'_> {
     }
 }
 
-/// Seconds since 1970 of an RFC 3339 time such as `2026-01-01T00:00:00.000Z`.
-fn unix_seconds(time: &str) -> Option<i64> {
-    let bytes = time.as_bytes();
-    let shaped = bytes.len() >= 20
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && matches!(bytes[10], b'T' | b't' | b' ')
-        && bytes[13] == b':'
-        && bytes[16] == b':';
-    if !shaped {
-        return None;
-    }
-    let number = |from: usize, len: usize| -> Option<i64> {
-        let digits = bytes.get(from..from + len)?;
-        digits.iter().try_fold(0_i64, |sum, digit| {
-            digit
-                .is_ascii_digit()
-                .then(|| sum * 10 + i64::from(digit - b'0'))
-        })
-    };
-    let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
-    let (hour, minute, second) = (number(11, 2)?, number(14, 2)?, number(17, 2)?);
-    let in_range = (1..=12).contains(&month)
-        && (1..=31).contains(&day)
-        && hour <= 23
-        && minute <= 59
-        && second <= 60;
-    if !in_range {
-        return None;
-    }
-    let mut zone = &bytes[19..];
-    if let Some(fraction) = zone.strip_prefix(b".") {
-        let digits = fraction.iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits == 0 {
-            return None;
-        }
-        zone = &fraction[digits..];
-    }
-    let offset = match zone {
-        b"Z" | b"z" => 0,
-        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
-            let from = bytes.len() - 5;
-            let seconds = number(from, 2)? * 3_600 + number(from + 3, 2)? * 60;
-            if *sign == b'+' { seconds } else { -seconds }
-        }
-        _ => return None,
-    };
-    // Days-from-civil, after Howard Hinnant's `days_from_civil`.
-    let shifted_year = if month <= 2 { year - 1 } else { year };
-    let era = shifted_year.div_euclid(400);
-    let year_of_era = shifted_year.rem_euclid(400);
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset)
-}
-
 /// The commits the session's branch has and no trunk has, when there are any.
 async fn branch_basis(
     git: &Git<'_>,
@@ -631,7 +575,8 @@ async fn branch_basis(
 /// The commits made since the session started.
 async fn start_basis(git: &Git<'_>, started: Option<&str>) -> Result<Basis, Unavailable> {
     let started = started
-        .and_then(unix_seconds)
+        .and_then(rfc3339_millis)
+        .map(|millis| millis.div_euclid(1000))
         .filter(|seconds| *seconds >= GIT_EPOCH_MIN)
         .ok_or(Unavailable::NoStart)?;
     let before = format!("--before={started}");

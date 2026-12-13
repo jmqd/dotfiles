@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::acp::{self, AcpHub};
 use crate::actions;
 use crate::artifact::{self, ArtifactView};
+use crate::calendar::rfc3339_millis;
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::fetch::{
     self, Fetch, FetchKind, Fetched, GitHubCall, GitHubHealth, GitHubReading, GitHubRequest,
@@ -39,7 +40,6 @@ use crate::store::{
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{
     Context, EntryRef, Facts, Header, Last, Sighting, Spend, Tail, Tally, TurnFailure, clip,
-    timestamp_millis,
 };
 use crate::transform::TransformConfig;
 use crate::watch::{
@@ -5343,7 +5343,7 @@ fn entry_millis(entry: &EntryRef) -> Option<u64> {
     entry
         .at
         .as_deref()
-        .and_then(timestamp_millis)
+        .and_then(rfc3339_millis)
         .and_then(|millis| u64::try_from(millis).ok())
 }
 
