@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 6;
+pub const FACTS_VERSION: i64 = 7;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -35,6 +35,8 @@ const MAX_FILES: usize = 2000;
 const RECENT_PROMPTS: usize = 5;
 const RECENT_PROMPT_CHARS: usize = 600;
 const ASSISTANT_CHARS: usize = 1500;
+const FAILURE_CHARS: usize = 200;
+const QUESTION_CHARS: usize = 300;
 /// Messages kept per transcript that may hold a pasted Slack thread.
 const MAX_CANDIDATES: usize = 50;
 /// Largest entry returned as evidence.
@@ -111,6 +113,160 @@ pub struct Tail {
     pub last: Last,
     /// Kind of the `session_exit` record, when nothing followed it.
     pub exit: Option<String>,
+    /// The entry that ended the latest reply, while `last` is
+    /// [`Last::Assistant`]. Side records appended after a turn do not move
+    /// it, so it keys "finished a turn" where the file's mtime cannot.
+    pub reply: Option<EntryRef>,
+    /// The latest turn ended in an error; a later user message, tool result
+    /// or reply clears it.
+    pub failure: Option<TurnFailure>,
+    /// The final reply asks the user something.
+    pub question: Option<TurnQuestion>,
+}
+
+/// The transcript entry a signal was read from. `entry_id` is the entry's
+/// own id where the harness writes one (omp, pi, Claude Code, Gemini CLI);
+/// Codex entries have none and Antigravity steps repeat, so theirs is built
+/// from the line's byte offset, which stays put while the file only grows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryRef {
+    pub entry_id: String,
+    pub at: Option<String>,
+}
+
+/// A model call that failed with nothing after it to recover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnFailure {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// HTTP status, when the transcript records one.
+    pub status: Option<u16>,
+    /// The error on one line, clipped to 200 characters.
+    pub message: String,
+    pub entry: EntryRef,
+}
+
+/// The last line of a turn's final reply, when the turn ended normally
+/// with no tool call pending and that line ends in `?`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnQuestion {
+    /// The line, clipped to 300 characters.
+    pub text: String,
+    pub entry: EntryRef,
+}
+
+/// Tokens and cost of the model calls a transcript records, including side
+/// calls such as titles and recaps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spend {
+    /// One row per UTC hour, provider and model, sorted by them.
+    pub rows: Vec<SpendRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendRow {
+    /// Start of the UTC hour, in Unix seconds, so the page can group hours
+    /// into the user's local days; `None` when the entry had no timestamp
+    /// with a time zone.
+    pub hour: Option<i64>,
+    /// Absent when the transcript does not name it.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub tally: Tally,
+}
+
+/// Totals over model calls. Only omp records cost; a call without one adds
+/// its tokens and counts as `uncosted`, so a price is never guessed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub calls: u32,
+    /// Calls whose cost the transcript does not record.
+    pub uncosted: u32,
+    /// Input tokens not read from the cache.
+    pub input: u64,
+    /// Output tokens, reasoning included.
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Cost of the costed calls in millionths of a dollar, so sums are exact.
+    pub cost_micros: u64,
+}
+
+impl Tally {
+    /// One call whose transcript records tokens but no cost.
+    pub(crate) fn uncosted(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Tally {
+        Tally {
+            calls: 1,
+            uncosted: 1,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cost_micros: 0,
+        }
+    }
+
+    fn add(&mut self, other: &Tally) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.uncosted = self.uncosted.saturating_add(other.uncosted);
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+    }
+
+    /// The tokens added since `earlier`, a previous reading of the same
+    /// running count; `None` when a count went down.
+    fn since(&self, earlier: &Tally) -> Option<Tally> {
+        Some(Tally {
+            calls: 0,
+            uncosted: 0,
+            input: self.input.checked_sub(earlier.input)?,
+            output: self.output.checked_sub(earlier.output)?,
+            cache_read: self.cache_read.checked_sub(earlier.cache_read)?,
+            cache_write: self.cache_write.checked_sub(earlier.cache_write)?,
+            cost_micros: self.cost_micros.checked_sub(earlier.cost_micros)?,
+        })
+    }
+
+    fn has_tokens(&self) -> bool {
+        self.input > 0 || self.output > 0 || self.cache_read > 0 || self.cache_write > 0
+    }
+}
+
+impl Spend {
+    fn add(
+        &mut self,
+        hour: Option<i64>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        tally: &Tally,
+    ) {
+        let key = (hour, provider, model);
+
+        match self.rows.binary_search_by(|row| {
+            (row.hour, row.provider.as_deref(), row.model.as_deref()).cmp(&key)
+        }) {
+            Ok(index) => self.rows[index].tally.add(tally),
+            Err(index) => self.rows.insert(
+                index,
+                SpendRow {
+                    hour,
+                    provider: provider.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    tally: *tally,
+                },
+            ),
+        }
+    }
+}
+
+/// The usage of the latest reply, which later entries may repeat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReplyUsage {
+    id: String,
+    tally: Tally,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +310,15 @@ pub struct Facts {
     #[serde(default)]
     pub title: Option<String>,
     pub skipped_lines: u32,
+    /// Provider and model of the latest reply in the conversation.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub spend: Spend,
+    /// Claude Code writes each content block of a reply as its own entry,
+    /// all carrying the reply's usage.
+    last_reply: Option<ReplyUsage>,
+    /// Codex reports a session's running token totals, sometimes twice.
+    running_total: Option<Tally>,
 }
 
 pub struct Context<'a> {
@@ -275,13 +440,25 @@ impl Facts {
                 }
             }
             "custom" => self.take_custom(entry.custom_type.as_deref(), entry.data.as_ref()),
-            "model_usage" if entry.purpose.as_deref() == Some("recap") => {
-                let reply = entry.completion.and_then(|c| c.reply).unwrap_or_default();
-                if !reply.trim().is_empty() {
-                    self.recap = Some(Stamped {
-                        text: reply.trim().to_owned(),
-                        at: entry.timestamp,
-                    });
+            "model_usage" => {
+                if let Some(usage) = &entry.usage {
+                    self.add_spend(
+                        at.at,
+                        entry.provider.as_deref(),
+                        entry.model.as_deref(),
+                        &omp_tally(usage),
+                    );
+                }
+
+                if entry.purpose.as_deref() == Some("recap") {
+                    let reply = entry.completion.and_then(|c| c.reply).unwrap_or_default();
+
+                    if !reply.trim().is_empty() {
+                        self.recap = Some(Stamped {
+                            text: reply.trim().to_owned(),
+                            at: entry.timestamp,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -296,12 +473,15 @@ impl Facts {
             }
             "assistant" => {
                 let stop_reason = message.stop_reason.clone().unwrap_or_default();
+                let mut reply = String::new();
+
                 if let RawContent::Blocks(blocks) = &message.content {
                     for block in blocks {
                         match block.kind.as_str() {
                             "text" => {
                                 let text = block.text.as_deref().unwrap_or_default();
                                 self.ingest_assistant_text(text, at);
+                                push_line(&mut reply, text);
                             }
                             "toolCall" => {
                                 let id = block.id.as_deref().unwrap_or_default();
@@ -323,10 +503,41 @@ impl Facts {
                 } else {
                     for text in message.content.texts() {
                         self.take_text(text, EdgeKind::Mentioned, at);
+                        push_line(&mut reply, text);
                     }
                 }
-                self.tail.last = Last::Assistant { stop_reason };
-                self.tail.exit = None;
+
+                let provider = message.provider.as_deref();
+                let model = message.model.as_deref();
+                let usage = message.usage.as_ref().map(omp_tally);
+
+                if let Some(tally) = &usage {
+                    self.add_spend(at.at, provider, model, tally);
+                }
+
+                self.set_model(provider, model);
+                let failure = if stop_reason == "error" {
+                    Some((
+                        message
+                            .error_status
+                            .as_ref()
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|status| u16::try_from(status).ok()),
+                        failure_message(message.error_message.as_deref().unwrap_or_default()),
+                    ))
+                } else if usage.is_some_and(|tally| tally.output == 0) {
+                    banner_failure(&reply)
+                } else {
+                    None
+                };
+                let failure = failure.map(|(status, text)| TurnFailure {
+                    provider: provider.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    status,
+                    message: text,
+                    entry: at.entry(),
+                });
+                self.finish_reply(stop_reason, &reply, failure, at);
             }
             "toolResult" => {
                 let call_id = message.tool_call_id.as_deref().unwrap_or_default();
@@ -384,7 +595,131 @@ impl Facts {
         }
         self.last_user_at = at.at.map(str::to_owned);
         self.tail.last = Last::User;
+        self.clear_turn_end();
+    }
+
+    /// Ends a reply read at `at`: `text` is all of its text, whose last line
+    /// may ask the user something, and `failure` the error it ended in.
+    pub(crate) fn finish_reply(
+        &mut self,
+        stop_reason: String,
+        text: &str,
+        failure: Option<TurnFailure>,
+        at: &Place<'_>,
+    ) {
+        self.tail.question =
+            if failure.is_none() && stop_reason == "stop" && self.tail.pending_tools.is_empty() {
+                trailing_question(text).map(|text| TurnQuestion {
+                    text,
+                    entry: at.entry(),
+                })
+            } else {
+                None
+            };
+        self.tail.failure = failure;
+        self.end_turn(stop_reason, at);
+    }
+
+    /// Marks the turn ended at `at` without a reply of its own, as Codex's
+    /// `task_complete` and `turn_aborted` events do. The reply's question
+    /// and failure stand.
+    pub(crate) fn end_turn(&mut self, stop_reason: String, at: &Place<'_>) {
+        self.tail.last = Last::Assistant { stop_reason };
+        self.tail.reply = Some(at.entry());
         self.tail.exit = None;
+    }
+
+    fn clear_turn_end(&mut self) {
+        self.tail.exit = None;
+        self.tail.reply = None;
+        self.tail.failure = None;
+        self.tail.question = None;
+    }
+
+    /// Records an error the harness writes as its own entry rather than as
+    /// the end of a reply.
+    pub(crate) fn record_failure(&mut self, failure: TurnFailure) {
+        self.tail.failure = Some(failure);
+        self.tail.question = None;
+    }
+
+    pub(crate) fn set_model(&mut self, provider: Option<&str>, model: Option<&str>) {
+        for (slot, value) in [(&mut self.provider, provider), (&mut self.model, model)] {
+            if let Some(value) = value
+                && slot.as_deref() != Some(value)
+            {
+                *slot = Some(value.to_owned());
+            }
+        }
+    }
+
+    /// Adds one call's tokens and cost to the day of `at`.
+    pub(crate) fn add_spend(
+        &mut self,
+        at: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        tally: &Tally,
+    ) {
+        self.spend
+            .add(at.and_then(hour_start), provider, model, tally);
+    }
+
+    /// Adds the usage of reply `id`. An entry that repeats the reply's
+    /// usage adds only what grew since, and no call.
+    pub(crate) fn add_reply_spend(
+        &mut self,
+        id: &str,
+        at: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        tally: Tally,
+    ) {
+        let added = match &self.last_reply {
+            Some(last) if last.id == id => tally.since(&last.tally).filter(Tally::has_tokens),
+            _ => Some(tally),
+        };
+
+        if let Some(added) = added {
+            self.add_spend(at, provider, model, &added);
+        }
+
+        match &mut self.last_reply {
+            Some(last) if last.id == id => last.tally = tally,
+            _ => {
+                self.last_reply = Some(ReplyUsage {
+                    id: id.to_owned(),
+                    tally,
+                });
+            }
+        }
+    }
+
+    /// Adds what a running total of uncosted tokens grew by, as one call of
+    /// the current provider and model. A total lower than the last one
+    /// starts a new count.
+    pub(crate) fn add_running_spend(&mut self, at: Option<&str>, total: Tally) {
+        let grown = self
+            .running_total
+            .and_then(|last| total.since(&last))
+            .unwrap_or(total);
+
+        if grown.has_tokens() {
+            let call = Tally::uncosted(
+                grown.input,
+                grown.output,
+                grown.cache_read,
+                grown.cache_write,
+            );
+            self.spend.add(
+                at.and_then(hour_start),
+                self.provider.as_deref(),
+                self.model.as_deref(),
+                &call,
+            );
+        }
+
+        self.running_total = Some(total);
     }
 
     pub(crate) fn ingest_assistant_text(&mut self, text: &str, at: &Place<'_>) {
@@ -448,7 +783,7 @@ impl Facts {
             }
         }
         self.tail.last = Last::ToolResult;
-        self.tail.exit = None;
+        self.clear_turn_end();
     }
 
     pub(crate) fn take_tool_call(
@@ -633,12 +968,244 @@ pub(crate) struct Place<'a> {
     pub(crate) at: Option<&'a str>,
 }
 
+impl Place<'_> {
+    pub(crate) fn entry(&self) -> EntryRef {
+        EntryRef {
+            entry_id: self.entry_id.to_owned(),
+            at: self.at.map(str::to_owned),
+        }
+    }
+}
+
 /// Cuts `text` to at most `max` characters.
 pub fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => text[..end].to_owned(),
         None => text.to_owned(),
     }
+}
+
+fn push_line(into: &mut String, text: &str) {
+    if !into.is_empty() {
+        into.push('\n');
+    }
+
+    into.push_str(text);
+}
+
+/// `text` with each run of whitespace, newlines included, as one space,
+/// clipped to `max` characters.
+pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let mut line = String::new();
+
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+
+        line.push_str(word);
+
+        if line.len() >= max * 4 {
+            break;
+        }
+    }
+
+    clip(&line, max)
+}
+
+/// A failed call's error for one line. Providers wrap the useful sentence
+/// in a JSON body (`429 {"type":"error","error":{"message":…}}`) or an HTML
+/// page, so the sentence is taken from inside when it can be found.
+pub(crate) fn failure_message(raw: &str) -> String {
+    let from_json = || {
+        let start = raw.find('{')?;
+        let body = serde_json::Deserializer::from_str(&raw[start..])
+            .into_iter::<serde_json::Value>()
+            .next()?
+            .ok()?;
+        let text = body
+            .pointer("/error/message")
+            .or_else(|| body.get("message"))
+            .or_else(|| body.get("detail"))?
+            .as_str()?;
+
+        Some(text.to_owned())
+    };
+    let from_html = || {
+        if !raw.trim_start().starts_with('<') {
+            return None;
+        }
+
+        ["title", "h1"].into_iter().find_map(|tag| {
+            let open = raw.find(&format!("<{tag}"))?;
+            let inner_start = open + raw[open..].find('>')? + 1;
+            let inner_end = inner_start + raw[inner_start..].find(&format!("</{tag}>"))?;
+            let inner = raw[inner_start..inner_end].trim();
+            (!inner.is_empty()).then(|| inner.to_owned())
+        })
+    };
+
+    match from_json().or_else(from_html) {
+        Some(text) => one_line(&text, FAILURE_CHARS),
+        None => one_line(raw, FAILURE_CHARS),
+    }
+}
+
+/// The status and message of a reply that is only a warning banner. The
+/// Antigravity CLI through ACP reports a failed call as reply text, such as
+/// `⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted …` or
+/// `⚠ Verification Required`, with a normal stop; the caller checks that the
+/// reply produced no output tokens. After retries the text holds one banner
+/// per attempt, and the last one stands.
+fn banner_failure(text: &str) -> Option<(Option<u16>, String)> {
+    let mut last = None;
+
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        last = Some(line.strip_prefix('⚠')?.trim_start());
+    }
+
+    let banner = last?;
+    let status = banner.split_once("(code ").and_then(|(_, rest)| {
+        let (digits, _) = rest.split_once(')')?;
+        digits.parse::<u16>().ok()
+    });
+
+    Some((status, one_line(banner, FAILURE_CHARS)))
+}
+
+/// The final line of `text`, clipped, when it asks the user something: it is
+/// outside a code fence and, past trailing emphasis, backticks, quotes and
+/// closing brackets, ends in `?`.
+///
+/// This is a heuristic for an agent asking in plain text. It misses a
+/// question followed by a closing remark or asked without a question mark,
+/// and takes a rhetorical question or a quoted one for a real one. A reply
+/// that ends in a fenced block ends in code, even when the code ends in `?`.
+fn trailing_question(text: &str) -> Option<String> {
+    let mut fenced = false;
+    let mut last = None;
+
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            last = None;
+        } else if !line.is_empty() {
+            last = (!fenced).then_some(line);
+        }
+    }
+
+    let line = last?;
+    let bare = line.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '*' | '_' | '`' | ')' | ']' | '"' | '\'' | '”' | '’' | '»'
+            )
+    });
+
+    (bare.ends_with('?') || bare.ends_with('？')).then(|| clip(line, QUESTION_CHARS))
+}
+
+/// The tally of one omp call from its recorded `usage`.
+fn omp_tally(usage: &serde_json::Value) -> Tally {
+    let count = |name: &str| {
+        usage
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let cost = usage
+        .pointer("/cost/total")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
+        .map(|dollars| (dollars * 1e6).round() as u64);
+
+    Tally {
+        calls: 1,
+        uncosted: u32::from(cost.is_none()),
+        input: count("input"),
+        output: count("output"),
+        cache_read: count("cacheRead"),
+        cache_write: count("cacheWrite"),
+        cost_micros: cost.unwrap_or(0),
+    }
+}
+
+/// The start of the UTC hour of an RFC 3339 timestamp, in Unix seconds. A
+/// timestamp without a zone names no hour.
+fn hour_start(timestamp: &str) -> Option<i64> {
+    let digits = |text: Option<&str>| -> Option<i64> {
+        let text = text?;
+
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let bytes = timestamp.as_bytes();
+
+    if !matches!(
+        bytes.get(..17)?,
+        [
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            b'T' | b't' | b' ',
+            _,
+            _,
+            b':',
+            _,
+            _,
+            b':'
+        ]
+    ) {
+        return None;
+    }
+
+    let (month, day) = (digits(timestamp.get(5..7))?, digits(timestamp.get(8..10))?);
+    let (hour, minute) = (
+        digits(timestamp.get(11..13))?,
+        digits(timestamp.get(14..16))?,
+    );
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+
+    let days = days_from_civil(digits(timestamp.get(..4))?, month, day);
+    let local_minute = hour * 60 + minute;
+    let offset_minutes = if timestamp.ends_with(['Z', 'z']) {
+        0
+    } else {
+        let zone = timestamp.get(timestamp.len().checked_sub(6)?..)?;
+        let sign = match zone.as_bytes() {
+            [b'+', _, _, b':', _, _] => 1,
+            [b'-', _, _, b':', _, _] => -1,
+            _ => return None,
+        };
+
+        sign * (digits(zone.get(1..3))? * 60 + digits(zone.get(4..6))?)
+    };
+    let minute = days * 24 * 60 + local_minute - offset_minutes;
+    Some(minute.div_euclid(60) * 3600)
+}
+
+// Howard Hinnant's `days_from_civil`: days since 1970-01-01 in the
+// proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn shell_quote_arg(arg: &str) -> String {
@@ -955,6 +1522,9 @@ pub(crate) struct RawEntry {
     data: Option<serde_json::Value>,
     purpose: Option<String>,
     completion: Option<RawCompletion>,
+    provider: Option<String>,
+    model: Option<String>,
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -973,6 +1543,12 @@ pub(crate) struct RawMessage {
     pub(crate) stop_reason: Option<String>,
     #[serde(default)]
     pub(crate) is_error: bool,
+    provider: Option<String>,
+    model: Option<String>,
+    // Read leniently: an unexpected shape must not cost the whole message.
+    usage: Option<serde_json::Value>,
+    error_message: Option<String>,
+    error_status: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1060,7 +1636,22 @@ mod tests {
 
     fn random_line(rng: &mut Rng, n: usize) -> String {
         let url = format!("https://github.com/acme/widgets/pull/{}", rng.next(6));
-        let entry = match rng.next(8) {
+        let at = format!(
+            "2026-01-0{}T{:02}:00:{:02}.000Z",
+            1 + rng.next(3),
+            rng.next(24),
+            n % 60
+        );
+        let usage = |rng: &mut Rng| {
+            let cost = (rng.next(3) > 0).then(|| json!({"total": rng.next(1000) as f64 / 7e5}));
+
+            json!({"input": rng.next(100), "output": rng.next(3), "cacheRead": rng.next(50),
+                "cacheWrite": rng.next(9), "cost": cost})
+        };
+        let model = ["claude-a", "gpt-b"][rng.next(2)];
+        let status = (rng.next(2) == 0).then_some(429);
+        let text = ["Shall I merge it?", "```\nwhy?\n```", "Done."][rng.next(3)];
+        let entry = match rng.next(12) {
             0 => {
                 json!({"type": "message", "id": format!("u{n}"), "timestamp": format!("2026-01-01T00:00:{:02}.000Z", n % 60),
                 "message": {"role": "user", "content": format!("look at {url} please")}})
@@ -1083,6 +1674,20 @@ mod tests {
                 "timestamp": "2026-01-01T00:00:30.000Z", "completion": {"reply": format!("recap {n}")}}),
             6 => {
                 json!({"type": "custom", "id": format!("e{n}"), "customType": "session_exit", "data": {"kind": "signal"}})
+            }
+            7 => json!({"type": "message", "id": format!("f{n}"), "timestamp": at,
+                "message": {"role": "assistant", "stopReason": "error", "provider": "p", "model": model,
+                    "errorStatus": status, "usage": usage(rng),
+                    "errorMessage": "429 {\"error\":{\"message\":\"slow\ndown\"}}", "content": []}}),
+            8 => json!({"type": "message", "id": format!("q{n}"), "timestamp": at,
+                "message": {"role": "assistant", "stopReason": "stop", "provider": "p", "model": model,
+                    "usage": usage(rng), "content": [{"type": "text", "text": text}]}}),
+            9 => json!({"type": "message", "id": format!("b{n}"), "timestamp": at,
+                "message": {"role": "assistant", "stopReason": "stop", "provider": "antigravity-cli", "model": model,
+                    "usage": usage(rng), "content": [{"type": "text", "text": "\n⚠ RESOURCE_EXHAUSTED (code 429): out.\n"}]}}),
+            10 => {
+                json!({"type": "model_usage", "id": format!("m{n}"), "timestamp": at, "purpose": "title",
+                "provider": "p", "model": model, "usage": usage(rng)})
             }
             _ => return "{not json".to_owned(),
         };
@@ -1123,6 +1728,271 @@ mod tests {
             assert_eq!(facts.unwrap(), full);
             assert_eq!(full.cursor.offset, bytes.len() as u64);
         }
+    }
+
+    fn scan_lines(lines: &[serde_json::Value]) -> Facts {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let ctx = Context {
+            default_repo: None,
+            human: true,
+            cwd: "/w",
+        };
+
+        scan(&path, None, &ctx).unwrap()
+    }
+
+    fn user(id: &str) -> serde_json::Value {
+        json!({"type": "message", "id": id, "timestamp": "2026-03-01T10:00:00.000Z",
+            "message": {"role": "user", "content": "go on"}})
+    }
+
+    fn reply(id: &str, text: &str) -> serde_json::Value {
+        json!({"type": "message", "id": id, "timestamp": "2026-03-01T10:01:00.000Z",
+            "message": {"role": "assistant", "stopReason": "stop", "provider": "anthropic",
+                "model": "claude-opus-5-5", "content": [{"type": "text", "text": text}],
+                "usage": {"input": 4, "output": 30, "cacheRead": 100, "cacheWrite": 0,
+                    "cost": {"total": 0.0012}}}})
+    }
+
+    fn rate_limited(id: &str) -> serde_json::Value {
+        json!({"type": "message", "id": id, "timestamp": "2026-03-01T10:02:00.000Z",
+            "message": {"role": "assistant", "stopReason": "error", "provider": "anthropic",
+                "model": "claude-opus-5-5", "errorStatus": 429, "errorId": 7, "content": [],
+                "errorMessage": "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed\\nyour rate limit.\"}} retry-after-ms=95000",
+                "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                    "cost": {"total": 0}}}})
+    }
+
+    fn entry(id: &str, at: &str) -> EntryRef {
+        EntryRef {
+            entry_id: id.to_owned(),
+            at: Some(at.to_owned()),
+        }
+    }
+
+    #[test]
+    fn an_error_that_ends_the_transcript_is_the_turns_failure() {
+        let facts = scan_lines(&[user("u1"), rate_limited("e1")]);
+        assert_eq!(
+            facts.tail.failure,
+            Some(TurnFailure {
+                provider: Some("anthropic".to_owned()),
+                model: Some("claude-opus-5-5".to_owned()),
+                status: Some(429),
+                message: "This request would exceed your rate limit.".to_owned(),
+                entry: entry("e1", "2026-03-01T10:02:00.000Z"),
+            })
+        );
+        assert_eq!(facts.tail.question, None);
+    }
+
+    #[test]
+    fn an_error_followed_by_a_reply_tool_result_or_prompt_is_recovered() {
+        let tool_result = json!({"type": "message", "id": "r1", "message": {"role": "toolResult",
+            "toolCallId": "c1", "content": [{"type": "text", "text": "ok"}]}});
+
+        for after in [reply("a2", "Done."), tool_result, user("u2")] {
+            let facts = scan_lines(&[user("u1"), rate_limited("e1"), after.clone()]);
+            assert_eq!(facts.tail.failure, None, "after {after}");
+        }
+    }
+
+    #[test]
+    fn an_antigravity_warning_banner_with_no_output_is_a_failure() {
+        let banner = |text: &str, output: u64| {
+            json!({"type": "message", "id": "b1", "timestamp": "2026-03-01T10:03:00.000Z",
+                "message": {"role": "assistant", "stopReason": "stop", "api": "antigravity-acp",
+                    "provider": "antigravity-cli", "model": "gemini-4", "content": [{"type": "text", "text": text}],
+                    "usage": {"input": 0, "output": output, "cacheRead": 0, "cacheWrite": 0,
+                        "cost": {"total": 0}}}})
+        };
+        let facts = scan_lines(&[
+            user("u1"),
+            banner(
+                "\n⚠ API error (attempt 1): UNAVAILABLE (code 503): busy.\n\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n",
+                0,
+            ),
+        ]);
+        let failure = facts.tail.failure.unwrap();
+        assert_eq!(failure.status, Some(429));
+        assert_eq!(
+            failure.message,
+            "RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
+        );
+        assert_eq!(failure.provider.as_deref(), Some("antigravity-cli"));
+
+        let verify = scan_lines(&[user("u1"), banner("\n⚠ Verification Required\n", 0)]);
+        assert_eq!(
+            verify.tail.failure.map(|f| (f.status, f.message)),
+            Some((None, "Verification Required".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_reply_that_is_not_only_a_banner_or_has_output_is_no_failure() {
+        let with = |text: &str, output: u64| {
+            json!({"type": "message", "id": "a1", "message": {"role": "assistant",
+                "stopReason": "stop", "content": [{"type": "text", "text": text}],
+                "usage": {"input": 9, "output": output, "cost": {"total": 0.001}}}})
+        };
+
+        for (text, output) in [
+            (
+                "⚠ RESOURCE_EXHAUSTED (code 429): quota.\nI will wait and retry.",
+                0,
+            ),
+            ("⚠ RESOURCE_EXHAUSTED (code 429): quota.", 12),
+            ("All tests pass.", 0),
+        ] {
+            let facts = scan_lines(&[user("u1"), with(text, output)]);
+            assert_eq!(facts.tail.failure, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_reply_ending_on_a_question_line_asks_the_user() {
+        let asked = scan_lines(&[
+            user("u1"),
+            reply(
+                "a1",
+                "I rebased the branch.\n\nShould I **force-push** it now?**\n\n",
+            ),
+        ]);
+        assert_eq!(
+            asked.tail.question,
+            Some(TurnQuestion {
+                text: "Should I **force-push** it now?**".to_owned(),
+                entry: entry("a1", "2026-03-01T10:01:00.000Z"),
+            })
+        );
+        assert_eq!(
+            scan_lines(&[
+                user("u1"),
+                reply("a1", "Want me to open the PR (`gh pr create`?)")
+            ])
+            .tail
+            .question
+            .map(|q| q.text),
+            Some("Want me to open the PR (`gh pr create`?)".to_owned())
+        );
+
+        for text in [
+            "Is it fixed? Yes: the test passes.",
+            "Here is the check:\n```sh\n[ -f x ] && echo ok?\n```",
+            "Unclosed block:\n```\nwhat?",
+        ] {
+            let facts = scan_lines(&[user("u1"), reply("a1", text)]);
+            assert_eq!(facts.tail.question, None, "{text}");
+        }
+
+        // A question asked beside a tool call is not where the turn ended.
+        let calling = json!({"type": "message", "id": "a2", "message": {"role": "assistant",
+            "stopReason": "toolUse", "content": [{"type": "text", "text": "Which one?"},
+            {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "ls"}}]}});
+        assert_eq!(scan_lines(&[user("u1"), calling]).tail.question, None);
+        let answered = scan_lines(&[user("u1"), reply("a1", "Merge it?"), user("u2")]);
+        assert_eq!(answered.tail.question, None);
+    }
+
+    #[test]
+    fn the_finished_turn_is_keyed_by_its_reply_not_by_side_records_after_it() {
+        let recap = json!({"type": "model_usage", "id": "m1", "timestamp": "2026-03-01T10:05:00.000Z",
+            "purpose": "recap", "provider": "anthropic", "model": "claude-opus-5-5",
+            "usage": {"input": 1, "output": 1, "cost": {"total": 0.0001}}});
+        let facts = scan_lines(&[user("u1"), reply("a1", "Done."), recap]);
+        assert_eq!(
+            facts.tail.reply,
+            Some(entry("a1", "2026-03-01T10:01:00.000Z"))
+        );
+        assert_eq!(scan_lines(&[user("u1")]).tail.reply, None);
+    }
+
+    #[test]
+    fn spend_sums_replies_and_side_calls_by_utc_hour_provider_and_model() {
+        let side = |id: &str, at: &str, model: &str, cost: serde_json::Value| {
+            json!({"type": "model_usage", "id": id, "timestamp": at, "purpose": "title",
+                "provider": "anthropic", "model": model,
+                "usage": {"input": 10, "output": 2, "cacheRead": 0, "cacheWrite": 5, "cost": cost}})
+        };
+        let facts = scan_lines(&[
+            user("u1"),
+            reply("a1", "One."),
+            reply("a2", "Two."),
+            side(
+                "m1",
+                "2026-03-01T10:30:00.000Z",
+                "claude-opus-5-5",
+                json!({"total": 0.0000004}),
+            ),
+            // 08:30 in Tokyo is 23:30 the previous day in UTC.
+            side(
+                "m2",
+                "2026-03-02T08:30:00+09:00",
+                "claude-haiku",
+                json!({"total": 0.25}),
+            ),
+            // No cost recorded: the tokens count, the cost is unknown.
+            side(
+                "m3",
+                "2026-03-02T00:10:00.000Z",
+                "claude-haiku",
+                json!(null),
+            ),
+        ]);
+        let row = |hour: i64, model: &str, tally: Tally| SpendRow {
+            hour: Some(hour),
+            provider: Some("anthropic".to_owned()),
+            model: Some(model.to_owned()),
+            tally,
+        };
+        // 2026-03-01T10:00Z, 2026-03-01T23:00Z and 2026-03-02T00:00Z.
+        assert_eq!(
+            facts.spend.rows,
+            [
+                row(
+                    1_772_359_200,
+                    "claude-opus-5-5",
+                    Tally {
+                        calls: 3,
+                        uncosted: 0,
+                        input: 18,
+                        output: 62,
+                        cache_read: 200,
+                        cache_write: 5,
+                        cost_micros: 2_400,
+                    }
+                ),
+                row(
+                    1_772_406_000,
+                    "claude-haiku",
+                    Tally {
+                        calls: 1,
+                        uncosted: 0,
+                        input: 10,
+                        output: 2,
+                        cache_read: 0,
+                        cache_write: 5,
+                        cost_micros: 250_000,
+                    }
+                ),
+                row(
+                    1_772_409_600,
+                    "claude-haiku",
+                    Tally {
+                        calls: 1,
+                        uncosted: 1,
+                        input: 10,
+                        output: 2,
+                        cache_read: 0,
+                        cache_write: 5,
+                        cost_micros: 0,
+                    }
+                ),
+            ]
+        );
     }
 
     #[test]

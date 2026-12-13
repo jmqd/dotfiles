@@ -23,11 +23,16 @@ use crate::conversation::{
 use crate::object::hex;
 use crate::run::run;
 use crate::transcript::{
-    Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Last, Line, Place, Sighting,
-    cap_entry_text, clip, full_cursor, read_line, scan_jsonl,
+    Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Line, Place, Sighting, Tally,
+    TurnFailure, cap_entry_text, clip, failure_message, full_cursor, read_line, scan_jsonl,
 };
 
 const HEAD_LIMIT: u64 = 2 << 20;
+/// Providers named in spend and failures, after omp's names where it has
+/// one.
+const CLAUDE_PROVIDER: &str = "anthropic";
+const AGY_PROVIDER: &str = "antigravity-cli";
+const GEMINI_PROVIDER: &str = "google-gemini-cli";
 const HEAD_LINES: usize = 64;
 /// Bytes read from the end of a non-omp JSONL transcript at first, doubled
 /// until enough complete turns are gathered.
@@ -850,13 +855,42 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                 "tool_use" => "toolUse".to_owned(),
                 other => other.to_owned(),
             };
+            // Claude Code names this model for the replies it makes up
+            // itself, such as API errors.
+            let model = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| *model != "<synthetic>");
+
+            if let (Some(model), Some(id), Some(usage)) = (
+                model,
+                msg.get("id").and_then(Value::as_str),
+                msg.get("usage"),
+            ) {
+                let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+                let tally = Tally::uncosted(
+                    count("input_tokens"),
+                    count("output_tokens"),
+                    count("cache_read_input_tokens"),
+                    count("cache_creation_input_tokens"),
+                );
+                facts.add_reply_spend(id, at_ts, Some(CLAUDE_PROVIDER), Some(model), tally);
+            }
+
+            if model.is_some() {
+                facts.set_model(Some(CLAUDE_PROVIDER), model);
+            }
+
             let mut saw_tool_use = false;
+            let mut reply = Vec::new();
+
             if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                 for block in blocks {
                     match block.get("type").and_then(Value::as_str) {
                         Some("text") => {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
                                 facts.ingest_assistant_text(text, &place);
+                                reply.push(text);
                             }
                         }
                         Some("tool_use") => {
@@ -892,10 +926,29 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
             } else {
                 stop_reason
             };
-            facts.tail.last = Last::Assistant {
-                stop_reason: effective_stop,
-            };
-            facts.tail.exit = None;
+            let reply = reply.join("\n");
+            let failure = (val.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true))
+                .then(|| {
+                    let code = val.get("error").and_then(Value::as_str);
+                    // Claude Code words an HTTP failure `API Error: 529 {…}`.
+                    let status = reply
+                        .trim_start()
+                        .strip_prefix("API Error: ")
+                        .and_then(|rest| rest.get(..3))
+                        .and_then(|digits| digits.parse::<u16>().ok());
+
+                    TurnFailure {
+                        provider: Some(CLAUDE_PROVIDER.to_owned()),
+                        model: facts.model.clone(),
+                        status,
+                        message: match (reply.trim(), code) {
+                            ("", Some(code)) => code.to_owned(),
+                            (text, _) => failure_message(text),
+                        },
+                        entry: place.entry(),
+                    }
+                });
+            facts.finish_reply(effective_stop, &reply, failure, &place);
         }
         "custom-title" => {
             if let Some(title) = val.get("customTitle").and_then(Value::as_str)
@@ -941,9 +994,14 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
             }
         }
         "PLANNER_RESPONSE" => {
-            if let Some(content) = val.get("content").and_then(Value::as_str) {
-                facts.ingest_assistant_text(content, &place);
-            }
+            let model = val.get("model").and_then(Value::as_str);
+            agy_spend(facts, &val, at_ts, model);
+            facts.set_model(Some(AGY_PROVIDER), model);
+            let content = val
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            facts.ingest_assistant_text(content, &place);
             let calls = val
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -963,8 +1021,25 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                 facts.take_tool_call(&id, name, &agy_args(call), &place, ctx);
             }
             let stop_reason = if calls.is_empty() { "stop" } else { "toolUse" }.to_owned();
-            facts.tail.last = Last::Assistant { stop_reason };
-            facts.tail.exit = None;
+            facts.finish_reply(stop_reason, content, None, &place);
+        }
+        // A compaction is a model call of its own.
+        "CHECKPOINT" => agy_spend(facts, &val, at_ts, facts.model.clone().as_deref()),
+        // A failed call, often one attempt of several; a later reply or
+        // tool result clears it.
+        "ERROR_MESSAGE" => {
+            let error = val.get("error").and_then(Value::as_str).unwrap_or_default();
+            let status = error.split_once("(code ").and_then(|(_, rest)| {
+                let (digits, _) = rest.split_once(')')?;
+                digits.parse::<u16>().ok()
+            });
+            facts.record_failure(TurnFailure {
+                provider: Some(AGY_PROVIDER.to_owned()),
+                model: facts.model.clone(),
+                status,
+                message: failure_message(error),
+                entry: place.entry(),
+            });
         }
         // Only treat GENERIC entries as tool responses when they carry an explicit
         // tool_call_id or output/result payload; lifecycle events must not pop pending tools.
@@ -1008,6 +1083,29 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
         }
         _ => {}
     }
+}
+
+/// Adds the tokens of an Antigravity step that made a model call. Its
+/// `input_tokens` leave out what was read from the cache.
+fn agy_spend(facts: &mut Facts, val: &Value, at: Option<&str>, model: Option<&str>) {
+    let count = |name: &str| val.get(name).and_then(Value::as_u64);
+    let (input, output, cache_read) = (
+        count("input_tokens"),
+        count("output_tokens"),
+        count("cache_read_tokens"),
+    );
+
+    if input.is_none() && output.is_none() && cache_read.is_none() {
+        return;
+    }
+
+    let tally = Tally::uncosted(
+        input.unwrap_or(0),
+        output.unwrap_or(0),
+        cache_read.unwrap_or(0),
+        0,
+    );
+    facts.add_spend(at, Some(AGY_PROVIDER), model, &tally);
 }
 
 /// Whether an Antigravity `GENERIC` entry carries an actual tool result rather
@@ -1092,9 +1190,27 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
                 }
             }
             Some("gemini" | "model") => {
-                let texts = collect_value_texts(msg.get("content"));
-                if !texts.is_empty() {
-                    facts.ingest_assistant_text(&texts.join("\n"), &place);
+                let model = msg.get("model").and_then(Value::as_str);
+
+                if let Some(tokens) = msg.get("tokens") {
+                    // Gemini's prompt count includes cached and tool-use
+                    // prompt tokens; its output leaves out thoughts.
+                    let count = |name: &str| tokens.get(name).and_then(Value::as_u64).unwrap_or(0);
+                    let cached = count("cached");
+                    let tally = Tally::uncosted(
+                        (count("input") + count("tool")).saturating_sub(cached),
+                        count("output") + count("thoughts"),
+                        cached,
+                        0,
+                    );
+                    facts.add_spend(at_ts, Some(GEMINI_PROVIDER), model, &tally);
+                }
+
+                facts.set_model(Some(GEMINI_PROVIDER), model);
+                let text = collect_value_texts(msg.get("content")).join("\n");
+
+                if !text.is_empty() {
+                    facts.ingest_assistant_text(&text, &place);
                 }
                 let mut unfulfilled = false;
                 if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
@@ -1126,8 +1242,7 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
                     }
                 }
                 let stop_reason = if unfulfilled { "toolUse" } else { "stop" }.to_owned();
-                facts.tail.last = Last::Assistant { stop_reason };
-                facts.tail.exit = None;
+                facts.finish_reply(stop_reason, &text, None, &place);
             }
             _ => {}
         }
@@ -1162,13 +1277,13 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         }
                     }
                     Some("assistant") => {
-                        let texts = collect_codex_message_texts(payload.get("content"));
-                        if !texts.is_empty() {
-                            facts.ingest_assistant_text(&texts.join("\n"), &place);
+                        let text = collect_codex_message_texts(payload.get("content")).join("\n");
+
+                        if !text.is_empty() {
+                            facts.ingest_assistant_text(&text, &place);
                         }
-                        facts.tail.last = Last::Assistant {
-                            stop_reason: "stop".to_owned(),
-                        };
+
+                        facts.finish_reply("stop".to_owned(), &text, None, &place);
                     }
                     _ => {}
                 },
@@ -1187,9 +1302,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .pending_tools
                         .insert(call_id.to_owned(), name.to_owned());
                     facts.take_tool_call(call_id, name, &args, &place, ctx);
-                    facts.tail.last = Last::Assistant {
-                        stop_reason: "toolUse".to_owned(),
-                    };
+                    facts.finish_reply("toolUse".to_owned(), "", None, &place);
                 }
                 Some("custom_tool_call") => {
                     let call_id = payload
@@ -1210,9 +1323,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .pending_tools
                         .insert(call_id.to_owned(), name.to_owned());
                     facts.take_tool_call(call_id, name, &args, &place, ctx);
-                    facts.tail.last = Last::Assistant {
-                        stop_reason: "toolUse".to_owned(),
-                    };
+                    facts.finish_reply("toolUse".to_owned(), "", None, &place);
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     let call_id = payload
@@ -1227,26 +1338,48 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                 _ => {}
             }
         }
+        "session_meta" => {
+            let provider = val
+                .pointer("/payload/model_provider")
+                .and_then(Value::as_str);
+            facts.set_model(provider, None);
+        }
+        "turn_context" => {
+            let model = val.pointer("/payload/model").and_then(Value::as_str);
+            facts.set_model(None, model);
+        }
         "event_msg" => {
-            let Some(ev) = val
-                .get("payload")
-                .and_then(|p| p.get("type"))
-                .and_then(Value::as_str)
-            else {
+            let Some(payload) = val.get("payload") else {
                 return;
             };
-            match ev {
-                "task_complete" => {
+
+            match payload.get("type").and_then(Value::as_str) {
+                Some("task_complete") => {
                     facts.tail.pending_tools.clear();
-                    facts.tail.last = Last::Assistant {
-                        stop_reason: "stop".to_owned(),
-                    };
+                    facts.end_turn("stop".to_owned(), &place);
                 }
-                "turn_aborted" => {
+                Some("turn_aborted") => {
                     facts.tail.pending_tools.clear();
-                    facts.tail.last = Last::Assistant {
-                        stop_reason: "aborted".to_owned(),
+                    facts.tail.question = None;
+                    facts.end_turn("aborted".to_owned(), &place);
+                }
+                // Codex reports the session's running totals, OpenAI style:
+                // cached tokens are part of the input and reasoning part of
+                // the output.
+                Some("token_count") => {
+                    let Some(total) = payload.pointer("/info/total_token_usage") else {
+                        return;
                     };
+
+                    let count = |name: &str| total.get(name).and_then(Value::as_u64).unwrap_or(0);
+                    let cached = count("cached_input_tokens");
+                    let tally = Tally::uncosted(
+                        count("input_tokens").saturating_sub(cached),
+                        count("output_tokens"),
+                        cached,
+                        count("cache_write_input_tokens"),
+                    );
+                    facts.add_running_spend(at_ts, tally);
                 }
                 _ => {}
             }
@@ -2421,6 +2554,7 @@ fn plain_text(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::object::{EdgeKind, ObjectKey};
+    use crate::transcript::Last;
 
     #[test]
     fn harness_ids_and_resume_commands_round_trip() {
@@ -3117,6 +3251,159 @@ mod tests {
             tool_results(&conv),
             [Some("12 passed"), Some("pub fn ok() {}")]
         );
+    }
+
+    fn uncosted(calls: u32, input: u64, output: u64, cache_read: u64, cache_write: u64) -> Tally {
+        Tally {
+            calls,
+            uncosted: calls,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cost_micros: 0,
+        }
+    }
+
+    #[test]
+    fn a_claude_reply_split_into_entries_is_one_uncosted_call_and_api_errors_fail_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c1.jsonl");
+        let usage = json!({"input_tokens": 2, "output_tokens": 50, "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 30});
+        let part = |uuid: &str, block: Value| {
+            json!({"type": "assistant", "uuid": uuid, "timestamp": "2026-12-05T01:00:02Z",
+                "message": {"id": "msg_1", "model": "claude-opus-5-5", "role": "assistant",
+                    "stop_reason": "end_turn", "usage": usage, "content": [block]}})
+        };
+        let lines = [
+            json!({"type": "user", "uuid": "u1", "timestamp": "2026-12-05T01:00:00Z",
+                "message": {"role": "user", "content": "Rename it"}}),
+            part("a1", json!({"type": "thinking", "thinking": ""})),
+            part(
+                "a2",
+                json!({"type": "text", "text": "Renamed. Shall I commit?"}),
+            ),
+        ];
+        write_jsonl(&path, &lines);
+        let facts = scan(HarnessKind::Claude, &path, None, &human()).unwrap();
+        assert_eq!(facts.spend.rows.len(), 1);
+        // 2026-12-05T01:00Z.
+        assert_eq!(facts.spend.rows[0].hour, Some(1_796_432_400));
+        assert_eq!(facts.spend.rows[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(facts.spend.rows[0].tally, uncosted(1, 2, 50, 900, 30));
+        let question = facts.tail.question.clone().unwrap();
+        assert_eq!(
+            (question.text.as_str(), question.entry.entry_id.as_str()),
+            ("Renamed. Shall I commit?", "a2")
+        );
+        assert_eq!(facts.tail.reply.as_ref().unwrap().entry_id, "a2");
+
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                json!({"type": "user", "uuid": "u2", "timestamp": "2026-12-05T01:01:00Z",
+                    "message": {"role": "user", "content": "yes"}}),
+                json!({"type": "assistant", "uuid": "a3", "timestamp": "2026-12-05T01:01:01Z",
+                    "error": "authentication_failed", "isApiErrorMessage": true,
+                    "message": {"id": "synthetic-1", "model": "<synthetic>", "role": "assistant",
+                        "stop_reason": "stop_sequence",
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "content": [{"type": "text", "text": "Failed to authenticate:\nrun `claude auth login`"}]}}),
+            ),
+        );
+        let facts = scan(HarnessKind::Claude, &path, Some(facts), &human()).unwrap();
+        let failure = facts.tail.failure.clone().unwrap();
+        assert_eq!(
+            failure.message,
+            "Failed to authenticate: run `claude auth login`"
+        );
+        assert_eq!(failure.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(failure.entry.entry_id, "a3");
+        assert_eq!(facts.tail.question, None);
+        // The made-up reply is no model call.
+        assert_eq!(facts.spend.rows[0].tally, uncosted(1, 2, 50, 900, 30));
+    }
+
+    #[test]
+    fn codex_running_totals_count_each_growth_once_under_the_turns_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let total = |input: u64, cached: u64, output: u64| {
+            json!({"timestamp": "2026-03-02T15:36:00Z", "type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": input,
+                    "cached_input_tokens": cached, "output_tokens": output}}}})
+        };
+        let lines = [
+            json!({"timestamp": "2026-03-02T15:35:59Z", "type": "session_meta",
+                "payload": {"id": "x1", "cwd": "/work/proj", "model_provider": "openai"}}),
+            json!({"timestamp": "2026-03-02T15:35:59Z", "type": "turn_context",
+                "payload": {"model": "gpt-5.3-codex"}}),
+            json!({"timestamp": "2026-03-02T15:35:59Z", "type": "event_msg",
+                "payload": {"type": "token_count", "info": null}}),
+            total(8724, 6656, 361),
+            total(8724, 6656, 361),
+            total(20000, 16000, 500),
+            json!({"timestamp": "2026-03-02T15:36:30Z", "type": "response_item", "payload": {
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Added the backlog. Start on section 1?"}]}}),
+            json!({"timestamp": "2026-03-02T15:36:33Z", "type": "event_msg",
+                "payload": {"type": "task_complete"}}),
+        ];
+        let offsets = write_jsonl(&path, &lines);
+        let facts = scan(HarnessKind::Codex, &path, None, &human()).unwrap();
+        assert_eq!(facts.spend.rows.len(), 1);
+        let row = &facts.spend.rows[0];
+        assert_eq!(
+            (row.provider.as_deref(), row.model.as_deref()),
+            (Some("openai"), Some("gpt-5.3-codex"))
+        );
+        assert_eq!(row.tally, uncosted(2, 4000, 500, 16000, 0));
+        assert_eq!(
+            facts.tail.question.map(|q| q.text).as_deref(),
+            Some("Added the backlog. Start on section 1?")
+        );
+        // Codex entries have no ids; the line's offset stands in.
+        assert_eq!(
+            facts.tail.reply.map(|r| r.entry_id),
+            Some(format!("off-{}", offsets[7]))
+        );
+    }
+
+    #[test]
+    fn an_antigravity_error_step_fails_the_turn_until_a_later_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("brain/a4/.system_generated/logs/transcript.jsonl");
+        let planner = |step: u64| {
+            json!({"type": "PLANNER_RESPONSE", "step_index": step, "created_at": "2026-11-30T20:27:08Z",
+                "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 40,
+                "output_tokens": 7, "content": "Done."})
+        };
+        let lines = [
+            json!({"type": "USER_INPUT", "step_index": 0, "content": "Check"}),
+            planner(1),
+            json!({"type": "ERROR_MESSAGE", "step_index": 2, "created_at": "2026-11-30T20:46:13Z",
+                "error": "API error (attempt 1): UNAVAILABLE (code 503): No capacity available\nfor model"}),
+        ];
+        let offsets = write_jsonl(&path, &lines);
+        let facts = scan(HarnessKind::Antigravity, &path, None, &human()).unwrap();
+        let failure = facts.tail.failure.clone().unwrap();
+        assert_eq!(failure.status, Some(503));
+        assert_eq!(
+            failure.message,
+            "API error (attempt 1): UNAVAILABLE (code 503): No capacity available for model"
+        );
+        assert_eq!(failure.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(failure.entry.entry_id, format!("2:{}", offsets[2]));
+
+        append(&path, &format!("{}\n", planner(3)));
+        let facts = scan(HarnessKind::Antigravity, &path, Some(facts), &human()).unwrap();
+        assert_eq!(facts.tail.failure, None);
+        assert_eq!(facts.spend.rows.len(), 1);
+        assert_eq!(facts.spend.rows[0].tally, uncosted(2, 200, 14, 80, 0));
     }
 
     #[test]
