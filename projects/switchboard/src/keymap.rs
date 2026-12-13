@@ -191,14 +191,8 @@ mod tests {
             hjkl.normal.get("i").map(String::as_str),
             Some("mode.insert")
         );
-        assert_eq!(
-            hjkl.normal.get(".").map(String::as_str),
-            Some("entity.act")
-        );
-        assert_eq!(
-            hjkl.leader.get(".").map(String::as_str),
-            Some("entity.act")
-        );
+        assert_eq!(hjkl.normal.get(".").map(String::as_str), Some("entity.act"));
+        assert_eq!(hjkl.leader.get(".").map(String::as_str), Some("entity.act"));
         assert_eq!(
             hjkl.leader.get("n").map(String::as_str),
             Some("sidebar.inbox")
@@ -207,10 +201,7 @@ mod tests {
             hjkl.leader.get("t").map(String::as_str),
             Some("sidebar.watches")
         );
-        assert_eq!(
-            hjkl.leader.get(" ").map(String::as_str),
-            Some("picker.all")
-        );
+        assert_eq!(hjkl.leader.get(" ").map(String::as_str), Some("picker.all"));
         // `s` alone is bound to nothing: the menu waits for the key after
         // it, so `n` there is never a key of the page.
         assert_eq!(hjkl.leader.get("s"), None);

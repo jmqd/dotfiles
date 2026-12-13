@@ -724,7 +724,8 @@ mod tests {
                 summary: "Probing. Next step.".into()
             })
         );
-        let fallback = "{\"name\": \"Fix lease probe\", \"summary\": \"Probing locks. Waiting on review.\"}";
+        let fallback =
+            "{\"name\": \"Fix lease probe\", \"summary\": \"Probing locks. Waiting on review.\"}";
         assert_eq!(
             session_summary(fallback),
             Some(SessionSummary {

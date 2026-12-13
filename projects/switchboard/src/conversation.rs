@@ -935,10 +935,7 @@ mod tests {
     #[test]
     fn trailing_entry_larger_than_initial_window_still_parses() {
         let huge = "a".repeat(CHUNK as usize + 64 * 1024);
-        let lines = vec![
-            user("u1", None, "hello"),
-            says("a1", Some("u1"), &huge),
-        ];
+        let lines = vec![user("u1", None, "hello"), says("a1", Some("u1"), &huge)];
         let (_dir, path) = write(&lines);
         let page = read(&path, 10, None).unwrap();
         assert_eq!(page.turns.len(), 2);
