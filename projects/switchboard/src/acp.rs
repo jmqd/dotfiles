@@ -2311,17 +2311,19 @@ impl AcpHub {
                 peer.set_commands(&frame["commands"], CommandInfo::from_omp);
             }
             "extension_ui_request" => self.omp_dialog(peer, &frame),
+            // What omp says is passed as fields, which the log writes
+            // escaped, so a stack trace stays on the event's one line.
             "notice" if frame["level"] == "error" => tracing::warn!(
                 session = %self.session_of(peer),
-                "omp: {}",
-                frame["message"].as_str().unwrap_or_default()
+                message = frame["message"].as_str().unwrap_or_default(),
+                "omp reported an error"
             ),
             "extension_error" => tracing::warn!(
                 session = %self.session_of(peer),
                 extension = frame["extensionPath"].as_str().unwrap_or("?"),
                 event = frame["event"].as_str().unwrap_or("?"),
-                "an omp extension failed: {}",
-                frame["error"].as_str().unwrap_or_default()
+                error = frame["error"].as_str().unwrap_or_default(),
+                "an omp extension failed"
             ),
             _ => {}
         }
@@ -2394,8 +2396,9 @@ impl AcpHub {
                     hub.changed.notify_one();
                 }
                 Err(err) => tracing::warn!(
-                    "omp did not say which model it switched to: {}",
-                    err.message()
+                    session = %hub.session_of(&peer),
+                    error = err.message(),
+                    "omp did not say which model it switched to"
                 ),
             }
         });
@@ -3049,8 +3052,9 @@ async fn read_lines(
         .clear();
     for session in hub.handle_disconnect(&peer) {
         tracing::info!(
-            "{}",
-            peer.with_stderr(format!("the agent of {session} exited"))
+            session = %session,
+            stderr = peer.stderr_tail(),
+            "an agent exited"
         );
     }
 }

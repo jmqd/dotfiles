@@ -77,7 +77,7 @@ impl CommandProbe {
             .await
             .map(Arc::from)
             .map_err(|why| {
-                tracing::warn!(cwd, "cannot list omp commands: {why}");
+                tracing::warn!(cwd, error = why.as_str(), "cannot list omp commands");
                 ProbeFailed
             });
         *answer = Some(Answer {

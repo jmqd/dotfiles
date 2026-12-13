@@ -529,7 +529,10 @@ new sign-in. The database cleans itself once a day: it drops rows unused for
 file was deleted.
 Turso lets one process open the file at a time, so `switchboard dump` and
 `switchboard act` ask the daemon while it runs. On macOS the log is
-`~/Library/Logs/switchboard.log`, which launchd does not rotate.
+`~/Library/Logs/switchboard.log`, which launchd does not rotate. Each event
+is one line with a UTC timestamp, level and module. `SWITCHBOARD_LOG` takes
+a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html)
+such as `switchboard=debug`; the default is `warn,switchboard=info`.
 
 Run the tests with
 `cargo test --manifest-path projects/switchboard/Cargo.toml --locked` and

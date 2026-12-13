@@ -993,7 +993,16 @@ fn serve_refuses_a_port_that_is_taken_on_the_other_loopback_address() {
         .unwrap()
         .read_to_string(&mut why)
         .unwrap();
-    assert!(why.contains(&format!("[::1]:{port}")), "{why}");
+    // The reason is a log line with a time, so the launchd log says when.
+    let line = why
+        .lines()
+        .find(|line| line.contains(&format!("[::1]:{port}")))
+        .unwrap_or_else(|| panic!("no line names [::1]:{port}: {why}"));
+    assert!(line.contains(" ERROR switchboard: stopped"), "{line}");
+    assert!(
+        line.get(..4).is_some_and(|year| year.bytes().all(|b| b.is_ascii_digit())),
+        "{line}"
+    );
     // Nothing is left that says a daemon serves this state directory.
     assert!(!world.path("state/daemon.json").exists());
 }

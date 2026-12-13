@@ -630,6 +630,7 @@ fn config(common: Common) -> Result<Config, String> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging();
+    let serving = matches!(cli.command, Command::Serve { .. });
     let outcome = match config(cli.common) {
         Ok(cfg) => match cli.command {
             Command::Serve { port, poll_seconds } => {
@@ -645,6 +646,12 @@ async fn main() -> ExitCode {
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
+        // The daemon's log is where an operator looks for why it stopped,
+        // so that line gets a timestamp like every other.
+        Err(err) if serving => {
+            tracing::error!(error = %err, "stopped");
+            ExitCode::FAILURE
+        }
         Err(err) => {
             eprintln!("switchboard: {err}");
             ExitCode::FAILURE
@@ -652,28 +659,35 @@ async fn main() -> ExitCode {
     }
 }
 
-/// What the log shows when `SWITCHBOARD_LOG` does not say: this crate's
+/// The log filter when `SWITCHBOARD_LOG` does not name one: this crate's
 /// events from `info` up, and only warnings from the crates it uses (Turso
-/// traces its own work).
-const DEFAULT_LOG: &str = "warn,switchboard=info";
+/// traces its own work at `debug`).
+const DEFAULT_LOG_FILTER: &str = "warn,switchboard=info";
 
 /// Sends log events to stderr, one line each with a UTC timestamp, level and
 /// module, so that the daemon's log file tells when each thing happened.
-/// `SWITCHBOARD_LOG` takes an `EnvFilter` directive such as `debug` or
-/// `switchboard::engine=debug`.
+/// Text from outside the daemon goes in fields, which the log writes escaped,
+/// so an event never spills onto lines of its own. `SWITCHBOARD_LOG` takes an
+/// `EnvFilter` directive such as `switchboard=debug`; a bare `debug` also
+/// turns on Turso's tracing of each row, which is slow and large. A panic is
+/// logged as an event too.
 fn init_logging() {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
 
     let filter = match std::env::var("SWITCHBOARD_LOG") {
+        // An empty filter would turn every event off, errors included.
+        Ok(spec) if spec.trim().is_empty() => EnvFilter::new(DEFAULT_LOG_FILTER),
         Ok(spec) => EnvFilter::try_new(&spec).unwrap_or_else(|err| {
-            eprintln!("switchboard: SWITCHBOARD_LOG={spec:?} is not a log filter ({err}); using {DEFAULT_LOG:?}");
-            EnvFilter::new(DEFAULT_LOG)
+            eprintln!(
+                "switchboard: SWITCHBOARD_LOG={spec:?} is not a log filter ({err}); using {DEFAULT_LOG_FILTER:?}"
+            );
+            EnvFilter::new(DEFAULT_LOG_FILTER)
         }),
-        Err(std::env::VarError::NotPresent) => EnvFilter::new(DEFAULT_LOG),
+        Err(std::env::VarError::NotPresent) => EnvFilter::new(DEFAULT_LOG_FILTER),
         Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("switchboard: SWITCHBOARD_LOG is not UTF-8; using {DEFAULT_LOG:?}");
-            EnvFilter::new(DEFAULT_LOG)
+            eprintln!("switchboard: SWITCHBOARD_LOG is not UTF-8; using {DEFAULT_LOG_FILTER:?}");
+            EnvFilter::new(DEFAULT_LOG_FILTER)
         }
     };
     tracing_subscriber::fmt()
@@ -681,6 +695,15 @@ fn init_logging() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    std::panic::set_hook(Box::new(|info| {
+        let backtrace = std::backtrace::Backtrace::capture();
+        match backtrace.status() {
+            std::backtrace::BacktraceStatus::Captured => {
+                tracing::error!(panic = %info, backtrace = %backtrace, "panicked");
+            }
+            _ => tracing::error!(panic = %info, "panicked"),
+        }
+    }));
 }
 
 async fn daemon_request_async(
@@ -1634,7 +1657,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         servers.push(tokio::spawn(serve_on(listener, app, stopped)));
     }
     println!("listening on http://{HOST_NAME}:{port}");
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), port, "serving");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        port,
+        pid = std::process::id(),
+        "listening"
+    );
 
     let (answers, mut answered) = mpsc::channel(MODEL_CALLS);
     let (watch_tx, mut watch_rx) = mpsc::channel(16);
@@ -1705,7 +1733,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                             tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
                         });
                     }
-                    Err(err) => tracing::error!(session, target, error = %err, "cannot pin an object"),
+                    Err(err) => tracing::error!(session = %session, object = %target, error = %err, "cannot pin an object"),
                 }
             }
             Some((digest, reply)) = answered.recv() => {
@@ -1744,6 +1772,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         engine.reviews.scanned(session, key, work)
                     }
                     ReviewDone::Read { job, started_at, reading } => {
+                        log_reading(&job, &reading.outcome);
                         let now = unix_seconds();
                         let kept = engine
                             .reviews
@@ -1789,7 +1818,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     drop(reply.send(outcome));
                 }
             },
-            () = &mut shutdown => break,
+            () = &mut shutdown => {
+                tracing::info!("stopping on a signal");
+                break;
+            }
         }
     }
     actions::remove_daemon_info(&state_dir);
@@ -1797,10 +1829,31 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     acp.shutdown_all().await;
     for server in servers {
         if let Err(err) = server.await {
-            tracing::error!(error = %err, "a server task failed");
+            tracing::error!(error = %err, "a server task stopped");
         }
     }
+    tracing::info!("stopped");
     Ok(())
+}
+
+/// Logs what a leverage reading came to: with `review.auto` the daemon calls
+/// the review models on its own, and the log is where those calls show.
+fn log_reading(job: &review_queue::Job, outcome: &leverage::Outcome) {
+    let session = &job.session;
+    match outcome {
+        leverage::Outcome::Ready { report } => {
+            tracing::info!(session = %session, flags = report.flags.len(), "a leverage reading is ready");
+        }
+        leverage::Outcome::Empty => {
+            tracing::info!(session = %session, "a leverage reading found no change to read");
+        }
+        leverage::Outcome::TooLarge { bytes, limit } => {
+            tracing::info!(session = %session, bytes, limit, "a change was too large to read");
+        }
+        leverage::Outcome::Failed { why } => {
+            tracing::warn!(session = %session, error = why.as_str(), "a leverage reading failed");
+        }
+    }
 }
 
 /// Rebuilds the graph and hands it to the page.
@@ -2075,7 +2128,7 @@ fn start_reviews(
                 review_queue::scan(&tools, &snapshot, &scanned).await
             });
             let work = scan.await.unwrap_or_else(|err| {
-                tracing::error!(session, error = %err, "the scan of a session's commits stopped");
+                tracing::error!(session = %session, error = %err, "the scan of a session's commits stopped");
                 None
             });
             // The daemon may be shutting down; the scan is then not needed.
@@ -2088,6 +2141,7 @@ fn start_reviews(
     let Some(started) = engine.reviews.next_reading(&snapshot.graph.sessions, now) else {
         return false;
     };
+    tracing::info!(session = %started.job.session, "a leverage reading started");
     let done = done.clone();
     tokio::spawn(async move {
         let review_queue::Started {
@@ -2101,7 +2155,7 @@ fn start_reviews(
         // under way no other starts.
         let read = tokio::spawn(async move { readers.read(&subject, &earlier).await });
         let reading = read.await.unwrap_or_else(|err| {
-            tracing::error!(session = job.session, error = %err, "a leverage reading stopped");
+            tracing::error!(session = %job.session, error = %err, "a leverage reading stopped");
 
             leverage::Reading {
                 readers: Vec::new(),
@@ -2170,7 +2224,7 @@ fn start_watch_evals(
                 watch::WatchEvalResult::Evaluated { outcome, delivery }
             });
             let result = eval.await.unwrap_or_else(|err| {
-                tracing::error!(watch = watch_id, error = %err, "a watch evaluation stopped");
+                tracing::error!(watch = %watch_id, error = %err, "a watch evaluation stopped");
                 watch::WatchEvalResult::Aborted
             });
             drop(
@@ -2197,7 +2251,7 @@ async fn serve_on(
         })
         .await;
     if let Err(err) = served {
-        tracing::error!(error = %err, "the server stopped");
+        tracing::error!(error = %err, "the server failed");
     }
 }
 
