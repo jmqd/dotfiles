@@ -11,9 +11,8 @@ use tokio::task::JoinSet;
 
 use crate::discover;
 use crate::engine::{Trouble, unix_millis};
-use crate::github::{self, BatchResult, Discovery, LookupError};
+use crate::github::{self, BatchResult, Discovery, Lookup, LookupError};
 use crate::harness::{self, HarnessKind};
-use crate::object::ObjectKey;
 use crate::worktree;
 
 /// The programs fetches run.
@@ -88,14 +87,6 @@ pub struct LivenessReading {
     pub transcripts: HashMap<usize, Result<HashSet<PathBuf>, String>>,
 }
 
-/// One object or branch to look up.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Lookup {
-    Object(ObjectKey),
-    /// `(repository, branch)`: the branch's pull request.
-    Branch(String, String),
-}
-
 /// GitHub requests to send: the light discovery of the user's open pull
 /// requests, then lookups in requests of `batch` items, at most
 /// [`GITHUB_REQUESTS`] of them.
@@ -138,13 +129,28 @@ const BATCH_STEP: usize = 4;
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
-/// How GitHub requests have been going, and so how they are paced: a
-/// transient failure halves the batch, and every failure pauses requests
-/// for longer; a success grows the batch again.
-#[derive(Debug)]
-pub struct GitHubHealth {
-    /// Items per lookup request.
-    pub batch: usize,
+/// Which kind of GitHub request a success or failure was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitHubCall {
+    /// The light listing of the user's open pull requests.
+    Discovery,
+    /// A lookup request of `items` objects and branches.
+    Lookup { items: usize },
+}
+
+impl GitHubCall {
+    fn name(self) -> &'static str {
+        match self {
+            GitHubCall::Discovery => "discovery",
+            GitHubCall::Lookup { .. } => "lookup",
+        }
+    }
+}
+
+/// How requests of one kind have been going: every failure pauses them
+/// for longer, and a success ends the pause.
+#[derive(Debug, Default)]
+pub struct Pace {
     pub last_success: Option<SystemTime>,
     /// Requests that failed since the last that succeeded.
     pub failures: u32,
@@ -157,72 +163,43 @@ pub struct GitHubHealth {
     failing_since: Option<SystemTime>,
 }
 
-impl Default for GitHubHealth {
-    fn default() -> GitHubHealth {
-        GitHubHealth {
-            batch: FIRST_BATCH,
-            last_success: None,
-            failures: 0,
-            last_error: None,
-            retry_at: None,
-            retry_wall: None,
-            failing_since: None,
-        }
-    }
-}
-
-impl GitHubHealth {
+impl Pace {
     /// Whether a request may be sent at `now`.
     pub fn ready(&self, now: Instant) -> bool {
         self.retry_at.is_none_or(|at| now >= at)
     }
 
-    /// What the page is told while requests fail.
-    pub fn trouble(&self) -> Option<Trouble> {
+    fn trouble(&self, about: &str) -> Option<Trouble> {
         let (since, (_, error)) = self.failing_since.zip(self.last_error.as_ref())?;
 
         Some(Trouble {
             since: unix_millis(since),
             failures: self.failures,
-            error: crate::transcript::clip(error, 300),
+            error: crate::transcript::clip(&format!("{about}{error}"), 300),
             retry_at: self.retry_wall.map(unix_millis),
             last_ok: self.last_success.map(unix_millis),
         })
     }
 
-    /// Notes a request that succeeded; `lookups` when it was a lookup
-    /// request, which grows the batch.
-    pub fn succeeded(&mut self, lookups: bool) {
+    fn succeeded(&mut self, call: GitHubCall) {
         if self.failures > 0 {
             tracing::info!(
+                request = call.name(),
                 failures = self.failures,
                 error = self.last_error.as_ref().map_or("", |(_, e)| e.as_str()),
-                "GitHub lookups recovered"
+                "GitHub requests recovered"
             );
         }
 
-        self.failures = 0;
-        self.retry_at = None;
-        self.retry_wall = None;
-        self.failing_since = None;
-        self.last_success = Some(SystemTime::now());
-
-        if lookups {
-            self.batch = (self.batch + BATCH_STEP).min(MAX_BATCH);
-        }
+        *self = Pace {
+            last_success: Some(SystemTime::now()),
+            ..Pace::default()
+        };
     }
 
-    /// Notes a request that failed at `now`; `items` when it was a lookup
-    /// request of that many items, which a transient failure halves.
-    pub fn failed(&mut self, now: Instant, error: &LookupError, items: Option<usize>) {
+    /// Notes a failure at `now` and returns the pause it calls for.
+    fn failed(&mut self, now: Instant, error: &LookupError) -> Duration {
         self.failures = self.failures.saturating_add(1);
-
-        if let Some(items) = items
-            && error.is_transient()
-        {
-            self.batch = (self.batch.min(items) / 2).max(1);
-        }
-
         let pause = FIRST_BACKOFF
             .saturating_mul(1 << self.failures.saturating_sub(1).min(16))
             .min(MAX_BACKOFF);
@@ -231,14 +208,87 @@ impl GitHubHealth {
         self.retry_wall = Some(wall + pause);
         self.failing_since.get_or_insert(wall);
         self.last_error = Some((wall, error.message().to_owned()));
+
+        pause
+    }
+}
+
+/// How GitHub requests have been going, and so how they are paced.
+/// Lookups and discovery are paced apart: a discovery that gets through
+/// says nothing of lookups, which carry heavier fields. A transient
+/// lookup failure halves the batch; a lookup success grows it again.
+#[derive(Debug)]
+pub struct GitHubHealth {
+    /// Items per lookup request.
+    pub batch: usize,
+    pub lookups: Pace,
+    pub discovery: Pace,
+}
+
+impl Default for GitHubHealth {
+    fn default() -> GitHubHealth {
+        GitHubHealth {
+            batch: FIRST_BATCH,
+            lookups: Pace::default(),
+            discovery: Pace::default(),
+        }
+    }
+}
+
+impl GitHubHealth {
+    /// What the page is told while requests fail: lookups first, as titles,
+    /// states and checks go stale with them.
+    pub fn trouble(&self) -> Option<Trouble> {
+        self.lookups
+            .trouble("")
+            .or_else(|| self.discovery.trouble("Listing your open pull requests: "))
+    }
+
+    fn pace(&mut self, call: GitHubCall) -> &mut Pace {
+        match call {
+            GitHubCall::Discovery => &mut self.discovery,
+            GitHubCall::Lookup { .. } => &mut self.lookups,
+        }
+    }
+
+    /// Notes a request that succeeded.
+    pub fn succeeded(&mut self, call: GitHubCall) {
+        self.pace(call).succeeded(call);
+
+        match call {
+            GitHubCall::Lookup { .. } => {
+                self.batch = (self.batch + BATCH_STEP).min(MAX_BATCH);
+            }
+            GitHubCall::Discovery => {}
+        }
+    }
+
+    /// Notes a request that failed at `now`.
+    pub fn failed(&mut self, now: Instant, call: GitHubCall, error: &LookupError) {
+        let pause = self.pace(call).failed(now, error);
+
+        let items = match call {
+            GitHubCall::Lookup { items } => {
+                if error.is_transient() {
+                    self.batch = (self.batch.min(items) / 2).max(1);
+                }
+
+                Some(items)
+            }
+            GitHubCall::Discovery => None,
+        };
+
+        let batch = self.batch;
+        let pace = self.pace(call);
         tracing::warn!(
+            request = call.name(),
             items,
-            batch = self.batch,
-            failures = self.failures,
+            batch,
+            failures = pace.failures,
             retry_in_s = pause.as_secs(),
-            last_success = ?self.last_success,
+            last_success = ?pace.last_success,
             error = error.message(),
-            "GitHub lookup failed"
+            "a GitHub request failed"
         );
     }
 }
@@ -364,17 +414,7 @@ async fn github(tools: &Tools, request: GitHubRequest) -> GitHubReading {
         .chunks(request.batch.max(1))
         .take(GITHUB_REQUESTS)
     {
-        let mut keys = Vec::new();
-        let mut branches = Vec::new();
-
-        for lookup in chunk {
-            match lookup {
-                Lookup::Object(key) => keys.push(key.clone()),
-                Lookup::Branch(repo, branch) => branches.push((repo.clone(), branch.clone())),
-            }
-        }
-
-        match github::resolve_batch(&tools.gh, &keys, &branches).await {
+        match github::resolve_batch(&tools.gh, chunk).await {
             Ok(batch) => reading.lookups.push(Ok(batch)),
             Err(error) => {
                 reading.lookups.push(Err(Failure {
@@ -400,27 +440,56 @@ mod tests {
         let gave_out = LookupError::Transient("HTTP 502".into());
         let pauses: Vec<u64> = (0..9)
             .map(|_| {
-                health.failed(start, &gave_out, Some(health.batch));
-                health.retry_at.unwrap().duration_since(start).as_secs()
+                let items = health.batch;
+                health.failed(start, GitHubCall::Lookup { items }, &gave_out);
+                health
+                    .lookups
+                    .retry_at
+                    .unwrap()
+                    .duration_since(start)
+                    .as_secs()
             })
             .collect();
         assert_eq!(pauses, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         assert_eq!(health.batch, 1);
-        assert!(!health.ready(start + Duration::from_secs(299)));
+        assert!(!health.lookups.ready(start + Duration::from_secs(299)));
 
-        health.succeeded(true);
-        assert!(health.ready(start));
-        assert_eq!(health.failures, 0);
+        health.succeeded(GitHubCall::Lookup { items: 1 });
+        assert!(health.lookups.ready(start));
+        assert_eq!(health.lookups.failures, 0);
         assert_eq!(health.batch, 1 + BATCH_STEP);
 
         // A failure that is not GitHub giving out pauses lookups but keeps
         // the batch.
-        health.failed(
-            start,
-            &LookupError::Failed("gh: not logged in".into()),
-            Some(5),
-        );
+        let signed_out = LookupError::Failed("gh: not logged in".into());
+        health.failed(start, GitHubCall::Lookup { items: 5 }, &signed_out);
         assert_eq!(health.batch, 1 + BATCH_STEP);
-        assert!(!health.ready(start));
+        assert!(!health.lookups.ready(start));
+    }
+
+    #[test]
+    fn a_discovery_that_gets_through_does_not_end_the_pause_of_failing_lookups() {
+        let mut health = GitHubHealth::default();
+        let start = Instant::now();
+        let gave_out = LookupError::Transient("HTTP 502".into());
+
+        for _ in 0..3 {
+            health.failed(start, GitHubCall::Lookup { items: 16 }, &gave_out);
+        }
+
+        health.succeeded(GitHubCall::Discovery);
+
+        assert_eq!(health.lookups.failures, 3);
+        assert!(!health.lookups.ready(start + Duration::from_secs(19)));
+        assert!(health.lookups.ready(start + Duration::from_secs(20)));
+        assert!(health.trouble().is_some());
+
+        // And a failing discovery pauses only discovery.
+        let mut health = GitHubHealth::default();
+        health.failed(start, GitHubCall::Discovery, &gave_out);
+        assert!(health.lookups.ready(start));
+        assert!(!health.discovery.ready(start));
+        let trouble = health.trouble().unwrap();
+        assert!(trouble.error.starts_with("Listing your open pull requests"));
     }
 }

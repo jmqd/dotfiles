@@ -165,7 +165,7 @@ pub struct Candidate {
 
 /// What a candidate's file holds, as read when the graph was gathered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileFacts {
+pub struct ArtifactFile {
     /// Unix milliseconds.
     pub modified: u64,
     pub title: String,
@@ -208,7 +208,7 @@ pub fn candidates<'a>(files: impl IntoIterator<Item = &'a Path>) -> Vec<Candidat
 
 /// Reads what the graph shows of a candidate's file; `None` when it is not
 /// a file.
-pub fn read_file(candidate: &Candidate) -> Option<FileFacts> {
+pub fn stat_candidate(candidate: &Candidate) -> Option<ArtifactFile> {
     let path = Path::new(&candidate.path);
     let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
     let modified = meta
@@ -217,7 +217,7 @@ pub fn read_file(candidate: &Candidate) -> Option<FileFacts> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as u64);
 
-    Some(FileFacts {
+    Some(ArtifactFile {
         modified,
         title: extract_title(path, candidate.kind),
     })
@@ -229,7 +229,7 @@ pub fn read_file(candidate: &Candidate) -> Option<FileFacts> {
 pub fn artifacts(
     views: &[SessionView],
     candidates: &HashMap<String, Vec<Candidate>>,
-    files: &HashMap<String, FileFacts>,
+    files: &HashMap<String, ArtifactFile>,
     home: &Path,
 ) -> BTreeMap<String, ArtifactView> {
     let mut by_path: BTreeMap<&str, (ArtifactKind, BTreeSet<String>, Option<String>)> =

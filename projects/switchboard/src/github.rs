@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::object::{AnchorKind, ObjectAnchor, ObjectKey, ellipsize};
-use crate::run::run;
+use crate::run::{RunError, try_run};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,7 +102,7 @@ pub struct BatchResult {
 /// An open pull request of the user's, as the light discovery request
 /// names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Listed {
+pub struct DiscoveredPr {
     pub key: ObjectKey,
     pub updated_at: Option<String>,
 }
@@ -111,8 +111,8 @@ pub struct Listed {
 /// their review.
 #[derive(Debug, Default)]
 pub struct Discovery {
-    pub authored: Vec<Listed>,
-    pub review_requested: Vec<Listed>,
+    pub authored: Vec<DiscoveredPr>,
+    pub review_requested: Vec<DiscoveredPr>,
 }
 
 /// Why a request to GitHub taught nothing.
@@ -180,8 +180,7 @@ const COMMIT_FIELDS: &str = "__typename \
 
 /// Runs one GraphQL query and returns its `(data, top_level_errors)`.
 async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), LookupError> {
-    // A run that did not come back timed out or lost its way to GitHub.
-    let output = run(
+    let output = try_run(
         gh,
         &["api", "graphql", "-f", &format!("query={query}")],
         None,
@@ -189,19 +188,24 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), LookupE
         GRAPHQL_LIMIT,
     )
     .await
-    .map_err(LookupError::Transient)?;
+    .map_err(|err| match err {
+        // `gh` is missing: no smaller request gets through.
+        RunError::Start(why) => LookupError::Failed(why),
+        RunError::Timeout(why) | RunError::Io(why) => LookupError::Transient(why),
+    })?;
     // `gh` exits non-zero when any node failed but still prints the partial
-    // data, so the body decides. One that is not JSON is a gateway error
-    // page or a body cut short.
+    // data, so the body decides.
     let mut body: Value = serde_json::from_str(&output.stdout).map_err(|_| {
-        LookupError::Transient(format!(
-            "gh api graphql failed: {}",
-            first_line(if output.stderr.trim().is_empty() {
-                &output.stdout
-            } else {
-                &output.stderr
-            })
-        ))
+        let said = if output.stderr.trim().is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+
+        not_json(
+            &format!("gh api graphql failed: {}", first_line(said)),
+            said,
+        )
     })?;
     let errors: Vec<String> = body
         .get("errors")
@@ -228,6 +232,32 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), LookupE
                 LookupError::Failed(message)
             })
         }
+    }
+}
+
+/// Why a reply that is not JSON came: a gateway error page or a body cut
+/// short, which a smaller request may get past, unless `gh` says it is
+/// signed out.
+fn not_json(message: &str, said: &str) -> LookupError {
+    let lower = said.to_ascii_lowercase();
+    let gave_out = transient_message(&lower)
+        || ["http 5", "unexpected end", "eof"]
+            .iter()
+            .any(|word| lower.contains(word));
+    let signed_out = [
+        "gh auth login",
+        "not logged in",
+        "authentication",
+        "http 401",
+        "bad credentials",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+
+    if signed_out && !gave_out {
+        LookupError::Failed(message.to_owned())
+    } else {
+        LookupError::Transient(message.to_owned())
     }
 }
 
@@ -258,9 +288,17 @@ pub async fn discover(gh: &Path) -> Result<Discovery, LookupError> {
     }
 
     Ok(Discovery {
-        authored: parse_listed(&data["authored"]),
-        review_requested: parse_listed(&data["reviewRequested"]),
+        authored: parse_discovered(&data["authored"]),
+        review_requested: parse_discovered(&data["reviewRequested"]),
     })
+}
+
+/// One object or branch to look up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Object(ObjectKey),
+    /// `(repository, branch)`: the branch's pull request.
+    Branch(String, String),
 }
 
 enum RepoItem<'a> {
@@ -268,37 +306,30 @@ enum RepoItem<'a> {
     Branch(String, &'a str),
 }
 
-/// Looks up `keys` and `branches` (`(repo, branch)`) in one GraphQL
-/// request. Keys that are not GitHub objects are ignored. `Err` means the
-/// whole request failed and nothing was learned.
-pub async fn resolve_batch(
-    gh: &Path,
-    keys: &[ObjectKey],
-    branches: &[(String, String)],
-) -> Result<BatchResult, LookupError> {
+/// Looks up `lookups` in one GraphQL request. Keys that are not GitHub
+/// objects are ignored. `Err` means the whole request failed and nothing
+/// was learned.
+pub async fn resolve_batch(gh: &Path, lookups: &[Lookup]) -> Result<BatchResult, LookupError> {
     let mut by_repo: BTreeMap<&str, Vec<RepoItem<'_>>> = BTreeMap::new();
-    for key in keys {
-        match key {
-            ObjectKey::GitHub { repo, number } => {
-                by_repo
-                    .entry(repo.as_str())
-                    .or_default()
-                    .push(RepoItem::Object(format!("t{number}"), key));
+    let mut branches = 0;
+
+    for lookup in lookups {
+        let (repo, item) = match lookup {
+            Lookup::Object(key @ ObjectKey::GitHub { repo, number }) => {
+                (repo, RepoItem::Object(format!("t{number}"), key))
             }
-            ObjectKey::Commit { repo, sha } => {
-                by_repo
-                    .entry(repo.as_str())
-                    .or_default()
-                    .push(RepoItem::Object(format!("c{sha}"), key));
+            Lookup::Object(key @ ObjectKey::Commit { repo, sha }) => {
+                (repo, RepoItem::Object(format!("c{sha}"), key))
             }
-            ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } | ObjectKey::Link { .. } => {}
-        }
-    }
-    for (idx, (repo, branch)) in branches.iter().enumerate() {
-        by_repo
-            .entry(repo.as_str())
-            .or_default()
-            .push(RepoItem::Branch(format!("b{idx}"), branch.as_str()));
+            Lookup::Object(
+                ObjectKey::Slack { .. } | ObjectKey::SlackPaste { .. } | ObjectKey::Link { .. },
+            ) => continue,
+            Lookup::Branch(repo, branch) => {
+                branches += 1;
+                (repo, RepoItem::Branch(format!("b{}", branches - 1), branch))
+            }
+        };
+        by_repo.entry(repo.as_str()).or_default().push(item);
     }
 
     if by_repo.is_empty() {
@@ -346,11 +377,12 @@ pub async fn resolve_batch(
     let (data, errors) = graphql(gh, &query).await?;
     // If GitHub returned rate-limit / SAML / auth errors alongside all-null data,
     // fail the batch instead of caching transient errors as "not found" for 30m.
-    let transient_error = errors.iter().find(|e| {
+    let blocking_error = errors.iter().find(|e| {
         let lower = e.to_ascii_lowercase();
         transient_message(e) || lower.contains("saml") || lower.contains("sso")
     });
-    if let Some(err) = transient_error
+
+    if let Some(err) = blocking_error
         && data
             .as_object()
             .is_some_and(|obj| obj.values().all(Value::is_null))
@@ -378,7 +410,7 @@ pub async fn resolve_batch(
                 RepoItem::Object(alias, key) => {
                     let resolution = if repository.is_null() {
                         Resolution::Unresolved {
-                            reason: transient_error
+                            reason: blocking_error
                                 .cloned()
                                 .unwrap_or_else(|| "repository not found or not accessible".into()),
                         }
@@ -437,7 +469,7 @@ pub async fn resolve_batch(
     })
 }
 
-fn parse_listed(conn: &Value) -> Vec<Listed> {
+fn parse_discovered(conn: &Value) -> Vec<DiscoveredPr> {
     let Some(nodes) = conn["nodes"].as_array() else {
         return Vec::new();
     };
@@ -450,7 +482,7 @@ fn parse_listed(conn: &Value) -> Vec<Listed> {
                 .as_str()?
                 .to_ascii_lowercase();
 
-            Some(Listed {
+            Some(DiscoveredPr {
                 key: ObjectKey::GitHub { repo, number },
                 updated_at: node["updatedAt"].as_str().map(str::to_owned),
             })
@@ -829,12 +861,9 @@ mod tests {
         std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let branches = vec![
-            ("acme/widgets".into(), "feat/all-merged".into()),
-            ("acme/widgets".into(), "feat/two-open".into()),
-            ("acme/widgets".into(), "feat/closed-then-open".into()),
-        ];
-        let result = resolve_batch(&gh, &[], &branches).await.unwrap();
+        let branches = ["feat/all-merged", "feat/two-open", "feat/closed-then-open"]
+            .map(|branch| Lookup::Branch("acme/widgets".into(), branch.into()));
+        let result = resolve_batch(&gh, &branches).await.unwrap();
         let picked: Vec<(String, Option<u64>)> = result
             .branches
             .into_iter()
@@ -854,5 +883,34 @@ mod tests {
                 ("feat/closed-then-open".into(), Some(35)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_github_giving_out_is_a_transient_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lookups = [Lookup::Object(ObjectKey::GitHub {
+            repo: "acme/widgets".into(),
+            number: 1,
+        })];
+        let failure = |stderr: &str| {
+            let gh = dir.path().join("gh");
+            std::fs::write(&gh, format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n")).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            gh
+        };
+
+        let missing = dir.path().join("no-gh");
+        let err = resolve_batch(&missing, &lookups).await.unwrap_err();
+        assert!(!err.is_transient(), "{err:?}");
+
+        let signed_out = failure("To get started with GitHub CLI, please run:  gh auth login");
+        let err = resolve_batch(&signed_out, &lookups).await.unwrap_err();
+        assert!(!err.is_transient(), "{err:?}");
+
+        let gateway = failure("HTTP 502: Bad Gateway (https://api.github.com/graphql)");
+        let err = resolve_batch(&gateway, &lookups).await.unwrap_err();
+        assert!(err.is_transient(), "{err:?}");
     }
 }

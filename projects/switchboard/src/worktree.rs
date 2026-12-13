@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 
 use crate::object::hex;
 use crate::refs;
-use crate::run::{End, run, run_prefix};
+use crate::run::{End, run, run_prefix, try_run};
 use crate::transcript::clip;
 
 /// How long a sampled status of an open session's worktree is reused, and
@@ -22,6 +22,8 @@ const STATUS_TTL: Duration = Duration::from_secs(30);
 /// The same for worktrees and directories no open session is in: idle
 /// sibling worktrees and the directories of closed sessions.
 const IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long the list of an open session's sibling worktrees is reused.
+const SIBLINGS_TTL: Duration = Duration::from_secs(5 * 60);
 /// Most uncommitted paths kept per worktree, and most shown in [`WorktreeView`].
 const MAX_DIRTY_PATHS: usize = 500;
 const VIEW_DIRTY_PATHS: usize = 25;
@@ -191,16 +193,11 @@ pub struct Request {
 #[derive(Debug, Default)]
 pub struct Reading {
     pub identities: Vec<(String, Identity)>,
+    /// Directories git could not be asked about: it did not start, timed
+    /// out, or its probe stopped. They stay unidentified.
+    pub unanswered: Vec<String>,
     pub samples: Vec<(String, Sample)>,
     pub siblings: Vec<(String, Vec<String>)>,
-}
-
-impl Reading {
-    /// Whether it identified a directory, which lets the sessions in it be
-    /// scanned.
-    pub fn identified(&self) -> bool {
-        !self.identities.is_empty()
-    }
 }
 
 /// What probes of git found, kept between builds. Running git is left to
@@ -209,6 +206,9 @@ impl Reading {
 pub struct Cache {
     /// Directory -> its identity, and when it was probed.
     identities: HashMap<String, (Instant, Identity)>,
+    /// Directory -> when git last could not be asked about it, which is not
+    /// asked again for a while.
+    unanswered: HashMap<String, Instant>,
     /// Worktree root -> latest sampled status.
     samples: HashMap<String, (Instant, Sample)>,
     /// Worktree root -> paths of the repository's worktrees.
@@ -220,34 +220,51 @@ fn due(at: Instant, now: Instant, every: Duration) -> bool {
 }
 
 impl Cache {
+    /// Whether `cwd`'s identity is due at `now`, asked again after `every`
+    /// when it lacks a root or an origin.
+    fn identity_due(&self, cwd: &str, now: Instant, every: Duration) -> bool {
+        let answered = match self.identities.get(cwd) {
+            Some((at, identity)) => identity.whole() || !due(*at, now, every),
+            None => false,
+        };
+        let waiting = self
+            .unanswered
+            .get(cwd)
+            .is_some_and(|at| !due(*at, now, STATUS_TTL));
+
+        !answered && !waiting
+    }
+
     /// The probes due at `now` for the directories of open sessions (`live`)
     /// and of sessions the history shows (`closed`): identities of both,
-    /// the status of open sessions' worktrees, and their idle sibling
-    /// worktrees, which are sampled less often.
-    pub fn wants(
+    /// the status of open sessions' worktrees, and, with `siblings`, their
+    /// idle sibling worktrees, which are probed less often and at most
+    /// [`IDLE_PROBES`] at a time.
+    pub fn due(
         &self,
         now: Instant,
-        live: &BTreeSet<&str>,
-        closed: &BTreeSet<&str>,
+        live: &BTreeSet<String>,
+        closed: &BTreeSet<String>,
+        siblings: bool,
     ) -> Option<Request> {
         let mut request = Request::default();
         let mut live_roots: BTreeSet<&str> = BTreeSet::new();
 
-        for (cwd, is_live) in live.iter().map(|cwd| (*cwd, true)).chain(
+        for (cwd, is_live) in live.iter().map(|cwd| (cwd, true)).chain(
             closed
                 .iter()
                 .filter(|cwd| !live.contains(*cwd))
-                .map(|cwd| (*cwd, false)),
+                .map(|cwd| (cwd, false)),
         ) {
             let every = if is_live { STATUS_TTL } else { IDLE_TTL };
 
-            match self.identities.get(cwd) {
-                Some((at, identity)) if identity.whole() || !due(*at, now, every) => {
-                    if is_live && let Some(root) = identity.root.as_deref() {
-                        live_roots.insert(root);
-                    }
-                }
-                Some(_) | None => request.identify.push((cwd.to_owned(), is_live)),
+            if self.identity_due(cwd, now, every) {
+                request.identify.push((cwd.clone(), is_live));
+            } else if is_live
+                && let Some((_, identity)) = self.identities.get(cwd)
+                && let Some(root) = identity.root.as_deref()
+            {
+                live_roots.insert(root);
             }
         }
 
@@ -262,9 +279,13 @@ impl Cache {
                 request.sample.push((*root).to_owned());
             }
 
+            if !siblings {
+                continue;
+            }
+
             match self.siblings.get(*root) {
                 Some((at, paths)) => {
-                    if due(*at, now, IDLE_TTL) {
+                    if due(*at, now, SIBLINGS_TTL) {
                         request.list.push((*root).to_owned());
                     }
 
@@ -279,20 +300,28 @@ impl Cache {
             }
         }
 
+        // Many worktrees of one repository would otherwise hold up the
+        // probes of new sessions in the same fetch.
+        let mut idle_probes = 0;
+
         for path in idle {
-            match self.identities.get(path) {
-                Some((at, identity)) if identity.whole() || !due(*at, now, IDLE_TTL) => {
-                    if let Some(root) = identity.root.as_deref()
-                        && self
-                            .samples
-                            .get(root)
-                            .is_none_or(|(at, _)| due(*at, now, IDLE_TTL))
-                        && !request.sample.iter().any(|held| held == root)
-                    {
-                        request.sample.push(root.to_owned());
-                    }
-                }
-                Some(_) | None => request.identify.push((path.to_owned(), true)),
+            if idle_probes == IDLE_PROBES {
+                break;
+            }
+
+            if self.identity_due(path, now, IDLE_TTL) {
+                request.identify.push((path.to_owned(), true));
+                idle_probes += 1;
+            } else if let Some((_, identity)) = self.identities.get(path)
+                && let Some(root) = identity.root.as_deref()
+                && self
+                    .samples
+                    .get(root)
+                    .is_none_or(|(at, _)| due(*at, now, IDLE_TTL))
+                && !request.sample.iter().any(|held| held == root)
+            {
+                request.sample.push(root.to_owned());
+                idle_probes += 1;
             }
         }
 
@@ -302,10 +331,20 @@ impl Cache {
         (!empty).then_some(request)
     }
 
-    /// Keeps what `probe` found, as of `now`.
-    pub fn apply(&mut self, now: Instant, reading: Reading) {
+    /// Keeps what `probe` found, as of `now`, and says whether a directory
+    /// was identified anew or differently, which lets or makes the sessions
+    /// in it be scanned again.
+    pub fn apply(&mut self, now: Instant, reading: Reading) -> bool {
+        let mut changed = false;
+
         for (cwd, identity) in reading.identities {
-            self.identities.insert(cwd, (now, identity));
+            self.unanswered.remove(&cwd);
+            let held = self.identities.insert(cwd, (now, identity.clone()));
+            changed |= held.is_none_or(|(_, held)| held != identity);
+        }
+
+        for cwd in reading.unanswered {
+            self.unanswered.insert(cwd, now);
         }
 
         for (root, sample) in reading.samples {
@@ -315,6 +354,8 @@ impl Cache {
         for (root, paths) in reading.siblings {
             self.siblings.insert(root, (now, paths));
         }
+
+        changed
     }
 
     /// What a probe found about `cwd`; `None` until one has answered.
@@ -371,6 +412,8 @@ impl Cache {
             .collect();
         self.identities
             .retain(|cwd, _| active_cwds.contains(cwd.as_str()) || siblings.contains(cwd.as_str()));
+        self.unanswered
+            .retain(|cwd, at| active_cwds.contains(cwd.as_str()) && at.elapsed() < STATUS_TTL);
         let kept: HashSet<&str> = self
             .identities
             .values()
@@ -382,8 +425,11 @@ impl Cache {
 
 /// Git processes [`probe`] runs at once.
 const PROBES_AT_ONCE: usize = 4;
+/// Idle sibling worktrees one request identifies or samples, at most.
+const IDLE_PROBES: usize = 16;
 
 /// One piece of a [`Request`].
+#[derive(Clone)]
 enum Job {
     Identify(String, bool),
     Sample(String),
@@ -393,12 +439,24 @@ enum Job {
 /// What one [`Job`] found.
 enum Found {
     Identity(String, Identity, Option<(String, Sample)>),
+    Unanswered(String),
     Sample(String, Sample),
     Siblings(String, Vec<String>),
 }
 
-/// Runs the probes of `request`, a few git processes at a time. A probe
-/// whose task stops is left out, and so asked again next time.
+impl Job {
+    /// What a job whose task stopped stands for: nothing found, so that it
+    /// is not run again at once, and a directory not identified.
+    fn stopped(self) -> Found {
+        match self {
+            Job::Identify(cwd, _) => Found::Unanswered(cwd),
+            Job::Sample(root) => Found::Sample(root, Sample::default()),
+            Job::List(root) => Found::Siblings(root, Vec::new()),
+        }
+    }
+}
+
+/// Runs the probes of `request`, a few git processes at a time.
 pub async fn probe(git: &Path, request: Request) -> Reading {
     let permits = Arc::new(Semaphore::new(PROBES_AT_ONCE));
     let jobs = request
@@ -408,16 +466,21 @@ pub async fn probe(git: &Path, request: Request) -> Reading {
         .chain(request.sample.into_iter().map(Job::Sample))
         .chain(request.list.into_iter().map(Job::List));
     let mut tasks = JoinSet::new();
+    let mut running = HashMap::new();
 
     for job in jobs {
         let (git, permits) = (git.to_path_buf(), Arc::clone(&permits));
-        tasks.spawn(async move {
+        let held = job.clone();
+        let task = tasks.spawn(async move {
             // The semaphore is never closed.
             let _permit = permits.acquire_owned().await.ok();
 
             match job {
                 Job::Identify(cwd, sample) => {
-                    let identity = identify(&git, &cwd).await;
+                    let Some(identity) = identify(&git, &cwd).await else {
+                        return Found::Unanswered(cwd);
+                    };
+
                     let sampled = match (&identity.root, sample) {
                         (Some(root), true) => Some((root.clone(), sample_status(&git, root).await)),
                         (Some(_) | None, _) => None,
@@ -439,33 +502,49 @@ pub async fn probe(git: &Path, request: Request) -> Reading {
                 }
             }
         });
+        running.insert(task.id(), held);
     }
 
     let mut reading = Reading::default();
 
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(Found::Identity(cwd, identity, sampled)) => {
+    while let Some(joined) = tasks.join_next_with_id().await {
+        let found = match joined {
+            Ok((_, found)) => found,
+            Err(err) => {
+                tracing::error!(error = %err, "a git probe stopped");
+
+                match running.remove(&err.id()) {
+                    Some(job) => job.stopped(),
+                    None => continue,
+                }
+            }
+        };
+
+        match found {
+            Found::Identity(cwd, identity, sampled) => {
                 reading.identities.push((cwd, identity));
                 reading.samples.extend(sampled);
             }
-            Ok(Found::Sample(root, sample)) => reading.samples.push((root, sample)),
-            Ok(Found::Siblings(root, paths)) => reading.siblings.push((root, paths)),
-            Err(err) => tracing::error!(error = %err, "a git probe stopped"),
+            Found::Unanswered(cwd) => reading.unanswered.push(cwd),
+            Found::Sample(root, sample) => reading.samples.push((root, sample)),
+            Found::Siblings(root, paths) => reading.siblings.push((root, paths)),
         }
     }
 
     reading
 }
 
-/// The worktree root of `cwd` and its `origin` repository.
-async fn identify(git: &Path, cwd: &str) -> Identity {
+/// The worktree root of `cwd` and its `origin` repository; `None` when git
+/// could not be asked. That is not "outside a repository": a scan made
+/// then would lose the bare `#123` refs it resolves against the
+/// repository for good.
+async fn identify(git: &Path, cwd: &str) -> Option<Identity> {
     if !Path::new(cwd).is_dir() {
-        return Identity::default();
+        return Some(Identity::default());
     }
 
-    let root = git_out(git, cwd, &["rev-parse", "--show-toplevel"])
-        .await
+    let root = git_answer(git, cwd, &["rev-parse", "--show-toplevel"])
+        .await?
         .map(|out| {
             if Path::new(&out).is_dir() {
                 out
@@ -474,13 +553,36 @@ async fn identify(git: &Path, cwd: &str) -> Identity {
             }
         });
     let repository = match &root {
-        Some(root) => git_out(git, root, &["remote", "get-url", "origin"])
-            .await
+        Some(root) => git_answer(git, root, &["remote", "get-url", "origin"])
+            .await?
             .and_then(|url| refs::repo_of_remote(&url)),
         None => None,
     };
 
-    Identity { root, repository }
+    Some(Identity { root, repository })
+}
+
+/// What git printed, `Some(None)` when it said no, and `None` when it
+/// could not be asked: it did not start or did not finish.
+async fn git_answer(git: &Path, cwd: &str, args: &[&str]) -> Option<Option<String>> {
+    let mut command = vec!["-C", cwd];
+    command.extend_from_slice(args);
+    let output = match try_run(git, &command, None, None, Duration::from_secs(10)).await {
+        Ok(output) => output,
+        Err(err) => {
+            tracing::warn!(
+                directory = cwd,
+                error = err.to_string().as_str(),
+                "cannot ask git"
+            );
+            return None;
+        }
+    };
+
+    Some(
+        Some(output.stdout.trim_end_matches(['\r', '\n']).to_owned())
+            .filter(|text| output.success && !text.is_empty()),
+    )
 }
 
 /// The branch and uncommitted paths of the worktree at `root`.
@@ -968,12 +1070,12 @@ mod tests {
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cache = Cache::default();
-        let live = BTreeSet::from([cwd]);
+        let live = BTreeSet::from([cwd.to_owned()]);
         let none = BTreeSet::new();
         let start = Instant::now();
-        let request = cache.wants(start, &live, &none).unwrap();
+        let request = cache.due(start, &live, &none, true).unwrap();
         assert_eq!(request.identify, [(cwd.to_owned(), true)]);
-        cache.apply(start, probe(&git, request).await);
+        assert!(cache.apply(start, probe(&git, request).await));
         assert_eq!(cache.worktree(cwd), None);
         // Probed and found outside a repository: known, so its sessions
         // are scanned without one.
@@ -983,14 +1085,42 @@ mod tests {
         // Within the reuse window the answer stands, so git is not run again
         // for every session on every build.
         let soon = start + STATUS_TTL - Duration::from_secs(1);
-        assert_eq!(cache.wants(soon, &live, &none), None);
+        assert_eq!(cache.due(soon, &live, &none, true), None);
 
         let later = start + STATUS_TTL;
-        let request = cache.wants(later, &live, &none).unwrap();
-        cache.apply(later, probe(&git, request).await);
+        let request = cache.due(later, &live, &none, true).unwrap();
+        assert!(cache.apply(later, probe(&git, request).await));
         let found = cache.worktree(cwd).unwrap();
         assert_eq!(found.root, cwd);
         assert_eq!(found.sample.branch.as_deref(), Some("main"));
+
+        // Asked again and answered the same: nothing to scan anew.
+        let again = later + STATUS_TTL;
+        let request = cache.due(again, &live, &none, true).unwrap();
+        assert!(!cache.apply(again, probe(&git, request).await));
+    }
+
+    #[tokio::test]
+    async fn a_directory_git_could_not_be_asked_about_stays_unidentified_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let git = dir.path().join("no-git");
+
+        let mut cache = Cache::default();
+        let live = BTreeSet::from([cwd.to_owned()]);
+        let none = BTreeSet::new();
+        let start = Instant::now();
+        let request = cache.due(start, &live, &none, true).unwrap();
+        let reading = probe(&git, request).await;
+        assert_eq!(reading.unanswered, [cwd.to_owned()]);
+        assert!(!cache.apply(start, reading));
+        // Not "outside a repository": its sessions are not scanned yet.
+        assert_eq!(cache.identity(cwd), None);
+
+        let soon = start + STATUS_TTL - Duration::from_secs(1);
+        assert_eq!(cache.due(soon, &live, &none, true), None);
+        let request = cache.due(start + STATUS_TTL, &live, &none, true).unwrap();
+        assert_eq!(request.identify, [(cwd.to_owned(), true)]);
     }
 
     #[tokio::test]
@@ -1020,18 +1150,18 @@ mod tests {
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cache = Cache::default();
-        let live = BTreeSet::from([main]);
+        let live = BTreeSet::from([main.to_owned()]);
         let none = BTreeSet::new();
         let start = Instant::now();
 
         // Identity and status of the open session's worktree, then its
         // siblings, then the idle sibling's identity and status.
         for _ in 0..3 {
-            let request = cache.wants(start, &live, &none).unwrap();
+            let request = cache.due(start, &live, &none, true).unwrap();
             cache.apply(start, probe(&git, request).await);
         }
 
-        assert_eq!(cache.wants(start, &live, &none), None);
+        assert_eq!(cache.due(start, &live, &none, true), None);
         let roots = BTreeSet::from([main]);
         let siblings = cache.siblings(&roots);
         assert_eq!(siblings.len(), 1);
@@ -1040,12 +1170,12 @@ mod tests {
         assert_eq!(siblings[0].sample.branch.as_deref(), Some("main"));
 
         let next_look = start + STATUS_TTL;
-        let request = cache.wants(next_look, &live, &none).unwrap();
+        let request = cache.due(next_look, &live, &none, true).unwrap();
         assert_eq!(request.sample, [main.to_owned()]);
         assert!(request.identify.is_empty() && request.list.is_empty());
         cache.apply(next_look, probe(&git, request).await);
 
-        let request = cache.wants(start + IDLE_TTL, &live, &none).unwrap();
+        let request = cache.due(start + IDLE_TTL, &live, &none, true).unwrap();
         assert_eq!(request.sample, [main.to_owned(), sibling.to_owned()]);
         assert_eq!(request.list, [main.to_owned()]);
     }

@@ -384,9 +384,15 @@ impl Server {
 
     /// The graph once `ready` holds; the daemon asks the model in the background.
     fn wait_for(&self, ready: impl Fn(&Value) -> bool) -> Value {
+        self.wait_for_at("/api/graph", ready)
+    }
+
+    /// The graph `path` serves once `ready` holds.
+    fn wait_for_at(&self, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let graph = self.get("/api/graph");
+            let graph = self.get(path);
+
             if ready(&graph) {
                 return graph;
             }
@@ -1789,7 +1795,9 @@ fn history_objects_open_to_their_evidence_like_open_ones() {
     let server = world.serve();
 
     assert_eq!(server.get("/api/graph")["sessions"], json!([]));
-    let history = server.get("/api/history");
+    // The daemon probes the directories of closed sessions, and so scans
+    // them, in the background.
+    let history = server.wait_for_at("/api/history", |h| h["objects"][0]["id"].is_string());
     assert_eq!(history["sessions"][0]["id"], "past");
     let id = history["objects"][0]["id"].as_str().unwrap();
     // The open list does not know the object; the history list does.
