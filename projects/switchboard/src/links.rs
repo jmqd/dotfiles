@@ -249,7 +249,7 @@ impl Links {
                         tokio::spawn(Arc::clone(&links).serve(stream));
                     }
                     Err(err) => {
-                        eprintln!("cannot accept a session connection: {err}");
+                        tracing::warn!(error = %err, "cannot accept a session connection");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -605,7 +605,10 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
         match limited.read_until(b'\n', &mut line).await {
             Ok(read) if read > 0 && line.ends_with(b"\n") => {}
             Ok(read) if read > LINE_BYTES => {
-                eprintln!("a session's extension sent a line over {LINE_BYTES} bytes; hanging up");
+                tracing::warn!(
+                    limit = LINE_BYTES,
+                    "a session's extension sent a line over the limit; hanging up"
+                );
                 return;
             }
             // The end of the stream, or an error reading it.
@@ -614,8 +617,9 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
         let frame = match serde_json::from_slice::<Frame>(&line) {
             Ok(frame) => frame,
             Err(err) => {
-                eprintln!(
-                    "a session's extension sent a frame this daemon cannot read ({err}); hanging up"
+                tracing::warn!(
+                    error = %err,
+                    "a session's extension sent a frame this daemon cannot read; hanging up"
                 );
                 return;
             }

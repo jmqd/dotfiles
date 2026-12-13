@@ -2070,6 +2070,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
  "turso",
  "unicode-segmentation",
 ]

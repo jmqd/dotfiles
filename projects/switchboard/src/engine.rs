@@ -1714,9 +1714,12 @@ impl Engine {
             .collect();
         let pruned = self.store.prune(unix_seconds() - kept, &existing).await?;
         if pruned.total() > 0 {
-            eprintln!(
-                "removed stale rows: {} transcripts, {} objects, {} branches, {} model replies",
-                pruned.transcripts, pruned.objects, pruned.branches, pruned.model_replies
+            tracing::info!(
+                transcripts = pruned.transcripts,
+                objects = pruned.objects,
+                branches = pruned.branches,
+                model_replies = pruned.model_replies,
+                "removed stale rows"
             );
             // What was read at start may name rows that are now gone.
             self.load().await?;
@@ -2728,7 +2731,7 @@ impl Engine {
                         {
                             Ok(head) => head,
                             Err(err) => {
-                                eprintln!("cannot read {}: {err}", path.display());
+                                tracing::warn!(path = %path.display(), error = %err, "cannot read a session header");
                                 None
                             }
                         };
@@ -3100,11 +3103,11 @@ impl Engine {
         {
             Ok(Ok(facts)) => facts,
             Ok(Err(err)) => {
-                eprintln!("cannot scan {}: {err}", path.display());
+                tracing::warn!(path = %path.display(), error = %err, "cannot scan a transcript");
                 return Ok(());
             }
             Err(err) => {
-                eprintln!("cannot scan {}: {err}", path.display());
+                tracing::error!(path = %path.display(), error = %err, "the scan of a transcript stopped");
                 return Ok(());
             }
         };
@@ -3347,7 +3350,7 @@ impl Engine {
                     }
                 }
                 Err(err) => {
-                    eprintln!("GitHub lookup failed, pausing lookups: {err}");
+                    tracing::warn!(error = %err, "GitHub lookup failed; pausing lookups");
                     self.resolve_after = Some(Instant::now() + RESOLVE_BACKOFF);
                     break;
                 }
@@ -4856,7 +4859,11 @@ mod tests {
                 both_edited: vec!["src/lib.rs".into()],
             }],
         };
-        let overlaps = [overlap("s2", "s1"), overlap("s1", "s2"), overlap("s1", "s0")];
+        let overlaps = [
+            overlap("s2", "s1"),
+            overlap("s1", "s2"),
+            overlap("s1", "s0"),
+        ];
         let inbox = build_inbox(
             &views,
             &BTreeMap::new(),
@@ -4872,7 +4879,10 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [("Alpha ↔ Bravo", Some("both edited src/lib.rs (uncommitted)"))]
+            [(
+                "Alpha ↔ Bravo",
+                Some("both edited src/lib.rs (uncommitted)")
+            )]
         );
     }
 

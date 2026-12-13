@@ -353,7 +353,9 @@ impl ReviewQueue {
                 Ok(record) => {
                     records.insert(id, Arc::new(record));
                 }
-                Err(err) => eprintln!("cannot read the leverage reading {id}: {err}"),
+                Err(err) => {
+                    tracing::warn!(reading = %id, error = %err, "cannot read a stored leverage reading")
+                }
             }
         }
         self.publish(|published| published.records = records);

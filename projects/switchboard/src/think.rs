@@ -262,7 +262,7 @@ impl Engine {
                 self.replies.insert(digest, reply);
             }
             Err(reason) => {
-                eprintln!("{reason}; pausing model calls");
+                tracing::warn!("{reason}; pausing model calls");
                 self.model_after = Some(Instant::now() + MODEL_BACKOFF);
             }
         }
@@ -549,11 +549,7 @@ impl Engine {
         // The grouping is asked for again when a session comes or goes, is
         // renamed, gains its summary, or links a new object.
         let mut parts: Vec<String> = Vec::new();
-        for ((session, narration), parts_of) in participants
-            .iter()
-            .zip(narrations)
-            .zip(assembled)
-        {
+        for ((session, narration), parts_of) in participants.iter().zip(narrations).zip(assembled) {
             parts.push(session.head.header.id.clone());
             parts.push(narration.title.clone());
             parts.push(

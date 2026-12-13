@@ -647,7 +647,7 @@ fn signal_pgrp(child: &mut Child, pgid: Pid, sig: Signal, leader_gone: &mut bool
                     Ok(()) => SignalState::Signaled,
                     Err(Errno::SRCH) | Err(Errno::PERM) => SignalState::Gone,
                     Err(err) => {
-                        eprintln!("cannot stop ACP process group {}: {err}", pgid.as_raw_pid());
+                        tracing::warn!(pgid = pgid.as_raw_pid(), error = %err, "cannot stop an ACP process group");
                         SignalState::Gone
                     }
                 };
@@ -659,7 +659,7 @@ fn signal_pgrp(child: &mut Child, pgid: Pid, sig: Signal, leader_gone: &mut bool
             }
         }
         Err(err) => {
-            eprintln!("cannot stop ACP process group {}: {err}", pgid.as_raw_pid());
+            tracing::warn!(pgid = pgid.as_raw_pid(), error = %err, "cannot stop an ACP process group");
             SignalState::Gone
         }
     }
@@ -1529,7 +1529,7 @@ impl AcpHub {
                     .request("session/prompt", params, Duration::from_secs(3600))
                     .await
                 {
-                    eprintln!("ACP prompt on {sid} ended with error: {err}");
+                    tracing::warn!(session = %sid, error = %err, "an ACP prompt ended with an error");
                 }
                 let (next, stale_perms) = {
                     let mut state = hub.lock();
@@ -2311,16 +2311,16 @@ impl AcpHub {
                 peer.set_commands(&frame["commands"], CommandInfo::from_omp);
             }
             "extension_ui_request" => self.omp_dialog(peer, &frame),
-            "notice" if frame["level"] == "error" => eprintln!(
-                "omp {}: {}",
-                self.session_of(peer),
+            "notice" if frame["level"] == "error" => tracing::warn!(
+                session = %self.session_of(peer),
+                "omp: {}",
                 frame["message"].as_str().unwrap_or_default()
             ),
-            "extension_error" => eprintln!(
-                "omp {}: the extension {} failed on {}: {}",
-                self.session_of(peer),
-                frame["extensionPath"].as_str().unwrap_or("?"),
-                frame["event"].as_str().unwrap_or("?"),
+            "extension_error" => tracing::warn!(
+                session = %self.session_of(peer),
+                extension = frame["extensionPath"].as_str().unwrap_or("?"),
+                event = frame["event"].as_str().unwrap_or("?"),
+                "an omp extension failed: {}",
                 frame["error"].as_str().unwrap_or_default()
             ),
             _ => {}
@@ -2393,7 +2393,7 @@ impl AcpHub {
                     hub.on_omp_session(&peer, true, |_, turns| turns.read_state(&state));
                     hub.changed.notify_one();
                 }
-                Err(err) => eprintln!(
+                Err(err) => tracing::warn!(
                     "omp did not say which model it switched to: {}",
                     err.message()
                 ),
@@ -3029,9 +3029,11 @@ async fn read_lines(
                     }
                 }
             },
-            Line::TooLong(len) => eprintln!(
-                "the agent of {} wrote a line of {len} bytes, over the limit of {MAX_LINE}; it was passed over",
-                hub.session_of(&peer)
+            Line::TooLong(len) => tracing::warn!(
+                session = %hub.session_of(&peer),
+                bytes = len,
+                limit = MAX_LINE,
+                "an agent wrote a line over the limit; it was passed over"
             ),
             Line::End => break,
         }
@@ -3046,7 +3048,7 @@ async fn read_lines(
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     for session in hub.handle_disconnect(&peer) {
-        eprintln!(
+        tracing::info!(
             "{}",
             peer.with_stderr(format!("the agent of {session} exited"))
         );

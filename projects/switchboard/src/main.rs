@@ -629,6 +629,7 @@ fn config(common: Common) -> Result<Config, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    init_logging();
     let outcome = match config(cli.common) {
         Ok(cfg) => match cli.command {
             Command::Serve { port, poll_seconds } => {
@@ -649,6 +650,37 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What the log shows when `SWITCHBOARD_LOG` does not say: this crate's
+/// events from `info` up, and only warnings from the crates it uses (Turso
+/// traces its own work).
+const DEFAULT_LOG: &str = "warn,switchboard=info";
+
+/// Sends log events to stderr, one line each with a UTC timestamp, level and
+/// module, so that the daemon's log file tells when each thing happened.
+/// `SWITCHBOARD_LOG` takes an `EnvFilter` directive such as `debug` or
+/// `switchboard::engine=debug`.
+fn init_logging() {
+    use std::io::IsTerminal;
+    use tracing_subscriber::EnvFilter;
+
+    let filter = match std::env::var("SWITCHBOARD_LOG") {
+        Ok(spec) => EnvFilter::try_new(&spec).unwrap_or_else(|err| {
+            eprintln!("switchboard: SWITCHBOARD_LOG={spec:?} is not a log filter ({err}); using {DEFAULT_LOG:?}");
+            EnvFilter::new(DEFAULT_LOG)
+        }),
+        Err(std::env::VarError::NotPresent) => EnvFilter::new(DEFAULT_LOG),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("switchboard: SWITCHBOARD_LOG is not UTF-8; using {DEFAULT_LOG:?}");
+            EnvFilter::new(DEFAULT_LOG)
+        }
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
 }
 
 async fn daemon_request_async(
@@ -852,7 +884,7 @@ async fn bind_loopback(asked: u16) -> Result<(TcpListener, Option<TcpListener>),
                 taken = format!("cannot listen on [::1]:{port}: {err}");
             }
             Err(err) => {
-                eprintln!("not listening on [::1]:{port}: {err}");
+                tracing::warn!(port, error = %err, "not listening on [::1]");
                 return Ok((listener, None));
             }
         }
@@ -1557,7 +1589,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         .map_err(|err| format!("cannot read the listening address: {err}"))?
         .port();
     if let Err(err) = actions::write_daemon_info(&state_dir, port) {
-        eprintln!("cannot record daemon port: {err}");
+        tracing::warn!(error = %err, "cannot record the daemon's port");
     }
     let (version, _) = tokio_watch::channel(first.graph.version);
     let (jobs, mut pending_jobs) = mpsc::channel(8);
@@ -1602,6 +1634,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         servers.push(tokio::spawn(serve_on(listener, app, stopped)));
     }
     println!("listening on http://{HOST_NAME}:{port}");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), port, "serving");
 
     let (answers, mut answered) = mpsc::channel(MODEL_CALLS);
     let (watch_tx, mut watch_rx) = mpsc::channel(16);
@@ -1672,13 +1705,13 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                             tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
                         });
                     }
-                    Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
+                    Err(err) => tracing::error!(session, target, error = %err, "cannot pin an object"),
                 }
             }
             Some((digest, reply)) = answered.recv() => {
                 calls -= 1;
                 if let Err(err) = engine.answered(digest, reply).await {
-                    eprintln!("cannot store a model reply: {err}");
+                    tracing::error!(error = %err, "cannot store a model reply");
                 }
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
@@ -1700,7 +1733,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
                     Err(err) => {
-                        eprintln!("cannot record watch evaluation: {err}");
+                        tracing::error!(error = %err, "cannot record a watch evaluation");
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
                 }
@@ -1717,7 +1750,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                             .finished(&engine.store, job, started_at, reading, now)
                             .await;
                         if let Err(err) = kept {
-                            eprintln!("cannot store a leverage reading: {err}");
+                            tracing::error!(error = %err, "cannot store a leverage reading");
                         }
                         true
                     }
@@ -1764,7 +1797,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     acp.shutdown_all().await;
     for server in servers {
         if let Err(err) = server.await {
-            eprintln!("server task failed: {err}");
+            tracing::error!(error = %err, "a server task failed");
         }
     }
     Ok(())
@@ -1972,14 +2005,14 @@ fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
 async fn publish(engine: &mut Engine, shared: &http::Shared) {
     match engine.refresh().await {
         Ok(snapshot) => store_snapshot(shared, snapshot),
-        Err(err) => eprintln!("refresh failed: {err}"),
+        Err(err) => tracing::error!(error = %err, "refresh failed"),
     }
 }
 
 async fn publish_cached(engine: &mut Engine, shared: &http::Shared) {
     match engine.refresh_cached().await {
         Ok(snapshot) => store_snapshot(shared, snapshot),
-        Err(err) => eprintln!("cached refresh failed: {err}"),
+        Err(err) => tracing::error!(error = %err, "cached refresh failed"),
     }
 }
 
@@ -2042,7 +2075,7 @@ fn start_reviews(
                 review_queue::scan(&tools, &snapshot, &scanned).await
             });
             let work = scan.await.unwrap_or_else(|err| {
-                eprintln!("the scan of the commits of {session} stopped: {err}");
+                tracing::error!(session, error = %err, "the scan of a session's commits stopped");
                 None
             });
             // The daemon may be shutting down; the scan is then not needed.
@@ -2068,7 +2101,8 @@ fn start_reviews(
         // under way no other starts.
         let read = tokio::spawn(async move { readers.read(&subject, &earlier).await });
         let reading = read.await.unwrap_or_else(|err| {
-            eprintln!("the reading for {} stopped: {err}", job.session);
+            tracing::error!(session = job.session, error = %err, "a leverage reading stopped");
+
             leverage::Reading {
                 readers: Vec::new(),
                 outcome: leverage::Outcome::Failed {
@@ -2136,7 +2170,7 @@ fn start_watch_evals(
                 watch::WatchEvalResult::Evaluated { outcome, delivery }
             });
             let result = eval.await.unwrap_or_else(|err| {
-                eprintln!("watch evaluation for {watch_id} stopped: {err}");
+                tracing::error!(watch = watch_id, error = %err, "a watch evaluation stopped");
                 watch::WatchEvalResult::Aborted
             });
             drop(
@@ -2163,7 +2197,7 @@ async fn serve_on(
         })
         .await;
     if let Err(err) = served {
-        eprintln!("server stopped: {err}");
+        tracing::error!(error = %err, "the server stopped");
     }
 }
 
@@ -2177,9 +2211,10 @@ async fn shutdown_signal() {
             }
         }
         Err(err) => {
-            eprintln!("cannot watch SIGTERM: {err}");
+            tracing::warn!(error = %err, "cannot watch SIGTERM");
+
             if let Err(err) = tokio::signal::ctrl_c().await {
-                eprintln!("cannot watch SIGINT: {err}");
+                tracing::warn!(error = %err, "cannot watch SIGINT");
                 std::future::pending::<()>().await;
             }
         }
