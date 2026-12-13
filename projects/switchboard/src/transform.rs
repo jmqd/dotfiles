@@ -808,6 +808,7 @@ mod tests {
                     superseded_by: None,
                     objects: Vec::new(),
                     related: Vec::new(),
+                    spend: None,
                 }],
                 objects: Vec::new(),
                 edges: Vec::new(),

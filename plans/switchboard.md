@@ -271,6 +271,25 @@ counts as uncosted, and no price is guessed:
   including messages a rewind later removed: they were billed.
 - **The Antigravity CLI** records tokens on each reply and compaction.
 
+A session's spend on the graph (`/api/graph`, `/api/history`, `dump`) adds
+its subagents' transcripts to its own, merging rows of the same hour,
+provider and model. It is absent when the transcripts record no call:
+
+```json
+"spend": {
+  "total": {"calls": 3, "uncosted": 1, "input": 30, "output": 60,
+            "cacheRead": 300, "costMicros": 750000},
+  "rows": [{"hourStart": 1767225600, "provider": "anthropic",
+            "model": "claude-opus-5-5", "calls": 2, "input": 20,
+            "output": 40, "cacheRead": 200, "costMicros": 750000}]
+}
+```
+
+Rows are sorted by hour, provider and model; `hourStart` is the start of
+the UTC hour in Unix seconds. Zero counts, and an unknown hour, provider or
+model, are left out. `costMicros` is a lower bound whenever `uncosted` is
+not zero, so the page shows the uncosted calls beside every cost it sums.
+
 ### Objects
 
 An object's identity is one of:

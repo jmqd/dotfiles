@@ -38,7 +38,7 @@ use crate::store::{
 };
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{
-    Context, EntryRef, Facts, Header, Last, Sighting, Tail, clip, timestamp_millis,
+    Context, EntryRef, Facts, Header, Last, Sighting, Spend, Tail, Tally, clip, timestamp_millis,
 };
 use crate::transform::TransformConfig;
 use crate::watch::{
@@ -324,6 +324,101 @@ pub struct SessionView {
     pub superseded_by: Option<String>,
     pub objects: Vec<SessionEdge>,
     pub related: Vec<Related>,
+    /// What the model calls of the session and its subagents spent; absent
+    /// when its transcripts record none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spend: Option<SpendView>,
+}
+
+/// Spend of a session and its subagents: the total, and one row per UTC
+/// hour, provider and model, sorted by them, so the page can group hours
+/// into the user's local days.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendView {
+    pub total: SpendTally,
+    pub rows: Vec<SpendHour>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendHour {
+    /// Start of the UTC hour in Unix seconds; absent when the calls had no
+    /// time with a zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hour_start: Option<i64>,
+    /// Absent when the transcript does not name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(flatten)]
+    pub tally: SpendTally,
+}
+
+/// [`Tally`] as the graph writes it, zero counts left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendTally {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub calls: u32,
+    /// Calls whose cost the transcript does not record, so `cost_micros`
+    /// is a lower bound whenever this is not zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub uncosted: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub input: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub output: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cache_read: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cache_write: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cost_micros: u64,
+}
+
+impl From<&Tally> for SpendTally {
+    fn from(tally: &Tally) -> SpendTally {
+        SpendTally {
+            calls: tally.calls,
+            uncosted: tally.uncosted,
+            input: tally.input,
+            output: tally.output,
+            cache_read: tally.cache_read,
+            cache_write: tally.cache_write,
+            cost_micros: tally.cost_micros,
+        }
+    }
+}
+
+impl SpendView {
+    fn of(spend: &Spend) -> Option<SpendView> {
+        if spend.rows.is_empty() {
+            return None;
+        }
+
+        let mut total = Tally::default();
+        let rows = spend
+            .rows
+            .iter()
+            .map(|row| {
+                total.add(&row.tally);
+
+                SpendHour {
+                    hour_start: row.hour_start,
+                    provider: row.provider.clone(),
+                    model: row.model.clone(),
+                    tally: SpendTally::from(&row.tally),
+                }
+            })
+            .collect();
+
+        Some(SpendView {
+            total: SpendTally::from(&total),
+            rows,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -366,8 +461,8 @@ pub enum InferredField {
     Title,
 }
 
-fn is_zero(value: &u32) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 fn is_false(value: &bool) -> bool {
@@ -922,6 +1017,7 @@ pub(crate) struct Assembled {
     pub(crate) subagents: usize,
     pub(crate) edges: BTreeMap<ObjectKey, MergedEdge>,
     pub(crate) files: BTreeSet<String>,
+    pub(crate) spend: Spend,
 }
 
 /// Which model-backed work a build may ask for.
@@ -3726,12 +3822,15 @@ impl Engine {
 
         let mut edges: BTreeMap<ObjectKey, MergedEdge> = BTreeMap::new();
         let mut files = BTreeSet::new();
+        let mut spend = Spend::default();
 
         for path in std::iter::once(&session.file.path).chain(subagents) {
             let Some(loaded) = self.transcripts.get(path) else {
                 continue;
             };
             files.extend(loaded.facts.files_written.iter().cloned());
+            spend.merge(&loaded.facts.spend);
+
             for facts in &loaded.facts.edges {
                 let merged = edges
                     .entry(facts.key.clone())
@@ -3782,6 +3881,7 @@ impl Engine {
             subagents: subagents.len(),
             edges,
             files,
+            spend,
         }
     }
 
@@ -4348,6 +4448,7 @@ impl Engine {
             superseded_by: self.superseded.get(&session.head.header.id).cloned(),
             objects: objects.into_iter().map(|(_, edge)| edge).collect(),
             related,
+            spend: SpendView::of(&parts.spend),
         }
     }
 
@@ -6193,6 +6294,7 @@ mod tests {
             superseded_by: None,
             objects: Vec::new(),
             related: Vec::new(),
+            spend: None,
         }
     }
 
