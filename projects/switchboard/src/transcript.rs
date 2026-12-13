@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 8;
+pub const FACTS_VERSION: i64 = 9;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -123,9 +123,17 @@ pub struct Tail {
     pub failure: Option<TurnFailure>,
     /// The latest reply failed and omp is retrying it on its own; the reply
     /// that recovers follows. The session is working, not failed or idle.
-    pub retrying: Option<EntryRef>,
+    pub retrying: bool,
     /// The final reply asks the user something.
     pub question: Option<TurnQuestion>,
+}
+
+/// How a reply ended, as far as what the session does next goes.
+pub(crate) enum ReplyEnd {
+    Done,
+    Failed(TurnFailure),
+    /// It failed, and the harness is retrying it on its own.
+    Retrying,
 }
 
 /// The transcript entry a signal was read from. `entry_id` is the entry's
@@ -576,9 +584,7 @@ impl Facts {
                     .and_then(|recovery| recovery.get("kind"))
                     .and_then(serde_json::Value::as_str)
                     == Some("auto-retry");
-                let failure = if stop_reason == "error" && auto_retry {
-                    None
-                } else if stop_reason == "error" {
+                let failure = if stop_reason == "error" {
                     Some((
                         message
                             .error_status
@@ -592,19 +598,18 @@ impl Facts {
                 } else {
                     None
                 };
-                let failure = failure.map(|(status, text)| TurnFailure {
-                    provider: provider.map(str::to_owned),
-                    model: model.map(str::to_owned),
-                    status,
-                    message: text,
-                    entry: at.entry(),
-                });
-                let retrying = stop_reason == "error" && auto_retry;
-                self.finish_reply(stop_reason, &reply, failure, at);
-
-                if retrying {
-                    self.tail.retrying = Some(at.entry());
-                }
+                let end = match failure {
+                    Some(_) if auto_retry => ReplyEnd::Retrying,
+                    Some((status, text)) => ReplyEnd::Failed(TurnFailure {
+                        provider: provider.map(str::to_owned),
+                        model: model.map(str::to_owned),
+                        status,
+                        message: text,
+                        entry: at.entry(),
+                    }),
+                    None => ReplyEnd::Done,
+                };
+                self.finish_reply(stop_reason, &reply, end, at);
             }
             "toolResult" => {
                 let call_id = message.tool_call_id.as_deref().unwrap_or_default();
@@ -692,20 +697,30 @@ impl Facts {
         &mut self,
         stop_reason: String,
         text: &str,
-        failure: Option<TurnFailure>,
+        end: ReplyEnd,
         at: &Place<'_>,
     ) {
-        self.tail.question =
-            if failure.is_none() && stop_reason == "stop" && self.tail.pending_tools.is_empty() {
-                trailing_question(text).map(|text| TurnQuestion {
-                    text,
-                    entry: at.entry(),
-                })
-            } else {
-                None
-            };
-        self.tail.failure = failure;
-        self.tail.retrying = None;
+        self.tail.question = None;
+        self.tail.retrying = false;
+
+        match end {
+            ReplyEnd::Done => {
+                self.tail.failure = None;
+
+                if stop_reason == "stop" && self.tail.pending_tools.is_empty() {
+                    self.tail.question = trailing_question(text).map(|text| TurnQuestion {
+                        text,
+                        entry: at.entry(),
+                    });
+                }
+            }
+            ReplyEnd::Failed(failure) => self.record_failure(failure),
+            ReplyEnd::Retrying => {
+                self.tail.failure = None;
+                self.tail.retrying = true;
+            }
+        }
+
         self.end_turn(stop_reason, at);
     }
 
@@ -722,15 +737,22 @@ impl Facts {
         self.tail.exit = None;
         self.tail.turn_end = None;
         self.tail.failure = None;
-        self.tail.retrying = None;
+        self.tail.retrying = false;
         self.tail.question = None;
     }
 
-    /// Records an error the harness writes as its own entry rather than as
-    /// the end of a reply.
-    pub(crate) fn record_failure(&mut self, failure: TurnFailure) {
+    /// Records the error a reply ended in, or one the harness writes as an
+    /// entry of its own. Errors in a row with nothing between them are one
+    /// failure, as when a harness retries a call several times: it keeps
+    /// the first entry, which keys what the inbox and alerts say about it,
+    /// and takes the newest error.
+    pub(crate) fn record_failure(&mut self, mut failure: TurnFailure) {
+        if let Some(standing) = self.tail.failure.take() {
+            failure.entry = standing.entry;
+        }
+
         self.tail.failure = Some(failure);
-        self.tail.retrying = None;
+        self.tail.retrying = false;
         self.tail.question = None;
     }
 
@@ -2050,13 +2072,10 @@ mod tests {
             json!({"kind": "auto-retry", "status": "superseded", "attempt": 1});
         let facts = scan_lines(&[user("u1"), retried.clone()]);
         assert_eq!(facts.tail.failure, None);
-        assert_eq!(
-            facts.tail.retrying,
-            Some(entry("e1", "2026-03-01T10:02:00.000Z"))
-        );
+        assert!(facts.tail.retrying);
 
         let recovered = scan_lines(&[user("u1"), retried, reply("a2", "Done.")]);
-        assert_eq!(recovered.tail.retrying, None);
+        assert!(!recovered.tail.retrying);
         assert_eq!(recovered.tail.failure, None);
     }
 

@@ -23,8 +23,8 @@ use crate::conversation::{
 use crate::object::hex;
 use crate::run::run;
 use crate::transcript::{
-    Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Line, Place, Sighting, Tally,
-    TurnFailure, cap_entry_text, clip, code_status, failure_message, full_cursor, read_line,
+    Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Line, Place, ReplyEnd, Sighting,
+    Tally, TurnFailure, cap_entry_text, clip, code_status, failure_message, full_cursor, read_line,
     scan_jsonl,
 };
 
@@ -1019,7 +1019,8 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                         entry: place.entry(),
                     }
                 });
-            facts.finish_reply(effective_stop, &reply, failure, &place);
+            let end = failure.map_or(ReplyEnd::Done, ReplyEnd::Failed);
+            facts.finish_reply(effective_stop, &reply, end, &place);
         }
         "custom-title" => {
             if let Some(title) = val.get("customTitle").and_then(Value::as_str)
@@ -1117,7 +1118,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                 facts.take_tool_call(&id, name, &agy_args(call), &place, ctx);
             }
             let stop_reason = if calls.is_empty() { "stop" } else { "toolUse" }.to_owned();
-            facts.finish_reply(stop_reason, content, None, &place);
+            facts.finish_reply(stop_reason, content, ReplyEnd::Done, &place);
         }
         // A compaction is a model call of its own.
         "CHECKPOINT" => agy_spend(facts, &val, at_ts, facts.model.clone().as_deref()),
@@ -1329,7 +1330,7 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
                     }
                 }
                 let stop_reason = if unfulfilled { "toolUse" } else { "stop" }.to_owned();
-                facts.finish_reply(stop_reason, &text, None, &place);
+                facts.finish_reply(stop_reason, &text, ReplyEnd::Done, &place);
             }
             _ => {}
         }
@@ -1370,7 +1371,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                             facts.ingest_assistant_text(&text, &place);
                         }
 
-                        facts.finish_reply("stop".to_owned(), &text, None, &place);
+                        facts.finish_reply("stop".to_owned(), &text, ReplyEnd::Done, &place);
                     }
                     _ => {}
                 },
@@ -1389,7 +1390,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .pending_tools
                         .insert(call_id.to_owned(), name.to_owned());
                     facts.take_tool_call(call_id, name, &args, &place, ctx);
-                    facts.finish_reply("toolUse".to_owned(), "", None, &place);
+                    facts.finish_reply("toolUse".to_owned(), "", ReplyEnd::Done, &place);
                 }
                 Some("custom_tool_call") => {
                     let call_id = payload
@@ -1410,7 +1411,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .pending_tools
                         .insert(call_id.to_owned(), name.to_owned());
                     facts.take_tool_call(call_id, name, &args, &place, ctx);
-                    facts.finish_reply("toolUse".to_owned(), "", None, &place);
+                    facts.finish_reply("toolUse".to_owned(), "", ReplyEnd::Done, &place);
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     let call_id = payload
@@ -3551,6 +3552,21 @@ mod tests {
         );
         assert_eq!(failure.model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(failure.entry.entry_id, format!("2:{}", offsets[3]));
+
+        // The next attempt fails too: one failure, with the newest error,
+        // still keyed by the first so it does not alert again.
+        append(
+            &path,
+            &format!(
+                "{}\n",
+                json!({"type": "ERROR_MESSAGE", "step_index": 2, "created_at": "2026-11-30T20:46:40Z",
+                    "error": "API error (attempt 2): RESOURCE_EXHAUSTED (code 429): Quota exceeded"})
+            ),
+        );
+        let facts = scan(HarnessKind::Antigravity, &path, Some(facts), &human()).unwrap();
+        let again = facts.tail.failure.clone().unwrap();
+        assert_eq!(again.status, Some(429));
+        assert_eq!(again.entry, failure.entry);
 
         append(&path, &format!("{}\n", planner(3)));
         let facts = scan(HarnessKind::Antigravity, &path, Some(facts), &human()).unwrap();

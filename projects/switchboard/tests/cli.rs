@@ -804,11 +804,6 @@ fn a_failed_turn_a_question_in_plain_text_and_a_retry_are_told_apart() {
         ],
     );
     world.session(
-        "retrying",
-        "Retrying",
-        &[user("u1", "go"), fails("a1", 503, "overloaded", true)],
-    );
-    world.session(
         "recovered",
         "Recovered",
         &[
@@ -817,7 +812,7 @@ fn a_failed_turn_a_question_in_plain_text_and_a_retry_are_told_apart() {
             says("a2", "done"),
         ],
     );
-    world.hold(&["quota", "down", "asks", "retrying", "recovered"]);
+    world.hold(&["quota", "down", "asks", "recovered"]);
 
     let graph = world.dump();
     let session = |id: &str| {
@@ -840,7 +835,7 @@ fn a_failed_turn_a_question_in_plain_text_and_a_retry_are_told_apart() {
         session("asks")["waiting"],
         json!({"kind": "question", "text": "Shall I delete the old rows?"})
     );
-    assert_eq!(session("retrying")["activity"], "working");
+    // omp marks an error it retried once the retry worked.
     assert_eq!(session("recovered")["activity"], "idle");
 
     // The inbox says why each needs the user.
@@ -882,46 +877,86 @@ fn a_failed_turn_a_question_in_plain_text_and_a_retry_are_told_apart() {
     stalled.sort_unstable();
     assert_eq!(stalled, ["down", "quota"]);
 
-    // Alerts: the question, the failures and the finished turn; not the retry.
-    let alerts: Vec<(&str, &str)> = graph["alerts"]
+    // Alerts: the question, the failures and the finished turn.
+    let mut alerted: Vec<&str> = graph["alerts"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|a| (a["session"].as_str().unwrap(), a["kind"].as_str().unwrap()))
+        .map(|a| a["session"].as_str().unwrap())
         .collect();
-    assert!(alerts.contains(&("asks", "question")), "{alerts:?}");
-    assert!(alerts.contains(&("quota", "failed")), "{alerts:?}");
-    assert!(alerts.contains(&("recovered", "finished")), "{alerts:?}");
-    assert!(!alerts.iter().any(|(s, _)| *s == "retrying"), "{alerts:?}");
+    alerted.sort_unstable();
+    assert_eq!(alerted, ["asks", "down", "quota", "recovered"]);
 }
 
 #[test]
-fn an_alert_keeps_its_first_time_across_restarts_and_side_records() {
+fn an_error_omp_is_still_retrying_is_work_under_way_while_its_extension_says_so() {
     let world = World::new();
-    let path = world.session(
-        "asks",
-        "Asks",
-        &[user("u1", "go"), says("a1", "Delete the old rows?")],
+    // While omp waits between attempts, its transcript ends on the error,
+    // not yet marked as retried.
+    world.session(
+        "s1",
+        "Retrying",
+        &[user("u1", "go"), fails("a1", 503, "overloaded", false)],
     );
-    world.hold(&["asks"]);
-    let first = world.dump();
-    let alert = &first["alerts"][0];
-    assert_eq!(alert["kind"], "question");
-    // Before any graph went out, an alert is as old as the entry it stands at.
-    assert_eq!(alert["at"], json!(1_767_225_720_000_u64));
+    world.hold(&["s1"]);
+    let server = world.serve();
+    assert_eq!(
+        session(&server.get("/api/graph"), "s1")["activity"],
+        "failed"
+    );
 
-    // omp appends side records after a turn; the alert is the same one.
-    let mut text = fs::read_to_string(&path).unwrap();
-    text.push_str(
-        &json!({"type": "model_usage", "id": "m1", "timestamp": "2026-01-01T00:09:00.000Z",
-                "purpose": "recap"})
-        .to_string(),
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "s1", "working": true, "retrying": true}));
+    extension.say(json!({"type": "changed"}));
+    server.wait_for(|g| session(g, "s1")["activity"] == "working");
+
+    // The retries ran out: the error stands.
+    extension.say(json!({"type": "hello", "session": "s1", "working": false}));
+    extension.say(json!({"type": "changed"}));
+    server.wait_for(|g| session(g, "s1")["activity"] == "failed");
+}
+
+#[test]
+fn an_alert_keeps_its_first_time_across_side_records_and_restarts() {
+    let world = World::new();
+    let path = world.session("asks", "Asks", &[user("u1", "go"), says("a1", "Done.")]);
+    world.hold(&["asks"]);
+    let server = world.serve();
+    let first = server.get("/api/graph");
+    // Before any graph went out, an alert is as old as the entry it stands at.
+    assert_eq!(first["alerts"][0]["at"], json!(1_767_225_720_000_u64));
+    let published = first["generatedAt"].as_u64().unwrap();
+
+    // The session asks something after that graph went out: dated after it,
+    // though the transcript dates the question earlier, so a client that
+    // saw that graph shows it.
+    let append = |line: Value| {
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&line.to_string());
+        text.push('\n');
+        fs::write(&path, text).unwrap();
+    };
+    append(user("u2", "and the rows?"));
+    append(says("a2", "Delete the old rows?"));
+    let mut extension = world.extension();
+    extension.say(json!({"type": "hello", "session": "asks", "working": false}));
+    extension.say(json!({"type": "changed"}));
+    let asked = server.wait_for(|g| session(g, "asks")["activity"] == "waitingOnUser");
+    let alert = asked["alerts"][0].clone();
+    assert!(alert["at"].as_u64().unwrap() > published, "{alert}");
+
+    // omp appends side records after a turn; the alert is the same one, also
+    // after a restart.
+    append(
+        json!({"type": "model_usage", "id": "m1", "timestamp": "2026-01-01T00:09:00.000Z",
+                  "purpose": "recap"}),
     );
-    text.push('\n');
-    fs::write(&path, text).unwrap();
-    let second = world.dump();
-    assert_eq!(second["alerts"][0]["key"], alert["key"]);
-    assert_eq!(second["alerts"][0]["at"], alert["at"]);
+    drop(extension);
+    drop(server);
+    let server = world.serve();
+    let again = server.wait_for(|g| session(g, "asks")["activity"] == "waitingOnUser");
+    assert_eq!(again["alerts"][0]["key"], alert["key"]);
+    assert_eq!(again["alerts"][0]["at"], alert["at"]);
 }
 
 #[test]

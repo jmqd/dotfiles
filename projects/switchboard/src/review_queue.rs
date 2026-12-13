@@ -121,7 +121,11 @@ impl Entry {
     /// Whether the work is the session's own and the session has stopped:
     /// the moment to say that there is something to read.
     pub fn due(&self, session: &SessionView) -> bool {
-        !self.work.mixed && matches!(session.activity, Activity::Idle | Activity::WaitingOnUser)
+        !self.work.mixed
+            && matches!(
+                session.activity,
+                Activity::Idle | Activity::WaitingOnUser | Activity::Failed
+            )
     }
 
     /// What waits, in one line.

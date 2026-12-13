@@ -10,9 +10,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{
-    Activity, ObjectDetail, ObjectKind, OverlapView, SessionView, Snapshot, StateView,
-};
+use crate::engine::{ObjectDetail, ObjectKind, OverlapView, SessionView, Snapshot, StateView};
 use crate::github::{CiState, ReviewDecision};
 use crate::model::{self, Runner};
 use crate::object::{AnchorKind, EdgeKind, hex};
@@ -822,8 +820,8 @@ fn evaluate_predicate(
         WatchPredicate::SessionIdle => scope
             .sessions
             .iter()
-            .any(|s| s.activity == Activity::Idle)
-            .then_some("Watched session finished its turn and is now idle."),
+            .any(|s| s.turn_over())
+            .then_some("Watched session finished its turn."),
         WatchPredicate::OverlapDetected => {
             (!scope.overlaps.is_empty()).then_some("Session overlap detected.")
         }
@@ -939,8 +937,8 @@ fn fallback_evaluate(watch: &Watch, scope: &WatchScope<'_>, state_text: &str) ->
         ),
         (
             (cond.contains("idle") || cond.contains("finish") || cond.contains("done"))
-                && scope.sessions.iter().any(|s| s.activity == Activity::Idle),
-            "Watched session finished its turn and is now idle.",
+                && scope.sessions.iter().any(|s| s.turn_over()),
+            "Watched session finished its turn.",
         ),
         (
             (cond.contains("overlap") || cond.contains("collid") || cond.contains("conflict"))
@@ -982,6 +980,7 @@ fn synthesize_fallback_prompt(watch: &Watch, state_text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Activity;
 
     #[test]
     fn splits_freeflow_condition_and_action_and_parses_eval_json() {
@@ -1140,6 +1139,71 @@ mod tests {
         let (_, fp1) = scope_snapshot_and_fingerprint(&watch, &snap1);
         let (_, fp2) = scope_snapshot_and_fingerprint(&watch, &snap2);
         assert_eq!(fp1, fp2);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_on_a_question_or_an_error_is_finished_and_an_approval_is_not() {
+        let watch = Watch {
+            id: "w-idle".into(),
+            target_session: "s1".into(),
+            raw_text: "when it is done, tell me".into(),
+            trigger: EventTrigger {
+                on: vec![WatchEventKind::SessionActivityChanged],
+                subject_uri: None,
+                subject_label: None,
+                predicate: Some(WatchPredicate::SessionIdle),
+                condition: "it is done".into(),
+                prompt_template: "report".into(),
+                compiled_by_model: true,
+            },
+            repeat: WatchRepeat::Once,
+            status: WatchStatus::Active,
+            created_at: 1,
+            updated_at: 1,
+            baseline_fingerprint: None,
+            last_evaluated_fingerprint: None,
+            last_fired_fingerprint: None,
+            last_reason: None,
+            fire_count: 0,
+        };
+        // The watch is the owner's, about the other sessions' turns.
+        let worker = |activity| test_session("s2", "Worker", activity);
+        let waiting = |waiting: crate::engine::Waiting| SessionView {
+            waiting: Some(waiting),
+            ..worker(Activity::WaitingOnUser)
+        };
+        let fires = |session: SessionView| {
+            let watch = &watch;
+
+            async move {
+                let snap = test_snapshot(vec![session]);
+                let (state_text, _) = scope_snapshot_and_fingerprint(watch, &snap);
+                evaluate_watch(None, watch, &snap, &state_text)
+                    .await
+                    .triggered
+            }
+        };
+
+        assert!(
+            fires(waiting(crate::engine::Waiting::Question {
+                text: "Shall I also update the docs?".into(),
+                entry: crate::transcript::EntryRef {
+                    entry_id: "a1".into(),
+                    at: None,
+                },
+            }))
+            .await
+        );
+        assert!(fires(worker(Activity::Failed)).await);
+        assert!(fires(worker(Activity::Idle)).await);
+        assert!(
+            !fires(waiting(crate::engine::Waiting::Approval {
+                call: "c1".into(),
+                tool: Some("bash".into()),
+            }))
+            .await
+        );
+        assert!(!fires(worker(Activity::Working)).await);
     }
 
     #[tokio::test]

@@ -7,7 +7,8 @@
 //! without one can be read on the page but not answered.
 //!
 //! Frames are JSON, one a line. From the session:
-//! `hello {session, working, activeTool, queued, model, thinking, modes}`,
+//! `hello {session, working, retrying, activeTool, queued, model, thinking,
+//! modes}`,
 //! `catalog {commands, magicWords}`, `partial {text}`, `changed`,
 //! `pin {target}`, `result {requestId, ok, error}`, `pong`. To the session:
 //! `command {requestId, session, action, text}` (`action` is `prompt`,
@@ -49,6 +50,9 @@ pub struct LinkView {
     pub session: String,
     /// The agent is in the middle of a turn.
     pub working: bool,
+    /// omp is between attempts of a failed model call.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retrying: bool,
     /// Currently executing tool name, when reported by the extension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_tool: Option<String>,
@@ -159,6 +163,8 @@ enum Frame {
     Hello {
         session: String,
         working: bool,
+        #[serde(default)]
+        retrying: bool,
         #[serde(default)]
         active_tool: Option<String>,
         #[serde(default)]
@@ -276,6 +282,14 @@ impl Links {
 
     pub fn is_connected(&self, session: &str) -> bool {
         self.lock().sessions.contains_key(session)
+    }
+
+    /// Whether a connected session said omp is retrying a failed call.
+    pub fn retrying(&self, session: &str) -> bool {
+        self.lock()
+            .sessions
+            .get(session)
+            .is_some_and(|link| link.view.retrying)
     }
 
     /// Whether a connected session said its plan mode is on.
@@ -468,6 +482,7 @@ impl Links {
             Frame::Hello {
                 session,
                 working,
+                retrying,
                 active_tool,
                 queued,
                 model,
@@ -492,6 +507,7 @@ impl Links {
                 let view = LinkView {
                     session: session.clone(),
                     working,
+                    retrying,
                     active_tool: short(active_tool, 128),
                     queued: queued
                         .into_iter()

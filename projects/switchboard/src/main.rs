@@ -1621,7 +1621,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     // The first graph shows which sessions are open, scanned: one that
     // showed as unknown and then reappeared would be taken for new.
     let first = engine.settle_local().await.map_err(|e| e.to_string())?;
-    engine.published(first.graph.generated_at);
+    engine
+        .mark_published(first.graph.generated_at)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let (listener, other) = bind_loopback(port).await?;
     let port = listener
@@ -1754,7 +1757,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     Ok(_) => {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish_rederived(&mut engine, &shared, &fetch_tx);
+                        publish_rederived(&mut engine, &shared, &fetch_tx).await;
                         refresh_at.get_or_insert_with(|| {
                             tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
                         });
@@ -1814,7 +1817,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 // for the next.
                 let started = start_reviews(&mut engine, &shared, &review_tx);
                 if changed || started {
-                    publish_rederived(&mut engine, &shared, &fetch_tx);
+                    publish_rederived(&mut engine, &shared, &fetch_tx).await;
                     start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                 }
@@ -1833,7 +1836,9 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         refresh_at = None;
                         publish(&mut engine, &shared, &fetch_tx).await;
                     }
-                    Ok(Republish::Derive) => publish_rederived(&mut engine, &shared, &fetch_tx),
+                    Ok(Republish::Derive) => {
+                        publish_rederived(&mut engine, &shared, &fetch_tx).await;
+                    }
                     // Something else may be due now, such as lookups that
                     // waited on the first reading.
                     Ok(Republish::Nothing) => start_fetches(&mut engine, &fetch_tx),
@@ -1859,7 +1864,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                     if outcome.is_ok() {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
-                        publish_rederived(&mut engine, &shared, &fetch_tx);
+                        publish_rederived(&mut engine, &shared, &fetch_tx).await;
                         if needs_full_refresh {
                             refresh_at.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
@@ -2103,8 +2108,17 @@ fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
     }
 }
 
-fn store_snapshot(engine: &mut Engine, shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
-    engine.published(snapshot.graph.generated_at);
+async fn store_snapshot(
+    engine: &mut Engine,
+    shared: &http::Shared,
+    snapshot: Arc<engine::Snapshot>,
+) {
+    if let Err(err) = engine.mark_published(snapshot.graph.generated_at).await {
+        // The graph still goes out; a restart may then date its new alerts
+        // differently.
+        tracing::error!(error = %err, "cannot write down the alerts handed out");
+    }
+
     let version = snapshot.graph.version;
     *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
     shared.version.send_if_modified(|held| {
@@ -2118,12 +2132,12 @@ fn store_snapshot(engine: &mut Engine, shared: &http::Shared, snapshot: Arc<engi
 /// fetches it calls for.
 async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
     match engine.refresh().await {
-        Ok(snapshot) => store_snapshot(engine, shared, snapshot),
+        Ok(snapshot) => store_snapshot(engine, shared, snapshot).await,
         Err(err) => {
             tracing::error!(error = %err, "refresh failed");
             // The page says so on a graph made again from what is held.
             let snapshot = engine.rederive();
-            store_snapshot(engine, shared, snapshot);
+            store_snapshot(engine, shared, snapshot).await;
         }
     }
 
@@ -2131,9 +2145,13 @@ async fn publish(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sen
 }
 
 /// As [`publish`], deriving from what the engine holds.
-fn publish_rederived(engine: &mut Engine, shared: &http::Shared, fetches: &mpsc::Sender<Fetched>) {
+async fn publish_rederived(
+    engine: &mut Engine,
+    shared: &http::Shared,
+    fetches: &mpsc::Sender<Fetched>,
+) {
     let snapshot = engine.rederive();
-    store_snapshot(engine, shared, snapshot);
+    store_snapshot(engine, shared, snapshot).await;
     start_fetches(engine, fetches);
 }
 

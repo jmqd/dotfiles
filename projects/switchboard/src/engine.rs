@@ -38,7 +38,7 @@ use crate::store::{
 };
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{
-    Context, EntryRef, Facts, Header, Last, Sighting, Tail, clip, timestamp_millis,
+    Context, EntryRef, Facts, Header, Last, Sighting, Tail, TurnFailure, clip, timestamp_millis,
 };
 use crate::transform::TransformConfig;
 use crate::watch::{
@@ -102,7 +102,7 @@ const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How long an alert no graph lists is remembered: one that comes back
 /// within it keeps its first time, and so does not alert again.
-const ALERT_MEMORY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const ALERT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const TITLE_CHARS: usize = 80;
 type NormalizedEndpoint = (String, Option<(ObjectKey, Option<KindHint>)>);
 
@@ -138,11 +138,47 @@ pub enum Waiting {
     /// A permission request of a session the daemon runs.
     Permission,
     /// A tool call waits for the user's approval.
-    Approval { tool: Option<String> },
+    Approval {
+        #[serde(skip)]
+        call: String,
+        tool: Option<String>,
+    },
     /// The agent asked with its `ask` tool.
-    Ask,
+    Ask {
+        #[serde(skip)]
+        call: String,
+    },
     /// The final reply ends in a question, asked in plain text.
-    Question { text: String },
+    Question {
+        text: String,
+        #[serde(skip)]
+        entry: EntryRef,
+    },
+}
+
+/// Where a session's latest turn stands, with what it rests on.
+enum Turn<'t> {
+    Waiting(Waiting),
+    Failed(&'t TurnFailure),
+    Working,
+    Idle,
+    Unknown,
+    Closed,
+    Interrupted,
+}
+
+impl Turn<'_> {
+    fn activity(&self) -> Activity {
+        match self {
+            Turn::Waiting(_) => Activity::WaitingOnUser,
+            Turn::Failed(_) => Activity::Failed,
+            Turn::Working => Activity::Working,
+            Turn::Idle => Activity::Idle,
+            Turn::Unknown => Activity::Unknown,
+            Turn::Closed => Activity::Closed,
+            Turn::Interrupted => Activity::Interrupted,
+        }
+    }
 }
 
 /// The error a session's latest turn ended in.
@@ -162,38 +198,66 @@ pub struct FailureView {
     pub at: Option<u64>,
 }
 
-fn activity(liveness: Liveness, tail: &Tail) -> Activity {
+/// Where the turn stands, by the transcript tail alone. What blocks the
+/// session comes first: an approval or an `ask`, then a failure, then work
+/// under way, then a question the turn ended on.
+fn turn(liveness: Liveness, tail: &Tail) -> Turn<'_> {
     let mid_turn =
         !tail.pending_tools.is_empty() || matches!(tail.last, Last::User | Last::ToolResult);
     match liveness {
         Liveness::Live => {
-            if !tail.approvals.is_empty() || tail.pending_tools.values().any(|tool| tool == "ask") {
-                Activity::WaitingOnUser
-            } else if tail.failure.is_some() {
-                Activity::Failed
-            } else if mid_turn || tail.retrying.is_some() {
-                Activity::Working
-            } else if tail.question.is_some() {
-                Activity::WaitingOnUser
+            let ask = tail.pending_tools.iter().find(|(_, tool)| *tool == "ask");
+
+            if let Some(call) = tail.approvals.iter().next() {
+                Turn::Waiting(Waiting::Approval {
+                    call: call.clone(),
+                    tool: tail.pending_tools.get(call).cloned(),
+                })
+            } else if let Some((call, _)) = ask {
+                Turn::Waiting(Waiting::Ask { call: call.clone() })
+            } else if let Some(failure) = &tail.failure {
+                Turn::Failed(failure)
+            } else if mid_turn || tail.retrying {
+                Turn::Working
+            } else if let Some(question) = &tail.question {
+                Turn::Waiting(Waiting::Question {
+                    text: question.text.clone(),
+                    entry: question.entry.clone(),
+                })
             } else {
                 match &tail.last {
                     // An aborted turn hands control back to the user.
                     Last::Assistant { stop_reason }
                         if stop_reason == "stop" || stop_reason == "aborted" =>
                     {
-                        Activity::Idle
+                        Turn::Idle
                     }
-                    _ => Activity::Unknown,
+                    _ => Turn::Unknown,
                 }
             }
         }
         Liveness::NotLive => match tail.exit.as_deref() {
-            Some("normal") => Activity::Closed,
-            Some(_) => Activity::Interrupted,
-            None if mid_turn => Activity::Interrupted,
-            None => Activity::Closed,
+            Some("normal") => Turn::Closed,
+            Some(_) => Turn::Interrupted,
+            None if mid_turn => Turn::Interrupted,
+            None => Turn::Closed,
         },
-        Liveness::Unknown => Activity::Unknown,
+        Liveness::Unknown => Turn::Unknown,
+    }
+}
+
+impl SessionView {
+    /// Whether its latest turn is over and the next move is the user's: it
+    /// finished, failed, or ended on a question. An approval or an `ask`
+    /// waits in the middle of a turn.
+    pub fn turn_over(&self) -> bool {
+        match self.activity {
+            Activity::Idle | Activity::Failed => true,
+            Activity::WaitingOnUser => matches!(self.waiting, Some(Waiting::Question { .. })),
+            Activity::Working | Activity::Unknown | Activity::Closed | Activity::Interrupted => {
+                false
+            }
+        }
     }
 }
 
@@ -598,20 +662,6 @@ pub struct InboxItemView {
     pub at: u64,
 }
 
-/// Why an alert is raised.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AlertKind {
-    /// A tool call or a permission waits for the user.
-    Approval,
-    /// The agent asked the user something.
-    Question,
-    /// The latest turn ended in an error.
-    Failed,
-    /// The session finished a turn and waits for the next message.
-    Finished,
-}
-
 /// Something that newly needs the user, for notifications. `key` names the
 /// reason and stays while it stands. `at` (Unix milliseconds, daemon clock)
 /// is when the daemon first listed it, kept across restarts: a client shows
@@ -621,20 +671,18 @@ pub enum AlertKind {
 pub struct AlertView {
     pub key: String,
     pub session: String,
-    pub kind: AlertKind,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub at: u64,
 }
 
-/// Open sessions whose latest turns failed the same way: a provider out of
-/// quota, or down.
+/// Open sessions whose latest turns failed on one provider the same way:
+/// the provider is out of quota, or down.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StallView {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
+    pub provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     /// The newest of their errors.
@@ -645,12 +693,14 @@ pub struct StallView {
     pub since: Option<u64>,
 }
 
-/// When an alert was first listed, and when that was last written down.
+/// When an alert was first listed, and when it was last written down as
+/// listed; `None` until it is.
 #[derive(Clone, Debug)]
 struct AlertMemo {
-    first_ms: u64,
-    /// `listed_at` last written to the store, in Unix seconds.
-    saved_at: Option<i64>,
+    /// Unix milliseconds.
+    first_at_ms: u64,
+    /// Unix seconds.
+    listed_at: Option<i64>,
 }
 
 /// A part of the daemon that keeps failing, as the page says it. Times are
@@ -968,10 +1018,10 @@ pub struct Engine {
     refresh_failing: Option<Failing>,
     refresh_ok: Option<SystemTime>,
     /// Every alert listed lately, by key, with when it was first listed.
-    alerts: HashMap<String, AlertMemo>,
+    alert_memos: HashMap<String, AlertMemo>,
     /// The keys of the latest live graph's alerts.
-    listed_alerts: Vec<String>,
-    /// `generated_at` of the latest graph handed to the page.
+    listed_alert_keys: Vec<String>,
+    /// `generated_at` of the latest graph handed out, kept across restarts.
     last_published: Option<u64>,
     /// Pasted threads by question digest; `None` when the reply found none.
     pub(crate) pastes: HashMap<String, Option<PasteFacts>>,
@@ -1114,8 +1164,8 @@ impl Engine {
             model_ok: None,
             refresh_failing: None,
             refresh_ok: None,
-            alerts: HashMap::new(),
-            listed_alerts: Vec::new(),
+            alert_memos: HashMap::new(),
+            listed_alert_keys: Vec::new(),
             last_published: None,
             pastes: HashMap::new(),
             last_initiatives: Vec::new(),
@@ -1233,12 +1283,15 @@ impl Engine {
             .collect();
         self.reviews.load(&self.store).await?;
 
-        for (key, first_ms) in self.store.alerts().await? {
-            self.alerts.entry(key).or_insert(AlertMemo {
-                first_ms: u64::try_from(first_ms).unwrap_or(0),
-                saved_at: None,
+        for stored in self.store.alerts().await? {
+            self.alert_memos.entry(stored.key).or_insert(AlertMemo {
+                first_at_ms: stored.first_at_ms,
+                listed_at: Some(stored.listed_at),
             });
         }
+
+        // A reload during the run must not take the floor back.
+        self.last_published = self.last_published.max(self.store.published().await?);
 
         Ok(())
     }
@@ -2036,12 +2089,6 @@ impl Engine {
             .map(|session| session.head.header.id.as_str())
             .collect();
         let pruned = self.store.prune(unix_seconds() - kept, &existing).await?;
-        let alert_cutoff = unix_seconds() - ALERT_MEMORY.as_secs() as i64;
-        self.store.prune_alerts(alert_cutoff).await?;
-        let listed: HashSet<&str> = self.listed_alerts.iter().map(String::as_str).collect();
-        self.alerts.retain(|key, memo| {
-            listed.contains(key.as_str()) || memo.saved_at.is_some_and(|at| at >= alert_cutoff)
-        });
 
         if pruned.total() > 0 {
             tracing::info!(
@@ -2054,6 +2101,21 @@ impl Engine {
             // What was read at start may name rows that are now gone.
             self.load().await?;
         }
+
+        let alert_cutoff = unix_seconds() - ALERT_RETENTION.as_secs() as i64;
+        let forgotten = self.store.prune_alerts(alert_cutoff).await?;
+        let listed: HashSet<&str> = self.listed_alert_keys.iter().map(String::as_str).collect();
+        self.alert_memos.retain(|key, memo| {
+            listed.contains(key.as_str()) || memo.listed_at.is_some_and(|at| at >= alert_cutoff)
+        });
+
+        if forgotten > 0 {
+            tracing::info!(
+                alerts = forgotten,
+                "forgot alerts no graph listed for a week"
+            );
+        }
+
         // Trim in-memory caches so long-running daemons do not grow without bound.
         let mark_cutoff = unix_seconds() - kept;
         self.pastes
@@ -2093,7 +2155,11 @@ impl Engine {
         snapshot.graph.history_count = history_count;
         snapshot.graph.health = self.health();
         snapshot.graph.stalls = stalls(&snapshot.graph.sessions);
-        snapshot.graph.alerts = self.alerts_of(&snapshot.graph);
+        // Later than every graph handed out, even when the clock stepped
+        // back, so a client marking the latest one it saw sees new alerts.
+        let generated_at =
+            unix_millis(SystemTime::now()).max(self.last_published.map_or(0, |at| at + 1));
+        snapshot.graph.alerts = self.list_alerts(&snapshot.graph.inbox, generated_at);
 
         // A struct of strings, numbers and enums cannot fail to encode, and
         // the digest takes every byte written to it.
@@ -2106,7 +2172,7 @@ impl Engine {
             self.version += 1;
         }
         snapshot.graph.version = self.version;
-        snapshot.graph.generated_at = unix_millis(SystemTime::now());
+        snapshot.graph.generated_at = generated_at;
         Arc::new(snapshot)
     }
 
@@ -2127,85 +2193,80 @@ impl Engine {
         }
     }
 
-    /// Notes that the graph made at `generated_at` went to the page; an
-    /// alert first listed after it is new to a client that saw that graph.
-    pub fn published(&mut self, generated_at: u64) {
+    /// Writes down that the graph made at `generated_at` is about to be
+    /// handed out, with the alerts first listed since the last write and,
+    /// once a day, that the standing ones are still listed. Called before
+    /// the graph goes out, so no client sees an alert time a restart could
+    /// change. An alert first listed after this graph is new to a client
+    /// that saw it.
+    pub async fn mark_published(&mut self, generated_at: u64) -> Result<(), store::Error> {
         self.last_published = Some(generated_at);
-    }
-
-    /// The alerts the graph's inbox raises, each with when it was first
-    /// listed. A reason not listed before gets the later of when it began
-    /// (as the transcript dates it) and the latest graph the page was given,
-    /// so a client that saw that graph shows it even when it began before
-    /// that graph was made. Before any graph went out, as after a restart,
-    /// when it began is enough: what stood before the restart is older than
-    /// what a client last saw, and what began while the daemon was down is
-    /// newer.
-    fn alerts_of(&mut self, graph: &Graph) -> Vec<AlertView> {
-        let now = unix_millis(SystemTime::now());
-        let views: HashMap<&str, &SessionView> =
-            graph.sessions.iter().map(|v| (v.id.as_str(), v)).collect();
-        let floor = self.last_published.map_or(0, |at| at + 1);
-        let mut alerts = Vec::new();
-
-        for item in &graph.inbox {
-            let Some(session) = item.session_id.as_deref() else {
-                continue;
-            };
-
-            let kind = match item.kind {
-                InboxKind::Permission => AlertKind::Approval,
-                InboxKind::AgentWaiting => {
-                    match views.get(session).and_then(|v| v.waiting.as_ref()) {
-                        Some(Waiting::Permission | Waiting::Approval { .. }) => AlertKind::Approval,
-                        Some(Waiting::Ask | Waiting::Question { .. }) | None => AlertKind::Question,
-                    }
-                }
-                InboxKind::TurnFailed => AlertKind::Failed,
-                InboxKind::TurnUnread => AlertKind::Finished,
-                // Not about a session needing the user now.
-                InboxKind::PrAttention
-                | InboxKind::WatchFired
-                | InboxKind::ReviewDue
-                | InboxKind::CriticalOverlap => continue,
-            };
-            let key = format!("{}:{}", item.key, item.state_digest);
-            let memo = self.alerts.entry(key.clone()).or_insert_with(|| AlertMemo {
-                first_ms: item.at.max(floor).min(now),
-                saved_at: None,
-            });
-            alerts.push(AlertView {
-                key,
-                session: session.to_owned(),
-                kind,
-                title: item.title.clone(),
-                detail: item.detail.clone(),
-                at: memo.first_ms,
-            });
-        }
-
-        self.listed_alerts = alerts.iter().map(|alert| alert.key.clone()).collect();
-        alerts
-    }
-
-    /// Writes down alerts first listed since the last write, and marks the
-    /// listed ones used at most once a day, so a restart keeps their times.
-    async fn save_alerts(&mut self) -> Result<(), store::Error> {
         let now = unix_seconds();
+        let due: Vec<(&str, u64)> = self
+            .listed_alert_keys
+            .iter()
+            .filter_map(|key| {
+                let memo = self.alert_memos.get(key)?;
+                mark_due(memo.listed_at.as_ref(), now).then_some((key.as_str(), memo.first_at_ms))
+            })
+            .collect();
+        self.store.save_alerts(generated_at, &due, now).await?;
 
-        for key in &self.listed_alerts {
-            let Some(memo) = self.alerts.get_mut(key) else {
-                continue;
-            };
-
-            if memo.saved_at.is_none_or(|at| now - at >= MARK_EVERY) {
-                let first = i64::try_from(memo.first_ms).unwrap_or(i64::MAX);
-                self.store.put_alert(key, first, now).await?;
-                memo.saved_at = Some(now);
+        for (key, _) in due {
+            if let Some(memo) = self.alert_memos.get_mut(key) {
+                memo.listed_at = Some(now);
             }
         }
 
         Ok(())
+    }
+
+    /// The alerts the inbox raises: a session that needs the user now, not
+    /// pull requests, watches, reviews or overlaps. Each keeps the time it
+    /// was first listed. One not listed before is dated when its state
+    /// began, as the transcript says, but after the latest graph handed out
+    /// and no later than `generated_at`, the graph that lists it: a client
+    /// that saw an earlier graph shows it, and one that sees this graph
+    /// does not show it twice.
+    fn list_alerts(&mut self, inbox: &[InboxItemView], generated_at: u64) -> Vec<AlertView> {
+        let floor = self.last_published.map_or(0, |at| at + 1);
+        let mut alerts = Vec::new();
+
+        for item in inbox {
+            let Some(session) = item.session_id.as_deref() else {
+                continue;
+            };
+
+            match item.kind {
+                InboxKind::Permission
+                | InboxKind::AgentWaiting
+                | InboxKind::TurnFailed
+                | InboxKind::TurnUnread => {}
+                InboxKind::PrAttention
+                | InboxKind::WatchFired
+                | InboxKind::ReviewDue
+                | InboxKind::CriticalOverlap => continue,
+            }
+
+            let key = format!("{}:{}", item.key, item.state_digest);
+            let memo = self
+                .alert_memos
+                .entry(key.clone())
+                .or_insert_with(|| AlertMemo {
+                    first_at_ms: item.at.max(floor).min(generated_at),
+                    listed_at: None,
+                });
+            alerts.push(AlertView {
+                key,
+                session: session.to_owned(),
+                title: item.title.clone(),
+                detail: item.detail.clone(),
+                at: memo.first_at_ms,
+            });
+        }
+
+        self.listed_alert_keys = alerts.iter().map(|alert| alert.key.clone()).collect();
+        alerts
     }
 
     /// What the page is told is failing.
@@ -2230,7 +2291,6 @@ impl Engine {
         let snapshot = self.derive_live();
         let derived = started.elapsed();
         self.mark_used(Scope::Live).await?;
-        self.save_alerts().await?;
         let marked = started.elapsed();
         let sessions = std::mem::take(&mut self.listed);
         let pruned = self.prune(&sessions).await;
@@ -4249,65 +4309,58 @@ impl Engine {
             bridge_attached,
             facts.unsupported,
         );
-        let derived_activity = match acp_state {
-            Some((_, true)) => Activity::WaitingOnUser,
-            Some((true, false)) => Activity::Working,
-            Some((false, false)) if facts.tail.last == Last::Nothing => Activity::Idle,
-            _ => activity(session.liveness, &facts.tail),
+        let retrying = self.links.as_ref().is_some_and(|l| l.retrying(&id));
+        let turn = match acp_state {
+            Some((_, true)) => Turn::Waiting(Waiting::Permission),
+            Some((true, false)) => Turn::Working,
+            Some((false, false)) if facts.tail.last == Last::Nothing => Turn::Idle,
+            _ => match turn(session.liveness, &facts.tail) {
+                // omp marks an error it retries only once the retries end;
+                // until then its extension says so.
+                Turn::Failed(_) if retrying => Turn::Working,
+                turn => turn,
+            },
         };
-        let tail = &facts.tail;
-        // In the order `activity` weighs them.
-        let waiting = if derived_activity != Activity::WaitingOnUser {
-            None
-        } else if acp_state.is_some_and(|(_, waits)| waits) {
-            Some(Waiting::Permission)
-        } else if let Some(call) = tail.approvals.iter().next() {
-            Some(Waiting::Approval {
-                tool: tail.pending_tools.get(call).cloned(),
-            })
-        } else if tail.pending_tools.values().any(|tool| tool == "ask") {
-            Some(Waiting::Ask)
-        } else {
-            tail.question.as_ref().map(|question| Waiting::Question {
-                text: question.text.clone(),
-            })
-        };
-        let failure = (derived_activity == Activity::Failed)
-            .then_some(tail.failure.as_ref())
-            .flatten()
-            .map(|failure| FailureView {
-                provider: failure.provider.clone(),
-                model: failure.model.clone(),
-                status: failure.status,
-                message: failure.message.clone(),
-                at: entry_millis(&failure.entry),
-            });
-        let reason = match (&waiting, &failure) {
-            (Some(waiting), _) => Some(waiting_reason(waiting)),
-            (None, Some(failure)) => Some(failure_reason(failure)),
-            (None, None) => None,
-        };
-        let entry = |entry: &EntryRef| (entry.entry_id.clone(), entry_millis(entry));
-        let state_entry: Option<(String, Option<u64>)> = match (&waiting, derived_activity) {
-            (Some(Waiting::Approval { .. }), _) => tail
-                .approvals
-                .iter()
-                .next()
-                .map(|call| (format!("approval:{call}"), None)),
-            (Some(Waiting::Ask), _) => tail
-                .pending_tools
-                .iter()
-                .find(|(_, tool)| *tool == "ask")
-                .map(|(call, _)| (format!("ask:{call}"), None)),
-            (Some(Waiting::Question { .. }), _) => tail.question.as_ref().map(|q| entry(&q.entry)),
-            (Some(Waiting::Permission), _) => None,
-            (None, Activity::Failed) => tail.failure.as_ref().map(|f| entry(&f.entry)),
-            (None, _) => tail.turn_end.as_ref().map(entry),
-        };
+        let derived_activity = turn.activity();
         let modified = unix_millis(session.file.modified);
+        // The entry the state stands at, and its time. An approval or an
+        // `ask` is keyed by its call, which the transcript does not date.
+        let entry = |entry: &EntryRef| (entry.entry_id.clone(), entry_millis(entry));
+        let state_entry = match &turn {
+            Turn::Waiting(Waiting::Approval { call, .. }) => {
+                Some((format!("approval:{call}"), None))
+            }
+            Turn::Waiting(Waiting::Ask { call }) => Some((format!("ask:{call}"), None)),
+            Turn::Waiting(Waiting::Question { entry: at, .. }) => Some(entry(at)),
+            Turn::Waiting(Waiting::Permission) => None,
+            Turn::Failed(failure) => Some(entry(&failure.entry)),
+            Turn::Working | Turn::Idle | Turn::Unknown | Turn::Closed | Turn::Interrupted => {
+                facts.tail.turn_end.as_ref().map(entry)
+            }
+        };
         let (state_digest, state_since) = match state_entry {
             Some((id, at)) => (format!("{derived_activity:?}:{id}"), at.unwrap_or(modified)),
             None => (format!("{derived_activity:?}:{modified}"), modified),
+        };
+        let (waiting, failure, reason) = match turn {
+            Turn::Waiting(waiting) => {
+                let reason = waiting_reason(&waiting);
+                (Some(waiting), None, Some(reason))
+            }
+            Turn::Failed(failure) => {
+                let failure = FailureView {
+                    provider: failure.provider.clone(),
+                    model: failure.model.clone(),
+                    status: failure.status,
+                    message: failure.message.clone(),
+                    at: entry_millis(&failure.entry),
+                };
+                let reason = failure_reason(&failure);
+                (None, Some(failure), Some(reason))
+            }
+            Turn::Working | Turn::Idle | Turn::Unknown | Turn::Closed | Turn::Interrupted => {
+                (None, None, None)
+            }
         };
 
         SessionView {
@@ -4787,23 +4840,17 @@ fn build_inbox(
             let key = format!("session:{}", v.id);
 
             if !is_dismissed(&key, &v.state_digest) {
-                let (kind, detail) = if waiting {
-                    let detail = v.reason.clone().or_else(|| {
-                        v.short_summary
-                            .clone()
-                            .or_else(|| v.summary.as_ref().map(|s| s.text.clone()))
-                    });
-
-                    (InboxKind::AgentWaiting, detail)
+                let kind = if waiting {
+                    InboxKind::AgentWaiting
                 } else {
-                    (InboxKind::TurnFailed, v.reason.clone())
+                    InboxKind::TurnFailed
                 };
                 items.push(InboxItemView {
                     key,
                     kind,
                     state_digest: v.state_digest.clone(),
                     title: v.title.clone(),
-                    detail,
+                    detail: v.reason.clone(),
                     target_uri: format!("session:{}", v.id),
                     session_id: Some(v.id.clone()),
                     object_id: None,
@@ -5106,18 +5153,24 @@ fn build_worktree_nodes(
     nodes
 }
 
-/// Failed open sessions grouped by provider and status, the most sessions
-/// first.
+/// Open sessions that failed on one provider the same way, two or more of
+/// them, the most sessions first: a provider out of quota or down stops
+/// every session on it. A lone failure is the session's own business, and
+/// failures with no provider named share no known cause.
 fn stalls(views: &[SessionView]) -> Vec<StallView> {
     /// A stall and the time of its newest failure, whose message it shows.
     struct Group {
         stall: StallView,
         newest: Option<u64>,
     }
-    let mut groups: BTreeMap<(Option<&str>, Option<u16>), Group> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, Option<u16>), Group> = BTreeMap::new();
 
     for view in views {
         let Some(failure) = view.failure.as_ref() else {
+            continue;
+        };
+
+        let Some(provider) = failure.provider.as_deref() else {
             continue;
         };
 
@@ -5125,18 +5178,19 @@ fn stalls(views: &[SessionView]) -> Vec<StallView> {
             continue;
         }
 
-        let Group { stall, newest } = groups
-            .entry((failure.provider.as_deref(), failure.status))
-            .or_insert_with(|| Group {
-                stall: StallView {
-                    provider: failure.provider.clone(),
-                    status: failure.status,
-                    message: failure.message.clone(),
-                    sessions: Vec::new(),
-                    since: failure.at,
-                },
-                newest: failure.at,
-            });
+        let Group { stall, newest } =
+            groups
+                .entry((provider, failure.status))
+                .or_insert_with(|| Group {
+                    stall: StallView {
+                        provider: provider.to_owned(),
+                        status: failure.status,
+                        message: failure.message.clone(),
+                        sessions: Vec::new(),
+                        since: failure.at,
+                    },
+                    newest: failure.at,
+                });
         stall.sessions.push(view.id.clone());
 
         if failure.at > *newest {
@@ -5150,7 +5204,11 @@ fn stalls(views: &[SessionView]) -> Vec<StallView> {
         };
     }
 
-    let mut stalls: Vec<StallView> = groups.into_values().map(|group| group.stall).collect();
+    let mut stalls: Vec<StallView> = groups
+        .into_values()
+        .map(|group| group.stall)
+        .filter(|stall| stall.sessions.len() > 1)
+        .collect();
     stalls.sort_by_key(|stall| std::cmp::Reverse(stall.sessions.len()));
     stalls
 }
@@ -5158,10 +5216,12 @@ fn stalls(views: &[SessionView]) -> Vec<StallView> {
 /// What a waiting session waits for, in the inbox's words.
 fn waiting_reason(waiting: &Waiting) -> String {
     match waiting {
-        Waiting::Question { text } => format!("Asks: {text}"),
-        Waiting::Approval { tool: Some(tool) } => format!("Waits for approval to run {tool}"),
-        Waiting::Approval { tool: None } => "Waits for a tool call's approval".to_owned(),
-        Waiting::Ask => "Asks a question".to_owned(),
+        Waiting::Question { text, .. } => format!("Asks: {text}"),
+        Waiting::Approval {
+            tool: Some(tool), ..
+        } => format!("Waits for approval to run {tool}"),
+        Waiting::Approval { tool: None, .. } => "Waits for a tool call's approval".to_owned(),
+        Waiting::Ask { .. } => "Asks a question".to_owned(),
         Waiting::Permission => "Waits for a permission".to_owned(),
     }
 }

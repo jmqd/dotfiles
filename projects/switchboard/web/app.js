@@ -307,7 +307,12 @@ const drafts = new Map();
 const transformHistory = new Map(); // sessionId -> { original, transformed, steps }
 const deliveryModes = new Map(); // sessionId -> "followUp" | "steer"
 const attempts = new Map(); // sessionId -> { text, id }
-/** sessionId -> { digest, id }: R pressed again on one failure resends one message, which is delivered once. */
+/**
+ * sessionId -> { digest, id }: the message R sends for the session's
+ * failure. Kept after it is sent, until the failure changes, since the
+ * session shows failed until the daemon reads the message; R pressed again
+ * meanwhile resends the same message, which is delivered once.
+ */
 const retryAttempts = new Map();
 const warmingSessions = new Map(); // sessionId -> Promise
 const composerSendBusy = new Set(); // sessionId
@@ -7729,13 +7734,12 @@ async function retrySession(session) {
     retryAttempts.set(session.id, attempt);
   }
   const error = [failure.status, failure.message].filter(Boolean).join(" ");
-  const res = await daemonAction({
+  await daemonAction({
     type: "sessionPrompt",
     session: session.id,
     text: `Your last request failed (${error}). Please try again.`,
     id: attempt.id,
   });
-  if (res.ok) retryAttempts.delete(session.id);
 }
 
 async function markTriageItem(entry, disposition) {
@@ -11036,12 +11040,12 @@ function healthFacts(health) {
 }
 
 /**
- * Open sessions whose turns failed the same way, as topbar facts: a
- * provider out of quota or down stops every session on it at once.
+ * Open sessions that failed on one provider the same way, as topbar facts:
+ * a provider out of quota or down stops every session on it at once.
  */
 function stallFacts(stalls) {
   return (stalls ?? []).map((stall) => {
-    const cause = [stall.provider, stall.status].filter(Boolean).join(" ") || "an error";
+    const cause = [stall.provider, stall.status].filter(Boolean).join(" ");
     const title = [
       stall.message,
       stall.since ? `Since ${clockTime(stall.since)}.` : null,
@@ -11049,7 +11053,7 @@ function stallFacts(stalls) {
     ]
       .filter(Boolean)
       .join("\n");
-    return [`${plural(stall.sessions.length, "session")} stopped by ${cause}`, title];
+    return [`${plural(stall.sessions.length, "session")} failed on ${cause}`, title];
   });
 }
 

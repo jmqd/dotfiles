@@ -153,6 +153,9 @@ export default function switchboard(pi: ExtensionAPI): void {
   let connectStarted = 0;
   let nextConnect = 0;
   let working = false;
+  // omp is between attempts of a failed model call. Its transcript then ends
+  // on the error, which it marks as retried only once the retries end.
+  let retrying = false;
   let activeTools: string[] = [];
   let activeTool: string | undefined;
   let queued: string[] = [];
@@ -198,6 +201,7 @@ export default function switchboard(pi: ExtensionAPI): void {
         session: ctx.sessionManager.getSessionId(),
         working,
       };
+      if (retrying) helloPayload.retrying = true;
       if (activeTool) helloPayload.activeTool = activeTool;
       if (queued.length > 0) helloPayload.queued = queued;
       // Read on every flush: the terminal user switches models and modes
@@ -508,6 +512,7 @@ export default function switchboard(pi: ExtensionAPI): void {
     if (stopped) return;
     ctx = context;
     working = !context.isIdle();
+    retrying = false;
     activeTools = [];
     activeTool = undefined;
     queued = [];
@@ -529,6 +534,20 @@ export default function switchboard(pi: ExtensionAPI): void {
   pi.on("mode_changed", (_event, context) => {
     if (stopped) return;
     ctx = context;
+    flush();
+  });
+  // The daemon reads the session again, so the error the transcript ends on
+  // shows as work under way, then as the failure it became, if it did.
+  pi.on("auto_retry_start", () => {
+    if (stopped) return;
+    retrying = true;
+    changed = true;
+    flush();
+  });
+  pi.on("auto_retry_end", () => {
+    if (stopped) return;
+    retrying = false;
+    changed = true;
     flush();
   });
   pi.on("agent_end", (event, context) => {

@@ -160,11 +160,17 @@ CREATE TABLE leverage_readings (
 ",
     // When each alert was first listed, in Unix milliseconds, so a restart
     // does not make standing alerts new; `listed_at` (seconds) ages them out.
+    // `published` holds the `generated_at` of the latest graph handed out,
+    // which no alert first listed after it may be dated at or before.
     "
 CREATE TABLE alerts (
     key         TEXT PRIMARY KEY,
     first_at_ms INTEGER NOT NULL,
     listed_at   INTEGER NOT NULL
+);
+CREATE TABLE published (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    generated_at_ms INTEGER NOT NULL
 );
 ",
 ];
@@ -326,6 +332,15 @@ impl TriageDisposition {
             _ => TriageDisposition::Seen,
         }
     }
+}
+
+/// An alert as stored: when it was first listed (Unix milliseconds), and
+/// when it was last written down as listed (Unix seconds).
+#[derive(Debug)]
+pub struct StoredAlert {
+    pub key: String,
+    pub first_at_ms: u64,
+    pub listed_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -867,32 +882,86 @@ impl Store {
         Ok(())
     }
 
-    /// Each alert key with when it was first listed, in Unix milliseconds.
-    pub async fn alerts(&self) -> Result<Vec<(String, i64)>, Error> {
+    pub async fn alerts(&self) -> Result<Vec<StoredAlert>, Error> {
         let mut rows = self
             .conn
-            .query("SELECT key, first_at_ms FROM alerts", ())
+            .query("SELECT key, first_at_ms, listed_at FROM alerts", ())
             .await?;
         let mut out = Vec::new();
 
         while let Some(row) = rows.next().await? {
-            out.push((row.get(0)?, row.get(1)?));
+            let key: String = row.get(0)?;
+            let first_at_ms: i64 = row.get(1)?;
+
+            let Ok(first_at_ms) = u64::try_from(first_at_ms) else {
+                return Err(Error::Corrupt(format!(
+                    "alert {key} first listed at {first_at_ms} ms"
+                )));
+            };
+
+            out.push(StoredAlert {
+                key,
+                first_at_ms,
+                listed_at: row.get(2)?,
+            });
         }
 
         Ok(out)
     }
 
-    /// Records that `key` was listed at `now` (seconds); `first_at_ms` is
-    /// kept from the first time.
-    pub async fn put_alert(&self, key: &str, first_at_ms: i64, now: i64) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "INSERT INTO alerts (key, first_at_ms, listed_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (key) DO UPDATE SET listed_at = excluded.listed_at",
-                (key, first_at_ms, now),
-            )
+    /// `generated_at` of the latest graph handed out, in Unix milliseconds.
+    pub async fn published(&self) -> Result<Option<u64>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT generated_at_ms FROM published", ())
             .await?;
 
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+
+        let generated_at: i64 = row.get(0)?;
+
+        u64::try_from(generated_at)
+            .map(Some)
+            .map_err(|_| Error::Corrupt(format!("graph published at {generated_at} ms")))
+    }
+
+    /// Records, in one transaction, the latest graph handed out and that
+    /// each of `alerts` (key, first listed in Unix milliseconds) was listed
+    /// at `listed_at` (seconds). An alert keeps the first time it was
+    /// written with.
+    pub async fn save_alerts(
+        &mut self,
+        published: u64,
+        alerts: &[(&str, u64)],
+        listed_at: i64,
+    ) -> Result<(), Error> {
+        let millis = |at: u64| {
+            i64::try_from(at).map_err(|_| Error::Corrupt(format!("{at} ms does not fit a row")))
+        };
+        let published = millis(published)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        tx.execute(
+            "INSERT INTO published (id, generated_at_ms) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET generated_at_ms = excluded.generated_at_ms",
+            (published,),
+        )
+        .await?;
+
+        for &(key, first_at_ms) in alerts {
+            tx.execute(
+                "INSERT INTO alerts (key, first_at_ms, listed_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (key) DO UPDATE SET listed_at = excluded.listed_at",
+                (key, millis(first_at_ms)?, listed_at),
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 

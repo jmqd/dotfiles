@@ -311,6 +311,22 @@ test("a follow-up stays listed until the session takes that message", { timeout:
   assert.deepEqual((await next("hello")).queued, ["and push"]);
 });
 
+test("the daemon hears when omp retries a failed call, and reads the session again", { timeout: 10_000 }, async t => {
+  const { emit, next } = await setup(t);
+  emit("session_start");
+  await next("hello");
+  emit("agent_start");
+  await next("hello");
+
+  emit("auto_retry_start", { attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429" });
+  assert.deepEqual(await next("hello"), { type: "hello", session: "session-1", working: true, retrying: true });
+  await next("changed");
+
+  emit("auto_retry_end", { success: false, attempt: 3, finalError: "429" });
+  assert.deepEqual(await next("hello"), { type: "hello", session: "session-1", working: true });
+  await next("changed");
+});
+
 test("tool execution and /link frames reach the daemon", { timeout: 10_000 }, async t => {
   const { emit, slash, next } = await setup(t);
   emit("session_start");
