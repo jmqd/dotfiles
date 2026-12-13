@@ -41,6 +41,7 @@ use crate::leverage;
 use crate::links::{self, Action, CommandError, Links};
 use crate::model;
 use crate::object::EdgeKind;
+use crate::relate::OverlapMembers;
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
 };
@@ -70,10 +71,10 @@ pub enum Mutation {
         object: String,
     },
     MuteOverlap {
-        sessions: [String; 2],
+        sessions: OverlapMembers,
     },
     UnmuteOverlap {
-        sessions: [String; 2],
+        sessions: OverlapMembers,
     },
     MarkSuperseded {
         donor: String,
@@ -2644,8 +2645,8 @@ async fn dispatch_action(
             run_mutation(&shared, Mutation::UnpinObject { session, object }).await
         }
         DaemonAction::MuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| links::valid_id(s)) || sessions[0] == sessions[1] {
-                return failure(StatusCode::BAD_REQUEST, "expected two distinct session ids");
+            if !sessions.iter().all(|s| links::valid_id(s)) {
+                return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             run_mutation(&shared, Mutation::MuteOverlap { sessions }).await
         }

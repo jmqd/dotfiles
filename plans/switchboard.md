@@ -429,7 +429,7 @@ an inferred Slack thread, the original data is the pasted message.
 ### Stored state
 
 In v0.1 the database was a cache of four tables; every row could be made
-again. Later phases add tables, such as `pinned_edges`, `muted_overlaps` and
+again. Later phases add tables, such as `pinned_edges`, `overlap_mutes` and
 `watches`, that hold what the user decided and cannot be made again.
 
 | Table | Key | Holds |
@@ -917,17 +917,27 @@ Session relationships split into two orthogonal layers:
    waits for initial per-session summaries before caching and tolerates
    duplicate model assignments by keeping the first group.
 2. **Graded overlaps (collision detection)**:
-   - `SameWorktree`: ≥2 live sessions in one `Worktree.root` (critical when
-     working or dirty).
-   - `SharedActivePr`: ≥2 live sessions linking one open PR at
-     `Created | Branch | Acted` (or both `Pasted`). Read-only `Viewed` never
-     raises an overlap.
-   - `SameBranch`: ≥2 live sessions on the same non-trunk branch.
-   - `CrossPrFileOverlap`: ≥2 live sessions on different branches/PRs editing or
-     leaving dirty overlapping non-housekeeping files (predicting merge
-     conflicts).
+   - Inside one `Worktree.root` the checkout's branch, pull request, history
+     and uncommitted files belong to every session in it, so sessions sharing
+     a worktree on purpose stay quiet. Only a file that two or more of them
+     edited and that is uncommitted now is a collision: the worktree gets one
+     high `SameWorktree` overlap, whose sessions are those that collide and
+     which lists, per colliding file (by its place in the repository), the
+     sessions that edited it. Its id comes from the worktree path, so it
+     stays while sessions join or leave it.
+   - Across separate checkouts overlaps are pairs, with an id from the two
+     session ids:
+     - `SharedPullRequest` (high): both link one open PR at
+       `Created | Branch | Acted` (or both `Pasted`). Read-only `Viewed`
+       never raises an overlap.
+     - `SameBranch` (high): both on the same non-trunk branch.
+     - `CrossBranchFiles` (medium): overlapping non-housekeeping files
+       edited or left uncommitted, by their place in the repository across
+       worktrees of one repository (predicting merge conflicts).
 
-Overlaps render as calm badges on workstreams and sessions. Triggering
+Overlaps render as calm badges on workstreams and sessions; high ones also
+enter the inbox, keyed by overlap id, and a dismissed one comes back when its
+sessions or colliding files change. Triggering
 `Consolidate` (`SPC g c` or group menu) on overlapping or marked (`m`) sessions
 offers three unforced choices:
 
@@ -937,8 +947,10 @@ offers three unforced choices:
 2. **Distill into fresh ACP session**: start a clean `session/new` ACP session
    with a synthesized brief from the selected sessions and current PR state, and
    retire the donors.
-3. **Mute overlap**: record an intentional pair (e.g. author + reviewer on one
-   PR) in Turso.
+3. **Mute overlap**: record the exact sessions of an intentional overlap
+   (e.g. author + reviewer on one PR) in Turso (`overlap_mutes`, keyed by the
+   sorted session ids). A session works in one worktree, so those ids name
+   one overlap; once a session joins or leaves it, it shows again.
 
 ### Daemon-authoritative actions & Nix packaging
 

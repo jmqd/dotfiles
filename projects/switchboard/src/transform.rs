@@ -496,20 +496,26 @@ pub async fn build_neighborhood_context(
         }
         for ov in &snapshot.graph.overlaps {
             if ov.sessions.contains(&sess.id) {
-                let other_id = if ov.sessions[0] == sess.id {
-                    &ov.sessions[1]
-                } else {
-                    &ov.sessions[0]
-                };
-                let other_title = snapshot
-                    .graph
+                let others: Vec<String> = ov
                     .sessions
                     .iter()
-                    .find(|s| &s.id == other_id)
-                    .map_or(other_id.as_str(), |s| s.title.as_str());
+                    .filter(|id| **id != sess.id)
+                    .map(|id| {
+                        let title = snapshot
+                            .graph
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == *id)
+                            .map_or(id.as_str(), |s| s.title.as_str());
+
+                        format!("{id} ({title})")
+                    })
+                    .collect();
                 sections.push(format!(
-                    "Overlapping live session: {} ({}) | severity {:?} | details {:?}",
-                    other_id, other_title, ov.severity, ov.details
+                    "Overlapping live sessions: {} | severity {:?} | details {:?}",
+                    others.join(", "),
+                    ov.severity,
+                    ov.details
                 ));
             }
         }

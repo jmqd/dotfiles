@@ -26,11 +26,12 @@ use turso::{Builder, Connection, Database};
 
 use crate::github::Resolution;
 use crate::object::{KindHint, ObjectKey};
+use crate::relate::OverlapMembers;
 use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -166,6 +167,18 @@ CREATE TABLE alerts (
     first_at_ms INTEGER NOT NULL,
     listed_at   INTEGER NOT NULL
 );
+",
+    // An overlap may hold more than two sessions; a mute holds the sorted
+    // ids of the ones it hides, as a JSON array. Pairs muted before were
+    // checked to be ids that JSON writes as they are.
+    "
+CREATE TABLE overlap_mutes (
+    sessions   TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+);
+INSERT INTO overlap_mutes (sessions, created_at)
+    SELECT '[\"' || session_a || '\",\"' || session_b || '\"]', created_at FROM muted_overlaps;
+DROP TABLE muted_overlaps;
 ",
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -616,38 +629,36 @@ impl Store {
         Ok(removed > 0)
     }
 
-    pub async fn muted_overlaps(&self) -> Result<Vec<[String; 2]>, Error> {
-        let mut rows = self
-            .conn
-            .query("SELECT session_a, session_b FROM muted_overlaps", ())
-            .await?;
-        let mut pairs = Vec::new();
-        while let Some(row) = rows.next().await? {
-            pairs.push([row.get(0)?, row.get(1)?]);
-        }
-        Ok(pairs)
+    pub async fn muted_overlaps(&self) -> Result<Vec<OverlapMembers>, Error> {
+        Ok(muted_overlaps(&self.conn)
+            .await?
+            .into_iter()
+            .map(|(_, sessions)| sessions)
+            .collect())
     }
 
-    pub async fn put_muted_overlap(&self, a: &str, b: &str, now: i64) -> Result<(), Error> {
-        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    pub async fn put_muted_overlap(
+        &self,
+        sessions: &OverlapMembers,
+        now: i64,
+    ) -> Result<(), Error> {
         self.conn
             .execute(
-                "INSERT INTO muted_overlaps (session_a, session_b, created_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (session_a, session_b) DO NOTHING",
-                (first, second, now),
+                "INSERT INTO overlap_mutes (sessions, created_at)
+                 VALUES (?1, ?2)
+                 ON CONFLICT (sessions) DO NOTHING",
+                (to_json(sessions)?, now),
             )
             .await?;
         Ok(())
     }
 
-    pub async fn delete_muted_overlap(&self, a: &str, b: &str) -> Result<bool, Error> {
-        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    pub async fn delete_muted_overlap(&self, sessions: &OverlapMembers) -> Result<bool, Error> {
         let removed = self
             .conn
             .execute(
-                "DELETE FROM muted_overlaps WHERE session_a = ?1 AND session_b = ?2",
-                (first, second),
+                "DELETE FROM overlap_mutes WHERE sessions = ?1",
+                (to_json(sessions)?,),
             )
             .await?;
         Ok(removed > 0)
@@ -1271,11 +1282,6 @@ impl Store {
             )
             .await?;
             tx.execute(
-                "DELETE FROM muted_overlaps WHERE session_a = ?1 OR session_b = ?1",
-                (session_id.as_str(),),
-            )
-            .await?;
-            tx.execute(
                 "DELETE FROM superseded_sessions WHERE donor_id = ?1 OR survivor_id = ?1",
                 (session_id.as_str(),),
             )
@@ -1286,6 +1292,16 @@ impl Store {
             )
             .await?;
         }
+
+        if !deleted.is_empty() {
+            for (stored, sessions) in muted_overlaps(&tx).await? {
+                if sessions.iter().any(|id| deleted.contains(id)) {
+                    tx.execute("DELETE FROM overlap_mutes WHERE sessions = ?1", (stored,))
+                        .await?;
+                }
+            }
+        }
+
         let triage_states = tx
             .execute("DELETE FROM triage_states WHERE updated_at < ?1", (cutoff,))
             .await?;
@@ -1365,6 +1381,21 @@ async fn sweep_tx(
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|err| Error::Corrupt(err.to_string()))
+}
+
+/// Each muted overlap, as stored and as read.
+async fn muted_overlaps(conn: &Connection) -> Result<Vec<(String, OverlapMembers)>, Error> {
+    let mut rows = conn.query("SELECT sessions FROM overlap_mutes", ()).await?;
+    let mut mutes = Vec::new();
+
+    while let Some(row) = rows.next().await? {
+        let stored: String = row.get(0)?;
+        let sessions = serde_json::from_str(&stored)
+            .map_err(|err| Error::Corrupt(format!("muted overlap {stored}: {err}")))?;
+        mutes.push((stored, sessions));
+    }
+
+    Ok(mutes)
 }
 
 async fn migrate(conn: &mut Connection, now: i64) -> Result<(), Error> {
@@ -1532,6 +1563,40 @@ mod tests {
             texts(&store, "SELECT path, session_id FROM transcripts").await,
             [("/t/a.jsonl".to_owned(), Some("s1".to_owned()))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_pair_muted_before_overlaps_had_more_sessions_stays_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let db = Builder::new_local(path.to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().unwrap();
+
+            for step in &MIGRATIONS[..9] {
+                conn.execute_batch(&step.replace("{now}", "1"))
+                    .await
+                    .unwrap();
+            }
+
+            for statement in [
+                "INSERT INTO muted_overlaps VALUES ('s1', 's2', 10)",
+                "PRAGMA user_version = 9",
+            ] {
+                conn.execute(statement, ()).await.unwrap();
+            }
+        }
+
+        let store = Store::open(&path, 5000).await.unwrap();
+        let pair: OverlapMembers = vec!["s2".to_owned(), "s1".to_owned()].try_into().unwrap();
+        assert_eq!(
+            store.muted_overlaps().await.unwrap(),
+            std::slice::from_ref(&pair)
+        );
+        assert!(store.delete_muted_overlap(&pair).await.unwrap());
     }
 
     #[tokio::test]
@@ -1778,10 +1843,19 @@ mod tests {
             )
             .await
             .unwrap();
-        store
-            .put_muted_overlap("s-gone", "s-other", 500)
-            .await
-            .unwrap();
+        let members = |ids: &[&str]| -> OverlapMembers {
+            ids.iter()
+                .map(|&id| id.to_owned())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap()
+        };
+        let apart = members(&["s-live", "s-other"]);
+
+        for sessions in [members(&["s-gone", "s-other", "s-live"]), apart.clone()] {
+            store.put_muted_overlap(&sessions, 500).await.unwrap();
+        }
+
         store
             .put_superseded_session("s-gone", "s-other", 500)
             .await
@@ -1809,7 +1883,7 @@ mod tests {
         assert_eq!(pruned.triage_states, 1);
         assert_eq!(pruned.watch_events, 1);
         assert!(store.pinned_edges().await.unwrap().is_empty());
-        assert!(store.muted_overlaps().await.unwrap().is_empty());
+        assert_eq!(store.muted_overlaps().await.unwrap(), [apart]);
         assert!(store.superseded_sessions().await.unwrap().is_empty());
         assert!(store.workstream_sessions().await.unwrap().is_empty());
         assert!(store.triage_states().await.unwrap().is_empty());

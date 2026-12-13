@@ -19,6 +19,7 @@ use crate::auth::{Ticket, Token};
 use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
+use crate::relate::OverlapMembers;
 use crate::review::{MarkRequest, StatedPlan, Verdict};
 use crate::run::run;
 use crate::store::{TriageDisposition, WorkstreamStatus};
@@ -55,12 +56,13 @@ pub enum DaemonAction {
         session: String,
         object: String,
     },
-    /// Mutes overlap warnings between two intentionally paired sessions.
+    /// Mutes the overlap of exactly these sessions, working together on
+    /// purpose, until a session joins or leaves it.
     MuteOverlap {
-        sessions: [String; 2],
+        sessions: OverlapMembers,
     },
     UnmuteOverlap {
-        sessions: [String; 2],
+        sessions: OverlapMembers,
     },
     /// Records that `donor` was consolidated into `survivor`.
     MarkSuperseded {

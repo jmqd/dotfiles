@@ -1190,7 +1190,8 @@ mod tests {
 
         // A real OverlapView involving the target session DOES trigger.
         snap.graph.overlaps.push(OverlapView {
-            sessions: ["s1".into(), "s2".into()],
+            id: "ov1".into(),
+            sessions: vec!["s1".to_owned(), "s2".to_owned()].try_into().unwrap(),
             severity: crate::relate::OverlapSeverity::High,
             details: Vec::new(),
         });
