@@ -137,17 +137,7 @@
       }
     },
     "trueflow": {
-      "inputs": {
-        "flake-utils": [
-          "flake-utils"
-        ],
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "rust-overlay": [
-          "rust-overlay"
-        ]
-      },
+      "flake": false,
       "locked": {
         "lastModified": 1797054660,
         "narHash": "sha256-b77X0vAE6nLaW+tU41Gzn8adlmJkpgaETWfwpGfs4Ho=",

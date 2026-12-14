@@ -23,11 +23,12 @@
       url = "github:tursodatabase/turso";
       flake = false;
     };
+    # Source only: upstream's flake builds with its own rust-toolchain.toml
+    # (default profile plus rust-analyzer, llvm-tools and four cross targets)
+    # and imports a second Nixpkgs, so mkLocalPackages builds it instead.
     trueflow = {
       url = "github:trueflow-dev/trueflow";
-      inputs.flake-utils.follows = "flake-utils";
-      inputs.rust-overlay.follows = "rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
+      flake = false;
     };
     voxtype = {
       url = "github:peteonrails/voxtype/v1.3.2";
@@ -110,14 +111,6 @@
 
       rustPlatformBySystem = nixpkgs.lib.genAttrs systems (system: mkRustPlatform pkgsBySystem.${system});
 
-      trueflowBySystem = nixpkgs.lib.genAttrs systems (
-        system:
-        let
-          packages = trueflow.packages.${system};
-        in
-        if packages ? native then packages.native else packages.default
-      );
-
       mkLocalPackages =
         {
           pkgs,
@@ -148,7 +141,20 @@
             };
           };
 
-          trueflow = trueflowBySystem.${system};
+          trueflow =
+            let
+              src = "${trueflow}/trueflow";
+            in
+            rustPlatform.buildRustPackage {
+              pname = "trueflow";
+              inherit ((pkgs.lib.importTOML "${src}/Cargo.toml").package) version;
+              inherit src;
+              cargoLock.lockFile = "${src}/Cargo.lock";
+              nativeBuildInputs = [ pkgs.pkg-config ];
+              # Upstream's package outputs skip tests as well; its cargo
+              # workflow runs them.
+              doCheck = false;
+            };
 
           omp = pkgs.callPackage ./pkgs/omp { };
 

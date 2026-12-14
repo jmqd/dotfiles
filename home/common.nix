@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  localPkgs,
   ...
 }:
 let
@@ -11,7 +12,6 @@ let
   enableTexliveOrgPdf = true;
 
   berkleyMono = pkgs.callPackage ../pkgs/berkley-mono { };
-  spotifyExport = pkgs.callPackage ../projects/spotify-export { };
   texliveOrgPdf = pkgs.texliveSmall.withPackages (
     # Enough for normal Org LaTeX/PDF export, latexmk workflows, and CJK
     # documents via LuaLaTeX/XeLaTeX without pulling in scheme-full's multi-GB
@@ -98,7 +98,7 @@ in
   home.packages =
     (with pkgs; [
       berkleyMono
-      spotifyExport
+      localPkgs.spotify-export
       age
       # antigravity-cli (agy) is the manually pinned package in flake.nix
       # (mkAntigravityCliPkg / pkgs/antigravity-cli), installed via
