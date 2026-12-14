@@ -19,6 +19,10 @@ let
       path = "/Applications/WezTerm.app";
       bundleId = "com.github.wez.wezterm";
     }
+    {
+      path = "/Applications/Discord.app";
+      bundleId = "com.hnc.Discord";
+    }
   ];
 
   retire = pkgs.writeShellApplication {

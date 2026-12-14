@@ -212,6 +212,7 @@ in
   # First set of macOS user packages managed by Home Manager.
   home.packages = [
     fakeBrew
+    pkgs.discord
     pkgs.google-cloud-sdk
     geminiPackage
     pkgs.orbstack

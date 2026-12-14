@@ -77,6 +77,7 @@
         "berkley-mono"
         "claude-code"
         "codex-desktop"
+        "discord"
         "gemini"
         "hex-cli"
         "orbstack"
