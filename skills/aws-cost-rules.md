@@ -60,6 +60,23 @@ Undo:     <how to reverse it, or "none">
 Lost:     <signal or data given up>
 ```
 
+A candidate that is not yet a finding goes into the backlog as a ticket in this shape. Keep the saving separate from current spend, and count only the run rate at the time of the change: cost growth you prevent is avoided cost, not a saving. The same shape works for the GCP and Cloudflare files.
+
+```markdown
+**Saving:** $X/yr (confidence: measured | modelled | guess) · **Current spend:** $Y/yr
+**Risk:** low | med | high · **Customer impact:** none | internal | visible · **Reversible:** yes | slowly | no
+**Effort:** low | med | high · **Changes:** N changes in <repos or systems> · **Owner:** <team> · **Sign-off:** <team or none>
+**Class:** <finding class> · **Rule:** <rule ID> · **Cost class:** COGS | R&D | G&A | unknown
+
+**Change:** <one or two sentences>
+**Why it's OK:** <one or two sentences on why nothing needs what is removed>
+
+**Evidence:** <links to the bill query, dashboard, logs or code>
+**Verify:** watch <usage type> at net amortized cost. Baseline $A/day; expect about $B/day two days after the change.
+```
+
+Order the backlog by `saving × confidence ÷ (effort × risk)`. Score confidence 1.0 for measured, 0.6 for modelled and 0.3 for a guess, and effort and risk 1, 2 or 3 for low, med and high. Cost class decides what moves: only a saving booked in cost of revenue (COGS) changes gross margin; the rest changes operating margin.
+
 ## Sources
 
 ### Primary
