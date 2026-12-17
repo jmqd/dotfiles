@@ -1,9 +1,9 @@
 {
-  "version": "1.106.5",
+  "version": "1.106.7",
   "sources": {
     "aarch64-darwin": {
-      "url": "https://pkgs.tailscale.com/stable/Tailscale-1.106.5-macos.pkg",
-      "hash": "sha256-afC8KPFSFbi0i4QGaDxpCYBiTvBOfdZlwVDSzYvX1bo="
+      "url": "https://pkgs.tailscale.com/stable/Tailscale-1.106.7-macos.pkg",
+      "hash": "sha256-94D7NE2Whn/qW6iAI3xjJ0hFSxANE6wP6Hhdf+22hZ0="
     }
   }
 }
