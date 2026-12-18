@@ -29,20 +29,20 @@ Sibling files: [gcp-cost-rules.md](gcp-cost-rules.md) covers Google Cloud and [c
 
 ## Finding classes
 
-Give every finding one class. The table runs from least to most risk to a running workload, which is also the order to work in.
+Give every finding one class. The table runs from least to most risk to a running workload, which is also the order to work in. The last column is the gloss that follows the class in a ticket.
 
-| Class | The money buys | Usual action | What you risk | Undo |
-|---|---|---|---|---|
-| `add-on` | A paid feature layered on a service that works without it | Turn the feature off | A detection or diagnostic signal, not the workload | Turn it on again; the gap in history stays |
-| `duplicate` | A second copy of data you already collect, deliver or evaluate | Keep one copy | Nothing, if the copy you keep is complete | Re-create the copy |
-| `overscope` | A feature you need, collecting more than you need | Narrow it to fewer events, resource types, Regions or log levels | A blind spot in what you excluded | Widen it again |
-| `retention` | Data kept past its use, usually because the default is forever | Set an expiry or lifecycle rule | Expired data does not come back; legal retention periods | None after expiry |
-| `orphan` | A resource whose consumer is gone | Back up, then delete | Something undocumented still points at it | Restore from the backup or template |
-| `idle` | A resource that is attached and running but does no work | Stop, schedule or delete | Standby, disaster-recovery and periodic workloads look idle | Start it again |
-| `path` | Traffic or requests on a metered route when a cheaper one exists | Reroute | A change in the request path | Revert the route |
-| `legacy` | An old version or generation priced above the current one | Upgrade or migrate | The upgrade itself | Often none |
-| `oversize` | A resource that does real work but is larger than the work | Rightsize or autoscale | Performance and headroom | Size back up |
-| `rate` | Steady usage paid at on-demand rates | Buy a commitment | Paying for the commitment after the usage goes away | None until it expires |
+| Class | The money buys | Usual action | What you risk | Undo | Ticket gloss |
+|---|---|---|---|---|---|
+| `add-on` | A paid feature layered on a service that works without it | Turn the feature off | A detection or diagnostic signal, not the workload | Turn it on again; the gap in history stays | optional paid feature nobody uses; turn it off |
+| `duplicate` | A second copy of data you already collect, deliver or evaluate | Keep one copy | Nothing, if the copy you keep is complete | Re-create the copy | second copy of the same data; keep one |
+| `overscope` | A feature you need, collecting more than you need | Narrow it to fewer events, resource types, Regions or log levels | A blind spot in what you excluded | Widen it again | collects more than is needed; narrow it |
+| `retention` | Data kept past its use, usually because the default is forever | Set an expiry or lifecycle rule | Expired data does not come back; legal retention periods | None after expiry | data kept past its use; set an expiry |
+| `orphan` | A resource whose consumer is gone | Back up, then delete | Something undocumented still points at it | Restore from the backup or template | its consumer is gone; back up and delete |
+| `idle` | A resource that is attached and running but does no work | Stop, schedule or delete | Standby, disaster-recovery and periodic workloads look idle | Start it again | running but doing no work; stop or schedule it |
+| `path` | Traffic or requests on a metered route when a cheaper one exists | Reroute | A change in the request path | Revert the route | metered route when a cheaper one exists; reroute |
+| `legacy` | An old version or generation priced above the current one | Upgrade or migrate | The upgrade itself | Often none | old version or generation priced above the current one; upgrade |
+| `oversize` | A resource that does real work but is larger than the work | Rightsize or autoscale | Performance and headroom | Size back up | larger than the work needs; rightsize |
+| `rate` | Steady usage paid at on-demand rates | Buy a commitment | Paying for the commitment after the usage goes away | None until it expires | steady usage at on-demand rates; buy a commitment |
 
 The first six classes are what the FinOps Framework calls "Waste Reduction": "Removing resources and usage that were created or provisioned but are no longer needed or being used" [3 Usage]. `oversize` is its "Rightsizing" and "Scaling", and scheduling an `idle` resource is its "Workload Management" [3 Usage]. `rate` is a separate capability, because "commitment discounts are not resources" [3 Rate].
 
@@ -60,7 +60,7 @@ Undo:     <how to reverse it, or "none">
 Lost:     <signal or data given up>
 ```
 
-A candidate that is not yet a finding goes into the backlog as a ticket in this shape. Fields that fit on one line go in the table; the fields that need sentences follow it, each as its own paragraph. Keep the saving separate from current spend, and count only the run rate at the time of the change: cost growth you prevent is avoided cost, not a saving. The same shape works for the GCP and Cloudflare files.
+A candidate that is not yet a finding goes into the backlog as a ticket in this shape. Fields that fit on one line go in the table; the fields that need sentences follow it, each as its own paragraph. After the class, give its ticket gloss in parentheses, so a reader who has not seen this file knows what the class means. Name the real resource in the gloss where that reads better, as in `legacy (older volume type priced above the newer one; migrate)`. Keep the saving separate from current spend, and count only the run rate at the time of the change: cost growth you prevent is avoided cost, not a saving. The same shape works for the GCP and Cloudflare files.
 
 ```markdown
 | Field | Value |
@@ -74,7 +74,7 @@ A candidate that is not yet a finding goes into the backlog as a ticket in this 
 | Changes | N changes in <repos or systems> |
 | Owner | <team> |
 | Sign-off | <team or none> |
-| Class | <finding class> |
+| Class | <finding class> (<ticket gloss>) |
 | Rule | <rule ID> |
 | Cost class | COGS / R&D / G&A / unknown |
 
