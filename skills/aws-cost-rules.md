@@ -80,7 +80,7 @@ A candidate that is not yet a finding goes into the backlog as a ticket in this 
 
 **Change:** <one or two sentences>
 
-**Why it's OK:** <one or two sentences on why nothing needs what is removed>
+**Why it's OK:** <one or two sentences on why the change is safe; for a removal, why nothing needs what is removed>
 
 **Evidence:** <links to the bill query, dashboard, logs or code>
 
