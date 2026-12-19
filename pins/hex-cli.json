@@ -1,9 +1,9 @@
 {
-  "version": "1.2026.12.15",
+  "version": "1.2026.12.18",
   "sources": {
     "aarch64-darwin": {
-      "url": "https://github.com/hex-inc/hex-cli/releases/download/v1.2026.12.15/hex-aarch64-apple-darwin.tar.xz",
-      "hash": "sha256-T48GL74VwOzOmfHxY746oQWndONS9mO3y45rgCTOMwY="
+      "url": "https://github.com/hex-inc/hex-cli/releases/download/v1.2026.12.18/hex-aarch64-apple-darwin.tar.xz",
+      "hash": "sha256-uK3BrlKJpCPjaor6Y0NPDsGHhk/PV3mTPmFh72ColhM="
     }
   }
 }
