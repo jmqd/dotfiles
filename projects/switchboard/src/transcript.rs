@@ -19,7 +19,7 @@ use crate::refs::{self, Intent};
 
 /// Bump when [`Facts`] or the extraction rules change; stored facts from
 /// another version are discarded and the transcript is rescanned.
-pub const FACTS_VERSION: i64 = 6;
+pub const FACTS_VERSION: i64 = 7;
 
 /// Newest session header version this reader understands.
 const SUPPORTED_SESSION_VERSION: u32 = 3;
@@ -187,10 +187,14 @@ pub(crate) fn scan_jsonl(
         Some(previous)
             if previous.cursor.dev == dev
                 && previous.cursor.ino == ino
-                && previous.cursor.offset <= size
-                && tail_hash(&file, previous.cursor.offset)? == previous.cursor.tail_hash =>
+                && previous.cursor.offset <= size =>
         {
-            previous
+            match tail_hash(&file, previous.cursor.offset) {
+                Ok(hash) if hash == previous.cursor.tail_hash => previous,
+                Ok(_) => Facts::default(),
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Facts::default(),
+                Err(err) => return Err(err),
+            }
         }
         _ => Facts::default(),
     };
@@ -198,8 +202,9 @@ pub(crate) fn scan_jsonl(
     facts.cursor.ino = ino;
 
     let mut reader = BufReader::with_capacity(1 << 16, &file);
-    reader.seek(SeekFrom::Start(facts.cursor.offset))?;
-    let mut offset = facts.cursor.offset;
+    let start_offset = facts.cursor.offset;
+    reader.seek(SeekFrom::Start(start_offset))?;
+    let mut offset = start_offset;
     let mut line = Vec::new();
     loop {
         match read_line(&mut reader, &mut line, LINE_BYTES)? {
@@ -216,27 +221,41 @@ pub(crate) fn scan_jsonl(
         }
     }
     facts.cursor.offset = offset;
-    facts.cursor.tail_hash = tail_hash(&file, offset)?;
+
+    if offset != start_offset || facts.cursor.tail_hash.is_empty() {
+        facts.cursor.tail_hash = tail_hash(&file, offset)?;
+    }
+
     Ok(facts)
 }
 
-pub(crate) fn full_cursor(path: &Path) -> io::Result<Cursor> {
-    let file = File::open(path)?;
-    let meta = file.metadata()?;
-    let offset = meta.len();
-    Ok(Cursor {
-        dev: meta.dev(),
-        ino: meta.ino(),
+pub(crate) fn cursor_for_bytes(dev: u64, ino: u64, bytes: &[u8]) -> Cursor {
+    let offset = bytes.len() as u64;
+    let start = bytes.len().saturating_sub(TAIL_WINDOW as usize);
+
+    Cursor {
+        dev,
+        ino,
         offset,
-        tail_hash: tail_hash(&file, offset)?,
-    })
+        tail_hash: hex(&Sha256::digest(&bytes[start..])),
+    }
+}
+
+impl Cursor {
+    pub(crate) fn matches_file(&self, file: &File, dev: u64, ino: u64, len: u64) -> bool {
+        self.dev == dev
+            && self.ino == ino
+            && self.offset == len
+            && tail_hash(file, len).is_ok_and(|hash| hash == self.tail_hash)
+    }
 }
 
 fn tail_hash(file: &File, offset: u64) -> io::Result<String> {
     let start = offset.saturating_sub(TAIL_WINDOW);
-    let mut window = vec![0_u8; (offset - start) as usize];
-    file.read_exact_at(&mut window, start)?;
-    Ok(hex(&Sha256::digest(&window)))
+    let len = (offset - start) as usize;
+    let mut window = [0_u8; TAIL_WINDOW as usize];
+    file.read_exact_at(&mut window[..len], start)?;
+    Ok(hex(&Sha256::digest(&window[..len])))
 }
 
 impl Facts {
@@ -303,16 +322,15 @@ impl Facts {
                                 let text = block.text.as_deref().unwrap_or_default();
                                 self.ingest_assistant_text(text, at);
                             }
-                            "toolCall" => {
+                            // Calls in a turn that stopped for another
+                            // reason never run.
+                            "toolCall" if stop_reason == "toolUse" => {
                                 let id = block.id.as_deref().unwrap_or_default();
                                 let name = block.name.as_deref().unwrap_or_default();
-                                // Calls in a turn that stopped for another
-                                // reason never run.
-                                if stop_reason == "toolUse" {
-                                    self.tail
-                                        .pending_tools
-                                        .insert(id.to_owned(), name.to_owned());
-                                }
+                                self.tail
+                                    .pending_tools
+                                    .insert(id.to_owned(), name.to_owned());
+
                                 if let Some(arguments) = &block.arguments {
                                     self.take_tool_call(id, name, arguments, at, ctx);
                                 }
@@ -322,9 +340,15 @@ impl Facts {
                     }
                 } else {
                     for text in message.content.texts() {
-                        self.take_text(text, EdgeKind::Mentioned, at);
+                        self.ingest_assistant_text(text, at);
                     }
                 }
+
+                if stop_reason != "toolUse" {
+                    self.tail.pending_tools.clear();
+                    self.tail.approvals.clear();
+                }
+
                 self.tail.last = Last::Assistant { stop_reason };
                 self.tail.exit = None;
             }
@@ -357,7 +381,8 @@ impl Facts {
                 self.recent_prompts.remove(0);
             }
             self.recent_prompts.push(clip(prompt, RECENT_PROMPT_CHARS));
-            if refs::clock_lines(text) >= 2 && self.slack_candidates.len() < MAX_CANDIDATES {
+
+            if refs::has_two_clock_lines(text) && self.slack_candidates.len() < MAX_CANDIDATES {
                 let mut links: Vec<&ObjectKey> = found
                     .iter()
                     .map(|f| &f.key)
@@ -382,7 +407,11 @@ impl Facts {
         for found in found {
             self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
         }
-        self.last_user_at = at.at.map(str::to_owned);
+
+        if let Some(ts) = at.at {
+            self.last_user_at = Some(ts.to_owned());
+        }
+
         self.tail.last = Last::User;
         self.tail.exit = None;
     }
@@ -538,9 +567,27 @@ impl Facts {
                 for path in written_paths(arguments) {
                     self.record_written_path(path, ctx.cwd);
                 }
-                self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at);
+
+                self.take_value_text(arguments, EdgeKind::Mentioned, at);
             }
-            _ => self.take_text(&arguments.to_string(), EdgeKind::Mentioned, at),
+            _ => self.take_value_text(arguments, EdgeKind::Mentioned, at),
+        }
+    }
+
+    fn take_value_text(&mut self, value: &serde_json::Value, kind: EdgeKind, at: &Place<'_>) {
+        match value {
+            serde_json::Value::String(s) => self.take_text(s, kind, at),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.take_value_text(item, kind, at);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    self.take_value_text(v, kind, at);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -772,10 +819,21 @@ pub fn read_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evidenc
             Line::TooLong { .. } => return Ok(Some(None)),
             Line::End => return Ok(None),
         }
-        // Most lines are not the entry: tell by the id alone before parsing
-        // the whole line.
+
+        // Most lines are not the entry: prefilter raw bytes, then tell by the
+        // id alone before parsing the whole line.
+        let id = sighting.entry_id.as_str();
+
+        if !id.is_empty()
+            && let Ok(text) = std::str::from_utf8(line)
+            && !text.contains(id)
+            && !text.contains("\\u")
+        {
+            return Ok(Some(None));
+        }
+
         let wanted = serde_json::from_slice::<EntryId>(line)
-            .is_ok_and(|entry| entry.id.as_deref() == Some(sighting.entry_id.as_str()));
+            .is_ok_and(|entry| entry.id.as_deref() == Some(id));
         let entry = wanted
             .then(|| serde_json::from_slice::<RawEntry>(line).ok())
             .flatten();
@@ -787,7 +845,11 @@ pub fn read_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evidenc
     if let Some(Some(entry)) = parse_at(&mut reader, &mut line)? {
         return Ok(render(entry));
     }
-    reader.seek(SeekFrom::Start(0)).map_err(EvidenceError::Io)?;
+
+    if sighting.offset != 0 {
+        reader.seek(SeekFrom::Start(0)).map_err(EvidenceError::Io)?;
+    }
+
     while let Some(candidate) = parse_at(&mut reader, &mut line)? {
         if let Some(entry) = candidate {
             return Ok(render(entry));
@@ -1256,5 +1318,68 @@ mod tests {
         assert!(with_cwd.files_written.contains(&expected_tilde));
         assert!(with_cwd.files_written.contains("/abs/file.rs"));
         assert_eq!(with_cwd.files_written.len(), 3);
+    }
+
+    #[test]
+    fn aborted_tool_calls_do_not_record_side_effects_and_stop_clears_pending_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let lines = [
+            json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w"}),
+            json!({
+                "type": "message",
+                "id": "a1",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [{
+                        "type": "toolCall",
+                        "id": "c1",
+                        "name": "bash",
+                        "arguments": {"command": "echo hi"}
+                    }]
+                }
+            }),
+            json!({
+                "type": "custom",
+                "id": "x1",
+                "customType": "tool_approval_requested",
+                "data": {"toolCallId": "c1"}
+            }),
+            // Aborted turn with a toolCall that never ran must not record
+            // written files or gh intents, and must clear prior orphaned
+            // pending tools.
+            json!({
+                "type": "message",
+                "id": "a2",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "aborted",
+                    "content": [{
+                        "type": "toolCall",
+                        "id": "c2",
+                        "name": "write",
+                        "arguments": {"path": "/w/never_written.rs"}
+                    }]
+                }
+            }),
+        ];
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let ctx = Context {
+            default_repo: None,
+            human: true,
+            cwd: "/w",
+        };
+        let facts = scan(&path, None, &ctx).unwrap();
+        assert!(facts.files_written.is_empty());
+        assert!(facts.tail.pending_tools.is_empty());
+        assert!(facts.tail.approvals.is_empty());
+        assert_eq!(
+            facts.tail.last,
+            Last::Assistant {
+                stop_reason: "aborted".to_owned()
+            }
+        );
     }
 }

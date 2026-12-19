@@ -6,10 +6,11 @@
 //! map their on-disk transcripts onto the same [`Facts`], [`Conversation`],
 //! and [`EntryText`] types without ever writing to their directories.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -24,7 +25,7 @@ use crate::object::hex;
 use crate::run::run;
 use crate::transcript::{
     Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Last, Line, Place, Sighting,
-    cap_entry_text, clip, full_cursor, read_line, scan_jsonl,
+    cap_entry_text, clip, cursor_for_bytes, read_line, scan_jsonl,
 };
 
 const HEAD_LIMIT: u64 = 2 << 20;
@@ -161,9 +162,20 @@ fn load_agy_workspaces(history_path: &Path) -> HashMap<String, String> {
     let Ok(file) = File::open(history_path) else {
         return map;
     };
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+
+    loop {
+        line.clear();
+
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+
+        let Ok(val) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         if let (Some(id), Some(ws)) = (
@@ -283,9 +295,19 @@ fn walk_jsonl(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime, u64)
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
+
+        let (is_dir, is_file) = if ft.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(meta) => (meta.is_dir(), meta.is_file()),
+                Err(_) => continue,
+            }
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+
+        if is_dir {
             walk_jsonl(&path, depth - 1, out);
-        } else if ft.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+        } else if is_file && path.extension().is_some_and(|ext| ext == "jsonl") {
             push_file(out, path);
         }
     }
@@ -320,40 +342,59 @@ pub fn read_head(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeHeadLine<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    is_sidechain: Option<bool>,
+    #[serde(borrow)]
+    custom_title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+}
+
 fn read_claude_head(path: &Path) -> io::Result<Option<(Header, Option<String>)>> {
-    let reader = BufReader::new(File::open(path)?.take(HEAD_LIMIT));
+    let mut reader = BufReader::new(File::open(path)?.take(HEAD_LIMIT));
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut created: Option<String> = None;
     let mut title: Option<String> = None;
-    for line in reader.lines().take(HEAD_LINES) {
-        let line = line?;
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+    let mut buf = Vec::new();
+
+    for _ in 0..HEAD_LINES {
+        buf.clear();
+
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+
+        let Ok(val) = serde_json::from_slice::<ClaudeHeadLine<'_>>(&buf) else {
             continue;
         };
-        if val.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+
+        if val.is_sidechain == Some(true) {
             return Ok(None);
         }
-        if val.get("type").and_then(Value::as_str) == Some("custom-title")
-            && let Some(custom) = val.get("customTitle").and_then(Value::as_str)
+
+        if val.kind.as_deref() == Some("custom-title")
+            && let Some(custom) = val.custom_title.as_deref()
             && !custom.trim().is_empty()
         {
             title = Some(custom.trim().to_owned());
         }
         if session_id.is_none() {
-            session_id = val
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            session_id = val.session_id.map(Cow::into_owned);
         }
         if cwd.is_none() {
-            cwd = val.get("cwd").and_then(Value::as_str).map(str::to_owned);
+            cwd = val.cwd.map(Cow::into_owned);
         }
         if created.is_none() {
-            created = val
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            created = val.timestamp.map(Cow::into_owned);
         }
     }
     let Some(raw_id) = session_id else {
@@ -372,6 +413,12 @@ fn read_claude_head(path: &Path) -> io::Result<Option<(Header, Option<String>)>>
     )))
 }
 
+#[derive(Deserialize)]
+struct AgyHeadLine<'a> {
+    #[serde(borrow)]
+    created_at: Option<Cow<'a, str>>,
+}
+
 fn read_agy_head(path: &Path, index: &RootIndex) -> io::Result<Option<(Header, Option<String>)>> {
     // Path shape: `<base>/brain/<conv-id>/.system_generated/logs/transcript.jsonl`.
     let Some(conv_id) = path
@@ -384,16 +431,15 @@ fn read_agy_head(path: &Path, index: &RootIndex) -> io::Result<Option<(Header, O
         return Ok(None);
     };
     let mut reader = BufReader::new(File::open(path)?.take(HEAD_LIMIT));
-    let mut first = String::new();
-    let read = reader.read_line(&mut first)?;
-    if read == 0 {
+    let mut first = Vec::new();
+
+    if reader.read_until(b'\n', &mut first)? == 0 {
         return Ok(None);
     }
-    let created = serde_json::from_str::<Value>(&first).ok().and_then(|v| {
-        v.get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
+
+    let created = serde_json::from_slice::<AgyHeadLine<'_>>(&first)
+        .ok()
+        .and_then(|v| v.created_at.map(Cow::into_owned));
     let cwd = index
         .agy_workspaces
         .get(conv_id)
@@ -471,22 +517,30 @@ fn is_gemini_jsonl(path: &Path) -> bool {
 #[derive(Default)]
 struct GeminiSession {
     messages: Vec<Value>,
+    index_by_id: HashMap<String, usize>,
     skipped_lines: u32,
 }
 
 fn read_gemini_session(path: &Path) -> io::Result<GeminiSession> {
     let raw = fs::read(path)?;
+    Ok(parse_gemini_session(is_gemini_jsonl(path), &raw))
+}
+
+fn parse_gemini_session(jsonl: bool, raw: &[u8]) -> GeminiSession {
     let mut session = GeminiSession::default();
-    if !is_gemini_jsonl(path) {
-        match serde_json::from_slice::<Value>(&raw) {
+
+    if !jsonl {
+        match serde_json::from_slice::<Value>(raw) {
             Ok(mut doc) => {
                 if let Some(Value::Array(messages)) = doc.get_mut("messages").map(Value::take) {
                     session.messages = messages;
+                    session.rebuild_index();
                 }
             }
             Err(_) => session.skipped_lines = 1,
         }
-        return Ok(session);
+
+        return session;
     }
     for line in raw.split_inclusive(|b| *b == b'\n') {
         // A line without its newline is still being written.
@@ -501,7 +555,8 @@ fn read_gemini_session(path: &Path) -> io::Result<GeminiSession> {
             Err(_) => session.skipped_lines += 1,
         }
     }
-    Ok(session)
+
+    session
 }
 
 fn gemini_message_id(message: &Value) -> Option<&str> {
@@ -509,6 +564,16 @@ fn gemini_message_id(message: &Value) -> Option<&str> {
 }
 
 impl GeminiSession {
+    fn rebuild_index(&mut self) {
+        self.index_by_id.clear();
+
+        for (idx, msg) in self.messages.iter().enumerate() {
+            if let Some(id) = gemini_message_id(msg) {
+                self.index_by_id.insert(id.to_owned(), idx);
+            }
+        }
+    }
+
     /// Applies one `.jsonl` record. A message record replaces the earlier
     /// record with its id; `$rewindTo` drops that message and everything
     /// after it; `$patch` edits, removes, or reorders messages. Of the
@@ -522,6 +587,7 @@ impl GeminiSession {
                 .position(|m| gemini_message_id(m) == Some(id))
                 .unwrap_or(0);
             self.messages.truncate(keep);
+            self.rebuild_index();
         } else if let Some(patch) = record.get("$patch").filter(|p| p.is_object()) {
             self.patch(patch);
         } else if gemini_message_id(&record).is_some() {
@@ -535,6 +601,7 @@ impl GeminiSession {
                 .into_iter()
                 .filter(|m| gemini_message_id(m).is_some())
                 .collect();
+            self.rebuild_index();
         } else if record.get("sessionId").is_some_and(Value::is_string)
             && record.get("projectHash").is_some_and(Value::is_string)
             && let Some(Value::Array(messages)) = record.get_mut("messages").map(Value::take)
@@ -548,14 +615,16 @@ impl GeminiSession {
     }
 
     fn upsert(&mut self, message: Value) {
-        let id = gemini_message_id(&message);
-        match self
-            .messages
-            .iter()
-            .rposition(|m| gemini_message_id(m) == id)
-        {
-            Some(idx) => self.messages[idx] = message,
-            None => self.messages.push(message),
+        let Some(id) = gemini_message_id(&message).map(str::to_owned) else {
+            return;
+        };
+
+        if let Some(&idx) = self.index_by_id.get(&id) {
+            self.messages[idx] = message;
+        } else {
+            let idx = self.messages.len();
+            self.messages.push(message);
+            self.index_by_id.insert(id, idx);
         }
     }
 
@@ -565,13 +634,26 @@ impl GeminiSession {
         for update in updates.into_iter().flatten() {
             self.patch_message(update);
         }
-        let removed = patch.get("removeIds").and_then(Value::as_array);
-        for id in removed.into_iter().flatten().filter_map(Value::as_str) {
-            self.messages.retain(|m| gemini_message_id(m) != Some(id));
+
+        let mut structural = false;
+
+        if let Some(removed) = patch.get("removeIds").and_then(Value::as_array) {
+            let remove_set: HashSet<&str> = removed.iter().filter_map(Value::as_str).collect();
+
+            if !remove_set.is_empty() {
+                self.messages
+                    .retain(|m| !gemini_message_id(m).is_some_and(|id| remove_set.contains(id)));
+                structural = true;
+            }
         }
         if let Some(order) = patch.get("orderIds").and_then(Value::as_array) {
-            let order: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
-            let rank = |m: &Value| order.iter().position(|o| Some(*o) == gemini_message_id(m));
+            let mut order_rank: HashMap<&str, usize> = HashMap::with_capacity(order.len());
+
+            for (pos, id) in order.iter().filter_map(Value::as_str).enumerate() {
+                order_rank.entry(id).or_insert(pos);
+            }
+
+            let rank = |m: &Value| gemini_message_id(m).and_then(|id| order_rank.get(id).copied());
             // Messages the order leaves out keep their place in front.
             let messages = std::mem::take(&mut self.messages);
             let (mut ordered, rest): (Vec<Value>, Vec<Value>) =
@@ -579,6 +661,11 @@ impl GeminiSession {
             ordered.sort_by_key(rank);
             self.messages = rest;
             self.messages.extend(ordered);
+            structural = true;
+        }
+
+        if structural {
+            self.rebuild_index();
         }
     }
 
@@ -588,14 +675,17 @@ impl GeminiSession {
         let Some(id) = gemini_message_id(patch) else {
             return;
         };
-        let Some(message) = self
-            .messages
-            .iter_mut()
-            .rfind(|m| gemini_message_id(m) == Some(id))
-        else {
+
+        let Some(&idx) = self.index_by_id.get(id) else {
             return;
         };
-        let is_model = message.get("type").and_then(Value::as_str) == Some("gemini");
+
+        let message = &mut self.messages[idx];
+        let is_model = matches!(
+            message.get("type").and_then(Value::as_str),
+            Some("gemini" | "model")
+        );
+
         let Some(fields) = message.as_object_mut() else {
             return;
         };
@@ -627,11 +717,13 @@ impl GeminiSession {
 
 fn read_codex_head(path: &Path) -> io::Result<Option<(Header, Option<String>)>> {
     let mut reader = BufReader::new(File::open(path)?.take(HEAD_LIMIT));
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    let mut line = Vec::new();
+
+    if reader.read_until(b'\n', &mut line)? == 0 {
         return Ok(None);
     }
-    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+
+    let Ok(val) = serde_json::from_slice::<Value>(&line) else {
         return Ok(None);
     };
     let payload = val.get("payload").unwrap_or(&val);
@@ -715,7 +807,22 @@ pub async fn open_files_in_dir(
     dir: &Path,
     recursive: bool,
 ) -> Result<HashSet<PathBuf>, String> {
-    if !dir.exists() {
+    let dir_owned = dir.to_path_buf();
+    let (exists, canon) = tokio::task::spawn_blocking(move || {
+        if !dir_owned.exists() {
+            return (false, None);
+        }
+
+        let canon = fs::canonicalize(&dir_owned)
+            .ok()
+            .filter(|c| c != &dir_owned);
+
+        (true, canon)
+    })
+    .await
+    .map_err(|err| format!("lsof dir probe failed: {err}"))?;
+
+    if !exists {
         return Ok(HashSet::new());
     }
     let Some(dir_str) = dir.to_str() else {
@@ -733,8 +840,9 @@ pub async fn open_files_in_dir(
     if !output.success && !output.stderr.trim().is_empty() {
         return Err(format!("lsof failed: {}", output.stderr.trim()));
     }
-    let canon = fs::canonicalize(dir).ok().filter(|c| c != dir);
+
     let mut paths = HashSet::new();
+
     for line in output.stdout.lines() {
         if let Some(rest) = line.strip_prefix('n') {
             let path = PathBuf::from(rest);
@@ -774,6 +882,19 @@ pub fn scan(
 }
 
 fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>) {
+    let trimmed = line.trim_ascii();
+
+    if trimmed.starts_with(b"{")
+        && trimmed.ends_with(b"}")
+        && let Ok(text) = std::str::from_utf8(trimmed)
+        && !text.contains("\"user\"")
+        && !text.contains("\"assistant\"")
+        && !text.contains("\"custom-title\"")
+        && !text.contains("\\u")
+    {
+        return;
+    }
+
     let Ok(val) = serde_json::from_slice::<Value>(line) else {
         facts.skipped_lines += 1;
         return;
@@ -866,8 +987,11 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            // Claude Code streams intermediate `tool_use` entries with
-                            // `stop_reason: null`; register pending tools in both cases.
+
+                            // Claude Code streams intermediate `tool_use`
+                            // entries with `stop_reason: null`; register
+                            // pending tools in both cases. Calls in a turn that
+                            // stopped for another reason never run.
                             if stop_reason == "toolUse" || stop_reason.is_empty() {
                                 let tracked = if name == "AskUserQuestion" {
                                     "ask"
@@ -878,10 +1002,10 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                                     .tail
                                     .pending_tools
                                     .insert(id.to_owned(), tracked.to_owned());
+                                let empty = json!({});
+                                let input = block.get("input").unwrap_or(&empty);
+                                facts.take_tool_call(id, name, input, &place, ctx);
                             }
-                            let empty = json!({});
-                            let input = block.get("input").unwrap_or(&empty);
-                            facts.take_tool_call(id, name, input, &place, ctx);
                         }
                         _ => {}
                     }
@@ -892,6 +1016,12 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
             } else {
                 stop_reason
             };
+
+            if !effective_stop.is_empty() && effective_stop != "toolUse" {
+                facts.tail.pending_tools.clear();
+                facts.tail.approvals.clear();
+            }
+
             facts.tail.last = Last::Assistant {
                 stop_reason: effective_stop,
             };
@@ -962,14 +1092,22 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                     .insert(id.clone(), tracked.to_owned());
                 facts.take_tool_call(&id, name, &agy_args(call), &place, ctx);
             }
-            let stop_reason = if calls.is_empty() { "stop" } else { "toolUse" }.to_owned();
+
+            let stop_reason = if calls.is_empty() {
+                facts.tail.pending_tools.clear();
+                facts.tail.approvals.clear();
+                "stop"
+            } else {
+                "toolUse"
+            }
+            .to_owned();
             facts.tail.last = Last::Assistant { stop_reason };
             facts.tail.exit = None;
         }
         // Only treat GENERIC entries as tool responses when they carry an explicit
         // tool_call_id or output/result payload; lifecycle events must not pop pending tools.
         "TOOL_RESPONSE" => {
-            let (call_id, is_error, texts) = agy_tool_response_parts(
+            let (tool_call_id, entry_id_opt, is_error, texts) = agy_tool_response_parts(
                 val.get("tool_call_id").and_then(Value::as_str),
                 val.get("id").and_then(Value::as_str),
                 val.get("error"),
@@ -977,7 +1115,8 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                 val.get("output"),
                 val.get("result"),
             );
-            let call_id = call_id
+            let call_id = tool_call_id
+                .or_else(|| entry_id_opt.filter(|id| facts.tail.pending_tools.contains_key(*id)))
                 .map(str::to_owned)
                 .or_else(|| facts.tail.pending_tools.keys().next().cloned())
                 .unwrap_or_default();
@@ -991,7 +1130,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                 val.get("result"),
             ) =>
         {
-            let (call_id, is_error, texts) = agy_tool_response_parts(
+            let (tool_call_id, entry_id_opt, is_error, texts) = agy_tool_response_parts(
                 val.get("tool_call_id").and_then(Value::as_str),
                 val.get("id").and_then(Value::as_str),
                 val.get("error"),
@@ -999,7 +1138,8 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                 val.get("output"),
                 val.get("result"),
             );
-            let call_id = call_id
+            let call_id = tool_call_id
+                .or_else(|| entry_id_opt.filter(|id| facts.tail.pending_tools.contains_key(*id)))
                 .map(str::to_owned)
                 .or_else(|| facts.tail.pending_tools.keys().next().cloned())
                 .unwrap_or_default();
@@ -1029,11 +1169,14 @@ fn agy_tool_response_parts<'a>(
     content: Option<&Value>,
     output: Option<&Value>,
     result: Option<&Value>,
-) -> (Option<&'a str>, bool, Vec<String>) {
-    let call_id = tool_call_id.or(id);
+) -> (Option<&'a str>, Option<&'a str>, bool, Vec<String>) {
     let is_error = error.is_some_and(|e| !e.is_null() && e != &Value::Bool(false));
-    let texts = collect_value_texts(content.or(output).or(result));
-    (call_id, is_error, texts)
+    let payload = content
+        .filter(|v| !v.is_null())
+        .or_else(|| output.filter(|v| !v.is_null()))
+        .or_else(|| result.filter(|v| !v.is_null()));
+    let texts = collect_value_texts(payload);
+    (tool_call_id, id, is_error, texts)
 }
 
 /// Antigravity wraps what the person typed in `<USER_REQUEST>` and appends
@@ -1062,13 +1205,20 @@ fn agy_args(call: &Value) -> Value {
 }
 
 fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::Result<Facts> {
-    let cursor = full_cursor(path)?;
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+
     if let Some(previous) = previous
-        && previous.cursor == cursor
+        && previous.cursor.matches_file(&file, dev, ino, len)
     {
         return Ok(previous);
     }
-    let session = read_gemini_session(path)?;
+
+    let mut raw = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut raw)?;
+    let cursor = cursor_for_bytes(dev, ino, &raw);
+    let session = parse_gemini_session(is_gemini_jsonl(path), &raw);
     let mut facts = Facts::default();
     facts.cursor = cursor;
     facts.skipped_lines = session.skipped_lines;
@@ -1112,7 +1262,8 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
                             .pending_tools
                             .insert(cid.clone(), name.to_owned());
                         facts.take_tool_call(&cid, name, args, &place, ctx);
-                        if let Some(result) = call.get("result") {
+
+                        if let Some(result) = call.get("result").filter(|r| !r.is_null()) {
                             let is_err = call
                                 .get("status")
                                 .and_then(Value::as_str)
@@ -1125,7 +1276,15 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
                         }
                     }
                 }
-                let stop_reason = if unfulfilled { "toolUse" } else { "stop" }.to_owned();
+
+                let stop_reason = if unfulfilled {
+                    "toolUse"
+                } else {
+                    facts.tail.pending_tools.clear();
+                    facts.tail.approvals.clear();
+                    "stop"
+                }
+                .to_owned();
                 facts.tail.last = Last::Assistant { stop_reason };
                 facts.tail.exit = None;
             }
@@ -1136,6 +1295,17 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
 }
 
 fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>) {
+    let trimmed = line.trim_ascii();
+
+    if trimmed.starts_with(b"{")
+        && trimmed.ends_with(b"}")
+        && let Ok(text) = std::str::from_utf8(trimmed)
+        && !maybe_codex_conv_line(text)
+        && !text.contains("task_complete")
+    {
+        return;
+    }
+
     let Ok(val) = serde_json::from_slice::<Value>(line) else {
         facts.skipped_lines += 1;
         return;
@@ -1256,20 +1426,35 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
 }
 
 fn codex_output_failed(texts: &[String]) -> bool {
-    let non_zero_code = |rest: &str| {
-        let code = rest
-            .trim_start()
-            .split(|c: char| !c.is_ascii_digit() && c != '-')
-            .next()
-            .unwrap_or_default();
-        !code.is_empty() && code != "0"
-    };
     texts.iter().any(|t| {
-        t.lines().any(|line| {
-            line.trim()
-                .strip_prefix("Process exited with code ")
-                .is_some_and(non_zero_code)
-        }) || t.split("\"exit_code\":").skip(1).any(non_zero_code)
+        let trimmed = t.trim_start();
+
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            return val
+                .get("metadata")
+                .and_then(|m| m.get("exit_code"))
+                .or_else(|| val.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0);
+        }
+
+        for line in t.lines() {
+            let line = line.trim();
+
+            if line == "Output:" {
+                break;
+            }
+
+            if let Some(rest) = line.strip_prefix("Process exited with code ")
+                && let Ok(code) = rest.trim().parse::<i64>()
+            {
+                return code != 0;
+            }
+        }
+
+        false
     })
 }
 
@@ -1421,7 +1606,7 @@ impl PendingAssistant {
         } else {
             self.steps
                 .iter()
-                .rposition(|s| matches!(s, Step::Tool(t) if t.result.is_none()))
+                .position(|s| matches!(s, Step::Tool(t) if t.result.is_none()))
         };
         if let Some(idx) = target
             && let Some(Step::Tool(tool)) = self.steps.get_mut(idx)
@@ -1429,6 +1614,19 @@ impl PendingAssistant {
             tool.result = Some(clip(output.trim(), RESULT_CHARS));
             tool.failed = failed;
         }
+    }
+
+    fn attach_agy_result(
+        &mut self,
+        tool_call_id: Option<&str>,
+        entry_id: Option<&str>,
+        output: &str,
+        failed: bool,
+    ) {
+        let matched = tool_call_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| entry_id.filter(|id| self.tool_indices.contains_key(*id)));
+        self.attach_result(matched.unwrap_or_default(), output, failed);
     }
 
     fn finish(mut self) -> Turn {
@@ -1759,7 +1957,7 @@ fn read_agy_conversation(
                     }
                 }
                 Some("TOOL_RESPONSE") => {
-                    let (cid, is_err, texts) = agy_tool_response_parts(
+                    let (tcid, eid, is_err, texts) = agy_tool_response_parts(
                         entry.tool_call_id.as_deref(),
                         entry.id.as_deref(),
                         entry.error.as_ref(),
@@ -1769,7 +1967,7 @@ fn read_agy_conversation(
                     );
                     let out = texts.join("\n");
                     if let Some(cur) = run.as_mut() {
-                        cur.attach_result(cid.unwrap_or_default(), &out, is_err);
+                        cur.attach_agy_result(tcid, eid, &out, is_err);
                     }
                 }
                 Some("GENERIC")
@@ -1779,7 +1977,7 @@ fn read_agy_conversation(
                         entry.result.as_ref(),
                     ) =>
                 {
-                    let (cid, is_err, texts) = agy_tool_response_parts(
+                    let (tcid, eid, is_err, texts) = agy_tool_response_parts(
                         entry.tool_call_id.as_deref(),
                         entry.id.as_deref(),
                         entry.error.as_ref(),
@@ -1789,7 +1987,7 @@ fn read_agy_conversation(
                     );
                     let out = texts.join("\n");
                     if let Some(cur) = run.as_mut() {
-                        cur.attach_result(cid.unwrap_or_default(), &out, is_err);
+                        cur.attach_agy_result(tcid, eid, &out, is_err);
                     }
                 }
                 _ => {}
@@ -1839,7 +2037,7 @@ fn read_gemini_conversation(
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("{id}:{cidx}"));
                         let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-                        let res = call.get("result").map(|r| {
+                        let res = call.get("result").filter(|r| !r.is_null()).map(|r| {
                             let out = collect_value_texts(Some(r)).join("\n");
                             let failed = call
                                 .get("status")
@@ -2074,6 +2272,7 @@ pub fn read_entry_by_id(
                 _ => None,
             };
             let mut reader = BufReader::with_capacity(1 << 16, &file);
+            reader.seek(SeekFrom::Start(0)).map_err(EvidenceError::Io)?;
             let mut line = Vec::new();
             let mut idx = 0usize;
             // A line past the limit counts in the numbering but is not kept.
@@ -2279,12 +2478,33 @@ fn read_jsonl_entry(
     reader.seek(SeekFrom::Start(0)).map_err(EvidenceError::Io)?;
     let mut line = Vec::new();
     let mut first_candidate: Option<EntryText> = None;
+    let prefilter_token: Option<&str> = match harness {
+        HarnessKind::Claude
+            if !sighting.entry_id.is_empty() && !sighting.entry_id.starts_with("off-") =>
+        {
+            Some(sighting.entry_id.as_str())
+        }
+        HarnessKind::Claude | HarnessKind::Antigravity | HarnessKind::Codex => {
+            sighting.at.as_deref()
+        }
+        _ => None,
+    };
+
     loop {
         match read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)? {
             Line::Ended(_) | Line::Unended => {}
             Line::TooLong { .. } => continue,
             Line::End => break,
         }
+
+        if let Some(tok) = prefilter_token
+            && let Ok(text) = std::str::from_utf8(&line)
+            && !text.contains(tok)
+            && !text.contains("\\u")
+        {
+            continue;
+        }
+
         let Ok(val) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
@@ -2320,8 +2540,7 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
                 .get("timestamp")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let body =
-                collect_value_texts(val.get("message").and_then(|m| m.get("content"))).join("\n");
+            let body = render_claude_content(val.get("message").and_then(|m| m.get("content")));
             (role, at, body)
         }
         HarnessKind::Antigravity => {
@@ -2337,8 +2556,9 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
                 .map(str::to_owned);
             let content = val
                 .get("content")
-                .or_else(|| val.get("output"))
-                .or_else(|| val.get("result"));
+                .filter(|v| !v.is_null())
+                .or_else(|| val.get("output").filter(|v| !v.is_null()))
+                .or_else(|| val.get("result").filter(|v| !v.is_null()));
             let mut parts = match (role.as_str(), content) {
                 ("user", Some(Value::String(text))) => vec![agy_user_text(text).to_owned()],
                 _ => collect_value_texts(content),
@@ -2392,6 +2612,48 @@ fn render_generic_value(harness: HarnessKind, val: &Value) -> EntryText {
         at,
         text,
         truncated,
+    }
+}
+
+fn render_claude_content(content: Option<&Value>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => {
+            let mut parts = Vec::new();
+
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_owned());
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let input = block
+                            .get("input")
+                            .and_then(|v| serde_json::to_string_pretty(v).ok())
+                            .unwrap_or_default();
+                        parts.push(format!("[{name} call]\n{input}"));
+                    }
+                    Some("tool_result") => {
+                        let text = collect_value_texts(block.get("content")).join("\n");
+                        parts.push(format!("[tool result]\n{text}"));
+                    }
+                    _ => {}
+                }
+            }
+
+            parts.join("\n")
+        }
+        other => collect_value_texts(Some(other)).join("\n"),
     }
 }
 
@@ -3410,5 +3672,79 @@ mod tests {
         };
         let entry = read_entry_by_id(HarnessKind::Codex, &path, last_user_id).unwrap();
         assert_eq!(entry.text, "prompt-7");
+    }
+
+    #[test]
+    fn agy_null_content_and_entry_id_and_codex_stdout_exit_code_behave_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Antigravity TOOL_RESPONSE with `"content": null`, `"output":
+        //    "ok"`, and only an entry `"id"` (not matching any call id) falls
+        //    back FIFO and keeps the output.
+        let agy_path = dir
+            .path()
+            .join("brain/a-null/.system_generated/logs/transcript.jsonl");
+        write_jsonl(
+            &agy_path,
+            &[
+                json!({"type": "USER_INPUT", "step_index": 0, "content": "Run two tools"}),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "tool_calls": [
+                        {"id": "call-1", "name": "run_command", "args": {"CommandLine": "echo 1"}},
+                        {"id": "call-2", "name": "run_command", "args": {"CommandLine": "echo 2"}}
+                    ]
+                }),
+                json!({
+                    "type": "TOOL_RESPONSE",
+                    "step_index": 2,
+                    "id": "response-entry-2",
+                    "content": null,
+                    "output": "first output"
+                }),
+                json!({
+                    "type": "TOOL_RESPONSE",
+                    "step_index": 3,
+                    "id": "response-entry-3",
+                    "content": null,
+                    "result": "second output"
+                }),
+            ],
+        );
+        let agy_facts = scan(HarnessKind::Antigravity, &agy_path, None, &human()).unwrap();
+        assert!(agy_facts.tail.pending_tools.is_empty());
+        let agy_conv = read_conversation(HarnessKind::Antigravity, &agy_path, 10, None).unwrap();
+        assert_eq!(
+            tool_results(&agy_conv),
+            [Some("first output"), Some("second output")]
+        );
+
+        // 2. Codex stdout containing `"exit_code": 1` or `"Process exited with
+        //    code 2"` after `Output:` must not falsely mark a zero-exit command
+        //    as failed.
+        assert!(!codex_output_failed(&[
+            "Process exited with code 0\nOutput:\n{\"exit_code\": 1}\nProcess exited with code 2"
+                .into()
+        ]));
+        assert!(!codex_output_failed(&[
+            r#"{"output":"Process exited with code 2","metadata":{"exit_code":0}}"#.into()
+        ]));
+
+        // 3. Gemini `"model"` type supports `$patch` toolCall updates and
+        //    `"result": null` stays pending rather than falsely fulfilled.
+        let mut session = GeminiSession::default();
+        session.apply(json!({
+            "id": "m1",
+            "type": "model",
+            "content": "Checking",
+            "toolCalls": [{"id": "t1", "name": "ls", "args": {}, "result": null}]
+        }));
+        session.apply(json!({
+            "$patch": {
+                "id": "m1",
+                "toolCalls": [{"id": "t1", "result": "done"}]
+            }
+        }));
+        assert_eq!(session.messages[0]["toolCalls"][0]["result"], "done");
     }
 }

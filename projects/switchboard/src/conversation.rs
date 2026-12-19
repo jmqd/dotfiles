@@ -120,6 +120,13 @@ fn read_until(
     limit: usize,
     before: Option<&str>,
 ) -> io::Result<Conversation> {
+    if limit == 0 {
+        return Ok(Conversation {
+            turns: Vec::new(),
+            earlier: None,
+        });
+    }
+
     let mut index = Index::new(len);
     while !index.covers(limit, before) && index.extend(file)? {}
     // A path that breaks inside the whole file means the file lost entries:
@@ -183,6 +190,8 @@ enum Carry {
 /// The entries of the file's last bytes, `[start, len)`, newest first.
 struct Index {
     entries: Vec<Indexed>,
+    /// Entry id to index in `entries`; first inserted (newest in file) wins.
+    by_id: HashMap<Box<str>, usize>,
     start: u64,
     carry: Carry,
 }
@@ -191,6 +200,7 @@ impl Index {
     fn new(len: u64) -> Index {
         Index {
             entries: Vec::new(),
+            by_id: HashMap::new(),
             start: len,
             // The bytes after the file's last newline are a line too: it
             // ends the file, finished or still being written.
@@ -214,11 +224,11 @@ impl Index {
             }
             Carry::Long { end } => match buf.iter().rposition(|&byte| byte == b'\n') {
                 Some(newline) => {
-                    self.index_streamed(file, from + newline as u64 + 1, end);
+                    self.index_streamed(file, from + newline as u64 + 1, end)?;
                     self.index_lines(&buf[..newline], from)
                 }
                 None if from == 0 => {
-                    self.index_streamed(file, 0, end);
+                    self.index_streamed(file, 0, end)?;
                     0
                 }
                 None => {
@@ -262,12 +272,19 @@ impl Index {
     }
 
     /// Indexes the line `[start, end)` without holding it in memory.
-    fn index_streamed(&mut self, file: &File, start: u64, end: u64) {
+    fn index_streamed(&mut self, file: &File, start: u64, end: u64) -> io::Result<()> {
         let mut de = serde_json::Deserializer::from_reader(section(file, start, end));
-        if let Ok(skeleton) = Skeleton::deserialize(&mut de)
-            && de.end().is_ok()
-        {
-            self.push(skeleton, start, end - start);
+
+        match Skeleton::deserialize(&mut de) {
+            Ok(skeleton) => {
+                if de.end().is_ok() {
+                    self.push(skeleton, start, end - start);
+                }
+
+                Ok(())
+            }
+            Err(err) if err.is_io() => Err(err.into()),
+            Err(_) => Ok(()),
         }
     }
 
@@ -278,8 +295,12 @@ impl Index {
         if skeleton.kind == "session" || skeleton.kind == "title" {
             return;
         }
+
+        let idx = self.entries.len();
+        let id: Box<str> = id.into();
+        self.by_id.entry(id.clone()).or_insert(idx);
         self.entries.push(Indexed {
-            id: id.into(),
+            id,
             parent_id: skeleton.parent_id.map(Into::into),
             side_record: skeleton.kind == "model_usage",
             role: skeleton.message.map(|message| match message.role.as_ref() {
@@ -293,13 +314,9 @@ impl Index {
         });
     }
 
-    /// Each indexed entry by id; a later entry with the same id wins.
-    fn by_id(&self) -> HashMap<&str, &Indexed> {
-        let mut by_id = HashMap::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            by_id.entry(&*entry.id).or_insert(entry);
-        }
-        by_id
+    /// Looks up the latest indexed entry with `id`.
+    fn get(&self, id: &str) -> Option<&Indexed> {
+        self.by_id.get(id).map(|&idx| &self.entries[idx])
     }
 
     /// The entry the conversation ends at. omp appends each entry to that
@@ -311,12 +328,16 @@ impl Index {
     fn leaf(&self) -> Option<&str> {
         let mut leaf: Option<&Indexed> = None;
         for entry in self.entries.iter().rev() {
-            let extends = leaf.is_none_or(|leaf| entry.parent_id.as_deref() == Some(&*leaf.id));
-            // Ignore detached side records (e.g. a trailing `custom` entry
-            // without `parentId`) once a conversation leaf is already known.
-            let detached_non_message =
-                leaf.is_some() && entry.parent_id.is_none() && entry.role.is_none();
-            if !detached_non_message && (extends || !entry.side_record) {
+            // Ignore detached non-message records (e.g. a trailing `custom`
+            // entry without `parentId`), even when no message has been indexed
+            // yet in the current tail window.
+            if entry.parent_id.is_none() && entry.role.is_none() {
+                continue;
+            }
+
+            let extends = leaf.is_some_and(|leaf| entry.parent_id.as_deref() == Some(&*leaf.id));
+
+            if leaf.is_none() || extends || !entry.side_record {
                 leaf = Some(entry);
             }
         }
@@ -329,19 +350,23 @@ impl Index {
         if self.entries.is_empty() {
             return false;
         }
-        let by_id = self.by_id();
+
         let mut next = match before {
-            Some(id) => match by_id.get(id) {
+            Some(id) => match self.get(id) {
                 Some(entry) => entry.parent_id.as_deref(),
                 None => return false,
             },
-            None => self.leaf(),
+            None => match self.leaf() {
+                Some(id) => Some(id),
+                None => return false,
+            },
         };
         let mut turns = 0;
         let mut run = false;
         for _ in 0..=self.entries.len() {
             let Some(id) = next else { return true };
-            let Some(entry) = by_id.get(id) else {
+
+            let Some(entry) = self.get(id) else {
                 return false;
             };
             match entry.role {
@@ -445,8 +470,10 @@ fn load(file: &File, entry: &Indexed) -> io::Result<Option<PathEntry>> {
     }
     let mut de =
         serde_json::Deserializer::from_reader(section(file, entry.start, entry.start + entry.len));
-    let Ok(head) = PathHead::deserialize(&mut de) else {
-        return Ok(None);
+    let head = match PathHead::deserialize(&mut de) {
+        Ok(head) => head,
+        Err(err) if err.is_io() => return Err(err.into()),
+        Err(_) => return Ok(None),
     };
     let note = format!("[{} MiB entry not shown]", entry.len >> 20);
     Ok(Some(PathEntry {
@@ -468,9 +495,8 @@ fn walk(
     limit: usize,
     before: Option<&str>,
 ) -> io::Result<Option<Conversation>> {
-    let by_id = index.by_id();
     let mut next = match before {
-        Some(id) => match by_id.get(id) {
+        Some(id) => match index.get(id) {
             Some(entry) => entry.parent_id.as_deref(),
             None => return Ok(None),
         },
@@ -486,7 +512,8 @@ fn walk(
     // the entries it runs through.
     for _ in 0..=index.entries.len() {
         let Some(id) = next else { break };
-        let Some(indexed) = by_id.get(id) else {
+
+        let Some(indexed) = index.get(id) else {
             return Ok(None);
         };
         next = indexed.parent_id.as_deref();
@@ -494,6 +521,13 @@ fn walk(
         if role == Role::Other {
             continue;
         }
+
+        // Once the current assistant run already has `STEPS` newest steps,
+        // older tool results in the same run will never be displayed.
+        if role == Role::ToolResult && run.as_ref().is_some_and(|r| r.steps.len() >= STEPS) {
+            continue;
+        }
+
         let Some(PathEntry {
             timestamp,
             message: Some(message),
@@ -527,7 +561,8 @@ fn walk(
                     text,
                 });
                 if turns.len() == limit {
-                    earlier = indexed.parent_id.as_ref().map(|_| id.to_owned());
+                    earlier = has_earlier_turn(index, indexed.parent_id.as_deref())
+                        .then(|| id.to_owned());
                     break;
                 }
             }
@@ -544,32 +579,40 @@ fn walk(
                 });
                 run.id = id;
                 run.at = timestamp;
-                let blocks = match &message.content {
-                    RawContent::Blocks(blocks) => blocks.as_slice(),
-                    RawContent::Empty | RawContent::Text(_) => &[],
-                };
-                let mut steps: Vec<Step> = Vec::new();
-                if let RawContent::Text(whole) = &message.content {
-                    steps.extend(text_step(whole));
-                }
-                for block in blocks {
-                    match block.kind.as_str() {
-                        "text" => {
-                            steps.extend(text_step(block.text.as_deref().unwrap_or_default()))
-                        }
-                        "toolCall" => steps.push(Step::Tool(tool_use(
-                            block.name.as_deref().unwrap_or_default(),
-                            block.arguments.as_ref(),
-                            results.remove(block.id.as_deref().unwrap_or_default()),
-                        ))),
-                        _ => {}
+
+                if run.steps.len() >= STEPS {
+                    run.earlier_steps += count_assistant_steps(&message.content);
+                } else {
+                    let blocks = match &message.content {
+                        RawContent::Blocks(blocks) => blocks.as_slice(),
+                        RawContent::Empty | RawContent::Text(_) => &[],
+                    };
+                    let mut steps: Vec<Step> = Vec::new();
+
+                    if let RawContent::Text(whole) = &message.content {
+                        steps.extend(text_step(whole));
                     }
-                }
-                for step in steps.into_iter().rev() {
-                    if run.steps.len() < STEPS {
-                        run.steps.push(step);
-                    } else {
-                        run.earlier_steps += 1;
+
+                    for block in blocks {
+                        match block.kind.as_str() {
+                            "text" => {
+                                steps.extend(text_step(block.text.as_deref().unwrap_or_default()))
+                            }
+                            "toolCall" => steps.push(Step::Tool(tool_use(
+                                block.name.as_deref().unwrap_or_default(),
+                                block.arguments.as_ref(),
+                                results.remove(block.id.as_deref().unwrap_or_default()),
+                            ))),
+                            _ => {}
+                        }
+                    }
+
+                    for step in steps.into_iter().rev() {
+                        if run.steps.len() < STEPS {
+                            run.steps.push(step);
+                        } else {
+                            run.earlier_steps += 1;
+                        }
                     }
                 }
             }
@@ -583,6 +626,39 @@ fn walk(
     }
     turns.reverse();
     Ok(Some(Conversation { turns, earlier }))
+}
+
+fn has_earlier_turn<'a>(index: &'a Index, mut parent: Option<&'a str>) -> bool {
+    for _ in 0..=index.entries.len() {
+        let Some(pid) = parent else { return false };
+
+        let Some(entry) = index.get(pid) else {
+            return index.start > 0;
+        };
+
+        if matches!(entry.role, Some(Role::User | Role::Assistant)) {
+            return true;
+        }
+
+        parent = entry.parent_id.as_deref();
+    }
+
+    false
+}
+
+fn count_assistant_steps(content: &RawContent) -> usize {
+    match content {
+        RawContent::Empty => 0,
+        RawContent::Text(whole) => usize::from(!whole.trim().is_empty()),
+        RawContent::Blocks(blocks) => blocks
+            .iter()
+            .filter(|block| match block.kind.as_str() {
+                "text" => block.text.as_deref().is_some_and(|t| !t.trim().is_empty()),
+                "toolCall" => true,
+                _ => false,
+            })
+            .count(),
+    }
 }
 
 /// An assistant turn while it is gathered from its newest entry backwards.
@@ -935,10 +1011,7 @@ mod tests {
     #[test]
     fn trailing_entry_larger_than_initial_window_still_parses() {
         let huge = "a".repeat(CHUNK as usize + 64 * 1024);
-        let lines = vec![
-            user("u1", None, "hello"),
-            says("a1", Some("u1"), &huge),
-        ];
+        let lines = vec![user("u1", None, "hello"), says("a1", Some("u1"), &huge)];
         let (_dir, path) = write(&lines);
         let page = read(&path, 10, None).unwrap();
         assert_eq!(page.turns.len(), 2);
@@ -1016,5 +1089,24 @@ mod tests {
             Step::Tool(ToolUse { result: Some(result), failed: true, .. })
                 if result == "[8 MiB entry not shown]"
         ));
+    }
+
+    #[test]
+    fn detached_trailing_custom_after_huge_entry_and_non_message_root_work() {
+        let huge = "x".repeat(CHUNK as usize + 64 * 1024);
+        let (_dir, path) = write(&[
+            json!({"type": "model_change", "id": "m0", "parentId": null, "model": "x"}),
+            user("u1", Some("m0"), "hello"),
+            says("a1", Some("u1"), &huge),
+            json!({"type": "custom", "id": "c1", "customType": "session_exit", "data": {"kind": "eof"}}),
+        ]);
+        let page = read(&path, 2, None).unwrap();
+        assert_eq!(page.turns.len(), 2);
+        // `m0` has no User/Assistant ancestor, so there is no earlier page.
+        assert_eq!(page.earlier, None);
+        // `limit == 0` returns empty without scanning.
+        let empty = read(&path, 0, None).unwrap();
+        assert!(empty.turns.is_empty());
+        assert_eq!(empty.earlier, None);
     }
 }

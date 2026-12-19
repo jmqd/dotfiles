@@ -36,7 +36,7 @@ static GITHUB_COMMIT: LazyLock<Regex> = LazyLock::new(|| {
 
 static SLACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"https://([a-z0-9-]+)\.slack\.com/archives/([A-Z0-9]+)/p([0-9]{16})(\?[^\s"'<>)\]\\]*)?"#,
+        r#"https://([a-z0-9-]+)\.slack\.com/archives/([A-Z0-9]+)/p([0-9]{16})(\?[^\s"'<>)\]\\`]*)?"#,
     )
     .expect("static pattern")
 });
@@ -46,11 +46,13 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static THREAD_TS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"thread_ts=([0-9]+\.[0-9]+)").expect("static pattern"));
+    LazyLock::new(|| Regex::new(r"(?:^|[?&])thread_ts=([0-9]+\.[0-9]+)").expect("static pattern"));
 
 static API_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pulls|issues)/([0-9]+)(?:/.*)?$")
-        .expect("static pattern")
+    Regex::new(
+        r"^(?:https://api\.github\.com)?/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pulls|issues)/([0-9]+)(?:[/?].*)?$",
+    )
+    .expect("static pattern")
 });
 
 static INTERNAL_URI: LazyLock<Regex> = LazyLock::new(|| {
@@ -66,9 +68,12 @@ static GIT_REMOTE: LazyLock<Regex> = LazyLock::new(|| {
 static REPO_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$").expect("static pattern"));
 
-/// GitHub numbers start at 1; a 0 comes from a placeholder such as `pr://0`.
+/// GitHub numbers are positive 32-bit GraphQL `Int!` values; 0 comes from
+/// placeholders such as `pr://0` and values above `i32::MAX` are invalid.
 fn thread_number(text: &str) -> Option<u64> {
-    text.parse().ok().filter(|number| *number > 0)
+    text.parse()
+        .ok()
+        .filter(|number| *number > 0 && *number <= i32::MAX as u64)
 }
 
 fn github(owner: &str, name: &str, number: &str) -> Option<ObjectKey> {
@@ -136,11 +141,13 @@ pub fn find(text: &str) -> Vec<Found> {
     if text.contains(".slack.com/archives/") {
         for m in SLACK.captures_iter(text) {
             let whole = m.get(0).expect("group 0 always matches");
+            let url = whole.as_str().trim_end_matches(['.', ',', ';', ':']);
             let seconds = m[3][..10].parse::<i64>().ok();
             let message_ts = format!("{}.{}", &m[3][..10], &m[3][10..]);
             let thread_ts = m
                 .get(4)
-                .and_then(|query| THREAD_TS.captures(query.as_str()))
+                .map(|query| query.as_str().trim_end_matches(['.', ',', ';', ':']))
+                .and_then(|query| THREAD_TS.captures(query))
                 .map(|c| c[1].to_owned());
             let is_reply = thread_ts.as_ref().is_some_and(|ts| *ts != message_ts);
             found.push((
@@ -152,10 +159,10 @@ pub fn find(text: &str) -> Vec<Found> {
                         ts: thread_ts.unwrap_or(message_ts),
                     },
                     hint: None,
-                    needle: whole.as_str().to_owned(),
+                    needle: url.to_owned(),
                     anchor: is_reply.then(|| ObjectAnchor {
                         kind: AnchorKind::SlackReply,
-                        url: whole.as_str().to_owned(),
+                        url: url.to_owned(),
                         label: Some(match seconds {
                             Some(seconds) => format!("reply · {}", utc_day_minute(seconds)),
                             None => "reply".to_owned(),
@@ -171,19 +178,26 @@ pub fn find(text: &str) -> Vec<Found> {
     found.into_iter().map(|(_, f)| f).collect()
 }
 
-/// Lines that carry a time of day, as a copied chat thread does. A time that
-/// is part of a longer run of digits and colons (`12:30:05`, `main.rs:12:30`)
-/// does not count.
-pub fn clock_lines(text: &str) -> usize {
+fn is_clock_line(line: &str) -> bool {
+    if !line.contains(':') {
+        return false;
+    }
+
     let joined = |c: Option<char>| c.is_some_and(|c| c == ':' || c.is_ascii_alphanumeric());
+
+    CLOCK.find_iter(line).any(|m| {
+        !joined(line[..m.start()].chars().next_back()) && !joined(line[m.end()..].chars().next())
+    })
+}
+
+/// Whether `text` contains at least two lines carrying a time of day, as a
+/// copied chat thread does. Short-circuits after the second match.
+pub fn has_two_clock_lines(text: &str) -> bool {
     text.lines()
-        .filter(|line| {
-            CLOCK.find_iter(line).any(|m| {
-                !joined(line[..m.start()].chars().next_back())
-                    && !joined(line[m.end()..].chars().next())
-            })
-        })
+        .filter(|line| is_clock_line(line))
+        .take(2)
         .count()
+        >= 2
 }
 
 /// `owner/name` of a GitHub remote URL, lowercased.
@@ -203,7 +217,7 @@ pub fn internal_uri(path: &str, default_repo: Option<&str>) -> Option<(ObjectKey
     let number = thread_number(&m[4])?;
     let repo = match (m.get(2), m.get(3)) {
         (Some(owner), Some(name)) => format!("{}/{}", owner.as_str(), name.as_str()).to_lowercase(),
-        _ => default_repo?.to_owned(),
+        _ => default_repo?.to_lowercase(),
     };
     Some((ObjectKey::GitHub { repo, number }, hint))
 }
@@ -293,6 +307,21 @@ fn shell_words(command: &str) -> Vec<String> {
                     word.push(next);
                 }
             }
+            '#' if !in_word => {
+                // Unquoted `#` at word start introduces a shell comment until
+                // newline; skipping it prevents apostrophes in comments from
+                // swallowing later commands and stops commented `gh` commands
+                // from being counted as executed.
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
+                        if words.last().is_some_and(|last| last != ";") {
+                            words.push(";".to_owned());
+                        }
+
+                        break;
+                    }
+                }
+            }
             ';' | '\n' | '|' | '&' | '(' | ')' => {
                 flush(&mut word, &mut in_word, &mut words);
                 if words.last().is_some_and(|last| last != ";") {
@@ -324,6 +353,177 @@ pub fn gh_calls(command: &str, default_repo: Option<&str>) -> Vec<GhCall> {
     calls
 }
 
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+
+    let mut bytes = name.bytes();
+
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns the index of the primary executable in a shell command segment,
+/// advancing past shell keywords, `KEY=VAL` assignments, and common command
+/// wrappers.
+fn command_position(segment: &[String]) -> Option<usize> {
+    let mut i = 0;
+
+    while i < segment.len() {
+        let word = segment[i].as_str();
+
+        if is_env_assignment(word)
+            || matches!(
+                word,
+                "!" | "if" | "then" | "elif" | "else" | "do" | "while" | "until"
+            )
+        {
+            i += 1;
+            continue;
+        }
+
+        let base = word.rsplit('/').next().unwrap_or(word);
+
+        match base {
+            "env" => {
+                i += 1;
+
+                while i < segment.len() {
+                    let w = segment[i].as_str();
+
+                    if w == "--" {
+                        i += 1;
+                        break;
+                    }
+
+                    if matches!(
+                        w,
+                        "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+
+                    if w.starts_with('-') || is_env_assignment(w) {
+                        i += 1;
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+            "sudo" | "doas" => {
+                i += 1;
+
+                while i < segment.len() {
+                    let w = segment[i].as_str();
+
+                    if w == "--" {
+                        i += 1;
+                        break;
+                    }
+
+                    if matches!(w, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T") {
+                        i += 2;
+                        continue;
+                    }
+
+                    if w.starts_with('-') || is_env_assignment(w) {
+                        i += 1;
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+            "command" | "exec" | "nohup" | "time" | "caffeinate" => {
+                i += 1;
+
+                while i < segment.len() {
+                    let w = segment[i].as_str();
+
+                    if w == "--" {
+                        i += 1;
+                        break;
+                    }
+
+                    if w.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+            "nice" | "stdbuf" => {
+                i += 1;
+
+                while i < segment.len() {
+                    let w = segment[i].as_str();
+
+                    if w == "--" {
+                        i += 1;
+                        break;
+                    }
+
+                    if matches!(w, "-n" | "-i" | "-o" | "-e") {
+                        i += 2;
+                        continue;
+                    }
+
+                    if w.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+            "timeout" => {
+                i += 1;
+
+                while i < segment.len() {
+                    let w = segment[i].as_str();
+
+                    if w == "--" {
+                        i += 1;
+                        break;
+                    }
+
+                    if matches!(w, "-k" | "-s" | "--kill-after" | "--signal") {
+                        i += 2;
+                        continue;
+                    }
+
+                    if w.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                // Consume the duration argument before the wrapped command.
+                if i < segment.len() {
+                    i += 1;
+                }
+            }
+            _ => return Some(i),
+        }
+    }
+
+    None
+}
+
+/// Programs whose arguments are data (text, patterns, messages) rather than
+/// executed sub-commands.
+const DATA_COMMANDS: [&str; 13] = [
+    "echo", "printf", "git", "rg", "grep", "egrep", "fgrep", "cat", "sed", "awk", "jq", "test", "[",
+];
+
 fn collect_gh_calls(
     command: &str,
     default_repo: Option<&str>,
@@ -335,29 +535,64 @@ fn collect_gh_calls(
     }
     let words = shell_words(command);
     for segment in words.split(|w| w == ";") {
+        let Some(cmd_at) = command_position(segment) else {
+            continue;
+        };
+
+        let cmd_name = segment[cmd_at].rsplit('/').next().unwrap_or_default();
+
+        if DATA_COMMANDS.contains(&cmd_name) {
+            continue;
+        }
+
         if depth > 0 {
-            for (index, word) in segment.iter().enumerate() {
+            for (index, word) in segment.iter().enumerate().skip(cmd_at) {
                 let name = word.rsplit('/').next().unwrap_or_default();
                 if !SHELLS.contains(&name) {
                     continue;
                 }
-                // `sh -c script`, `bash -lc script`, `bash -e -c script`.
-                let flags = segment[index + 1..]
-                    .iter()
-                    .take_while(|w| w.starts_with('-'))
-                    .count();
-                let runs_script = segment[index + 1..index + 1 + flags]
-                    .iter()
-                    .any(|flag| !flag.starts_with("--") && flag.ends_with('c'));
-                if let (true, Some(script)) = (runs_script, segment.get(index + 1 + flags)) {
+
+                // `sh -c script`, `bash -lc script`, `bash -ce script`,
+                // `bash -e -c script`, `bash -o pipefail -c script`.
+                let mut j = index + 1;
+                let mut runs_script = false;
+
+                while let Some(w) = segment.get(j) {
+                    if w == "--" {
+                        j += 1;
+                        break;
+                    }
+
+                    if !w.starts_with('-') || w == "-" {
+                        break;
+                    }
+
+                    if matches!(w.as_str(), "-o" | "+o") {
+                        j += 2;
+                        continue;
+                    }
+
+                    if !w.starts_with("--") && w[1..].contains('c') {
+                        runs_script = true;
+                    }
+
+                    j += 1;
+                }
+
+                if runs_script && let Some(script) = segment.get(j) {
                     collect_gh_calls(script, default_repo, depth - 1, calls);
                 }
             }
         }
-        let Some(at) = segment
-            .iter()
-            .position(|w| w.rsplit('/').next() == Some("gh"))
-        else {
+
+        let at = if cmd_name == "gh" {
+            cmd_at
+        } else if let Some(dash) = segment[cmd_at + 1..].iter().position(|w| w == "--")
+            && let Some(after) = segment.get(cmd_at + 1 + dash + 1)
+            && after.rsplit('/').next() == Some("gh")
+        {
+            cmd_at + 1 + dash + 1
+        } else {
             continue;
         };
         let args = &segment[at + 1..];
@@ -464,6 +699,12 @@ fn gh_thread_call(
     let mut index = 0;
     while index < rest.len() {
         let word = rest[index].as_str();
+
+        if word == "--" {
+            positional = rest.get(index + 1).map(String::as_str);
+            break;
+        }
+
         if word.starts_with('-') {
             index += if takes_value(verb, word) { 2 } else { 1 };
             continue;
@@ -476,7 +717,7 @@ fn gh_thread_call(
         if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
             let repo = repo_flag.as_deref().or(default_repo)?;
             Some(ObjectKey::GitHub {
-                repo: repo.to_owned(),
+                repo: repo.to_lowercase(),
                 number: thread_number(word)?,
             })
         } else {
@@ -769,5 +1010,47 @@ mod tests {
             Some("acme/widgets")
         );
         assert_eq!(repo_of_remote("git@gitlab.com:a/b.git"), None);
+    }
+
+    #[test]
+    fn shell_comments_double_dash_command_position_and_slack_boundaries_parse_cleanly() {
+        // Comments with apostrophes must not swallow later commands, and
+        // commented `gh` commands must not be treated as executed.
+        let calls = gh_calls(
+            "# don't run gh pr merge 99\nENV=1 env FOO=2 gh pr view -- 42\necho gh pr merge 7\nbash -ce 'gh pr close 8'\ngh api https://api.github.com/repos/Acme/Widgets/pulls/15?per_page=10",
+            Some("Acme/Widgets"),
+        );
+        let got: Vec<_> = calls.iter().map(|c| (c.intent, c.target.clone())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Intent::View, Some(gh("acme/widgets", 42))),
+                (Intent::Act, Some(gh("acme/widgets", 8))),
+                (Intent::View, Some(gh("acme/widgets", 15))),
+            ]
+        );
+        // Numbers above i32::MAX are ignored instead of overflowing GraphQL
+        // Int!.
+        assert_eq!(find("https://github.com/a/b/pull/99999999999"), []);
+        // `not_thread_ts` must not match `thread_ts`, and markdown
+        // backticks/trailing punctuation must not stick to Slack URLs.
+        let slack = find(
+            "check `https://acme.slack.com/archives/C01/p1700000000123456?not_thread_ts=1600000000.000100&cid=C01`.",
+        );
+        assert_eq!(slack.len(), 1);
+        assert_eq!(
+            slack[0].key,
+            ObjectKey::Slack {
+                workspace: "acme".into(),
+                channel: "C01".into(),
+                ts: "1700000000.123456".into(),
+            }
+        );
+        assert!(slack[0].needle.ends_with("cid=C01"));
+        // Default repo in internal_uri is lowercased.
+        assert_eq!(
+            internal_uri("pr://5", Some("Acme/Widgets")),
+            Some((gh("acme/widgets", 5), KindHint::PullRequest))
+        );
     }
 }
