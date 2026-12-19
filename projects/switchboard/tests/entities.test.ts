@@ -194,3 +194,33 @@ test("a magic word is drawn over its hue range, at omp's default lightness when 
     "linear-gradient(90deg, hsl(180 90% 62%), hsl(194 90% 58%), hsl(208 90% 54%), hsl(222 90% 50%), hsl(236 90% 46%))",
   );
 });
+
+test("duplicate PR numbers across repos disambiguate to @object:<id>, mid-token mention replaces whole word, and multi-line code spans mask magic words", () => {
+  const graph = {
+    objects: [
+      { id: "o-alpha", kind: "pullRequest", repository: "acme/alpha", label: "#42 Alpha fix", state: "open" },
+      { id: "o-beta", kind: "pullRequest", repository: "acme/beta", label: "#42 Beta fix", state: "open" },
+      { id: "o-slack", kind: "slackThread", label: "Deploy thread", state: "open" },
+    ],
+  };
+  const candidates = buildMentionCandidates(graph);
+  assert.deepEqual(
+    candidates.map((c: { token: string; badge: string }) => [c.token, c.badge]),
+    [
+      ["@object:o-alpha", "PR"],
+      ["@object:o-beta", "PR"],
+      ["@object:o-slack", "Slack"],
+    ],
+  );
+  // Cursor in the middle of `@pr#42` captures the whole token so replacement does not leave a suffix.
+  const mid = findMentionSpan("Check @pr#42 soon", 9);
+  assert.deepEqual(mid, { start: 6, end: 12, query: "pr" });
+  assert.deepEqual(applyMentionInsertion("Check @pr#42\nnext", mid, "@object:o-alpha"), {
+    text: "Check @object:o-alpha \nnext",
+    cursor: 22,
+  });
+  // Multi-line inline code span hides magic words inside it, while unclosed backticks stop at blank lines.
+  const words = [{ word: "ultrathink", hue: [0, 330] }];
+  assert.deepEqual(findMagicWords("run `foo\nultrathink` here", words), []);
+  assert.equal(findMagicWords("broken `span\n\nnow ultrathink", words).length, 1);
+});

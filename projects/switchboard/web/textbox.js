@@ -159,7 +159,9 @@ function textBoxReach(ghost) {
 
 /** Text as one line: what a paste of several lines becomes in a one-line box. */
 function textBoxOneLine(text) {
-  return text.replace(/\s*[\r\n]+\s*/g, " ");
+  return text
+    .replace(/^[ \t]*[\r\n]+|[\r\n]+[ \t]*$/g, "")
+    .replace(/\s*[\r\n]+\s*/g, " ");
 }
 
 // Names each box's list of completions, which its options are named after.
@@ -227,7 +229,8 @@ function createTextBox(options) {
   if (options.id) input.id = options.id;
   if (options.label) input.setAttribute("aria-label", options.label);
   if (options.maxLength) input.maxLength = options.maxLength;
-  input.value = options.value ?? "";
+  const initialValue = options.value ?? "";
+  input.value = lines === "one" && /[\r\n]/.test(initialValue) ? textBoxOneLine(initialValue) : initialValue;
 
   const typed = make("span", "textbox-typed");
   const rest = make("span", "textbox-rest");
@@ -241,6 +244,7 @@ function createTextBox(options) {
   textBoxCount += 1;
   listed.id = `textbox-menu-${textBoxCount}`;
   listed.setAttribute("role", "listbox");
+  listed.setAttribute("aria-label", options.label ? `${options.label} completions` : "Completions");
   listed.hidden = true;
   // A box that completes words is a combobox whose popup is the list.
   if (options.complete) {
@@ -251,6 +255,7 @@ function createTextBox(options) {
   }
   const offered = make("ul", "textbox-suggestions");
   const said = make("span", "textbox-status");
+  said.id = `textbox-status-${textBoxCount}`;
   said.setAttribute("role", "status");
   const hints = make("span", "textbox-hints");
   const foot = make("div", "textbox-foot");
@@ -269,9 +274,12 @@ function createTextBox(options) {
   // Esc closed the list: it stays closed until something more is typed.
   let menuShut = false;
   // Signatures of the last rendered lists so unchanged caret moves skip DOM rebuilds.
-  let lastMenuSig = null;
+  let lastMenuItemsSig = null;
+  let lastMenuAt = -1;
   let lastOfferedSig = null;
   let lastHintsSig = null;
+  // Snapshot of the input state at the last draw so no-op keyups skip work.
+  let lastInputState = null;
   // Stepping through the history, as `{list, at, draft}`: the history as it
   // was at the first ↑, the entry on show, and what was typed before it.
   let recalled = null;
@@ -299,18 +307,24 @@ function createTextBox(options) {
   /** What completes the word at the caret now, keeping the choice made among it. */
   const completing = () => {
     const caret = input.selectionStart;
-    const live = document.activeElement === input && caret === input.selectionEnd && !menuShut;
+    const live = document.activeElement === input && !input.disabled && caret === input.selectionEnd && !menuShut;
     const found = live && options.complete ? options.complete(input.value, caret) : null;
     if (!found || found.items.length === 0) return null;
-    return { ...found, at: menu ? Math.min(menu.at, found.items.length - 1) : 0 };
+    const prevToken = menu?.items[menu.at]?.token;
+    const preserved = prevToken !== undefined ? found.items.findIndex((item) => item.token === prevToken) : -1;
+    const at = preserved >= 0 ? preserved : menu ? Math.min(menu.at, found.items.length - 1) : 0;
+    return { ...found, at };
   };
 
   /** Puts in the completion `item`, as the mouse or a key chose it. */
   const takeFromMenu = (item) => {
     const put = menu.take(item);
     menu = null;
-    input.value = put.text;
-    input.setSelectionRange(put.caret, put.caret);
+    recalled = null;
+    picked = null;
+    input.value = lines === "one" && /[\r\n]/.test(put.text) ? textBoxOneLine(put.text) : put.text;
+    const caret = Math.min(put.caret, input.value.length);
+    input.setSelectionRange(caret, caret);
     input.focus();
     draw();
     options.onInput?.(input.value);
@@ -318,7 +332,11 @@ function createTextBox(options) {
 
   /** Shows what the box holds now: completions, the grey suggestion, the others, and the hints. */
   const draw = () => {
+    // Read scroll geometry before DOM mutations to avoid forced synchronous reflow.
+    const scrollTop = input.scrollTop;
+    const scrollLeft = input.scrollLeft;
     const text = input.value;
+    lastInputState = `${text.length}:${input.selectionStart}:${input.selectionEnd}:${text}`;
     ghost = shown();
     const nextRest = ghost ? ghost.rest : "";
     const nextPlaceholder = ghost ? "" : placeholder;
@@ -326,17 +344,18 @@ function createTextBox(options) {
     if (rest.textContent !== nextRest) rest.textContent = nextRest;
     // The placeholder would lie over a suggestion shown in an empty box.
     if (input.placeholder !== nextPlaceholder) input.placeholder = nextPlaceholder;
-    mirror.scrollTop = input.scrollTop;
-    mirror.scrollLeft = input.scrollLeft;
+    if (mirror.scrollTop !== scrollTop) mirror.scrollTop = scrollTop;
+    if (mirror.scrollLeft !== scrollLeft) mirror.scrollLeft = scrollLeft;
 
-    const menuSig = menu
-      ? JSON.stringify([
-          menu.at,
+    const menuItemsSig = menu
+      ? JSON.stringify(
           menu.items.map((item) => [item.token, item.label, item.badge ?? "", item.hint ?? "", item.note ?? ""]),
-        ])
+        )
       : "";
-    if (menuSig !== lastMenuSig) {
-      lastMenuSig = menuSig;
+    const nextMenuAt = menu ? menu.at : -1;
+    if (menuItemsSig !== lastMenuItemsSig) {
+      lastMenuItemsSig = menuItemsSig;
+      lastMenuAt = nextMenuAt;
       listed.replaceChildren(
         ...(menu ? menu.items : []).map((item, index) => {
           const row = make("li", index === menu.at ? "is-picked" : "");
@@ -384,6 +403,21 @@ function createTextBox(options) {
       } else {
         input.removeAttribute("aria-activedescendant");
       }
+    } else if (menu && nextMenuAt !== lastMenuAt) {
+      // Only the highlighted index changed: update classes in place without rebuilding rows.
+      const prevRow = listed.children?.[lastMenuAt];
+      if (prevRow) {
+        prevRow.className = "";
+        prevRow.setAttribute("aria-selected", "false");
+      }
+      const nextRow = listed.children?.[nextMenuAt];
+      if (nextRow) {
+        nextRow.className = "is-picked";
+        nextRow.setAttribute("aria-selected", "true");
+        nextRow.scrollIntoView({ block: "nearest" });
+      }
+      lastMenuAt = nextMenuAt;
+      input.setAttribute("aria-activedescendant", `${listed.id}-${menu.at}`);
     }
 
     const offeredRows = ghost && ghost.candidates.length > 1 ? textBoxReach(ghost) : [];
@@ -396,6 +430,12 @@ function createTextBox(options) {
           const keys = make("kbd", "");
           keys.textContent = row.keys;
           item.append(keys, row.suggestion);
+          item.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            set(row.suggestion);
+            input.focus();
+            options.onInput?.(input.value);
+          });
           return item;
         }),
       );
@@ -431,8 +471,9 @@ function createTextBox(options) {
 
   /** Shows `text` with the caret at its end, keeping the place in the history. */
   const put = (text) => {
-    input.value = text;
-    input.setSelectionRange(text.length, text.length);
+    const clean = lines === "one" && /[\r\n]/.test(text) ? textBoxOneLine(text) : text;
+    input.value = clean;
+    input.setSelectionRange(clean.length, clean.length);
     picked = null;
     menu = null;
     draw();
@@ -440,6 +481,7 @@ function createTextBox(options) {
 
   const set = (text) => {
     recalled = null;
+    menuShut = false;
     put(text);
   };
 
@@ -552,6 +594,8 @@ function createTextBox(options) {
   // while it stands in the word they complete.
   for (const moved of ["keyup", "mouseup", "select"]) {
     input.addEventListener(moved, () => {
+      const stateKey = `${input.value.length}:${input.selectionStart}:${input.selectionEnd}:${input.value}`;
+      if (moved === "keyup" && stateKey === lastInputState) return;
       if (menu) menu = completing();
       draw();
     });
@@ -566,6 +610,7 @@ function createTextBox(options) {
   });
   input.addEventListener("blur", () => {
     menu = null;
+    menuShut = false;
     draw();
     options.onBlur?.();
   });
@@ -585,7 +630,7 @@ function createTextBox(options) {
     },
     /** Offers `list`, the likeliest first, as what the box might be meant to hold. */
     suggest: (list) => {
-      suggestions = list;
+      suggestions = [...new Set(list)];
       picked = null;
       draw();
     },
@@ -593,6 +638,8 @@ function createTextBox(options) {
     status: (text, tone) => {
       said.textContent = text;
       said.className = `textbox-status${tone ? ` is-${tone}` : ""}`;
+      if (text) input.setAttribute("aria-describedby", said.id);
+      else input.removeAttribute("aria-describedby");
     },
     /** Lists the completions again, for when what `complete` knows has changed. */
     refresh: () => {

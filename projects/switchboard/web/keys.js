@@ -18,8 +18,13 @@
  */
 function leaderStep(bindings, chord, key) {
   const typed = chord ? `${chord} ${key}` : key;
-  const run = Object.hasOwn(bindings, typed) ? bindings[typed] : null;
-  const open = Object.keys(bindings).some((bound) => bound.startsWith(`${typed} `)) ? typed : null;
+  const run = Object.hasOwn(bindings, typed) && bindings[typed] ? bindings[typed] : null;
+  const prefix = `${typed} `;
+  const open = Object.keys(bindings).some(
+    (bound) => Boolean(bindings[bound]) && bound.startsWith(prefix) && bound.length > prefix.length,
+  )
+    ? typed
+    : null;
   return run || open ? { run, open } : null;
 }
 
@@ -32,13 +37,16 @@ function leaderRows(bindings, chord) {
   const lead = chord ? `${chord} ` : "";
   const rows = new Map();
   for (const [bound, command] of Object.entries(bindings)) {
-    if (!bound.startsWith(lead) || bound.length === lead.length) continue;
+    if (!command || !bound.startsWith(lead) || bound.length === lead.length) continue;
     const rest = bound.slice(lead.length);
     // Keys are joined by spaces, and SPC is itself the key " ".
+    if (rest[0] === " " && rest.length > 1 && rest[1] !== " ") continue;
     const end = rest[0] === " " ? 1 : rest.indexOf(" ");
     const key = end === -1 ? rest : rest.slice(0, end);
+    const hasMore = key.length < rest.length;
+    if (hasMore && rest.length <= key.length + 1) continue;
     const row = rows.get(key) ?? { key, run: null, more: false };
-    if (key.length === rest.length) row.run = command;
+    if (!hasMore) row.run = command;
     else row.more = true;
     rows.set(key, row);
   }

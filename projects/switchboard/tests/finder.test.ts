@@ -137,3 +137,24 @@ test("highlights mark the letters of the label that the query matched", () => {
   const marked = finderHighlights(label, "wal rce");
   assert.equal(Array.from(marked, (i) => label[i]).join(""), "WALrce");
 });
+
+test("whole-word matches outrank earlier word-start prefixes and around scopes seed in-scope hits", () => {
+  const pair = [node("prefix", "x", "wallet migration"), node("whole", "x", "wallet wal lock")];
+  assert.deepEqual(uris(finderRank(pair, finderAdjacency([]), "wal")), ["whole", "prefix"]);
+
+  // Even when >16 out-of-scope nodes match "fix" strongly, an in-scope match still lifts its neighbor.
+  const outOfScope = Array.from({ length: 20 }, (_, i) => node(`out:${i}`, "sessions", "fix"));
+  const scopedNodes = [
+    ...outOfScope,
+    node("center", "workstreams", "Core"),
+    node("in:pr", "prs", "minor fix note"),
+    node("in:sess", "sessions", "Runner"),
+  ];
+  const scopedAdj = finderAdjacency([
+    { from: "center", to: "in:pr", weight: 7 },
+    { from: "center", to: "in:sess", weight: 7 },
+    { from: "in:pr", to: "in:sess", weight: 7 },
+  ]);
+  const hits = uris(finderRank(scopedNodes, scopedAdj, "fix", { around: "center" }));
+  assert.deepEqual(hits, ["in:pr", "in:sess"]);
+});

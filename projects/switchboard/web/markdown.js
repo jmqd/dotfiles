@@ -13,9 +13,10 @@
 // --- Links in plain text ---
 
 // A path counts only where it starts, not after a word or a scheme as in
-// `origin/main`, `~/x` or `http://host`.
+// `origin/main`, `~/x` or `http://host`. Repo refs likewise require a
+// non-path boundary so `a/b/c#1` is not linked as `b/c#1`.
 const LINK_PATTERN =
-  /(https:\/\/[^\s<>()"'`]+|slack:\/\/[^\s<>()"'`]+|\b[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+\b|(?<![\w.~/:-])\/[A-Za-z0-9_./-]+(?::\d+)?)/g;
+  /(https:\/\/[^\s<>"'`]+|slack:\/\/[^\s<>"'`]+|(?<![\w.~/:-])[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+\b|(?<![\w.~/:-])\/(?!\/)[A-Za-z0-9_./-]+(?::\d+)?)/g;
 
 /**
  * `text` cut into runs: `{type: "text", text}`, `{type: "url", url}` for an
@@ -37,17 +38,29 @@ function linkTokens(text) {
     pushText(text.slice(last, match.index));
     let token = match[0];
     let trailing = "";
-    while (/[.,;:!?)\]]$/.test(token)) {
-      trailing = token.slice(-1) + trailing;
+    const isUrl = token.startsWith("https://") || token.startsWith("slack://");
+    // Strip trailing sentence punctuation, keeping balanced `)` inside URLs.
+    while (token.length > 0) {
+      const ch = token[token.length - 1];
+      if (ch === ")" && isUrl) {
+        const opens = (token.match(/\(/g) ?? []).length;
+        const closes = (token.match(/\)/g) ?? []).length;
+        if (closes <= opens) break;
+      } else if (!/[.,;:!?)\]]/.test(ch)) {
+        break;
+      }
+      trailing = ch + trailing;
       token = token.slice(0, -1);
     }
     if (token.startsWith("https://") || token.startsWith("slack://")) {
-      out.push({ type: "url", url: token });
+      const schemeLen = token.startsWith("https://") ? 8 : 8;
+      if (token.length > schemeLen) out.push({ type: "url", url: token });
+      else pushText(token);
     } else if (token.startsWith("/")) {
       const colon = token.lastIndexOf(":");
       const hasLine = colon > 0 && /^\d+$/.test(token.slice(colon + 1));
       const path = hasLine ? token.slice(0, colon) : token;
-      if (path.length > 3) {
+      if (path.length > 3 && !path.startsWith("//")) {
         const line = hasLine ? Number.parseInt(token.slice(colon + 1), 10) : null;
         out.push({ type: "path", path, line, text: token });
       } else pushText(token);
@@ -65,8 +78,11 @@ function linkTokens(text) {
  * for anything else, which is shown and not followed.
  */
 function linkTarget(url) {
-  if (url.startsWith("https://") || url.startsWith("slack://")) return { type: "url", url };
-  const local = /^(\/[^:#?]+)(?::(\d+))?$/.exec(url);
+  if (typeof url !== "string" || /\s/.test(url)) return null;
+  if ((url.startsWith("https://") || url.startsWith("slack://")) && url.length > 8) {
+    return { type: "url", url };
+  }
+  const local = /^(\/(?!\/)[^:#?]+)(?::(\d+))?$/.exec(url);
   if (!local) return null;
   return { type: "path", path: local[1], line: local[2] ? Number.parseInt(local[2], 10) : null };
 }
@@ -235,13 +251,37 @@ function mdIndentedCode(lines, start, blocks) {
   return end;
 }
 
+/** Whether the last inner line cannot take a lazy paragraph continuation. */
+function mdBlocksLazy(prevLine) {
+  return (
+    MD_BLANK.test(prevLine) ||
+    MD_HEADING.test(prevLine) ||
+    MD_RULE.test(prevLine) ||
+    mdFenceOpen(prevLine) !== null ||
+    MD_FENCE_CLOSE.test(prevLine)
+  );
+}
+
 function mdQuote(lines, start, blocks) {
   const inner = [];
   let i = start;
+  let fence = null;
   while (i < lines.length) {
     const line = lines[i];
-    if (MD_QUOTE.test(line)) inner.push(line.replace(/^ {0,3}> ?/, ""));
-    else if (MD_BLANK.test(line) || MD_BLANK.test(inner[inner.length - 1]) || mdInterrupts(lines, i)) {
+    if (MD_QUOTE.test(line)) {
+      const stripped = line.replace(/^ {0,3}> ?/, "");
+      if (fence) {
+        if (mdFenceCloses(stripped, fence)) fence = null;
+      } else {
+        fence = mdFenceOpen(stripped);
+      }
+      inner.push(stripped);
+    } else if (
+      fence ||
+      MD_BLANK.test(line) ||
+      mdBlocksLazy(inner[inner.length - 1]) ||
+      mdInterrupts(lines, i)
+    ) {
       break;
     } else inner.push(line);
     i += 1;
@@ -288,7 +328,7 @@ function mdList(lines, start, blocks) {
       else if (mdIndent(line) >= contentIndent) kept = mdDedent(line, contentIndent);
       else if (
         !fence &&
-        body[body.length - 1] !== "" &&
+        !mdBlocksLazy(body[body.length - 1]) &&
         // Any marker here starts an item, even one that could not cut a paragraph.
         !MD_ITEM.test(line) &&
         !mdInterrupts(lines, i)
@@ -319,13 +359,16 @@ function mdList(lines, start, blocks) {
 /** Whether an item's own blocks, not those of a nested list or code, are parted by a blank line. */
 function mdHasInnerGap(body) {
   let fence = null;
+  let seenContent = false;
   let blank = false;
   for (const line of body) {
     if (fence) {
       if (mdFenceCloses(line, fence)) fence = null;
-    } else if (MD_BLANK.test(line)) blank = true;
-    else {
+    } else if (MD_BLANK.test(line)) {
+      if (seenContent) blank = true;
+    } else {
       if (blank && mdIndent(line) === 0) return true;
+      seenContent = true;
       blank = false;
       fence = mdFenceOpen(line);
     }
@@ -337,24 +380,37 @@ function mdHasInnerGap(body) {
 function mdRowCells(line) {
   let row = line.trim();
   if (row.startsWith("|")) row = row.slice(1);
-  if (row.endsWith("|") && !row.endsWith("\\|")) row = row.slice(0, -1);
+  if (row.endsWith("|")) {
+    let slashes = 0;
+    for (let k = row.length - 2; k >= 0 && row[k] === "\\"; k -= 1) slashes += 1;
+    if (slashes % 2 === 0) row = row.slice(0, -1);
+  }
   const cells = [];
   const deadBacktick = new Map();
-  let cellStart = 0;
+  let cur = "";
   let i = 0;
   while (i < row.length) {
-    if (row[i] === "\\") i += 2;
-    else if (row[i] === "`") i = mdSkipCodeSpan(row, i, deadBacktick);
-    else {
-      if (row[i] === "|") {
-        cells.push(row.slice(cellStart, i));
-        cellStart = i + 1;
-      }
+    if (row[i] === "\\" && row[i + 1] === "|") {
+      cur += "|";
+      i += 2;
+    } else if (row[i] === "\\") {
+      cur += row.slice(i, i + 2);
+      i += 2;
+    } else if (row[i] === "`") {
+      const next = mdSkipCodeSpan(row, i, deadBacktick);
+      cur += row.slice(i, next);
+      i = next;
+    } else if (row[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+      i += 1;
+    } else {
+      cur += row[i];
       i += 1;
     }
   }
-  cells.push(row.slice(cellStart));
-  return cells.map((cell) => cell.trim().replaceAll("\\|", "|"));
+  cells.push(cur.trim());
+  return cells;
 }
 
 /** The header of the table starting at line `at`, or null. */
@@ -378,7 +434,9 @@ function mdTable(lines, start, blocks) {
   let i = start + 2;
   while (i < lines.length && lines[i].includes("|") && !MD_BLANK.test(lines[i])) {
     const line = lines[i];
-    if (mdFenceOpen(line) || MD_HEADING.test(line) || MD_QUOTE.test(line)) break;
+    if (mdFenceOpen(line) || MD_HEADING.test(line) || MD_QUOTE.test(line) || MD_RULE.test(line) || MD_ITEM.test(line)) {
+      break;
+    }
     const row = mdRowCells(line).slice(0, cells.length);
     while (row.length < cells.length) row.push("");
     rows.push(row.map(parseInline));
@@ -419,8 +477,11 @@ const MD_LINK_TAIL =
 const MD_WORD = /[\p{L}\p{N}]/u;
 const MD_SPACE = /\s/;
 
+const MD_MAX_DEPTH = 32;
+
 /** Inline content of `text`; see the block comment above for its nodes. */
-function parseInline(text) {
+function parseInline(text, inLink = false, depth = 0) {
+  if (depth >= MD_MAX_DEPTH) return text ? [{ type: "text", text }] : [];
   const out = [];
   let plain = "";
   const push = (node) => {
@@ -462,7 +523,7 @@ function parseInline(text) {
       if (close < 0) plain += "`".repeat(run);
       else push({ type: "code", text: mdCodeSpanText(text.slice(i + run, close)) });
       i = close < 0 ? i + run : close + run;
-    } else if (ch === "<") {
+    } else if (ch === "<" && !inLink) {
       MD_AUTOLINK.lastIndex = i;
       const m = MD_AUTOLINK.exec(text);
       if (m) {
@@ -472,14 +533,14 @@ function parseInline(text) {
         plain += ch;
         i += 1;
       }
-    } else if (ch === "[" || (ch === "!" && text[i + 1] === "[")) {
+    } else if (!inLink && (ch === "[" || (ch === "!" && text[i + 1] === "["))) {
       const image = ch === "!";
       const link = mdLinkAt(text, image ? i + 1 : i, memo);
       if (link) {
         // Images are not fetched; their alt text links to them.
         const children = image
           ? [{ type: "text", text: link.label || link.url }]
-          : parseInline(link.label);
+          : parseInline(link.label, true, depth + 1);
         push({ type: "link", url: link.url, children });
         i = link.end;
       } else {
@@ -489,7 +550,7 @@ function parseInline(text) {
     } else if (ch === "*" || ch === "_" || ch === "~") {
       const span = mdEmphasisAt(text, i, memo);
       if (span) {
-        push({ type: span.tag, children: parseInline(text.slice(span.from, span.to)) });
+        push({ type: span.tag, children: parseInline(text.slice(span.from, span.to), inLink, depth + 1) });
         i = span.end;
       } else {
         const run = mdRun(text, i, ch);
@@ -591,13 +652,17 @@ function mdEmphasisAt(text, at, memo) {
 
   const deadKey = `${ch}${width}`;
   if (memo) {
-    const deadFrom = memo.deadEmphasis.get(deadKey);
-    if (deadFrom !== undefined && at + run >= deadFrom) return null;
+    const dead = memo.deadEmphasis.get(deadKey);
+    if (dead && (at + run >= dead.after || (at + run >= dead.from && at + run < dead.beforeCode))) {
+      return null;
+    }
   }
 
   let j = at + run;
-  // Past the last closed code span skipped here, no closer exists for `deadKey`
-  // anywhere to the end of `text` (safe even if an autolink earlier held `` ` ``).
+  // Both `[at + run, firstCode)` (before any skipped code span) and `[safeFrom, EOF)`
+  // have no closer for `deadKey`; interior bytes of a skipped span remain eligible
+  // in case an autolink earlier held `` ` ``.
+  let firstCode = text.length;
   let safeFrom = j;
   while (j < text.length) {
     const c = text[j];
@@ -607,7 +672,10 @@ function mdEmphasisAt(text, at, memo) {
     }
     if (c === "`") {
       const next = mdSkipCodeSpan(text, j, memo?.deadBacktick);
-      if (next > j + mdRun(text, j, "`")) safeFrom = next;
+      if (next > j + mdRun(text, j, "`")) {
+        if (firstCode === text.length) firstCode = j;
+        safeFrom = next;
+      }
       j = next;
       continue;
     }
@@ -631,7 +699,12 @@ function mdEmphasisAt(text, at, memo) {
   }
   if (memo) {
     const prev = memo.deadEmphasis.get(deadKey);
-    if (prev === undefined || safeFrom < prev) memo.deadEmphasis.set(deadKey, safeFrom);
+    const nextDead = {
+      from: prev ? Math.min(prev.from, at + run) : at + run,
+      beforeCode: prev ? Math.max(prev.beforeCode, firstCode) : firstCode,
+      after: prev ? Math.min(prev.after, safeFrom) : safeFrom,
+    };
+    memo.deadEmphasis.set(deadKey, nextDead);
   }
   return null;
 }

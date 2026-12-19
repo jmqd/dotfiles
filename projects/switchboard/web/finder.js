@@ -41,52 +41,62 @@ function finderTokens(query) {
 }
 
 /**
- * How well `token` matches `text`, both lowercase: `{score, positions}`
- * with `score` in (0, 1], or null when it does not match.
- *
- * A contiguous match scores at least 0.7, more at a word start and more
- * again as a whole word. Unless `scattered` is false, the token's letters
- * may also match apart, scoring at most 0.65, more the tighter they are:
- * as the initials of words ("pbh" in "physics bug hunt"), or within twice
- * the token's length. Tokens shorter than three characters match only
- * contiguously: scattered, they would match almost anything.
+ * Best contiguous occurrence of `token` in `text`, preferring whole-word matches
+ * over earlier word-start prefixes, and word starts over mid-word substrings.
  */
-function finderMatch(token, text, scattered = true) {
-  if (!token || !text) return null;
-  let at = -1;
-  let atStart = false;
+function finderContiguous(token, text) {
+  let bestAt = -1;
+  let bestScore = 0;
   for (let i = text.indexOf(token); i !== -1; i = text.indexOf(token, i + 1)) {
     const start = finderAtWordStart(text, i);
-    if (at === -1 || (start && !atStart)) {
-      at = i;
-      atStart = start;
+    const end = i + token.length;
+    const whole = start && (end === text.length || !finderWordChar.test(text[end]));
+    const score = 0.7 + (start ? 0.15 : 0) + (whole ? 0.1 : 0) + (i === 0 ? 0.05 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestAt = i;
+      if (bestScore >= 1) break;
     }
-    if (atStart) break;
   }
-  if (at !== -1) {
-    const end = at + token.length;
-    const whole = atStart && (end === text.length || !finderWordChar.test(text[end]));
-    const positions = [];
-    for (let i = at; i < end; i += 1) positions.push(i);
-    return {
-      score: 0.7 + (atStart ? 0.15 : 0) + (whole ? 0.1 : 0) + (at === 0 ? 0.05 : 0),
-      positions,
-    };
-  }
-  if (!scattered || token.length < 3) return null;
+  return bestAt === -1 ? null : { at: bestAt, score: bestScore };
+}
+
+/** Allocation-free score for `finderMatch`, used in the hot ranking loop. */
+function finderMatchScore(token, text, scattered = true) {
+  if (!token || !text) return 0;
+  const contig = finderContiguous(token, text);
+  if (contig) return contig.score;
+  if (!scattered || token.length < 3) return 0;
+  const match = finderScattered(token, text);
+  return match ? match.score : 0;
+}
+
+/** Scattered alignment (initials or dense subsequence), or null. */
+function finderScattered(token, text) {
   const candidates = [];
-  // Initials: each letter starts a word or follows the one before.
-  const initials = [];
-  for (let k = 0, from = 0; k < token.length; k += 1) {
-    let j = text.indexOf(token[k], from);
-    while (j !== -1 && !(finderAtWordStart(text, j) || (k > 0 && j === initials[k - 1] + 1))) {
-      j = text.indexOf(token[k], j + 1);
+  // Try initials starting from each word-start occurrence of `token[0]` to find the tightest span.
+  let bestInitials = null;
+  for (let first = text.indexOf(token[0]); first !== -1; first = text.indexOf(token[0], first + 1)) {
+    if (!finderAtWordStart(text, first)) continue;
+    const initials = [first];
+    for (let k = 1, from = first + 1; k < token.length; k += 1) {
+      let j = text.indexOf(token[k], from);
+      while (j !== -1 && !(finderAtWordStart(text, j) || j === initials[k - 1] + 1)) {
+        j = text.indexOf(token[k], j + 1);
+      }
+      if (j === -1) break;
+      initials.push(j);
+      from = j + 1;
     }
-    if (j === -1) break;
-    initials.push(j);
-    from = j + 1;
+    if (initials.length < token.length) break;
+    if (
+      !bestInitials ||
+      initials[initials.length - 1] - first < bestInitials[bestInitials.length - 1] - bestInitials[0]
+    ) {
+      bestInitials = initials;
+    }
   }
-  if (initials.length === token.length) candidates.push(initials);
+  if (bestInitials) candidates.push(bestInitials);
   // The tightest of the alignments that start at each place the token's
   // first letter stands, when it is dense enough.
   let tightest = null;
@@ -121,6 +131,22 @@ function finderMatch(token, text, scattered = true) {
 }
 
 /**
+ * How well `token` matches `text`, both lowercase: `{score, positions}`
+ * with `score` in (0, 1], or null when it does not match.
+ */
+function finderMatch(token, text, scattered = true) {
+  if (!token || !text) return null;
+  const contig = finderContiguous(token, text);
+  if (contig) {
+    const positions = [];
+    for (let i = contig.at; i < contig.at + token.length; i += 1) positions.push(i);
+    return { score: contig.score, positions };
+  }
+  if (!scattered || token.length < 3) return null;
+  return finderScattered(token, text);
+}
+
+/**
  * A node the finder ranks. `label` is what it is called and weighs
  * `labelWeight`, 1 unless the label only borrows other nodes' names;
  * `also` holds names and identifiers, and `prose` longer text such as
@@ -148,8 +174,8 @@ function finderDirect(node, tokens) {
     let best = 0;
     for (const field of node.fields) {
       if (field.weight <= best) continue;
-      const match = finderMatch(token, field.text, field.scattered);
-      if (match) best = Math.max(best, match.score * field.weight);
+      const score = finderMatchScore(token, field.text, field.scattered);
+      if (score > 0) best = Math.max(best, score * field.weight);
     }
     if (best === 0) return 0;
     total += best;
@@ -202,7 +228,8 @@ function finderSpread(adjacency, seeds) {
       for (const [uri, score] of frontier) {
         const neighbors = adjacency.get(uri);
         if (!neighbors) continue;
-        const damping = finderHubDamping(adjacency, uri);
+        // Do not penalize a direct match's own neighbors; damp only multi-hop transit through hubs.
+        const damping = hop === 0 ? 1 : finderHubDamping(adjacency, uri);
         for (const [neighbor, weight] of neighbors) {
           if (seen.has(neighbor)) continue;
           const lifted = score * FINDER_HOP_DECAY * weight * damping;
@@ -282,10 +309,22 @@ function finderRank(nodes, adjacency, query, scope = null, limit = 40) {
       const score = finderDirect(node, tokens);
       if (score > 0) direct.set(node.uri, score);
     }
-    const seeds = [...direct]
+    const rankedDirect = [...direct]
       .map(([uri, score]) => ({ uri, score }))
-      .sort((a, b) => b.score - a.score || (a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0))
-      .slice(0, FINDER_SEEDS);
+      .sort((a, b) => b.score - a.score || (a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0));
+    const seeds = rankedDirect.slice(0, FINDER_SEEDS);
+    if (near) {
+      const seedUris = new Set(seeds.map((s) => s.uri));
+      let added = 0;
+      for (const cand of rankedDirect) {
+        if (added >= FINDER_SEEDS) break;
+        if (!seedUris.has(cand.uri) && near.has(cand.uri)) {
+          seeds.push(cand);
+          seedUris.add(cand.uri);
+          added += 1;
+        }
+      }
+    }
     const spread = finderSpread(adjacency, seeds);
     for (const uri of new Set([...direct.keys(), ...spread.keys()])) {
       const node = byUri.get(uri);

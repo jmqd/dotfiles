@@ -295,7 +295,42 @@ test("calls read from the entry points down, each caller once", () => {
     { from: "a", to: ["b"] },
     { from: "b", to: ["a"] },
   ]);
+  // Diamond DAGs place shared callees after all callers, and self-loops do not hide entry points.
+  assert.deepEqual(
+    leverageCallLines([
+      call("a", "a"),
+      call("a", "b"),
+      call("a", "c"),
+      call("b", "d"),
+      call("c", "d"),
+      call("d", "leaf"),
+    ]),
+    [
+      { from: "a", to: ["a", "b", "c"] },
+      { from: "b", to: ["d"] },
+      { from: "c", to: ["d"] },
+      { from: "d", to: ["leaf"] },
+    ],
+  );
   assert.deepEqual(leverageCallLines([]), []);
+});
+
+test("duplicate model basenames disambiguate, out-of-range reader indices are ignored, and near-limit sizes round up", () => {
+  const low = "anthropic/claude-opus-5-5:low";
+  const high = "anthropic/claude-opus-5-5:high";
+  const dup = read();
+  dup.models = [low, high];
+  dup.record.readers = [
+    { model: low, seconds: 10, state: "answered", reply: "…" },
+    { model: high, seconds: 10, state: "answered", reply: "…" },
+  ];
+  dup.record.outcome.report.flags = [flag("Shared", [0, 1, 99])];
+  assert.equal(leverageStatus(dup, 0).text, "Read by claude-opus-5-5:low and claude-opus-5-5:high.");
+  assert.deepEqual(leverageFlagCards(dup)[0].raisedBy, ["claude-opus-5-5:low", "claude-opus-5-5:high"]);
+
+  const barelyOver = leverageStatus(read({}, { state: "tooLarge", bytes: 600_100, limit: 600_000 }), 0).text;
+  assert.match(barelyOver, /601 KB.*\(600 KB\)/);
+  assert.equal(leveragePlaceText({ path: "src/lib.rs" }), "src/lib.rs");
 });
 
 test("a place is written as a reader cites it", () => {

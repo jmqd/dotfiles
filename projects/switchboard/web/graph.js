@@ -102,8 +102,11 @@ function objectDotClass(obj) {
 
 function clipText(str, max) {
   const clean = String(str ?? "").replace(/\s+/g, " ").trim();
+  if (max <= 0) return "";
   if (clean.length <= max) return clean;
-  return `${clean.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
+  const chars = Array.from(clean);
+  if (chars.length <= max) return clean;
+  return `${chars.slice(0, Math.max(1, max - 1)).join("").trimEnd()}…`;
 }
 
 /**
@@ -234,22 +237,49 @@ function indexGraphNodes(graph) {
   return nodes;
 }
 
-/** Strict total preference for parallel edges: manual edges beat automatic ones, then higher weight wins. */
+/** Strict deterministic total order for parallel edges: manual > weight > main > kind > label. */
 function isStrongerEdge(candidate, prev) {
   if (!prev) return true;
   const candManual = candidate.manual ? 1 : 0;
   const prevManual = prev.manual ? 1 : 0;
   if (candManual !== prevManual) return candManual > prevManual;
-  return (candidate.weight ?? 0) > (prev.weight ?? 0);
+  const candWeight = candidate.weight ?? 0;
+  const prevWeight = prev.weight ?? 0;
+  if (candWeight !== prevWeight) return candWeight > prevWeight;
+  const candMain = candidate.main ? 1 : 0;
+  const prevMain = prev.main ? 1 : 0;
+  if (candMain !== prevMain) return candMain > prevMain;
+  const candKind = String(candidate.kind ?? "");
+  const prevKind = String(prev.kind ?? "");
+  if (candKind !== prevKind) return candKind < prevKind;
+  return String(candidate.label ?? "") < String(prev.label ?? "");
 }
+
+const graphAdjacencyCache = new WeakMap();
 
 /**
  * Builds symmetric adjacency lists from `graph.edges`. Falls back to deriving
  * edges from `sessions[].objects` / `worktrees` / `artifacts` if `graph.edges`
- * is absent (e.g. legacy snapshots).
+ * is absent (e.g. legacy snapshots). Memoized per `(graph, includeMentioned)`.
  */
 function buildGraphAdjacency(graph, opts = {}) {
   const includeMentioned = Boolean(opts.includeMentioned);
+  if (graph && typeof graph === "object") {
+    let entry = graphAdjacencyCache.get(graph);
+    const slot = includeMentioned ? "withMentioned" : "withoutMentioned";
+    if (entry?.[slot]) return entry[slot];
+    const built = buildGraphAdjacencyUncached(graph, includeMentioned);
+    if (!entry) {
+      entry = {};
+      graphAdjacencyCache.set(graph, entry);
+    }
+    entry[slot] = built;
+    return built;
+  }
+  return buildGraphAdjacencyUncached(graph, includeMentioned);
+}
+
+function buildGraphAdjacencyUncached(graph, includeMentioned) {
   const nodes = indexGraphNodes(graph);
   const adj = new Map();
   for (const uri of nodes.keys()) adj.set(uri, []);
@@ -497,16 +527,22 @@ function retopologizeAround(graph, focusUri, opts = {}) {
     for (const parent of visRight) {
       // Avoid fanning out through broad workstream container nodes in 2-hop view.
       if (parent.node.type === "workstream") continue;
+      // Keep only the strongest edge per (parent, neighbor) pair so parallel edges never stack.
+      const bestFromParent = new Map();
       for (const e2 of adj.get(parent.node.uri) ?? []) {
         if (e2.neighbor === focusUri || hop1Map.has(e2.neighbor)) continue;
         // Skip noisy `mentioned` or low-weight `belongsTo` on 2nd hop.
         if (e2.kind === "mentioned" || e2.kind === "belongsTo") continue;
-        const n2 = nodes.get(e2.neighbor);
-        if (!n2) continue;
-        const existing = hop2Map.get(e2.neighbor);
-        const parentRow = visRightIdx.get(parent.node.uri) ?? 0;
+        if (!nodes.has(e2.neighbor)) continue;
+        const prevEdge = bestFromParent.get(e2.neighbor);
+        if (isStrongerEdge(e2, prevEdge)) bestFromParent.set(e2.neighbor, e2);
+      }
+      const parentRow = visRightIdx.get(parent.node.uri) ?? 0;
+      for (const [neighborUri, e2] of bestFromParent.entries()) {
+        const n2 = nodes.get(neighborUri);
+        const existing = hop2Map.get(neighborUri);
         if (!existing) {
-          hop2Map.set(e2.neighbor, {
+          hop2Map.set(neighborUri, {
             node: n2,
             edge: e2,
             depth: 2,
@@ -539,20 +575,23 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   const PAD_TOP = 34;
   const PAD_BOT = 18;
 
-  // To fit `opts.fitWidth`, the gaps give way first (edge labels clip),
-  // then the nodes, each down to a floor where titles stay readable; past
+  // To fit `opts.fitWidth`, the gaps give way first (down to 76px so edge labels
+  // stay legible), then the side and focus widths down to readable floors; past
   // the floors the card scrolls sideways rather than scaling text down.
   const sideColumns = [hasLeft, hasRight, hasOuter].filter(Boolean).length;
   const natural = 2 * PAD_X + 312 + sideColumns * (264 + 108);
   let excess = opts.fitWidth > 0 ? Math.max(0, natural - opts.fitWidth) : 0;
-  const gapCut = sideColumns > 0 ? Math.min(108 - 64, Math.ceil(excess / sideColumns)) : 0;
+  const gapCut = sideColumns > 0 ? Math.min(108 - 76, Math.ceil(excess / sideColumns)) : 0;
   const GAP_X = 108 - gapCut;
   excess = Math.max(0, excess - gapCut * sideColumns);
-  const nodeCut = Math.ceil(excess / (sideColumns + 1));
-  const NODE_W = Math.max(200, 264 - nodeCut);
-  const FOCUS_W = Math.max(232, 312 - nodeCut);
+  const sideCut = sideColumns > 0 ? Math.min(264 - 200, Math.ceil(excess / (sideColumns + 1))) : 0;
+  const NODE_W = 264 - sideCut;
+  excess = Math.max(0, excess - sideCut * sideColumns);
+  const FOCUS_W = Math.max(232, 312 - excess);
 
-  let curX = PAD_X;
+  const usedWidth = FOCUS_W + sideColumns * (NODE_W + GAP_X);
+  const width = Math.max(usedWidth + 2 * PAD_X, 520);
+  let curX = Math.max(PAD_X, Math.floor((width - usedWidth) / 2));
   const leftX = hasLeft ? curX : null;
   if (hasLeft) curX += NODE_W + GAP_X;
   const centerX = curX;
@@ -560,8 +599,6 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   const rightX = hasRight ? curX + GAP_X : null;
   if (hasRight) curX += GAP_X + NODE_W;
   const outerX = hasOuter ? curX + GAP_X : null;
-  if (hasOuter) curX += GAP_X + NODE_W;
-  const width = Math.max(curX + PAD_X, 520);
 
   const colHeight = (count) => (count > 0 ? count * NODE_H + (count - 1) * GAP_Y : 0);
   const contentH = Math.max(

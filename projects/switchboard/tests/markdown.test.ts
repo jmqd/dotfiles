@@ -242,6 +242,11 @@ test("pathological 8 KB unclosed inline delimiters stay linear and preserve sema
       },
     ],
     ["unclosed ](", "[a](".repeat(2200), (b) => assert.equal(b[0].content!.length, 1)],
+    [
+      "unclosed * before closed code span",
+      `${"*a ".repeat(2200)}\`code\``,
+      (b) => assert.equal(b[0].content!.length, 2),
+    ],
   ];
   for (const [label, input, verify] of cases) {
     const start = performance.now();
@@ -250,4 +255,22 @@ test("pathological 8 KB unclosed inline delimiters stay linear and preserve sema
     verify(blocks);
     assert.ok(elapsed < 100, `${label} took ${elapsed.toFixed(1)}ms`);
   }
+});
+
+test("links forbid nesting, reject protocol-relative and bare schemes, and keep balanced parens", () => {
+  // Nested link inside link label stays plain text instead of emitting nested links.
+  assert.equal(show("[[inner](https://a.dev)](https://b.dev)"), "<p><a https://b.dev>[inner](https://a.dev)</a></p>");
+  assert.equal(linkTarget("//evil.example/path"), null);
+  assert.equal(linkTarget("https://"), null);
+  assert.equal(linkTarget("slack://"), null);
+  assert.deepEqual(linkTokens("//comment and https:// and a/b/c#12"), [
+    { type: "text", text: "//comment and https:// and a/b/c#12" },
+  ]);
+  assert.deepEqual(linkTokens("see (https://en.wikipedia.org/wiki/Foo_(bar))."), [
+    { type: "text", text: "see (" },
+    { type: "url", url: "https://en.wikipedia.org/wiki/Foo_(bar)" },
+    { type: "text", text: ")." },
+  ]);
+  // Escaped backslash before table delimiter still ends the row, and list items end tables.
+  assert.equal(show("| a | b |\n|---|---|\n| x\\\\ | y |\n- item"), "<table -,-><tr><td>a</td><td>b</td></tr><tr><td>x\\</td><td>y</td></tr></table><ul><li><p>item</p></li></ul>");
 });

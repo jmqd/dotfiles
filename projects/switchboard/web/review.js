@@ -117,8 +117,12 @@ function reviewRangeText(scope, plan) {
   switch (plan.range.kind) {
     case "session":
       return reviewScopeText(scope);
-    case "since":
-      return `Commits${scope.branch ? ` on ${scope.branch}` : ""} since ${plan.range.commit.slice(0, 7)}`;
+    case "since": {
+      const commit = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(plan.range.commit)
+        ? plan.range.commit.slice(0, 7)
+        : plan.range.commit;
+      return `Commits${scope.branch ? ` on ${scope.branch}` : ""} since ${commit}`;
+    }
     case "uncommitted":
       return "Files with changes not yet committed";
     case "everything":
@@ -130,7 +134,9 @@ function reviewRangeText(scope, plan) {
 
 /** What trueflow was told for a review, as one line, with commit ids cut short. */
 function reviewCommand(asked) {
-  const words = asked.map((word) => (/\s/.test(word) ? JSON.stringify(word) : word));
+  const words = asked.map((word) =>
+    word === "" || /[\s"'\\$`|&;<>()[\]{}*?!#~]/.test(word) ? JSON.stringify(word) : word,
+  );
   return ["trueflow", "review", ...words]
     .join(" ")
     .replace(/\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b/g, (commit) => commit.slice(0, 7));
@@ -138,10 +144,11 @@ function reviewCommand(asked) {
 
 /** A reading time as a reader says it: seconds, minutes, hours or days. */
 function reviewDuration(seconds) {
-  if (seconds < 90) return `${seconds} s`;
-  if (seconds < 90 * 60) return `${Math.round(seconds / 60)} min`;
-  if (seconds < 48 * 3600) return `${Math.round(seconds / 3600)} h`;
-  return `${Math.round(seconds / 86400)} days`;
+  const whole = Math.max(0, Math.round(seconds));
+  if (whole < 90) return `${whole} s`;
+  if (whole < 90 * 60) return `${Math.round(whole / 60)} min`;
+  if (whole < 48 * 3600) return `${Math.round(whole / 3600)} h`;
+  return `${Math.round(whole / 86400)} days`;
 }
 
 /**
@@ -175,10 +182,13 @@ function reviewNothingText(review) {
 
 /**
  * What decides when a review is asked for again: a commit moves the head,
- * and a review of what is not committed changes with every edit.
+ * and a review of what is in the working tree changes with every edit.
  */
 function reviewStamp(session, plan) {
-  const edits = plan?.range.kind === "uncommitted" ? session.worktree?.dirtyCount : "";
+  const edits =
+    plan?.range.kind === "uncommitted" || plan?.range.kind === "everything"
+      ? session.worktree?.dirtyCount
+      : "";
   return `${session.worktree?.headOid ?? ""} ${session.branch ?? ""} ${edits ?? ""}`;
 }
 

@@ -29,6 +29,22 @@ function leverageModelName(model) {
   return effort < 0 ? served : served.slice(0, effort);
 }
 
+/**
+ * Distinct display names for a list of model specs: uses the short base name
+ * when unique, falling back to `name:effort` or the full spec on collisions.
+ */
+function leverageModelNames(models) {
+  const bases = models.map(leverageModelName);
+  const counts = new Map();
+  for (const base of bases) counts.set(base, (counts.get(base) ?? 0) + 1);
+  const withEffort = models.map((model, i) =>
+    counts.get(bases[i]) === 1 ? bases[i] : model.slice(model.lastIndexOf("/") + 1),
+  );
+  const effortCounts = new Map();
+  for (const name of withEffort) effortCounts.set(name, (effortCounts.get(name) ?? 0) + 1);
+  return models.map((model, i) => (effortCounts.get(withEffort[i]) === 1 ? withEffort[i] : model));
+}
+
 /** Names as a sentence lists them. */
 function leverageList(names) {
   if (names.length <= 2) return names.join(" and ");
@@ -107,13 +123,14 @@ function leverageReport(reading) {
  * and each one that did not with why.
  */
 function leverageReaders(record) {
-  const name = (reader) => leverageModelName(reader.model);
-  return {
-    read: record.readers.filter((reader) => reader.state === "answered").map(name),
-    failed: record.readers
-      .filter((reader) => reader.state === "failed")
-      .map((reader) => ({ name: name(reader), why: reader.why })),
-  };
+  const names = leverageModelNames(record.readers.map((reader) => reader.model));
+  const read = [];
+  const failed = [];
+  record.readers.forEach((reader, idx) => {
+    if (reader.state === "answered") read.push(names[idx]);
+    else if (reader.state === "failed") failed.push({ name: names[idx], why: reader.why });
+  });
+  return { read, failed };
 }
 
 /**
@@ -124,8 +141,8 @@ function leverageReaders(record) {
  * could read and that needs no saying.
  */
 function leverageStatus(reading, now) {
-  const kb = (bytes) => `${Math.round(bytes / 1000)} KB`;
-  const models = () => leverageList(reading.models.map(leverageModelName));
+  const kb = (bytes, roundUp = false) => `${roundUp ? Math.ceil(bytes / 1000) : Math.round(bytes / 1000)} KB`;
+  const models = () => leverageList(leverageModelNames(reading.models));
   switch (reading.state) {
     case "unavailable":
     case "noChanges":
@@ -164,11 +181,14 @@ function leverageStatus(reading, now) {
         }
         case "empty":
           return { text: "These commits change nothing a model could read.", ask: "again" };
-        case "tooLarge":
+        case "tooLarge": {
+          const roundedSame =
+            outcome.bytes > outcome.limit && Math.round(outcome.bytes / 1000) <= Math.round(outcome.limit / 1000);
           return {
-            text: `These commits change ${kb(outcome.bytes)}, more than a reader is given whole (${kb(outcome.limit)}). Narrow the review, then have it read.`,
+            text: `These commits change ${kb(outcome.bytes, roundedSame)}, more than a reader is given whole (${kb(outcome.limit)}). Narrow the review, then have it read.`,
             ask: "again",
           };
+        }
         case "failed":
           return { text: sentences([`The reading failed: ${outcome.why}`, ...lost]), ask: "again" };
         default:
@@ -189,12 +209,13 @@ function leverageFlagCards(reading) {
   const report = leverageReport(reading);
   if (!report) return [];
   const { readers, answers } = reading.record;
+  const names = leverageModelNames(readers.map((reader) => reader.model));
   return report.flags.map((flag, index) => ({
     key: `flag:${index}`,
     index,
     flag,
     answer: answers[index] ?? null,
-    raisedBy: flag.raisedBy.map((at) => leverageModelName(readers[at].model)),
+    raisedBy: flag.raisedBy.filter((at) => at >= 0 && at < names.length).map((at) => names[at]),
   }));
 }
 
@@ -242,8 +263,9 @@ function leverageAnswerText(answer) {
 
 /**
  * The calls of a report as lines `{from, to}`, each caller once with all it
- * calls, entry points first: a caller comes before what it calls, as far
- * as the calls allow, so the list reads from the top of the code down.
+ * calls, entry points first: topologically ordered (Kahn's algorithm, ignoring
+ * self-loops) so every caller precedes its callees wherever the graph is
+ * acyclic, falling back to declaration order inside cycles.
  */
 function leverageCallLines(calls) {
   const callees = new Map();
@@ -251,28 +273,45 @@ function leverageCallLines(calls) {
     if (!callees.has(from)) callees.set(from, []);
     if (!callees.get(from).includes(to)) callees.get(from).push(to);
   }
-  const called = new Set(calls.map((call) => call.to));
+  const indegree = new Map();
+  for (const from of callees.keys()) indegree.set(from, 0);
+  for (const [from, list] of callees.entries()) {
+    for (const to of list) {
+      if (to !== from && indegree.has(to)) indegree.set(to, indegree.get(to) + 1);
+    }
+  }
   const order = [];
-  const seen = new Set();
-  // Breadth first from the callers nothing calls, then from whatever is
-  // left, which only a cycle can leave.
-  const visit = (start) => {
-    const line = [start];
-    for (let at = 0; at < line.length; at += 1) {
-      const name = line[at];
-      if (seen.has(name) || !callees.has(name)) continue;
-      seen.add(name);
+  const placed = new Set();
+  const queue = [];
+  for (const [from, deg] of indegree.entries()) {
+    if (deg === 0) queue.push(from);
+  }
+  const drain = () => {
+    for (let at = 0; at < queue.length; at += 1) {
+      const name = queue[at];
+      if (placed.has(name)) continue;
+      placed.add(name);
       order.push(name);
-      line.push(...callees.get(name));
+      for (const next of callees.get(name) ?? []) {
+        if (next === name || !indegree.has(next) || placed.has(next)) continue;
+        const left = indegree.get(next) - 1;
+        indegree.set(next, left);
+        if (left === 0) queue.push(next);
+      }
     }
   };
-  for (const from of callees.keys()) if (!called.has(from)) visit(from);
-  for (const from of callees.keys()) visit(from);
+  drain();
+  // Remaining callers belong to cycles: break each cycle in declaration order.
+  for (const from of callees.keys()) {
+    if (placed.has(from)) continue;
+    queue.push(from);
+    drain();
+  }
   return order.map((from) => ({ from, to: callees.get(from) }));
 }
 
 /** Where a flag or a name is, as a reader writes it; null when no file is named. */
 function leveragePlaceText(place) {
   if (!place) return null;
-  return place.line === null ? place.path : `${place.path}:${place.line}`;
+  return place.line == null ? place.path : `${place.path}:${place.line}`;
 }

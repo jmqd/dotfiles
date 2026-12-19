@@ -102,3 +102,16 @@ test("a key is listed exactly when pressing it does something, and does what is 
     }
   }
 });
+
+test("unbound falsy commands and trailing-space chords do not open empty leader menus", () => {
+  const dirty = {
+    a: "",
+    "b ": "bad.trailing",
+    "c d": null,
+    "d e": "valid.cmd",
+  };
+  assert.equal(leaderStep(dirty, "", "a"), null);
+  assert.equal(leaderStep(dirty, "", "b"), null);
+  assert.equal(leaderStep(dirty, "", "c"), null);
+  assert.deepEqual(leaderRows(dirty, ""), [{ key: "d", run: null, more: true }]);
+});

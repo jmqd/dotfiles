@@ -397,7 +397,10 @@ test("scroll only syncs mirror offsets and unchanged caret events skip list/hint
   assert.equal(listed.hidden, false);
   const afterOpen = snap();
   input.dispatch("keydown", { key: "ArrowDown", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false });
-  assert.equal(listed.replaceCalls, afterOpen.listed + 1);
+  // ArrowDown moves the highlight in place without rebuilding the completion list DOM.
+  assert.equal(listed.replaceCalls, afterOpen.listed);
+  assert.equal((listed.children[0] as FakeNode).className, "");
+  assert.equal((listed.children[1] as FakeNode).className, "is-picked");
   assert.equal(hints.replaceCalls, afterOpen.hints);
   const afterDown = snap();
   input.dispatch("keyup");
@@ -409,4 +412,29 @@ test("scroll only syncs mirror offsets and unchanged caret events skip list/hint
   secondRow.dispatch("mousedown");
   assert.equal(input.value, "@pr#2 ");
   assert.equal(listed.hidden, true);
+});
+
+test("one-line boxes trim pasted edge newlines, deduplicate suggestions, and allow clicking suggestions", () => {
+  assert.equal(textBoxOneLine("hello\n"), "hello");
+  assert.equal(textBoxOneLine("\nhello\nworld\n"), "hello world");
+
+  const { realm } = fakeDom();
+  const seen: string[] = [];
+  const box = realm.createTextBox({
+    lines: "one",
+    value: "first\nsecond\n",
+    onInput: (text: string) => seen.push(text),
+  });
+  const root = box.node as FakeNode;
+  const input = box.input as FakeNode;
+  const offered = root.findByClass("textbox-suggestions")!;
+  assert.equal(input.value, "first second");
+
+  input.focus();
+  box.set("");
+  box.suggest(["Alpha", "Alpha", "Beta"]);
+  assert.equal(offered.children.length, 2);
+  (offered.children[1] as FakeNode).dispatch("mousedown");
+  assert.equal(input.value, "Beta");
+  assert.equal(seen[seen.length - 1], "Beta");
 });

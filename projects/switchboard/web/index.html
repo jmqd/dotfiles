@@ -28,7 +28,7 @@
   <div class="home-column">
     <div class="home-top">
       <span class="home-brand">switchboard</span>
-      <span id="home-status" class="home-status"></span>
+      <span id="home-status" class="home-status" role="status"></span>
       <button type="button" id="btn-home-workspace" class="home-link" title="Workspace (Esc)">Workspace</button>
     </div>
     <div id="home-finder" class="home-finder">
@@ -130,14 +130,14 @@
   </section>
 </main>
 <aside id="hover-card" role="dialog" aria-label="Entity details" hidden></aside>
-<aside id="which-key" role="dialog" aria-label="Leader key menu" aria-live="polite" hidden></aside>
+<aside id="which-key" role="dialog" aria-label="Leader key menu" hidden></aside>
 <div id="picker-backdrop" class="modal-backdrop" hidden>
   <div id="picker-modal" role="dialog" aria-modal="true" aria-label="Jump picker">
     <div class="picker-head">
       <span class="picker-badge">JUMP</span>
       <div id="picker-box" class="grow"></div>
     </div>
-    <ul id="picker-results" role="listbox"></ul>
+    <ul id="picker-results" role="listbox" aria-label="Jump matches"></ul>
   </div>
 </div>
 <div id="sheet-backdrop" class="modal-backdrop" hidden>
