@@ -198,6 +198,7 @@ const state = {
   graph: null,
   history: null,
   historyLoading: false,
+  historyError: null,
   graphLoadSeq: 0,
   keymap: DEFAULT_KEYMAP,
   transforms: [],
@@ -254,6 +255,7 @@ const state = {
   configLoaded: false,
   unauth: false,
   offline: false,
+  stageWidth: 0,
   clockMinute: Math.floor(Date.now() / 60000),
 };
 
@@ -266,6 +268,8 @@ const PANE_TURNS_MAX = 200;
 const PANE_TURNS_PAGED_MAX = 1000;
 const ENTITY_CACHE_MAX = 32;
 const SIGHTING_CACHE_MAX = 64;
+const SESSION_STATE_MAX = 128;
+const UNFOLDED_TOOLS_MAX = 512;
 
 function cacheGet(map, key) {
   if (!map.has(key)) return undefined;
@@ -283,10 +287,24 @@ function cacheSet(map, key, value, max) {
   }
 }
 
+function boundedAdd(set, key, max) {
+  if (set.has(key)) set.delete(key);
+  set.add(key);
+  while (set.size > max) {
+    set.delete(set.values().next().value);
+  }
+}
+
 let paneChat = null;
+let paneEntityAbort = null;
 const partialNode = document.createElement("div");
 partialNode.className = "turn assistant partial";
 let partialRafId = 0;
+let partialThrottleTimer = null;
+let partialDrawnSig = null;
+let partialDrawnSession = null;
+let partialDrawnText = "";
+let partialDrawnAt = 0;
 const unfoldedTools = new Set();
 const fullEntries = new Map(); // `${scope}:${sessionId}:${entryId}` -> string (bounded LRU)
 let fullEntriesVersion = 0;
@@ -301,6 +319,8 @@ const attempts = new Map(); // sessionId -> { text, id }
 const warmingSessions = new Map(); // sessionId -> Promise
 const composerSendBusy = new Set(); // sessionId
 const composerTransformBusy = new Set(); // sessionId
+const composerPasteBusy = new Set(); // sessionId
+let dismissedLeaseError = null;
 
 /** The text box of each reply form on the page. */
 const composerBoxes = new WeakMap();
@@ -325,7 +345,8 @@ function draftInto(sessionId, text, sep = "\n\n") {
     : held.trim()
       ? `${held}${held.endsWith(" ") || held.endsWith("\n") ? "" : sep}${text}`
       : text;
-  drafts.set(sessionId, next);
+  if (next) cacheSet(drafts, sessionId, next, SESSION_STATE_MAX);
+  else drafts.delete(sessionId);
   if (box) {
     box.set(next);
     drawComposerAids(form);
@@ -560,6 +581,10 @@ function notifyError(msg) {
   showNotice(msg, msg, { error: true, ttl: 4500 });
 }
 
+function notifyInfo(msg) {
+  showNotice(msg, msg, { error: false, ttl: 4000 });
+}
+
 // #notice holds one notice per key (the connection, the lease query, each
 // error text), so a new message replaces only its own kind and never wipes
 // out an unrelated one.
@@ -580,7 +605,20 @@ function showNotice(key, msg, { error = false, ttl = 0 } = {}) {
     fill(
       item,
       el("span", { class: "grow" }, msg),
-      el("button", { type: "button", class: "notice-close", title: "Dismiss", "aria-label": "Dismiss", onclick: () => clearNotice(key) }, "×"),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "notice-close",
+          title: "Dismiss",
+          "aria-label": "Dismiss",
+          onclick: () => {
+            if (key === "lease") dismissedLeaseError = state.graph?.leaseError ?? msg;
+            clearNotice(key);
+          },
+        },
+        "×",
+      ),
     );
   }
   box.hidden = false;
@@ -892,12 +930,12 @@ function rebuildEntityIndex() {
     state.entities.set(`perm:${perm.requestId}`, { kind: "perm", scope: "live", data: perm });
   }
   if (state.history) {
-    for (const obj of state.history.objects) {
+    for (const obj of state.history.objects ?? []) {
       if (!state.entities.has(`object:${obj.id}`)) {
         state.entities.set(`object:${obj.id}`, { kind: "object", scope: "history", data: obj });
       }
     }
-    for (const s of state.history.sessions) {
+    for (const s of state.history.sessions ?? []) {
       state.entities.set(`history:${s.id}`, { kind: "session", scope: "history", data: s });
     }
   }
@@ -985,6 +1023,18 @@ function goBackTarget() {
     return true;
   }
   return false;
+}
+
+function entityUriOf(target) {
+  if (!target) return null;
+  if (target.type === "session") {
+    return `${target.scope === "history" ? "history" : "session"}:${target.id}`;
+  }
+  return `${target.type}:${target.id}`;
+}
+
+function navStackSig() {
+  return state.navStack.slice(-4).map((c) => `${c.type}:${c.scope ?? "live"}:${c.id}:${targetLabel(c)}`);
 }
 
 function renderBreadcrumbs(target) {
@@ -1140,56 +1190,57 @@ function updateModeBar() {
     // Watches has no tab of its own until it is open; SPC t opens it.
     if (btn.dataset.railMode === "watches") btn.hidden = !on;
   }
+}
 
+function updateModeBarCounts() {
   const graph = state.graph;
-  if (graph) {
-    const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
-    const waiting = countSessionsWaitingOnYou(graph);
-    const inboxCount = (graph.inbox ?? []).length;
-    const myPrs = filterMyPrs(graph);
-    const prWarn = myPrs.some(
-      (o) =>
-        (o.state === "open" || o.state === "draft") &&
-        (o.ciState === "failure" || o.reviewDecision === "changesRequested" || o.unresolvedThreads > 0),
-    );
-    const reviewPrs = filterReviewPrs(graph);
-    const otherObjectsCount = countOtherObjects(graph);
+  if (!graph) return;
+  const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
+  const waiting = countSessionsWaitingOnYou(graph);
+  const inboxCount = (graph.inbox ?? []).length;
+  const myPrs = filterMyPrs(graph);
+  const prWarn = myPrs.some(
+    (o) =>
+      (o.state === "open" || o.state === "draft") &&
+      (o.ciState === "failure" || o.reviewDecision === "changesRequested" || o.unresolvedThreads > 0),
+  );
+  const reviewPrs = filterReviewPrs(graph);
+  const otherObjectsCount = countOtherObjects(graph);
 
-    const ci = $("count-inbox");
-    if (ci) {
-      ci.textContent = String(inboxCount);
-      ci.title = plural(inboxCount, "inbox item");
-      ci.classList.toggle("has-warn", inboxCount > 0);
-    }
-    const cs = $("count-sessions");
-    if (cs) {
-      cs.textContent = String(activeSessions.length);
-      cs.title = `${plural(activeSessions.length, "live session")}${waiting > 0 ? `, ${waiting} waiting on you` : ""}`;
-      cs.classList.toggle("has-warn", waiting > 0);
-    }
-    const cp = $("count-prs");
-    if (cp) {
-      cp.textContent = String(myPrs.length);
-      cp.title = `${plural(myPrs.length, "pull request")} under Mine`;
-      cp.classList.toggle("has-warn", prWarn);
-    }
-    // Sessions' work to read counts with the PRs that await a review.
-    const queued = graph.reviewQueue?.length ?? 0;
-    const toReview = queued + reviewPrs.length;
-    const cr = $("count-reviews");
-    if (cr) {
-      cr.textContent = String(toReview);
-      cr.title = `${plural(queued, "session")} with work to read + ${plural(reviewPrs.length, "PR")} awaiting your review`;
-      cr.classList.toggle("has-warn", toReview > 0);
-    }
-    const co = $("count-objects");
-    if (co) {
-      co.textContent = String(otherObjectsCount);
-      co.title = `${otherObjectsCount} Slack threads, issues, worktrees, docs and other non-PR objects`;
-    }
-    const cw = $("count-watches");
-    if (cw) cw.textContent = String((graph.watches ?? []).length);
+  const ci = $("count-inbox");
+  if (ci) {
+    ci.textContent = String(inboxCount);
+    ci.title = plural(inboxCount, "inbox item");
+    ci.classList.toggle("has-warn", inboxCount > 0);
   }
+  const cs = $("count-sessions");
+  if (cs) {
+    cs.textContent = String(activeSessions.length);
+    cs.title = `${plural(activeSessions.length, "live session")}${waiting > 0 ? `, ${waiting} waiting on you` : ""}`;
+    cs.classList.toggle("has-warn", waiting > 0);
+  }
+  const cp = $("count-prs");
+  if (cp) {
+    cp.textContent = String(myPrs.length);
+    cp.title = `${plural(myPrs.length, "pull request")} under Mine`;
+    cp.classList.toggle("has-warn", prWarn);
+  }
+  // Sessions' work to read counts with the PRs that await a review.
+  const queued = graph.reviewQueue?.length ?? 0;
+  const toReview = queued + reviewPrs.length;
+  const cr = $("count-reviews");
+  if (cr) {
+    cr.textContent = String(toReview);
+    cr.title = `${plural(queued, "session")} with work to read + ${plural(reviewPrs.length, "PR")} awaiting your review`;
+    cr.classList.toggle("has-warn", toReview > 0);
+  }
+  const co = $("count-objects");
+  if (co) {
+    co.textContent = String(otherObjectsCount);
+    co.title = `${otherObjectsCount} Slack threads, issues, worktrees, docs and other non-PR objects`;
+  }
+  const cw = $("count-watches");
+  if (cw) cw.textContent = String((graph.watches ?? []).length);
 }
 
 // --- Modal Left Sidebar (`sessions` | `workstreams` | `overlaps` | `objects`) ---
@@ -1246,7 +1297,10 @@ function renderRailSubbar() {
     );
 
   if (state.railMode === "sessions") {
+    const sig = `sessions:${state.sessionsGrouped}`;
     bar.hidden = false;
+    if (bar.dataset.sig === sig) return;
+    bar.dataset.sig = sig;
     fill(
       bar,
       pill("Flat", !state.sessionsGrouped, () => {
@@ -1277,6 +1331,9 @@ function renderRailSubbar() {
     const objects = state.graph?.objects ?? [];
     const mine = state.graph ? filterMyPrs(state.graph).length : 0;
     const all = objects.filter((o) => o.kind === "pullRequest" || o.kind === "issueOrPullRequest").length;
+    const sig = `prs:${state.prsFilter}:${mine}:${all}`;
+    if (bar.dataset.sig === sig) return;
+    bar.dataset.sig = sig;
     fill(
       bar,
       pill(`Mine (${mine})`, state.prsFilter === "mine", () => {
@@ -1293,6 +1350,8 @@ function renderRailSubbar() {
 
   if (state.railMode === "reviews") {
     bar.hidden = false;
+    if (bar.dataset.sig === "reviews") return;
+    bar.dataset.sig = "reviews";
     fill(
       bar,
       el("span", { class: "muted" }, "Sessions' work to read, then PRs awaiting your review"),
@@ -1301,7 +1360,10 @@ function renderRailSubbar() {
   }
 
   if (state.railMode === "objects") {
+    const sig = `objects:${state.objectsFilter}`;
     bar.hidden = false;
+    if (bar.dataset.sig === sig) return;
+    bar.dataset.sig = sig;
     const kinds = [
       ["all", "All"],
       ["slackThread", "Slack"],
@@ -1324,6 +1386,8 @@ function renderRailSubbar() {
 
   if (state.railMode === "watches") {
     bar.hidden = false;
+    if (bar.dataset.sig === "watches") return;
+    bar.dataset.sig = "watches";
     fill(
       bar,
       el("strong", { class: "grow" }, "Watches & Reactions"),
@@ -1338,6 +1402,8 @@ function renderRailSubbar() {
   }
 
   bar.hidden = true;
+  if (bar.dataset.sig === "hidden") return;
+  bar.dataset.sig = "hidden";
   fill(bar);
 }
 
@@ -1482,6 +1548,7 @@ function buildRailModel() {
     );
 
     if (state.sessionsGrouped) {
+      const projectsById = new Map((graph.projects ?? []).map((p) => [p.id, p]));
       const groupedIds = new Set();
       for (const ws of graph.workstreams ?? []) {
         const members = ws.sessions
@@ -1495,7 +1562,7 @@ function buildRailModel() {
           uri: `workstream:${ws.id}`,
           kind: "workstream",
           ws,
-          project: null,
+          project: ws.projectId ? (projectsById.get(ws.projectId) ?? null) : null,
           members,
           objectsById,
         });
@@ -2126,7 +2193,7 @@ function patchRailNode(node, item, active) {
       .filter((e) => e.main)
       .map((e) => {
         const o = item.objectsById?.get(e.object);
-        return [e.object, o?.state, o?.ciState, o?.reviewDecision, o?.unresolvedThreads];
+        return [e.object, o?.label, o?.state, o?.ciState, o?.reviewDecision, o?.unresolvedThreads];
       });
     const due = item.due ?? null;
     const dueBadge = due && queueReadingBadge(due.reading);
@@ -2136,6 +2203,7 @@ function patchRailNode(node, item, active) {
       headline,
       s.activity,
       s.harness,
+      s.folder,
       s.branch,
       dirtyCount,
       s.modified,
@@ -2318,15 +2386,34 @@ function renderMainPane(container) {
 
   const data = scopeData(target.scope);
   if (!data) {
-    if (target.scope === "history" && !state.historyLoading) void loadHistory();
     blurFocusedIn(container);
     container.dataset.kind = "";
+    if (target.scope === "history" && state.historyError) {
+      fill(
+        container,
+        el(
+          "div",
+          { class: "slot-body" },
+          loadFailedNode(state.historyError, () => {
+            state.historyError = null;
+            render();
+            void loadHistory();
+          }),
+        ),
+      );
+      return;
+    }
+    if (target.scope === "history" && !state.historyLoading) void loadHistory();
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading…")));
     return;
   }
 
   if (target.type !== "session" && container.dataset.kind === "session") {
     blurFocusedIn(container);
+  }
+  if (target.type === "session" || target.type === "workstream" || target.type === "overlap" || target.type === "watch") {
+    paneEntityAbort?.abort();
+    paneEntityAbort = null;
   }
   if (target.type === "object") {
     void renderObjectInPane(container, target);
@@ -2382,10 +2469,14 @@ function renderMainPane(container) {
   patchComposerNode(composer, session, target.scope);
 
   if (state.slot.tab === "details") {
-    const detailSig = `details:${target.scope}:${session.id}:${data.version}:${state.graphDepth}:${state.graphIncludeMentioned}`;
+    const detailEntity = `details:${target.scope}:${session.id}`;
+    const detailSig = `${detailEntity}:${data.version}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.stageWidth}`;
     if (body.dataset.mode !== detailSig) {
+      const sameDetails = body.dataset.mode?.startsWith(`${detailEntity}:`);
+      const prevScroll = sameDetails ? body.scrollTop : 0;
       body.dataset.mode = detailSig;
       fill(body, renderSessionDetailsTab(session, target.scope, data));
+      if (sameDetails && prevScroll > 0) body.scrollTop = prevScroll;
     }
     return;
   }
@@ -2404,6 +2495,7 @@ function renderMainPane(container) {
       seen: null,
       turns: null,
       turnsVersion: 0,
+      turnNodes: new Map(),
       earlier: null,
       failed: null,
       drawn: null,
@@ -2488,10 +2580,12 @@ function patchSessionHead(head, session, scope, data) {
   });
   const run = sessionRun(session.id);
   const sig = JSON.stringify([
+    scope,
     session.id,
     session.title,
     session.topic,
     headline,
+    session.summary?.text ?? null,
     session.activity,
     session.controlMode,
     session.harness,
@@ -2503,9 +2597,9 @@ function patchSessionHead(head, session, scope, data) {
     session.supersededBy,
     edgeStates,
     session.objects.length,
-    sessionOverlaps.length,
+    sessionOverlaps.map(overlapId),
     state.slot.tab,
-    state.navStack.map((c) => `${c.type}:${c.id}`),
+    navStackSig(),
     [run.model, run.thinking, run.modes],
   ]);
   if (head.dataset.sig === sig) return;
@@ -2565,7 +2659,7 @@ function patchSessionHead(head, session, scope, data) {
             type: "button",
             class: "btn",
             title: "Actions: link, watch, fork, mark seen (SPC .)",
-            onclick: () => openActOnUri(`session:${session.id}`),
+            onclick: () => openActOnUri(entityUriOf({ type: "session", id: session.id, scope })),
           },
           "⋯",
         ),
@@ -2732,13 +2826,17 @@ async function loadEarlierTurns(target, session) {
   const current = paneChat;
   if (!current?.earlier || current.earlierLoading) return;
   current.earlierLoading = true;
+  const bodyBefore = chatBody(current);
+  if (bodyBefore) drawPaneChat(bodyBefore, session, target.scope, false);
   const before = current.earlier;
   let page = null;
+  let status = null;
   try {
     const response = await fetch(
       `/api/sessions/${encodeURIComponent(session.id)}/conversation?scope=${target.scope}&before=${encodeURIComponent(before)}`,
       { signal: current.abort.signal },
     );
+    status = response.status;
     page = response.ok ? await response.json() : null;
   } catch {
     page = null;
@@ -2746,7 +2844,8 @@ async function loadEarlierTurns(target, session) {
     current.earlierLoading = false;
   }
   if (paneChat !== current) return;
-  if (page && current.earlier === before) {
+  const loaded = Boolean(page && current.earlier === before);
+  if (loaded) {
     // Turns the user asked for are never trimmed here, and paging back lifts
     // this pane's cap so live refreshes keep them until it holds
     // `PANE_TURNS_PAGED_MAX`.
@@ -2754,11 +2853,15 @@ async function loadEarlierTurns(target, session) {
     current.earlier = page.earlier;
     current.turnsMax = PANE_TURNS_PAGED_MAX;
     current.turnsVersion += 1;
+  } else if (!page) {
+    notifyError(
+      status ? `Could not load earlier turns (${status}).` : "Could not reach the Switchboard daemon.",
+    );
   }
   const latestSession =
     scopeData(target.scope)?.sessions.find((s) => s.id === session.id) ?? session;
   const body = chatBody(current);
-  if (body) drawPaneChat(body, latestSession, target.scope, true);
+  if (body) drawPaneChat(body, latestSession, target.scope, loaded);
 }
 
 /** The `seq` of the last omp command output the user dismissed, by session. */
@@ -2787,6 +2890,7 @@ function drawPaneChat(body, session, scope, grewAbove) {
   const drawn = JSON.stringify([
     current.turnsVersion,
     current.earlier,
+    current.earlierLoading,
     current.failed,
     session.activity,
     queued,
@@ -2800,6 +2904,29 @@ function drawPaneChat(body, session, scope, grewAbove) {
   const fromEnd = body.scrollHeight - body.scrollTop;
   const atEnd = fromEnd - body.clientHeight < 48;
   const last = current.turns[current.turns.length - 1];
+  const turnNodes = current.turnNodes;
+  const keptIds = new Set();
+  const renderedTurns = current.turns.map((turn) => {
+    const running = turn === last && session.activity === "working";
+    const fullKey = `${scope}:${session.id}:${turn.id}`;
+    const hasFull = fullEntries.has(fullKey);
+    keptIds.add(turn.id);
+    const cached = turnNodes.get(turn.id);
+    if (cached && cached.turnRef === turn && cached.running === running && cached.hasFull === hasFull) {
+      return cached.node;
+    }
+    const sig = JSON.stringify([turn, running, hasFull]);
+    if (cached && cached.sig === sig) {
+      cached.turnRef = turn;
+      return cached.node;
+    }
+    const node = renderTurnNode(session, scope, turn, running, redraw);
+    turnNodes.set(turn.id, { turnRef: turn, running, hasFull, sig, node });
+    return node;
+  });
+  for (const id of [...turnNodes.keys()]) {
+    if (!keptIds.has(id)) turnNodes.delete(id);
+  }
 
   fill(
     body,
@@ -2809,22 +2936,15 @@ function drawPaneChat(body, session, scope, grewAbove) {
         {
           type: "button",
           class: "btn",
+          disabled: current.earlierLoading,
           onclick: () => void loadEarlierTurns({ scope }, session),
         },
-        "Show earlier turns",
+        current.earlierLoading ? "Loading earlier turns…" : "Show earlier turns",
       ),
     current.turns.length === 0 &&
       !current.failed &&
       el("p", { class: "muted" }, "No messages in this transcript yet."),
-    current.turns.map((turn) =>
-      renderTurnNode(
-        session,
-        scope,
-        turn,
-        turn === last && session.activity === "working",
-        redraw,
-      ),
-    ),
+    renderedTurns,
     queued.length > 0 &&
       el(
         "div",
@@ -2848,7 +2968,7 @@ function drawPaneChat(body, session, scope, grewAbove) {
               title: "Dismiss",
               "aria-label": "Dismiss omp's output",
               onclick: () => {
-                dismissedCommandOutput.set(session.id, output.seq);
+                cacheSet(dismissedCommandOutput, session.id, output.seq, SESSION_STATE_MAX);
                 redraw();
               },
             },
@@ -2871,26 +2991,40 @@ function drawPaneChat(body, session, scope, grewAbove) {
 function renderTurnNode(session, scope, turn, running, rerender) {
   const fullKey = `${scope}:${session.id}:${turn.id}`;
   const loadedFull = cacheGet(fullEntries, fullKey);
-  const expandBtn = () =>
-    el(
+  const expandBtn = () => {
+    const btn = el(
       "button",
       {
         type: "button",
         class: "btn",
         onclick: async () => {
-          const resp = await fetch(
-            `/api/sessions/${encodeURIComponent(session.id)}/entries/${encodeURIComponent(turn.id)}?scope=${scope}`,
-          );
-          if (resp.ok) {
+          if (btn.disabled) return;
+          btn.disabled = true;
+          btn.textContent = "Loading…";
+          try {
+            const resp = await fetch(
+              `/api/sessions/${encodeURIComponent(session.id)}/entries/${encodeURIComponent(turn.id)}?scope=${scope}`,
+            );
+            if (!resp.ok) {
+              notifyError(`Could not load full entry (${resp.status}).`);
+              return;
+            }
             const entry = await resp.json();
             cacheFullEntry(fullKey, entry.text);
             fullEntriesVersion += 1;
             rerender();
+          } catch {
+            notifyError("Could not reach the Switchboard daemon.");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Load full entry";
           }
         },
       },
       "Load full entry",
     );
+    return btn;
+  };
 
   if (turn.role === "user") {
     const text = loadedFull ?? turn.text;
@@ -2995,7 +3129,7 @@ function toolFailed(step) {
 function rememberFold(key, node) {
   node.open = unfoldedTools.has(key);
   node.addEventListener("toggle", () => {
-    if (node.open) unfoldedTools.add(key);
+    if (node.open) boundedAdd(unfoldedTools, key, UNFOLDED_TOOLS_MAX);
     else unfoldedTools.delete(key);
   });
   return node;
@@ -3033,11 +3167,39 @@ function drawPanePartial(body, session) {
   const text = state.partials.get(session.id) ?? "";
   const linkWorking = state.links.get(session.id)?.working === true;
   const acpWorking = state.acp.sessions.some((s) => s.session === session.id && s.working);
-  const activeTool = state.links.get(session.id)?.activeTool;
-  const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
+  const activeTool = state.links.get(session.id)?.activeTool ?? "";
+  const hidden = !text && !linkWorking && !acpWorking;
+  const sig = `${session.id}\0${linkWorking ? 1 : 0}\0${acpWorking ? 1 : 0}\0${activeTool}\0${text}`;
+  if (sig === partialDrawnSig && node.hidden === hidden) return;
 
-  node.hidden = !text && !linkWorking && !acpWorking;
-  if (!node.hidden) {
+  // Throttle repeated Markdown reparses during rapid streaming while keeping
+  // first text, clears, tool changes, and session switches immediate.
+  const now = Date.now();
+  const sameStreamingTurn =
+    !hidden &&
+    text !== "" &&
+    partialDrawnText !== "" &&
+    partialDrawnSession === session.id &&
+    partialDrawnSig?.startsWith(`${session.id}\0${linkWorking ? 1 : 0}\0${acpWorking ? 1 : 0}\0${activeTool}\0`);
+  if (sameStreamingTurn && now - partialDrawnAt < 100 && typeof setTimeout === "function") {
+    if (!partialThrottleTimer) {
+      partialThrottleTimer = setTimeout(() => {
+        partialThrottleTimer = null;
+        schedulePanePartial();
+      }, Math.max(16, 100 - (now - partialDrawnAt)));
+    }
+    return;
+  }
+  clearTimeout(partialThrottleTimer);
+  partialThrottleTimer = null;
+  partialDrawnSig = sig;
+  partialDrawnSession = session.id;
+  partialDrawnText = text;
+  partialDrawnAt = now;
+
+  const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
+  node.hidden = hidden;
+  if (!hidden) {
     fill(
       node,
       activeTool && el("div", { class: "who" }, `Running ${activeTool}…`),
@@ -3223,26 +3385,32 @@ const terminalOnlyDrafts = new Map();
  * it, each in omp's colors, and the offer to paste a command into the
  * terminal. Only omp reads magic words, so other agents' drafts show none.
  */
+const composerAidsMemo = new WeakMap();
+
 function drawComposerAids(form) {
   const box = composerBoxes.get(form);
   const sid = box.input.dataset.sessionId;
   const text = box.value();
-  const reads = sid && box.input.dataset.harness === "omp" && text.trim() && !box.input.disabled;
+  const reads = Boolean(sid && box.input.dataset.harness === "omp" && text.trim() && !box.input.disabled);
   const known = reads ? knownMagicWords() : null;
-  const words = known ? findMagicWords(text, known) : [];
   const row = form.querySelector(".magic-words");
-  const sig = JSON.stringify(words);
-  if (row.dataset.sig !== sig) {
-    row.dataset.sig = sig;
-    row.hidden = words.length === 0;
-    fill(
-      row,
-      words.map((magic) => {
-        const chip = el("span", { class: "magic-word", title: "Magic word: omp adds its instructions to this turn" }, magic.word);
-        chip.style.backgroundImage = magicWordGradient(magic);
-        return chip;
-      }),
-    );
+  const prev = composerAidsMemo.get(form);
+  if (!prev || prev.reads !== reads || prev.text !== text || prev.known !== known) {
+    composerAidsMemo.set(form, { reads, text, known });
+    const words = known ? findMagicWords(text, known) : [];
+    const sig = JSON.stringify(words);
+    if (row.dataset.sig !== sig) {
+      row.dataset.sig = sig;
+      row.hidden = words.length === 0;
+      fill(
+        row,
+        words.map((magic) => {
+          const chip = el("span", { class: "magic-word", title: "Magic word: omp adds its instructions to this turn" }, magic.word);
+          chip.style.backgroundImage = magicWordGradient(magic);
+          return chip;
+        }),
+      );
+    }
   }
   const offer = sid ? terminalOnlyDrafts.get(sid) : null;
   form.querySelector(".composer-paste").hidden = !offer || offer.text !== text;
@@ -3339,12 +3507,18 @@ function buildComposerNode() {
           if (stillShown) statusEl.textContent = "Transform skipped — draft changed while transforming.";
         } else {
           const prevOriginal = transformHistory.get(sid)?.original ?? draft;
-          transformHistory.set(sid, {
-            original: prevOriginal,
-            transformed: data.transformed,
-            steps: data.steps ?? [],
-          });
-          drafts.set(sid, data.transformed);
+          cacheSet(
+            transformHistory,
+            sid,
+            {
+              original: prevOriginal,
+              transformed: data.transformed,
+              steps: data.steps ?? [],
+            },
+            SESSION_STATE_MAX,
+          );
+          if (data.transformed) cacheSet(drafts, sid, data.transformed, SESSION_STATE_MAX);
+          else drafts.delete(sid);
           if (stillShown) {
             box.set(data.transformed);
             drawComposerAids(form);
@@ -3366,10 +3540,17 @@ function buildComposerNode() {
 
   const keepDraft = () => {
     const sid = textarea.dataset.sessionId;
-    if (sid) drafts.set(sid, textarea.value);
+    if (!sid) return;
+    if (textarea.value) cacheSet(drafts, sid, textarea.value, SESSION_STATE_MAX);
+    else drafts.delete(sid);
   };
   const onInput = () => {
+    const sid = textarea.dataset.sessionId;
     keepDraft();
+    if (sid && transformHistory.has(sid)) {
+      transformHistory.delete(sid);
+      renderTransformPreview(transformBox, revertBtn, sid);
+    }
     drawComposerAids(form);
   };
   const box = textBox({
@@ -3399,7 +3580,7 @@ function buildComposerNode() {
         if (warm) {
           statusEl.textContent = "Connecting ACP…";
           void warm.then((res) => {
-            if (textarea.dataset.sessionId === sess.id) {
+            if (textarea.dataset.sessionId === sess.id && statusEl.textContent === "Connecting ACP…") {
               statusEl.textContent = res.ok ? "ACP connected." : "";
             }
           });
@@ -3416,14 +3597,15 @@ function buildComposerNode() {
     if (!sid || !held) return;
     box.set(held.original);
     drawComposerAids(form);
-    drafts.set(sid, held.original);
+    if (held.original) cacheSet(drafts, sid, held.original, SESSION_STATE_MAX);
+    else drafts.delete(sid);
     transformHistory.delete(sid);
     statusEl.textContent = "Reverted to original draft.";
     renderTransformPreview(transformBox, revertBtn, sid);
   });
   modeSelect.addEventListener("change", () => {
     const sid = textarea.dataset.sessionId;
-    if (sid) deliveryModes.set(sid, modeSelect.value);
+    if (sid) cacheSet(deliveryModes, sid, modeSelect.value, SESSION_STATE_MAX);
     const sess = activeSession();
     const forks = Boolean(sess && canDriveSession(sess) && sess.controlMode === "externalLiveTui");
     sendBtn.textContent = forks
@@ -3446,7 +3628,8 @@ function buildComposerNode() {
     const sid = textarea.dataset.sessionId;
     const text = textarea.value;
     const offer = sid ? terminalOnlyDrafts.get(sid) : null;
-    if (!offer || offer.text !== text || pasteBtn.disabled) return;
+    if (!offer || offer.text !== text || composerPasteBusy.has(sid) || pasteBtn.disabled) return;
+    composerPasteBusy.add(sid);
     pasteBtn.disabled = true;
     statusEl.textContent = "Pasting into the terminal…";
     let error = null;
@@ -3465,23 +3648,29 @@ function buildComposerNode() {
     } catch {
       unknown = true;
       error = "the daemon did not answer";
+    } finally {
+      composerPasteBusy.delete(sid);
+      const activeSid = textarea.dataset.sessionId;
+      pasteBtn.disabled = textarea.disabled || (Boolean(activeSid) && composerPasteBusy.has(activeSid));
     }
-    pasteBtn.disabled = false;
     const shown = textarea.dataset.sessionId === sid;
     if (error) {
       // Trying again after an unknown outcome repeats the id, so a paste
       // that did land is not pasted twice; after a refusal it is a new paste.
       if (!unknown && terminalOnlyDrafts.get(sid) === offer) {
-        terminalOnlyDrafts.set(sid, { text, id: crypto.randomUUID() });
+        cacheSet(terminalOnlyDrafts, sid, { text, id: crypto.randomUUID() }, SESSION_STATE_MAX);
       }
       if (shown) statusEl.textContent = `Not pasted: ${error}`;
       return;
     }
     terminalOnlyDrafts.delete(sid);
     attempts.delete(sid);
-    drafts.delete(sid);
+    const currentDraft = shown ? textarea.value : (drafts.get(sid) ?? "");
+    if (currentDraft === text) {
+      drafts.delete(sid);
+      if (shown) box.set("");
+    }
     if (shown) {
-      box.set("");
       statusEl.textContent = "Pasted: it is waiting in the terminal's composer.";
       drawComposerAids(form);
     }
@@ -3496,6 +3685,7 @@ function buildComposerNode() {
         const sid = textarea.dataset.sessionId;
         const text = textarea.value;
         if (!sid || !text.trim() || composerSendBusy.has(sid) || sendBtn.disabled) return;
+        const deliverAs = modeSelect.hidden ? "followUp" : modeSelect.value;
         composerSendBusy.add(sid);
         sendBtn.disabled = true;
         statusEl.textContent = "Sending…";
@@ -3508,25 +3698,30 @@ function buildComposerNode() {
           let att = attempts.get(sid);
           if (!att || att.text !== text) {
             att = { text, id: crypto.randomUUID() };
-            attempts.set(sid, att);
+            cacheSet(attempts, sid, att, SESSION_STATE_MAX);
           }
           const res = await daemonAction({
             type: "sessionPrompt",
             session: sid,
             text,
             id: att.id,
-            deliverAs: modeSelect.hidden ? "followUp" : modeSelect.value,
+            deliverAs,
           });
           const shown = textarea.dataset.sessionId === sid;
           if (res.ok) {
             attempts.delete(sid);
-            drafts.delete(sid);
-            transformHistory.delete(sid);
             terminalOnlyDrafts.delete(sid);
+            const currentDraft = shown ? textarea.value : (drafts.get(sid) ?? "");
+            if (currentDraft === text) {
+              drafts.delete(sid);
+              transformHistory.delete(sid);
+              if (shown) {
+                box.set("");
+                renderTransformPreview(transformBox, revertBtn, sid);
+              }
+            }
             if (shown) {
-              box.set("");
               statusEl.textContent = "";
-              renderTransformPreview(transformBox, revertBtn, sid);
               drawComposerAids(form);
             }
             if (res.data?.sessionId && res.data.sessionId !== sid) {
@@ -3538,7 +3733,9 @@ function buildComposerNode() {
             }
           } else {
             // The draft stays, to be pasted into the terminal or changed.
-            if (res.code === "terminalOnly") terminalOnlyDrafts.set(sid, { text, id: crypto.randomUUID() });
+            if (res.code === "terminalOnly") {
+              cacheSet(terminalOnlyDrafts, sid, { text, id: crypto.randomUUID() }, SESSION_STATE_MAX);
+            }
             if (shown) {
               statusEl.textContent = res.error ? `Not sent: ${res.error}` : "Send failed.";
               drawComposerAids(form);
@@ -3609,6 +3806,7 @@ function patchComposerNode(form, session, scope) {
   const revertBtn = form.querySelector(".btn.warn");
   const transformBox = form.querySelector(".transform-preview");
   const statusEl = form.querySelector(".composer-status");
+  const pasteBtn = form.querySelector(".composer-paste");
   const stopBtn = form.querySelector(".btn.bad");
   const sendBtn = form.querySelector(".btn.primary");
 
@@ -3625,7 +3823,8 @@ function patchComposerNode(form, session, scope) {
 
   if (textarea.dataset.sessionId !== session.id) {
     if (textarea.dataset.sessionId) {
-      drafts.set(textarea.dataset.sessionId, textarea.value);
+      if (textarea.value) cacheSet(drafts, textarea.dataset.sessionId, textarea.value, SESSION_STATE_MAX);
+      else drafts.delete(textarea.dataset.sessionId);
     }
     textarea.dataset.sessionId = session.id;
     // A session's commands are asked for afresh each time it is opened.
@@ -3634,17 +3833,21 @@ function patchComposerNode(form, session, scope) {
     box.set(drafts.get(session.id) ?? "");
     statusEl.textContent = composerSendBusy.has(session.id)
       ? "Sending…"
-      : composerTransformBusy.has(session.id)
-        ? "Transforming draft with graph context…"
-        : "";
+      : composerPasteBusy.has(session.id)
+        ? "Pasting into the terminal…"
+        : composerTransformBusy.has(session.id)
+          ? "Transforming draft with graph context…"
+          : "";
     renderTransformPreview(transformBox, revertBtn, session.id);
   }
   const desiredMode = deliveryModes.get(session.id) ?? "followUp";
   modeSelect.value = desiredMode;
 
   const replyable = canDriveSession(session);
+  if (!replyable) blurFocusedIn(form);
   textarea.disabled = !replyable;
   sendBtn.disabled = !replyable || composerSendBusy.has(session.id);
+  if (pasteBtn) pasteBtn.disabled = !replyable || composerPasteBusy.has(session.id);
   if (transformBtn) {
     transformBtn.disabled = !replyable || composerTransformBusy.has(session.id);
   }
@@ -3678,7 +3881,7 @@ function patchComposerNode(form, session, scope) {
         : "Read-only harness transcript.";
   } else if (session.controlMode === "externalLiveTui") {
     if (!statusEl.textContent || statusEl.textContent.startsWith("Read-only")) {
-      statusEl.textContent = "Sending continues in Switchboard over ACP and supersedes the terminal copy.";
+      statusEl.textContent = "Sending continues in Switchboard and supersedes the terminal copy.";
     }
   } else if (
     statusEl.textContent.startsWith("Read-only") ||
@@ -3725,7 +3928,10 @@ function askReviewIntent(target) {
     else reviewAsked.delete(key);
     // The tab starts over: its cards and the reader's place are those of
     // the review it showed.
-    if (paneReview?.key === key) paneReview = null;
+    if (paneReview?.key === key) {
+      paneReview.abort?.abort();
+      paneReview = null;
+    }
     state.slot.tab = "review";
     openTarget(target);
   };
@@ -3767,28 +3973,33 @@ function askReviewIntent(target) {
 function renderReviewTab(body, target, session) {
   const key = `${target.scope}:${session.id}`;
   if (paneReview?.key !== key) {
+    paneReview?.abort?.abort();
     paneReview = {
       key,
       session: session.id,
       asked: reviewAsked.get(key) ?? null, // What the review is narrowed to; null for all of the session's commits.
       seen: null,
+      failedStamp: null,
       loading: false,
       review: null, // What the daemon last sent, with verdicts given since applied.
       failed: null, // Why the last request for it failed.
       cards: [],
       reading: null, // The leverage reading of what the review reads, as the daemon last sent it.
       readingSeen: null,
+      readingFailedStamp: null,
       readingLoading: false,
       flags: [], // The reading's flags, as cards that are read before the blocks.
       current: null, // Key of the card the review keys act on.
       moved: false, // The reader has moved from the card the tab started at.
       note: null, // `{key, verdict}` of the card whose note is being written.
       drafts: new Map(), // key -> note text typed so far
+      noteIds: new Map(), // key -> { verdict, note, id } for idempotent retries
       busy: new Set(), // keys with a verdict or a note on its way to the daemon
       errors: new Map(), // key -> why a verdict was not recorded
       outcomes: new Map(), // key -> what became of the note sent to the session
       version: 0,
       drawn: null,
+      abort: new AbortController(),
     };
   }
   if (body.dataset.mode !== `review:${key}`) {
@@ -3837,23 +4048,37 @@ async function refreshPaneReading(scope, session, force) {
   const current = paneReview;
   const plan = current?.asked?.plan ?? null;
   const stamp = leverageStamp(session, plan, state.graph?.reviewSeq);
-  if (!current || current.readingLoading || (!force && current.readingSeen === stamp)) return;
+  if (
+    !current ||
+    current.readingLoading ||
+    (!force && (current.readingSeen === stamp || current.readingFailedStamp === stamp))
+  ) {
+    return;
+  }
   current.readingLoading = true;
+  if (force) current.readingFailedStamp = null;
   let reading = null;
   try {
     const query = new URLSearchParams({ scope });
     if (plan) query.set("plan", JSON.stringify(plan));
-    const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/leverage?${query}`);
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(session.id)}/leverage?${query}`,
+      { signal: current.abort.signal },
+    );
     if (response.ok) reading = await response.json();
   } catch {
     // The daemon did not answer. The review itself says so.
-  }
-  current.readingLoading = false;
-  if (reading) {
-    current.readingSeen = stamp;
-    adoptReading(current, reading);
+  } finally {
+    current.readingLoading = false;
   }
   if (paneReview !== current) return;
+  if (reading) {
+    current.readingSeen = stamp;
+    current.readingFailedStamp = null;
+    adoptReading(current, reading);
+  } else {
+    current.readingFailedStamp = stamp;
+  }
   const latest = scopeData(scope)?.sessions.find((s) => s.id === session.id) ?? session;
   const body = reviewBody(current);
   if (body) drawPaneReview(body, latest, scope);
@@ -3888,19 +4113,29 @@ async function askLeverageReading(target, again) {
   const againKeys = leaderKeyCaps("review.leverageAgain");
   const said = {
     waiting: null,
-    reading: "The readers are at it already.",
-    kept: `These commits were read already.${againKeys ? ` ${againKeys} reads them again.` : ""}`,
-    off: "No model reads here: the daemon was started without --review-model.",
+    reading: ["The readers are at it already.", false],
+    kept: [`These commits were read already.${againKeys ? ` ${againKeys} reads them again.` : ""}`, false],
+    off: ["No model reads here: the daemon was started without --review-model.", true],
   }[res.data.asked];
-  if (said) notifyError(said);
+  if (said) {
+    if (said[1]) notifyError(said[0]);
+    else notifyInfo(said[0]);
+  }
 }
 
 async function refreshPaneReview(scope, session, force) {
   const current = paneReview;
   const plan = current?.asked?.plan ?? null;
   const stamp = reviewStamp(session, plan);
-  if (!current || current.loading || (!force && current.seen === stamp)) return;
+  if (
+    !current ||
+    current.loading ||
+    (!force && (current.seen === stamp || current.failedStamp === stamp))
+  ) {
+    return;
+  }
   current.loading = true;
+  if (force) current.failedStamp = null;
   if (force && !current.review && current.failed) {
     current.failed = null;
     current.version += 1;
@@ -3912,21 +4147,27 @@ async function refreshPaneReview(scope, session, force) {
   try {
     const query = new URLSearchParams({ scope });
     if (plan) query.set("plan", JSON.stringify(plan));
-    const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/review?${query}`);
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(session.id)}/review?${query}`,
+      { signal: current.abort.signal },
+    );
     if (response.ok) review = await response.json();
     else failed = `Could not read the review (${response.status}).`;
   } catch {
     failed = "Switchboard daemon did not answer.";
+  } finally {
+    current.loading = false;
   }
-  current.loading = false;
+  if (paneReview !== current) return;
   current.failed = failed;
   if (review) {
     current.seen = stamp;
+    current.failedStamp = null;
     adoptReview(current, review);
   } else {
+    current.failedStamp = stamp;
     current.version += 1;
   }
-  if (paneReview !== current) return;
   const latest = scopeData(scope)?.sessions.find((s) => s.id === session.id) ?? session;
   const body = reviewBody(current);
   if (body) drawPaneReview(body, latest, scope);
@@ -3944,6 +4185,8 @@ function drawPaneReview(body, session, scope) {
     session.supersededBy,
     session.worktree?.dirtyCount,
     session.branch,
+    queueNext(state.graph?.reviewQueue ?? [], session.id),
+    state.keymap.preset,
   ]);
   if (current.drawn === drawn) return;
   current.drawn = drawn;
@@ -4344,7 +4587,7 @@ function reviewNoteHint(owner, session) {
         return `The note is only recorded: ${name} cannot be sent messages.`;
       }
       if (to.controlMode === "externalLiveTui") {
-        return `Sending continues ${name} in Switchboard over ACP and supersedes its terminal copy.`;
+        return `Sending continues ${name} in Switchboard and supersedes its terminal copy.`;
       }
       return own
         ? "The note is recorded and sent to the session."
@@ -4584,34 +4827,63 @@ function reviewCardNode(current, session, card, file) {
 
 function reviewNoteForm(current, session, card) {
   const { verdict } = current.note;
+  const cardKey = card.key;
+  const sessionId = session.id;
   const rejecting = verdict === "rejected";
-  const busy = current.busy.has(card.key);
+  const busy = current.busy.has(cardKey);
+  const submitNote = (text) => {
+    if (current.busy.has(cardKey)) return;
+    const note = text.trim();
+    if (!note) return;
+    // Resolve the latest card/session in case this form was kept mounted across a refresh.
+    const latestCard = reviewAll(current).find((c) => c.key === cardKey) ?? card;
+    const latestSession = listedSession(sessionId)?.session ?? session;
+    if (latestCard.flag) void sendFlagAnswer(current, latestSession, latestCard, verdict, note);
+    else void sendReviewVerdict(current, latestSession, latestCard, verdict, note);
+  };
+  const cancelNote = () => {
+    if (current.busy.has(cardKey)) return;
+    current.note = null;
+    current.version += 1;
+    renderWorkspace();
+  };
   const box = textBox({
     lines: "many",
     rows: 3,
     maxLength: 8000,
     label: rejecting ? "What must change" : "Comment for the session",
     placeholder: rejecting ? "What must change?" : "Comment for the session",
-    value: current.drafts.get(card.key) ?? "",
+    value: current.drafts.get(cardKey) ?? "",
     submit: rejecting ? "reject" : "comment",
     cancel: "cancel",
-    onSubmit: (text) => {
-      if (current.busy.has(card.key)) return;
-      const note = text.trim();
-      if (!note) return;
-      if (card.flag) void sendFlagAnswer(current, session, card, verdict, note);
-      else void sendReviewVerdict(current, session, card, verdict, note);
-    },
-    onCancel: () => {
-      if (current.busy.has(card.key)) return;
-      current.note = null;
-      current.version += 1;
-      renderWorkspace();
-    },
-    onInput: (text) => current.drafts.set(card.key, text),
+    onSubmit: submitNote,
+    onCancel: cancelNote,
+    onInput: (text) => current.drafts.set(cardKey, text),
   });
   box.input.classList.add("review-note-text");
   box.input.disabled = busy;
+  box.foot.append(
+    el(
+      "button",
+      {
+        type: "button",
+        class: `btn ${rejecting ? "bad" : "primary"}`,
+        disabled: busy,
+        onclick: () => submitNote(box.value()),
+      },
+      rejecting ? "Reject" : "Comment",
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        disabled: busy,
+        onclick: cancelNote,
+      },
+      "Cancel",
+    ),
+  );
   box.status(
     busy
       ? card.flag
@@ -4625,7 +4897,7 @@ function reviewNoteForm(current, session, card) {
     "div",
     {
       class: "review-note",
-      "data-note-key": card.key,
+      "data-note-key": cardKey,
       "data-note-verdict": verdict,
       "data-note-busy": busy ? "1" : "0",
       onclick: (e) => e.stopPropagation(),
@@ -4689,6 +4961,15 @@ function giveReviewVerdict(verdict) {
   body.querySelector(".review-note-text")?.focus();
 }
 
+function stableReviewNoteId(current, key, verdict, note) {
+  if (note === null) return null;
+  const held = current.noteIds.get(key);
+  if (held && held.verdict === verdict && held.note === note) return held.id;
+  const id = crypto.randomUUID();
+  current.noteIds.set(key, { verdict, note, id });
+  return id;
+}
+
 /**
  * Keeps what the reviewer says of a flag of the reading on show. The
  * daemon sends the note of a rejection or a comment on to the session
@@ -4715,7 +4996,7 @@ async function sendFlagAnswer(current, session, card, verdict, note) {
       verdict,
       note,
       // Names the message the note becomes, so sending it again cannot say it twice.
-      id: note === null ? null : crypto.randomUUID(),
+      id: stableReviewNoteId(current, key, verdict, note),
     },
     { quiet: true },
   );
@@ -4726,6 +5007,7 @@ async function sendFlagAnswer(current, session, card, verdict, note) {
     current.outcomes.delete(key);
     if (res.data.feedback.state !== "none") current.outcomes.set(key, res.data.feedback);
     current.drafts.delete(key);
+    current.noteIds.delete(key);
     if (current.note?.key === key) current.note = null;
     // The daemon may have been asked again meanwhile: the answer is laid
     // over what is shown now, when that is still the reading it was given on.
@@ -4733,7 +5015,10 @@ async function sendFlagAnswer(current, session, card, verdict, note) {
     if (shown?.state === "read" && shown.record.finishedAt === reading.record.finishedAt) {
       adoptReading(current, leverageAnswered(shown, index, verdict, note, Math.floor(Date.now() / 1000)));
     }
-    if (reviewAll(current).some((c) => c.key === next)) current.current = next;
+    if (reviewAll(current).some((c) => c.key === next)) {
+      current.current = next;
+      current.moved = true;
+    }
   } else {
     // The daemon refusing says the answer is not kept. Its silence does not.
     current.errors.set(
@@ -4772,7 +5057,7 @@ async function sendReviewVerdict(current, session, card, verdict, note) {
       verdict,
       note,
       // Names the message the note becomes, so sending it again cannot say it twice.
-      id: note === null ? null : crypto.randomUUID(),
+      id: stableReviewNoteId(current, key, verdict, note),
     },
     { quiet: true },
   );
@@ -4783,12 +5068,16 @@ async function sendReviewVerdict(current, session, card, verdict, note) {
     current.outcomes.delete(key);
     if (res.data.feedback.state !== "none") current.outcomes.set(key, res.data.feedback);
     current.drafts.delete(key);
+    current.noteIds.delete(key);
     if (current.note?.key === key) current.note = null;
     // trueflow may have been asked again meanwhile: the verdict is applied to what is shown now.
     if (current.review.state === "ready") {
       adoptReview(current, reviewApplied(current.review, key, verdict, note, Math.floor(Date.now() / 1000)));
     }
-    if (reviewAll(current).some((c) => c.key === next)) current.current = next;
+    if (reviewAll(current).some((c) => c.key === next)) {
+      current.current = next;
+      current.moved = true;
+    }
   } else {
     // The daemon refusing says the verdict is not recorded. Its silence does not.
     current.errors.set(
@@ -4865,17 +5154,35 @@ function svgTextFit(px, fontPx) {
   return Math.max(4, Math.floor(px / (fontPx * 0.58)));
 }
 
+function stageFitWidth() {
+  const stageWidth = $("stage")?.clientWidth || state.stageWidth || 0;
+  return stageWidth > 0 ? stageWidth - 96 : 0;
+}
+
+function focusLayoutFor(graph, focusUri) {
+  if (!graph || !focusUri || typeof retopologizeAround !== "function") return null;
+  return retopologizeAround(graph, focusUri, {
+    maxDepth: state.graphDepth,
+    includeMentioned: state.graphIncludeMentioned,
+    fitWidth: stageFitWidth(),
+  });
+}
+
+function focusLayoutSignature(layout) {
+  if (!layout) return null;
+  return [
+    layout.width,
+    layout.placed.map((p) => [p.uri, p.node.label, p.node.sub, p.node.dotClass, p.hop]),
+    layout.links.map((l) => [l.fromUri, l.toUri, l.kind, l.label, l.manual, l.hop]),
+  ];
+}
+
 function renderFocusGraphSection(focusUri, scope, graph, opts = {}) {
   if (!focusUri || !graph || typeof retopologizeAround !== "function") return null;
   // The stage less what surrounds the card in a pane (slot and body padding,
   // card padding and borders, a scrollbar). The card is built before it is
   // attached, so the stage is the nearest measurable width.
-  const stageWidth = $("stage")?.clientWidth ?? 0;
-  const layout = retopologizeAround(graph, focusUri, {
-    maxDepth: state.graphDepth,
-    includeMentioned: state.graphIncludeMentioned,
-    fitWidth: stageWidth > 0 ? stageWidth - 96 : 0,
-  });
+  const layout = opts.layout !== undefined ? opts.layout : focusLayoutFor(graph, focusUri);
   if (!layout) return null;
 
   const directCount = layout.neighbors.totalDirect;
@@ -5155,7 +5462,11 @@ function openLinkNodesSheet(sourceUri) {
     }));
 
   let selectedUri = "";
+  let currentHits = [];
+  let selectedIdx = -1;
   let busy = false;
+  let closed = false;
+  const sheetTag = `link:${crypto.randomUUID()}`;
   const status = createSheetStatus();
   const listNode = el("ul", { class: "plain" });
   const linkBtn = el("button", { type: "button", class: "btn primary", onclick: () => void link() }, "Link");
@@ -5181,12 +5492,23 @@ function openLinkNodesSheet(sourceUri) {
       { quiet: true },
     );
     if (res.ok) {
-      closeSheet();
-    } else {
+      if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+    } else if (!closed) {
       busy = false;
       linkBtn.disabled = false;
       status.set(res.error ?? "Could not link nodes.", true);
     }
+  };
+
+  const syncCandidateSelection = () => {
+    selectedUri = selectedIdx >= 0 && currentHits[selectedIdx] ? currentHits[selectedIdx].uri : "";
+    const rows = listNode.querySelectorAll(".wk-row");
+    rows.forEach((row, idx) => {
+      const on = idx === selectedIdx;
+      row.classList.toggle("is-current", on);
+      row.setAttribute("aria-selected", String(on));
+    });
+    if (selectedIdx >= 0) rows[selectedIdx]?.scrollIntoView?.({ block: "nearest" });
   };
 
   const renderCandidates = () => {
@@ -5194,7 +5516,9 @@ function openLinkNodesSheet(sourceUri) {
     const q = raw.toLowerCase();
     const tokens = q ? q.split(/\s+/) : [];
     const hits = candidates.filter((c) => tokens.every((t) => c.hay.includes(t))).slice(0, 12);
-    selectedUri = hits.length === 1 && !isExternalLinkInput(raw) ? hits[0].uri : "";
+    currentHits = hits;
+    selectedIdx = hits.length === 1 && !isExternalLinkInput(raw) ? 0 : -1;
+    selectedUri = selectedIdx >= 0 ? hits[selectedIdx].uri : "";
     fill(
       listNode,
       hits.length === 0
@@ -5205,7 +5529,7 @@ function openLinkNodesSheet(sourceUri) {
               ? "No cataloged node matches — press Enter to link as a URL or owner/repo#N reference."
               : "No other cataloged nodes yet.",
           )
-        : hits.map((c) =>
+        : hits.map((c, idx) =>
             el(
               "li",
               {},
@@ -5213,7 +5537,8 @@ function openLinkNodesSheet(sourceUri) {
                 "button",
                 {
                   type: "button",
-                  class: "wk-row",
+                  class: `wk-row${idx === selectedIdx ? " is-current" : ""}`,
+                  "aria-selected": String(idx === selectedIdx),
                   onclick: () => void link(c.uri),
                 },
                 el("span", { class: "grey-pill" }, c.badge || "node"),
@@ -5228,6 +5553,7 @@ function openLinkNodesSheet(sourceUri) {
   const targetBox = textBox({
     label: "Search node or paste URL / owner/repo#N",
     placeholder: "Filter sessions, PRs, Slack, issues… or paste https://… / owner/repo#42",
+    hints: [["↓ ↑", "choose"]],
     submit: "link",
     cancel: "close",
     onInput: () => {
@@ -5236,6 +5562,18 @@ function openLinkNodesSheet(sourceUri) {
       renderCandidates();
     },
     onSubmit: () => void link(),
+  });
+  targetBox.input.addEventListener("keydown", (e) => {
+    if (e.isComposing || currentHits.length === 0) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      selectedIdx = selectedIdx < 0 ? 0 : Math.min(currentHits.length - 1, selectedIdx + 1);
+      syncCandidateSelection();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      selectedIdx = selectedIdx <= 0 ? -1 : selectedIdx - 1;
+      syncCandidateSelection();
+    }
   });
   const noteBox = textBox({
     label: "Note (optional)",
@@ -5246,20 +5584,26 @@ function openLinkNodesSheet(sourceUri) {
   });
 
   renderCandidates();
-  openSheet([
-    el("h3", { class: "m0" }, `Link “${sourceNode?.label ?? resolvedSource}”`),
-    el("p", { class: "muted m0" }, "Creates a bidirectional graph edge visible from both objects."),
-    el("label", { class: "field-group" }, "Target node, URL, or owner/repo#N", targetBox.node),
-    el("label", { class: "field-group" }, "Note", noteBox.node),
-    listNode,
-    status.node,
-    el(
-      "div",
-      { class: "chips" },
-      linkBtn,
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `Link “${sourceNode?.label ?? resolvedSource}”`),
+      el("p", { class: "muted m0" }, "Creates a bidirectional graph edge visible from both objects."),
+      el("label", { class: "field-group" }, "Target node, URL, or owner/repo#N", targetBox.node),
+      el("label", { class: "field-group" }, "Note", noteBox.node),
+      listNode,
+      status.node,
+      el(
+        "div",
+        { class: "chips" },
+        linkBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    () => {
+      closed = true;
+    },
+    sheetTag,
+  );
   targetBox.focus();
 }
 
@@ -5521,10 +5865,35 @@ function renderSessionDetailsTab(session, scope, data) {
   ];
 }
 
+function clickableCardProps(attrs, onActivate) {
+  return {
+    ...attrs,
+    class: attrs.class ? `${attrs.class} entity-card is-clickable` : "entity-card is-clickable",
+    tabindex: "0",
+    role: "button",
+    onclick: onActivate,
+    onkeydown: (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (e.target !== e.currentTarget && e.target?.closest?.("button, a, input, select, textarea")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onActivate();
+    },
+  };
+}
+
 function renderWorkstreamInPane(container, target) {
   const graph = state.graph;
   const ws = (graph?.workstreams ?? []).find((w) => w.id === target.id);
-  const sig = `workstream:${target.id}:${graph?.version ?? 0}:${state.graphDepth}:${state.graphIncludeMentioned}:${state.navStack.length}`;
+  const sig = JSON.stringify([
+    "workstream",
+    target.id,
+    graph?.version ?? 0,
+    state.graphDepth,
+    state.graphIncludeMentioned,
+    state.stageWidth,
+    navStackSig(),
+  ]);
   if (container.dataset.kind === sig) return;
   const sameEntity = container.dataset.entityKey === `workstream:${target.id}`;
   const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
@@ -5627,10 +5996,9 @@ function renderWorkstreamInPane(container, target) {
             wsOverlaps.map((ov) =>
               el(
                 "div",
-                {
-                  class: "entity-card is-clickable",
-                  onclick: () => openTarget({ type: "overlap", id: overlapId(ov), scope: "live" }),
-                },
+                clickableCardProps({}, () =>
+                  openTarget({ type: "overlap", id: overlapId(ov), scope: "live" }),
+                ),
                 el(
                   "div",
                   { class: "rail-row" },
@@ -5687,18 +6055,10 @@ function renderWorkstreamInPane(container, target) {
   }
 }
 
-function focusGraphSignature(graph, focusUri) {
+function focusGraphSignature(graph, focusUri, layout = undefined) {
   if (!graph || !focusUri) return null;
   if (typeof retopologizeAround === "function") {
-    const layout = retopologizeAround(graph, focusUri, {
-      maxDepth: state.graphDepth,
-      includeMentioned: state.graphIncludeMentioned,
-    });
-    if (!layout) return null;
-    return [
-      layout.placed.map((p) => [p.uri, p.node.label, p.node.sub, p.node.dotClass, p.hop]),
-      layout.links.map((l) => [l.fromUri, l.toUri, l.kind, l.label, l.manual, l.hop]),
-    ];
+    return focusLayoutSignature(layout !== undefined ? layout : focusLayoutFor(graph, focusUri));
   }
   return (graph.edges ?? [])
     .filter((e) => e.from === focusUri || e.to === focusUri)
@@ -5717,39 +6077,53 @@ async function renderWorktreeInPane(container, target) {
   const fetchStamp = wt
     ? JSON.stringify([wt.id, wt.path, wt.headOid, wt.branch, wt.dirtyCount, wt.modifiedFiles ?? []])
     : null;
+  const preLayout = focusLayoutFor(graph, entityKey);
   const key = JSON.stringify([
     entityKey,
     wt ?? null,
     wtSessionsSig,
-    focusGraphSignature(graph, entityKey),
+    focusGraphSignature(graph, entityKey, preLayout),
     state.graphDepth,
     state.graphIncludeMentioned,
-    state.navStack.map((c) => `${c.type}:${c.id}`),
+    state.stageWidth,
+    navStackSig(),
   ]);
   if (container.dataset.kind === key) return;
   const sameEntity = container.dataset.entityKey === entityKey;
   container.dataset.kind = key;
   container.dataset.entityKey = entityKey;
+  paneEntityAbort?.abort();
+  paneEntityAbort = null;
   if (!wt) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Worktree is no longer active.")));
     return;
   }
   const cached = cacheGet(worktreeDiffCache, wt.id);
   let diff = cached && cached.stamp === fetchStamp ? cached.diff : undefined;
+  let diffError = null;
   if (diff === undefined) {
     if (!sameEntity) {
       fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Reading uncommitted diff hunks…")));
     }
     diff = null;
+    const abort = new AbortController();
+    paneEntityAbort = abort;
     try {
-      const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`);
+      const resp = await fetch(`/api/worktrees/${encodeURIComponent(wt.id)}/diff`, {
+        signal: abort.signal,
+      });
       if (container.dataset.kind !== key) return;
       if (resp.ok) {
         diff = await resp.json();
         cacheSet(worktreeDiffCache, wt.id, { stamp: fetchStamp, diff }, ENTITY_CACHE_MAX);
+      } else {
+        diffError = `Could not read git diff for this worktree (${resp.status}).`;
       }
     } catch {
       if (container.dataset.kind !== key) return;
+      diffError = "Could not reach the Switchboard daemon.";
+    } finally {
+      if (paneEntityAbort === abort) paneEntityAbort = null;
     }
   }
   const liveGraph = state.graph ?? graph;
@@ -5790,7 +6164,7 @@ async function renderWorktreeInPane(container, target) {
             class: "btn",
             onclick: () => openEditorPath(wt.path, null),
           },
-          "Open in Emacs",
+          "Open in editor",
         ),
         el(
           "button",
@@ -5808,6 +6182,7 @@ async function renderWorktreeInPane(container, target) {
       { class: "slot-body" },
       renderFocusGraphSection(`worktree:${wt.id}`, "live", liveGraph, {
         title: "Worktree Graph",
+        layout: liveGraph === graph ? preLayout : undefined,
       }),
       wtSessions.length > 0 &&
         el(
@@ -5826,7 +6201,10 @@ async function renderWorktreeInPane(container, target) {
         el("h3", {}, `Uncommitted Files (${diff ? countShown(diff.files.length, wt.dirtyCount) : wt.dirtyCount})`),
         diff?.truncated && el("p", { class: "muted" }, "The diff is too long to show whole; the rest is cut."),
         !diff
-          ? el("p", { class: "muted" }, "Could not read git diff for this worktree.")
+          ? loadFailedNode(diffError ?? "Could not read git diff for this worktree.", () => {
+              delete container.dataset.kind;
+              void renderWorktreeInPane(container, target);
+            })
           : diff.files.length === 0
             ? el("p", { class: "muted" }, "Working tree is clean.")
             : diff.files.map((file) => {
@@ -5884,39 +6262,53 @@ async function renderArtifactInPane(container, target) {
     return s ? [s.id, s.title, s.activity, s.modified, s.branch] : [id];
   });
   const fetchStamp = art ? JSON.stringify([art.id, art.path, art.modified, art.kind]) : null;
+  const preLayout = focusLayoutFor(graph, entityKey);
   const key = JSON.stringify([
     entityKey,
     art ?? null,
     writersSig,
-    focusGraphSignature(graph, entityKey),
+    focusGraphSignature(graph, entityKey, preLayout),
     state.graphDepth,
     state.graphIncludeMentioned,
-    state.navStack.map((c) => `${c.type}:${c.id}`),
+    state.stageWidth,
+    navStackSig(),
   ]);
   if (container.dataset.kind === key) return;
   const sameEntity = container.dataset.entityKey === entityKey;
   container.dataset.kind = key;
   container.dataset.entityKey = entityKey;
+  paneEntityAbort?.abort();
+  paneEntityAbort = null;
   if (!art) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Artifact no longer listed.")));
     return;
   }
   const cached = cacheGet(artifactDetailCache, art.id);
   let detail = cached && cached.stamp === fetchStamp ? cached.detail : undefined;
+  let detailError = null;
   if (detail === undefined) {
     if (!sameEntity) {
       fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading artifact…")));
     }
     detail = null;
+    const abort = new AbortController();
+    paneEntityAbort = abort;
     try {
-      const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`);
+      const resp = await fetch(`/api/artifacts/${encodeURIComponent(art.id)}`, {
+        signal: abort.signal,
+      });
       if (container.dataset.kind !== key) return;
       if (resp.ok) {
         detail = await resp.json();
         cacheSet(artifactDetailCache, art.id, { stamp: fetchStamp, detail }, ENTITY_CACHE_MAX);
+      } else {
+        detailError = `Could not read artifact file (${resp.status}).`;
       }
     } catch {
       if (container.dataset.kind !== key) return;
+      detailError = "Could not reach the Switchboard daemon.";
+    } finally {
+      if (paneEntityAbort === abort) paneEntityAbort = null;
     }
   }
   const liveGraph = state.graph ?? graph;
@@ -5939,7 +6331,7 @@ async function renderArtifactInPane(container, target) {
         el(
           "button",
           { type: "button", class: "btn primary", onclick: () => openEditorPath(art.path, null) },
-          "Open in Emacs",
+          "Open in editor",
         ),
         el(
           "button",
@@ -5958,6 +6350,7 @@ async function renderArtifactInPane(container, target) {
       { class: "slot-body" },
       renderFocusGraphSection(`artifact:${art.id}`, "live", liveGraph, {
         title: "Artifact Graph",
+        layout: liveGraph === graph ? preLayout : undefined,
       }),
       writers.length > 0 &&
         el(
@@ -5974,7 +6367,10 @@ async function renderArtifactInPane(container, target) {
         "div",
         { class: "detail-section" },
         !detail
-          ? el("p", { class: "muted" }, "Could not read artifact file.")
+          ? loadFailedNode(detailError ?? "Could not read artifact file.", () => {
+              delete container.dataset.kind;
+              void renderArtifactInPane(container, target);
+            })
           : art.kind === "plan" || art.kind === "doc"
             ? renderMarkdown(detail.content)
             : el("pre", {}, detail.content),
@@ -5991,7 +6387,7 @@ function renderWatchInPane(container, target) {
   const graph = state.graph;
   const w = (graph?.watches ?? []).find((x) => x.id === target.id);
   const entityKey = `watch:${target.id}`;
-  const sig = `${entityKey}:${graph?.version ?? 0}:${state.navStack.length}`;
+  const sig = JSON.stringify([entityKey, graph?.version ?? 0, navStackSig()]);
   if (container.dataset.kind === sig) return;
   const sameEntity = container.dataset.entityKey === entityKey;
   const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
@@ -6140,10 +6536,13 @@ function renderWatchInPane(container, target) {
 function renderOverlapInPane(container, target) {
   const graph = state.graph;
   const ov = (graph?.overlaps ?? []).find((o) => overlapId(o) === target.id);
-  const sig = `overlap:${target.id}:${graph?.version ?? 0}:${state.navStack.length}`;
+  const entityKey = `overlap:${target.id}`;
+  const sig = JSON.stringify([entityKey, graph?.version ?? 0, navStackSig()]);
   if (container.dataset.kind === sig) return;
+  const sameEntity = container.dataset.entityKey === entityKey;
+  const prevScroll = sameEntity ? (container.querySelector(":scope > .slot-body")?.scrollTop ?? 0) : 0;
   container.dataset.kind = sig;
-  container.dataset.entityKey = `overlap:${target.id}`;
+  container.dataset.entityKey = entityKey;
   if (!ov) {
     fill(container, el("div", { class: "slot-body" }, el("p", { class: "muted" }, "This overlap has been resolved or muted.")));
     return;
@@ -6200,6 +6599,10 @@ function renderOverlapInPane(container, target) {
       ),
     ),
   );
+  if (sameEntity && prevScroll > 0) {
+    const body = container.querySelector(":scope > .slot-body");
+    if (body) body.scrollTop = prevScroll;
+  }
 }
 
 function renderSessionSummaryCard(s, objectsById, scope, extraTag = null) {
@@ -6207,11 +6610,10 @@ function renderSessionSummaryCard(s, objectsById, scope, extraTag = null) {
   const dirty = s.worktree?.dirtyCount ?? 0;
   return el(
     "div",
-    {
-      class: "entity-card is-clickable",
-      "data-entity": `${scope === "history" ? "history" : "session"}:${s.id}`,
-      onclick: () => openTarget({ type: "session", id: s.id, scope }),
-    },
+    clickableCardProps(
+      { "data-entity": `${scope === "history" ? "history" : "session"}:${s.id}` },
+      () => openTarget({ type: "session", id: s.id, scope }),
+    ),
     el(
       "div",
       { class: "rail-row" },
@@ -6248,18 +6650,22 @@ async function renderObjectInPane(container, target) {
     return edge ? [[s.id, s.title, s.activity, s.modified, edge.kind, edge.main]] : [];
   });
   const fetchStamp = JSON.stringify([target.scope, target.id, obj, touchingSessions]);
+  const preLayout = focusLayoutFor(data, targetFocusUri);
   const key = JSON.stringify([
     entityKey,
     fetchStamp,
-    focusGraphSignature(data, targetFocusUri),
+    focusGraphSignature(data, targetFocusUri, preLayout),
     state.graphDepth,
     state.graphIncludeMentioned,
-    state.navStack.map((c) => `${c.type}:${c.id}`),
+    state.stageWidth,
+    navStackSig(),
   ]);
   if (container.dataset.kind === key) return;
   const sameEntity = container.dataset.entityKey === entityKey;
   container.dataset.kind = key;
   container.dataset.entityKey = entityKey;
+  paneEntityAbort?.abort();
+  paneEntityAbort = null;
   const cacheKey = `${target.scope}:${target.id}`;
   const cached = cacheGet(objectDetailCache, cacheKey);
   let detail = cached && cached.stamp === fetchStamp ? cached.detail : null;
@@ -6285,8 +6691,12 @@ async function renderObjectInPane(container, target) {
         ),
       );
     };
+    const abort = new AbortController();
+    paneEntityAbort = abort;
     try {
-      const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`);
+      const resp = await fetch(`/api/objects/${encodeURIComponent(target.id)}?scope=${target.scope}`, {
+        signal: abort.signal,
+      });
       if (container.dataset.kind !== key) return;
       if (resp.status === 404) {
         fill(
@@ -6305,6 +6715,8 @@ async function renderObjectInPane(container, target) {
       if (container.dataset.kind !== key) return;
       failed("Could not reach the Switchboard daemon.");
       return;
+    } finally {
+      if (paneEntityAbort === abort) paneEntityAbort = null;
     }
     if (container.dataset.kind !== key) return;
   }
@@ -6317,12 +6729,9 @@ async function renderObjectInPane(container, target) {
   const inference = detail.inference;
   const focusUri = `object:${detail.id}`;
   const layout =
-    typeof retopologizeAround === "function"
-      ? retopologizeAround(liveData, focusUri, {
-          maxDepth: state.graphDepth,
-          includeMentioned: state.graphIncludeMentioned,
-        })
-      : null;
+    liveData === data && focusUri === targetFocusUri
+      ? preLayout
+      : focusLayoutFor(liveData, focusUri);
 
   // Build unified connected objects list: direct graph edges first (stacked PRs,
   // closes issue, Slack discussedIn, manual links), then session co-references.
@@ -6526,6 +6935,7 @@ async function renderObjectInPane(container, target) {
       // 1. Focus-centered Re-Topological Relationship Graph
       renderFocusGraphSection(focusUri, target.scope, liveData, {
         title: "Relationship Graph",
+        layout,
       }),
 
       // 2. Backtraced & Linked Sessions
@@ -6569,11 +6979,9 @@ async function renderObjectInPane(container, target) {
                 }
                 return el(
                   "div",
-                  {
-                    class: "entity-card is-clickable",
-                    onclick: () =>
-                      openTarget({ type: "session", id: entry.session, scope: target.scope }),
-                  },
+                  clickableCardProps({}, () =>
+                    openTarget({ type: "session", id: entry.session, scope: target.scope }),
+                  ),
                   el("div", { class: "rail-row" }, el("strong", { class: "rail-title" }, entry.title), relTag),
                 );
               }),
@@ -6614,11 +7022,9 @@ async function renderObjectInPane(container, target) {
               connectedObjects.map(({ obj, reasons, manual }) =>
                 el(
                   "div",
-                  {
-                    class: "entity-card is-clickable",
-                    "data-entity": `object:${obj.id}`,
-                    onclick: () => openTarget({ type: "object", id: obj.id, scope: target.scope }),
-                  },
+                  clickableCardProps({ "data-entity": `object:${obj.id}` }, () =>
+                    openTarget({ type: "object", id: obj.id, scope: target.scope }),
+                  ),
                   el(
                     "div",
                     { class: "rail-row" },
@@ -6679,11 +7085,9 @@ async function renderObjectInPane(container, target) {
               const edgeLabel = entry.edge.label || RELATION_LABEL[entry.edge.kind] || "worktree";
               return el(
                 "div",
-                {
-                  class: "entity-card is-clickable",
-                  "data-entity": entry.node.uri,
-                  onclick: () => openTarget({ type: "worktree", id: wt.id, scope: "live" }),
-                },
+                clickableCardProps({ "data-entity": entry.node.uri }, () =>
+                  openTarget({ type: "worktree", id: wt.id, scope: "live" }),
+                ),
                 el(
                   "div",
                   { class: "rail-row" },
@@ -6699,11 +7103,9 @@ async function renderObjectInPane(container, target) {
               const art = entry.node.data;
               return el(
                 "div",
-                {
-                  class: "entity-card is-clickable",
-                  "data-entity": entry.node.uri,
-                  onclick: () => openTarget({ type: "artifact", id: art.id, scope: "live" }),
-                },
+                clickableCardProps({ "data-entity": entry.node.uri }, () =>
+                  openTarget({ type: "artifact", id: art.id, scope: "live" }),
+                ),
                 el(
                   "div",
                   { class: "rail-row" },
@@ -6847,15 +7249,19 @@ function renderSightingItem(objectId, scope, sighting, eager) {
       const resp = await fetch(
         `/api/objects/${encodeURIComponent(objectId)}/sightings/${sighting.index}?scope=${scope}${full ? "&full=true" : ""}`,
       );
+      if (!holder.isConnected) return;
       if (!resp.ok) {
-        fill(holder, el("span", { class: "muted" }, "Entry unavailable."));
+        fill(holder, loadFailedNode(`Entry unavailable (${resp.status}).`, () => void load(full)));
         return;
       }
       const entry = await resp.json();
+      if (!holder.isConnected) return;
       cacheSet(sightingCache, cacheKey, { entry, full: full || !entry.partial }, SIGHTING_CACHE_MAX);
       renderEntry(entry);
     } catch {
-      fill(holder, el("span", { class: "muted" }, "Could not reach daemon."));
+      if (holder.isConnected) {
+        fill(holder, loadFailedNode("Could not reach daemon.", () => void load(full)));
+      }
     }
   };
   const cached = cacheGet(sightingCache, cacheKey);
@@ -6886,6 +7292,7 @@ function renderSightingItem(objectId, scope, sighting, eager) {
 
 let graphDrawSeq = 0;
 let graphDrawPendingSig = null;
+let graphDrawAbort = null;
 
 function topologyGlobalSig() {
   return JSON.stringify([
@@ -6940,7 +7347,8 @@ function renderTopologyView() {
     data?.version ?? null,
     state.graphDepth,
     state.graphIncludeMentioned,
-    state.navStack.map((c) => `${c.type}:${c.id}`),
+    state.stageWidth,
+    navStackSig(),
   ]);
   if (host.dataset.topoSig === sig) return;
   host.dataset.topoSig = sig;
@@ -6965,6 +7373,9 @@ async function loadGraphDrawing(expectedSig = topologyGlobalSig()) {
   }
   graphDrawPendingSig = expectedSig;
   const seq = ++graphDrawSeq;
+  graphDrawAbort?.abort();
+  const abort = new AbortController();
+  graphDrawAbort = abort;
   const stale = () => seq !== graphDrawSeq || state.view !== "topology" || state.graphMode !== "global";
   // A map already drawn stays up while it is redrawn.
   if (!host.querySelector(":scope > svg")) {
@@ -6982,7 +7393,7 @@ async function loadGraphDrawing(expectedSig = topologyGlobalSig()) {
   };
   let text;
   try {
-    const response = await fetch(`/graph.svg?${query}`);
+    const response = await fetch(`/graph.svg?${query}`, { signal: abort.signal });
     if (stale()) return;
     if (!response.ok) {
       failed(`Could not draw the map (${response.status}).`);
@@ -6993,7 +7404,8 @@ async function loadGraphDrawing(expectedSig = topologyGlobalSig()) {
     if (!stale()) failed("Could not reach the Switchboard daemon to draw the map.");
     return;
   } finally {
-    if (graphDrawPendingSig === expectedSig) graphDrawPendingSig = null;
+    if (graphDrawAbort === abort) graphDrawAbort = null;
+    if (seq === graphDrawSeq && graphDrawPendingSig === expectedSig) graphDrawPendingSig = null;
   }
   if (stale()) return;
   const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
@@ -7465,6 +7877,20 @@ function chooseOverlap(overlaps, act = openOverlap) {
   );
 }
 
+function buildPickerNodes(items) {
+  return items.map((item, i) =>
+    finderNode({
+      uri: String(i),
+      categories: ["picker"],
+      label: item.label,
+      prose: [[item.hay, 0.7]],
+      // Small enough to only order near-ties.
+      prior: 0.04 * (1 - i / Math.max(1, items.length)),
+      item,
+    }),
+  );
+}
+
 function showPickerItems(badgeText, placeholder, items) {
   cancelHoverCard();
   if ($("picker-backdrop").hidden) {
@@ -7475,8 +7901,12 @@ function showPickerItems(badgeText, placeholder, items) {
   const badgeNode = document.querySelector("#picker-modal .picker-badge");
   if (badgeNode) badgeNode.textContent = badgeText;
   state.pickerAll = items;
+  state.pickerNodes = buildPickerNodes(items);
   state.pickerIndex = 0;
   $("picker-backdrop").hidden = false;
+  pickerBox.input.setAttribute("role", "combobox");
+  pickerBox.input.setAttribute("aria-autocomplete", "list");
+  pickerBox.input.setAttribute("aria-expanded", "true");
   pickerBox.input.setAttribute("aria-controls", "picker-results");
   pickerBox.placeholder(placeholder);
   pickerBox.set("");
@@ -7490,29 +7920,11 @@ const PICKER_VISIBLE_CAP = 32;
 function filterPicker() {
   const q = pickerBox.value().trim().toLowerCase();
   const all = state.pickerAll ?? [];
+  const nodes = state.pickerNodes?.length === all.length ? state.pickerNodes : (state.pickerNodes = buildPickerNodes(all));
   // Ranked as the home finder ranks, without graph links; ties keep the
   // order the items were listed in.
   const filtered = q
-    ? Array.from(
-        finderRank(
-          all.map((item, i) =>
-            finderNode({
-              uri: String(i),
-              categories: ["picker"],
-              label: item.label,
-              prose: [[item.hay, 0.7]],
-              // Small enough to only order near-ties.
-              prior: 0.04 * (1 - i / all.length),
-              item,
-            }),
-          ),
-          new Map(),
-          q,
-          null,
-          all.length,
-        ),
-        (hit) => hit.node.item,
-      )
+    ? Array.from(finderRank(nodes, new Map(), q, null, all.length), (hit) => hit.node.item)
     : all;
   if (state.pickerBadge === "ACT" && q) {
     const exact = [];
@@ -7536,6 +7948,27 @@ function runPicked() {
   const chosen = state.pickerItems[state.pickerIndex];
   closePicker();
   if (chosen) chosen.run();
+}
+
+function markPickerSelection() {
+  const list = $("picker-results");
+  const visibleCount = Math.min(state.pickerItems.length, PICKER_VISIBLE_CAP);
+  for (let i = 0; i < visibleCount; i += 1) {
+    const row = list.children[i];
+    if (!row) break;
+    const on = i === state.pickerIndex;
+    row.classList.toggle("is-selected", on);
+    row.setAttribute("aria-selected", String(on));
+  }
+  if (visibleCount > 0) {
+    const activeId = `picker-opt-${state.pickerIndex}`;
+    list.setAttribute("aria-activedescendant", activeId);
+    pickerBox.input.setAttribute("aria-activedescendant", activeId);
+    list.children[state.pickerIndex]?.scrollIntoView({ block: "nearest" });
+  } else {
+    list.removeAttribute("aria-activedescendant");
+    pickerBox.input.removeAttribute("aria-activedescendant");
+  }
 }
 
 function renderPickerResults() {
@@ -7571,15 +8004,7 @@ function renderPickerResults() {
     unshown > 0 &&
       el("li", { class: "picker-note", role: "presentation" }, `+${unshown} more — keep typing to narrow`),
   );
-  if (visible.length > 0) {
-    const activeId = `picker-opt-${state.pickerIndex}`;
-    list.setAttribute("aria-activedescendant", activeId);
-    pickerBox.input.setAttribute("aria-activedescendant", activeId);
-  } else {
-    list.removeAttribute("aria-activedescendant");
-    pickerBox.input.removeAttribute("aria-activedescendant");
-  }
-  list.children[state.pickerIndex]?.scrollIntoView({ block: "nearest" });
+  markPickerSelection();
 }
 
 /** Takes the caret out of `dialog` as it closes, hides its backdrop, and
@@ -7597,6 +8022,7 @@ function closePicker() {
   const returnFocus = pickerReturnFocus;
   pickerReturnFocus = null;
   state.pickerBadge = "JUMP";
+  pickerBox.input.setAttribute("aria-expanded", "false");
   if (state.mode === "picker") setMode("normal");
   leaveDialog($("picker-modal"), $("picker-backdrop"), returnFocus);
 }
@@ -7611,7 +8037,7 @@ function openSessionItem(item) {
 
 /** Opens what an inbox item points at: for work to read, the session's review. */
 function openInboxEntry(entry) {
-  if (entry.kind === "reviewDue") state.slot.tab = "review";
+  state.slot.tab = entry.kind === "reviewDue" ? "review" : "chat";
   openEntityUri(entry.targetUri);
 }
 
@@ -7741,41 +8167,49 @@ function openActOnUri(uri) {
 
   if (entity.kind === "session") {
     const s = entity.data;
-    add("Enter", "Open Session Conversation", s.title, () =>
-      openTarget({ type: "session", id: s.id, scope: entity.scope }),
-    );
-    add("i", "Reply in Composer", "Focus composer in INSERT mode", () => {
+    const isLive = entity.scope === "live";
+    add("Enter", "Open Session Conversation", s.title, () => {
+      state.slot.tab = "chat";
       openTarget({ type: "session", id: s.id, scope: entity.scope });
-      executeCommand("mode.insert");
     });
+    if (isLive && canDriveSession(s)) {
+      add("i", "Reply in Composer", "Focus composer in INSERT mode", () => {
+        openTarget({ type: "session", id: s.id, scope: entity.scope });
+        executeCommand("mode.insert");
+      });
+    }
     add("r", "Review Commits (trueflow)…", s.branch ?? s.folder, () =>
       askReviewIntent({ type: "session", id: s.id, scope: entity.scope }),
     );
-    add("w", "Schedule Free-Flow Watch", "Watch PR/CI/sessions & deliver prompt", () =>
-      openWatchSheet({ session: s.id }),
-    );
+    if (isLive) {
+      add("w", "Schedule Free-Flow Watch", "Watch PR/CI/sessions & deliver prompt", () =>
+        openWatchSheet({ session: s.id }),
+      );
+    }
     add("@", "Insert @session Mention in Active Composer", `@session:${s.id}`, () =>
       insertMentionIntoActiveComposer(`@session:${s.id}`),
     );
     add("b", "Spawn Sibling Worktree + ACP Session", s.cwd, () => newWorktreeSession(s.cwd));
-    const workstream = s.workstreamId ? targetLabel({ type: "workstream", id: s.workstreamId }) : "unassigned";
-    add("m", "Move Session to Workstream…", workstream, () =>
-      openMoveWorkstreamSheet([s.id]),
-    );
-    add("l", "Link to Another Object / PR / URL…", "Bidirectional graph edge (SPC g l)", () =>
-      openLinkNodesSheet(`session:${s.id}`),
-    );
-    add("f", "Fork Session via ACP", s.harness, () => {
-      void daemonAction({ type: "acpFork", session: s.id }).then((res) => {
-        if (res.ok && res.data?.sessionId) {
-          void showStarted(res.data.sessionId, "");
-        }
+    if (isLive) {
+      const workstream = s.workstreamId ? targetLabel({ type: "workstream", id: s.workstreamId }) : "unassigned";
+      add("m", "Move Session to Workstream…", workstream, () =>
+        openMoveWorkstreamSheet([s.id]),
+      );
+      add("l", "Link to Another Object / PR / URL…", "Bidirectional graph edge (SPC g l)", () =>
+        openLinkNodesSheet(`session:${s.id}`),
+      );
+      add("f", "Fork Session via ACP", s.harness, () => {
+        void daemonAction({ type: "acpFork", session: s.id }).then((res) => {
+          if (res.ok && res.data?.sessionId) {
+            void showStarted(res.data.sessionId, "");
+          }
+        });
       });
-    });
-    if (s.unread) {
-      add("x", "Mark Latest Turn Seen", "Dismiss unread indicator", () => void markSessionSeen(s));
+      if (s.unread) {
+        add("x", "Mark Latest Turn Seen", "Dismiss unread indicator", () => void markSessionSeen(s));
+      }
     }
-    add("e", "Open Working Directory in Emacs", s.folder, () => openEditorPath(s.cwd, null));
+    add("e", "Open Working Directory in Editor", s.folder, () => openEditorPath(s.cwd, null));
     showPickerItems("ACT", `Act on session “${s.title}”…`, actions);
     return;
   }
@@ -7830,7 +8264,7 @@ function openActOnUri(uri) {
     add("@", "Insert @worktree Mention in Composer", `@worktree:${wt.id}`, () =>
       insertMentionIntoActiveComposer(`@worktree:${wt.id}`),
     );
-    add("e", "Open Worktree Root in Emacs", wt.folder, () => openEditorPath(wt.path, null));
+    add("e", "Open Worktree Root in Editor", wt.folder, () => openEditorPath(wt.path, null));
     showPickerItems("ACT", `Act on worktree ${wt.folder}…`, actions);
     return;
   }
@@ -7846,7 +8280,7 @@ function openActOnUri(uri) {
     add("@", "Insert @artifact Mention in Composer", `@artifact:${art.id}`, () =>
       insertMentionIntoActiveComposer(`@artifact:${art.id}`),
     );
-    add("e", "Open Artifact in Emacs", art.displayPath, () => openEditorPath(art.path, null));
+    add("e", "Open Artifact in Editor", art.displayPath, () => openEditorPath(art.path, null));
     showPickerItems("ACT", `Act on artifact “${art.title}”…`, actions);
     return;
   }
@@ -8073,6 +8507,7 @@ function openConsolidateSheet(seedSessionIds) {
   const status = createSheetStatus();
   const sheetTag = `consolidate:${crypto.randomUUID()}`;
   let busy = false;
+  let closed = false;
   const actionButtons = [];
   const setBusy = (next) => {
     busy = next;
@@ -8102,22 +8537,28 @@ function openConsolidateSheet(seedSessionIds) {
             { quiet: true },
           );
           if (!marked.ok) {
-            setBusy(false);
-            status.set(marked.error ?? "Could not mark donor session superseded.", true);
+            if (!closed) {
+              setBusy(false);
+              status.set(marked.error ?? "Could not mark donor session superseded.", true);
+            }
             return;
           }
           if (closeDonorsCheck.checked && d.controlMode === "acpHosted") {
-            const closed = await daemonAction({ type: "acpClose", session: d.id }, { quiet: true });
-            if (!closed.ok) {
-              setBusy(false);
-              status.set(closed.error ?? "Could not close ACP donor session.", true);
+            const closedRes = await daemonAction({ type: "acpClose", session: d.id }, { quiet: true });
+            if (!closedRes.ok) {
+              if (!closed) {
+                setBusy(false);
+                status.set(closedRes.error ?? "Could not close ACP donor session.", true);
+              }
               return;
             }
           }
         }
         state.marked.clear();
-        if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
-        openTarget({ type: "session", id: survivorId, scope: "live" });
+        if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) {
+          closeSheet();
+          openTarget({ type: "session", id: survivorId, scope: "live" });
+        }
       },
     },
     "1. Draft Handoff into Survivor",
@@ -8143,11 +8584,13 @@ function openConsolidateSheet(seedSessionIds) {
           { quiet: true },
         );
         if (!res.ok || !res.data?.sessionId) {
-          setBusy(false);
-          status.set(res.error ?? "Could not start fresh ACP session.", true);
+          if (!closed) {
+            setBusy(false);
+            status.set(res.error ?? "Could not start fresh ACP session.", true);
+          }
           return;
         }
-        let recorded = true;
+        let failedDonors = 0;
         for (const m of members) {
           const marked = await daemonAction(
             {
@@ -8157,15 +8600,19 @@ function openConsolidateSheet(seedSessionIds) {
             },
             { quiet: true },
           );
-          if (!marked.ok) {
-            recorded = false;
-            break;
-          }
+          if (!marked.ok) failedDonors += 1;
         }
-        if (recorded) state.marked.clear();
+        if (failedDonors === 0) state.marked.clear();
+        else {
+          notifyError(
+            `Started consolidated session, but could not mark ${plural(failedDonors, "donor session")} superseded.`,
+          );
+        }
         await untilListed(res.data.sessionId);
-        if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
-        openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+        if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) {
+          closeSheet();
+          openTarget({ type: "session", id: res.data.sessionId, scope: "live" });
+        }
       },
     },
     "2. Distill into Fresh ACP Session",
@@ -8189,8 +8636,8 @@ function openConsolidateSheet(seedSessionIds) {
                 { quiet: true },
               );
               if (muted.ok) {
-                if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
-              } else {
+                if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+              } else if (!closed) {
                 setBusy(false);
                 status.set(muted.error ?? "Could not mute overlap.", true);
               }
@@ -8244,7 +8691,9 @@ function openConsolidateSheet(seedSessionIds) {
         el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
       ),
     ],
-    null,
+    () => {
+      closed = true;
+    },
     sheetTag,
   );
 }
@@ -8275,7 +8724,9 @@ function chooseHarness(what, then) {
   showPickerItems("NEW", `${what}: which harness runs it?`, shown);
   void loadConfig().then(() => {
     if (state.mode !== "picker" || state.pickerAll !== shown) return;
-    state.pickerAll = rows();
+    const next = rows();
+    state.pickerAll = next;
+    state.pickerNodes = buildPickerNodes(next);
     filterPicker();
   });
 }
@@ -8325,7 +8776,7 @@ async function showStarted(sessionId, prompt, expectedSheetTag = null) {
   }
   state.slot.tab = "chat";
   openTarget({ type: "session", id: sessionId, scope: "live" });
-  if (prompt) return;
+  if (prompt || state.mode === "sheet" || state.mode === "picker") return;
   // Its own box and no other. The command that starts a reply follows the
   // point, which in the inbox is on another session.
   const box = $("slot-0").querySelector(".composer textarea");
@@ -8526,6 +8977,8 @@ function openWatchSheet(seed = {}) {
   if (sessions.some((s) => s.id === preferredSession)) sessSelect.value = preferredSession;
 
   let busy = false;
+  let closed = false;
+  const sheetTag = `watch:${crypto.randomUUID()}`;
   const status = createSheetStatus();
   const submitBtn = el("button", { type: "button", class: "btn primary", onclick: () => void schedule() }, "Compile & Schedule Watch");
   const schedule = async () => {
@@ -8549,11 +9002,13 @@ function openWatchSheet(seed = {}) {
       { quiet: true },
     );
     if (res.ok) {
-      closeSheet();
-      if (res.data?.watch?.id) {
-        openTarget({ type: "watch", id: res.data.watch.id, scope: "live" });
+      if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) {
+        closeSheet();
+        if (res.data?.watch?.id) {
+          openTarget({ type: "watch", id: res.data.watch.id, scope: "live" });
+        }
       }
-    } else {
+    } else if (!closed) {
       busy = false;
       submitBtn.disabled = false;
       status.set(res.error ?? "Could not schedule watch.", true);
@@ -8572,29 +9027,35 @@ function openWatchSheet(seed = {}) {
   });
   const standingCheck = el("input", { type: "checkbox" });
 
-  openSheet([
-    el("h3", { class: "m0" }, "Schedule Agent-Native Event Watch"),
-    el(
-      "p",
-      { class: "muted m0" },
-      "Switchboard translates your free-flow description into an EventTrigger, evaluates state changes with an LLM, and delivers the follow-up prompt back into the session.",
-    ),
-    el("label", { class: "field-group" }, "Target session to prompt when triggered", sessSelect),
-    el("label", { class: "field-group" }, "Watch condition & follow-up action", conditionBox.node),
-    el(
-      "label",
-      { class: "check-row" },
-      standingCheck,
-      "Standing watch (keep watching across subsequent state transitions)",
-    ),
-    status.node,
-    el(
-      "div",
-      { class: "chips" },
-      submitBtn,
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, "Schedule Agent-Native Event Watch"),
+      el(
+        "p",
+        { class: "muted m0" },
+        "Switchboard translates your free-flow description into an EventTrigger, evaluates state changes with an LLM, and delivers the follow-up prompt back into the session.",
+      ),
+      el("label", { class: "field-group" }, "Target session to prompt when triggered", sessSelect),
+      el("label", { class: "field-group" }, "Watch condition & follow-up action", conditionBox.node),
+      el(
+        "label",
+        { class: "check-row" },
+        standingCheck,
+        "Standing watch (keep watching across subsequent state transitions)",
+      ),
+      status.node,
+      el(
+        "div",
+        { class: "chips" },
+        submitBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    () => {
+      closed = true;
+    },
+    sheetTag,
+  );
   conditionBox.focus();
 }
 
@@ -8615,6 +9076,8 @@ function openWorkstreamSheet(ws = null) {
   statusSelect.value = ws?.status ?? "active";
 
   let busy = false;
+  let closed = false;
+  const sheetTag = `workstream:${crypto.randomUUID()}`;
   const status = createSheetStatus();
   const saveBtn = el("button", { type: "button", class: "btn primary", onclick: () => void save() }, "Save Durable Stream");
   const deleteBtn = ws?.durable
@@ -8628,8 +9091,9 @@ function openWorkstreamSheet(ws = null) {
             setBusy(true);
             status.set("Deleting workstream…");
             const res = await daemonAction({ type: "deleteWorkstream", id: ws.id }, { quiet: true });
-            if (res.ok) closeSheet();
-            else {
+            if (res.ok) {
+              if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
+            } else if (!closed) {
               setBusy(false);
               status.set(res.error ?? "Could not delete workstream.", true);
             }
@@ -8666,11 +9130,13 @@ function openWorkstreamSheet(ws = null) {
       { quiet: true },
     );
     if (res.ok) {
-      closeSheet();
-      if (res.data?.objectId) {
-        openTarget({ type: "workstream", id: res.data.objectId, scope: "live" });
+      if (!closed && state.mode === "sheet" && state.sheetTag === sheetTag) {
+        closeSheet();
+        if (res.data?.objectId) {
+          openTarget({ type: "workstream", id: res.data.objectId, scope: "live" });
+        }
       }
-    } else {
+    } else if (!closed) {
       setBusy(false);
       status.set(res.error ?? "Could not save workstream.", true);
     }
@@ -8694,22 +9160,28 @@ function openWorkstreamSheet(ws = null) {
     cancel: "close",
   });
 
-  openSheet([
-    el("h3", { class: "m0" }, ws ? `Curate Workstream: ${ws.name}` : "Create Durable Workstream"),
-    el("label", { class: "field-group" }, "Name", nameBox.node),
-    el("label", { class: "field-group" }, "Project", projSelect),
-    el("label", { class: "field-group" }, "Lifecycle status", statusSelect),
-    el("label", { class: "field-group" }, "Summary", summaryBox.node),
-    el("label", { class: "field-group" }, "Pinned decisions & invariants (Markdown)", decisionsBox.node),
-    status.node,
-    el(
-      "div",
-      { class: "chips" },
-      saveBtn,
-      deleteBtn,
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, ws ? `Curate Workstream: ${ws.name}` : "Create Durable Workstream"),
+      el("label", { class: "field-group" }, "Name", nameBox.node),
+      el("label", { class: "field-group" }, "Project", projSelect),
+      el("label", { class: "field-group" }, "Lifecycle status", statusSelect),
+      el("label", { class: "field-group" }, "Summary", summaryBox.node),
+      el("label", { class: "field-group" }, "Pinned decisions & invariants (Markdown)", decisionsBox.node),
+      status.node,
+      el(
+        "div",
+        { class: "chips" },
+        saveBtn,
+        deleteBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    () => {
+      closed = true;
+    },
+    sheetTag,
+  );
   nameBox.focus();
 }
 
@@ -8720,6 +9192,8 @@ function openBatchPromptSheet() {
     return;
   }
   let busy = false;
+  let closed = false;
+  const sheetTag = `batch-prompt:${crypto.randomUUID()}`;
   const status = createSheetStatus();
   const sendBtn = el("button", { type: "button", class: "btn primary", onclick: () => void send() }, "Send to All Marked");
   const send = async () => {
@@ -8734,6 +9208,7 @@ function openBatchPromptSheet() {
     sendBtn.disabled = true;
     status.set(`Sending to ${plural(ids.length, "session")}…`);
     const res = await daemonAction({ type: "batchPrompt", sessions: ids, text }, { quiet: true });
+    if (closed) return;
     if (!res.ok) {
       busy = false;
       sendBtn.disabled = false;
@@ -8755,7 +9230,7 @@ function openBatchPromptSheet() {
       );
       return;
     }
-    closeSheet();
+    if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
   };
   // The daemon expands mentions in a batch prompt as it does in a reply.
   const messageBox = textBox({
@@ -8769,17 +9244,23 @@ function openBatchPromptSheet() {
     complete: mentionsAt,
     onSubmit: send,
   });
-  openSheet([
-    el("h3", { class: "m0" }, `Batch Prompt (${plural(ids.length, "marked session")})`),
-    el("label", { class: "field-group" }, "Message", messageBox.node),
-    status.node,
-    el(
-      "div",
-      { class: "chips" },
-      sendBtn,
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `Batch Prompt (${plural(ids.length, "marked session")})`),
+      el("label", { class: "field-group" }, "Message", messageBox.node),
+      status.node,
+      el(
+        "div",
+        { class: "chips" },
+        sendBtn,
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
+      ),
+    ],
+    () => {
+      closed = true;
+    },
+    sheetTag,
+  );
   messageBox.focus();
 }
 
@@ -8797,6 +9278,8 @@ function openMoveWorkstreamSheet(sessionIds) {
     workstreams.map((w) => el("option", { value: w.id }, w.name)),
   );
   let busy = false;
+  let closed = false;
+  const sheetTag = `move-ws:${crypto.randomUUID()}`;
   const status = createSheetStatus();
   const moveBtn = el(
     "button",
@@ -8816,8 +9299,9 @@ function openMoveWorkstreamSheet(sessionIds) {
           },
           { quiet: true },
         );
+        if (closed) return;
         if (res.ok) {
-          closeSheet();
+          if (state.mode === "sheet" && state.sheetTag === sheetTag) closeSheet();
         } else {
           busy = false;
           moveBtn.disabled = false;
@@ -8827,22 +9311,28 @@ function openMoveWorkstreamSheet(sessionIds) {
     },
     "Move",
   );
-  openSheet([
-    el("h3", { class: "m0" }, `Move ${plural(ids.length, "session")} to Workstream`),
-    el("label", { class: "field-group" }, "Destination workstream", wsSelect),
-    status.node,
-    el(
-      "div",
-      { class: "chips" },
-      moveBtn,
+  openSheet(
+    [
+      el("h3", { class: "m0" }, `Move ${plural(ids.length, "session")} to Workstream`),
+      el("label", { class: "field-group" }, "Destination workstream", wsSelect),
+      status.node,
       el(
-        "button",
-        { type: "button", class: "btn", onclick: () => openWorkstreamSheet(null) },
-        "+ New Stream…",
+        "div",
+        { class: "chips" },
+        moveBtn,
+        el(
+          "button",
+          { type: "button", class: "btn", onclick: () => openWorkstreamSheet(null) },
+          "+ New Stream…",
+        ),
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
       ),
-      el("button", { type: "button", class: "btn", onclick: closeSheet }, "Cancel"),
-    ),
-  ]);
+    ],
+    () => {
+      closed = true;
+    },
+    sheetTag,
+  );
 }
 
 function formatKeyCap(k) {
@@ -8870,21 +9360,24 @@ const HELP_GROUPS = [
 ];
 
 /** Keys that only mean something in one place, so no keymap binds them. */
-const HELP_PLACE_KEYS = [
-  ["In the jump picker", [
-    [["↑", "↓", "Ctrl+N", "Ctrl+P"], "Choose a match"],
-    [["Enter"], "Go to it"],
-    [["Esc"], "Close the picker"],
-  ]],
-  ["On home", [
-    [["↑", "↓", "Ctrl+N", "Ctrl+P"], "Choose a match"],
-    [["Enter"], "Open it"],
-    [["Tab"], "Narrow to what is linked to it"],
-    [["Backspace"], "Widen again, from an empty box"],
-    [["Esc"], "Step back: the text, then a scope, then home"],
-  ]],
-  ["In the inbox", [[["1", "2", "3"], "Answer a permission request with that option"]]],
-];
+function helpPlaceKeys() {
+  const ctrlNav = state.keymap.preset === "ijkl" ? ["Ctrl+K", "Ctrl+I"] : ["Ctrl+J", "Ctrl+K"];
+  return [
+    ["In the jump picker", [
+      [["↑", "↓", "Ctrl+N", "Ctrl+P", ...ctrlNav], "Choose a match"],
+      [["Enter"], "Go to it"],
+      [["Esc"], "Close the picker"],
+    ]],
+    ["On home", [
+      [["↑", "↓", "Ctrl+N", "Ctrl+P", ...ctrlNav], "Choose a match"],
+      [["Enter"], "Open it"],
+      [["Tab"], "Narrow to what is linked to it"],
+      [["Backspace"], "Widen again, from an empty box"],
+      [["Esc"], "Step back: the text, then a scope, then home"],
+    ]],
+    ["In the inbox", [[["1", "2", "3"], "Answer a permission request with that option"]]],
+  ];
+}
 
 function openHelpSheet() {
   if (state.mode === "sheet" && state.sheetTag === "help") {
@@ -8907,7 +9400,7 @@ function openHelpSheet() {
     const at = HELP_GROUPS.findIndex(([, prefixes]) => prefixes.some((p) => cmd.startsWith(p)));
     sections[at === -1 ? HELP_GROUPS.length : at][1].push([ways, COMMAND_TITLES[cmd] ?? cmd]);
   }
-  for (const [title, rows] of HELP_PLACE_KEYS) {
+  for (const [title, rows] of helpPlaceKeys()) {
     sections.push([title, rows.map(([keys, what]) => [keys.map((k) => [k]), what])]);
   }
   openSheet(
@@ -9091,16 +9584,50 @@ function pointItem() {
   return state.railItems.find((it) => it.key === state.pointKey) ?? state.railItems[0] ?? null;
 }
 
+function moveRailPointTo(nextIdx) {
+  const items = state.railItems;
+  if (items.length === 0) return;
+  const next = Math.min(items.length - 1, Math.max(0, nextIdx));
+  const nextItem = items[next];
+  const prevKey = state.pointKey;
+  state.pointKey = nextItem.key;
+  const list = $("rail-list");
+  if (list.children.length === items.length && list.children[next]?.dataset.key === nextItem.key) {
+    const prevIdx = prevKey ? items.findIndex((it) => it.key === prevKey) : -1;
+    if (prevIdx >= 0 && prevIdx !== next) {
+      const prevDom = list.children[prevIdx];
+      prevDom?.classList.remove("is-point");
+      if (items[prevIdx].kind !== "section") prevDom?.setAttribute("aria-selected", "false");
+    }
+    const dom = list.children[next];
+    dom.classList.add("is-point");
+    if (nextItem.kind !== "section") dom.setAttribute("aria-selected", "true");
+    list.setAttribute("aria-activedescendant", domId("rail-item", nextItem.key));
+    dom.scrollIntoView({ block: "nearest" });
+    if (state.hoverPinned) {
+      if (nextItem.uri) showHoverCard(nextItem.uri, true, dom);
+      else hideHoverCard(true);
+    } else if (state.hoverUri) {
+      hideHoverCard(false);
+    }
+    return;
+  }
+  renderRail();
+  const dom = list.children[next];
+  dom?.scrollIntoView({ block: "nearest" });
+  if (state.hoverPinned) {
+    if (nextItem.uri) showHoverCard(nextItem.uri, true, dom);
+    else hideHoverCard(true);
+  } else if (state.hoverUri) {
+    hideHoverCard(false);
+  }
+}
+
 function movePoint(delta) {
   const items = state.railItems;
   if (items.length === 0) return;
   const idx = Math.max(0, items.findIndex((it) => it.key === state.pointKey));
-  const next = Math.min(items.length - 1, Math.max(0, idx + delta));
-  state.pointKey = items[next].key;
-  renderRail();
-  const dom = $("rail-list").children[next];
-  dom?.scrollIntoView({ block: "nearest" });
-  if (state.hoverPinned && items[next].uri) showHoverCard(items[next].uri, true, dom);
+  moveRailPointTo(idx + delta);
 }
 
 function activateRailItem(item) {
@@ -9164,9 +9691,7 @@ function executeCommand(cmd) {
         const scroller = stageScroller();
         if (scroller) scroller.scrollTo({ top: 0, behavior: "smooth" });
       } else if (state.railItems.length > 0) {
-        state.pointKey = state.railItems[0].key;
-        renderRail();
-        $("rail-list").firstElementChild?.scrollIntoView({ block: "nearest" });
+        moveRailPointTo(0);
       }
       break;
     case "nav.bottom":
@@ -9174,9 +9699,7 @@ function executeCommand(cmd) {
         const scroller = stageScroller();
         if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
       } else if (state.railItems.length > 0) {
-        state.pointKey = state.railItems[state.railItems.length - 1].key;
-        renderRail();
-        $("rail-list").lastElementChild?.scrollIntoView({ block: "nearest" });
+        moveRailPointTo(state.railItems.length - 1);
       }
       break;
     case "nav.left":
@@ -9265,7 +9788,7 @@ function executeCommand(cmd) {
         const nextDelivery = cmd === "mode.steer" && canSteerNow ? "steer" : "followUp";
         if (sel && canSteerNow) {
           sel.value = nextDelivery;
-          if (ta.dataset.sessionId) deliveryModes.set(ta.dataset.sessionId, nextDelivery);
+          if (ta.dataset.sessionId) cacheSet(deliveryModes, ta.dataset.sessionId, nextDelivery, SESSION_STATE_MAX);
         }
         if (sendBtn && canSteerNow) {
           const sess = activeSession();
@@ -9281,7 +9804,7 @@ function executeCommand(cmd) {
       if (state.hoverPinned) hideHoverCard(true);
       else {
         const onStage = state.focusPane === "stage";
-        const uri = onStage ? nodeUriOf(currentTarget()) : item?.uri;
+        const uri = onStage ? entityUriOf(currentTarget()) : item?.uri;
         if (uri) showHoverCard(uri, true, onStage ? null : document.getElementById(domId("rail-item", item.key)));
       }
       break;
@@ -9514,7 +10037,7 @@ function executeCommand(cmd) {
         state.slot.tab = "review";
         openTarget({ type: "session", id: next, scope: "live" });
       } else {
-        notifyError("No other session has work that waits to be read.");
+        notifyInfo("No other session has work that waits to be read.");
       }
       break;
     }
@@ -9606,6 +10129,15 @@ document.addEventListener("keydown", (e) => {
       document.activeElement !== $("rail-list")
     ) {
       document.activeElement.blur();
+    } else if (
+      state.view === "workspace" &&
+      state.slot.tab === "review" &&
+      paneReview?.note &&
+      !paneReview.busy.has(paneReview.note.key)
+    ) {
+      paneReview.note = null;
+      paneReview.version += 1;
+      renderWorkspace();
     }
     hideHoverCard(true);
     setMode("normal");
@@ -9621,11 +10153,11 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown" || (e.ctrlKey && downCtrl)) {
       e.preventDefault();
       state.pickerIndex = Math.max(0, Math.min(maxIdx, state.pickerIndex + 1));
-      renderPickerResults();
+      markPickerSelection();
     } else if (e.key === "ArrowUp" || (e.ctrlKey && upCtrl)) {
       e.preventDefault();
       state.pickerIndex = Math.max(0, state.pickerIndex - 1);
-      renderPickerResults();
+      markPickerSelection();
     } else if (e.key === "Enter") {
       // Reached when the picker's box does not hold the caret.
       e.preventDefault();
@@ -9765,27 +10297,66 @@ for (const type of ["mousedown", "keydown"]) {
 }
 
 // Mouse hover detail popover (with 240ms intent delay)
+let pendingHoverUri = null;
 document.addEventListener("mouseover", (e) => {
-  if (state.hoverPinned || state.mode === "picker" || state.mode === "sheet" || state.mode === "leader") return;
+  if (
+    state.hoverPinned ||
+    state.mode === "insert" ||
+    state.mode === "steer" ||
+    state.mode === "picker" ||
+    state.mode === "sheet" ||
+    state.mode === "leader"
+  ) {
+    return;
+  }
   if (e.target.closest?.("#hover-card")) {
     // Reaching the card cancels the hide that leaving its trigger started.
     clearTimeout(hoverTimer);
+    hoverTimer = null;
+    pendingHoverUri = null;
     return;
   }
   const target = e.target.closest?.("[data-entity]");
   if (!target) return;
-  clearTimeout(hoverTimer);
   const uri = target.dataset.entity;
+  if (uri === state.hoverUri && !hoverTimer) return;
+  if (uri === pendingHoverUri && hoverTimer) return;
+  clearTimeout(hoverTimer);
+  pendingHoverUri = uri;
   hoverTimer = setTimeout(() => {
-    if (hoverArmed) showHoverCard(uri, false, target);
+    hoverTimer = null;
+    pendingHoverUri = null;
+    if (hoverArmed && state.mode === "normal") showHoverCard(uri, false, target);
   }, 240);
 });
 document.addEventListener("mouseout", (e) => {
-  if (state.hoverPinned) return;
+  if (state.hoverPinned || (!hoverTimer && !state.hoverUri)) return;
   const related = e.relatedTarget;
   if (related?.closest?.("#hover-card") || related?.closest?.("[data-entity]")) return;
   clearTimeout(hoverTimer);
-  hoverTimer = setTimeout(() => hideHoverCard(false), 300);
+  pendingHoverUri = null;
+  hoverTimer = setTimeout(() => {
+    hoverTimer = null;
+    hideHoverCard(false);
+  }, 300);
+});
+
+let resizeTimer = null;
+addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    resizeTimer = null;
+    const card = $("hover-card");
+    if (card && !card.hidden) {
+      if (state.hoverPinned) placeHoverCard(card, null);
+      else hideHoverCard(false);
+    }
+    const nextWidth = $("stage")?.clientWidth ?? 0;
+    if (nextWidth > 0 && Math.abs(nextWidth - state.stageWidth) >= 24) {
+      state.stageWidth = nextWidth;
+      if (state.graph && state.view !== "home") renderWorkspace();
+    }
+  }, 120);
 });
 
 // The text style.css cuts short with an ellipsis or a line clamp. While it
@@ -10137,6 +10708,9 @@ let homeIndexCache = null;
 
 function homeIndex() {
   const { graph, history } = state;
+  if (!graph) {
+    return { graph: null, history: null, nodes: [], adjacency: new Map(), byUri: new Map() };
+  }
   if (homeIndexCache?.graph !== graph || homeIndexCache.history !== history) {
     const { nodes, edges } = buildHomeNodes(graph, history);
     homeIndexCache = {
@@ -10340,7 +10914,9 @@ function homeRowNode(hit, i) {
       "aria-selected": String(i === state.home.index),
       class: i === state.home.index ? "is-selected" : null,
       onclick: () => activateHome(i),
-      onmousemove: () => selectHome(i),
+      onmousemove: () => {
+        if (hoverArmed) selectHome(i);
+      },
     },
     el("span", { class: "home-row-kind" }, node.kind),
     el("span", { class: "home-row-label" }, homeHighlighted(node.label)),
@@ -10358,6 +10934,7 @@ function renderHomeHits() {
   const card = $("home-card");
   const list = $("home-results");
   const active = homeActive();
+  homeBox.input.setAttribute("aria-expanded", String(active && hits.length > 0));
   card.hidden = !active;
   if (!active || hits.length === 0) {
     list.hidden = true;
@@ -10402,30 +10979,35 @@ function selectHome(i) {
 }
 
 function renderHomeScopes() {
-  fill(
-    $("home-scopes"),
-    state.home.scopes.map((scope, i) =>
-      el(
-        "span",
-        { class: "home-scope" },
-        el("span", { class: "home-scope-label" }, homeScopeName(scope)),
+  const host = $("home-scopes");
+  const sig = JSON.stringify(state.home.scopes);
+  if (host.dataset.sig !== sig) {
+    host.dataset.sig = sig;
+    fill(
+      host,
+      state.home.scopes.map((scope, i) =>
         el(
-          "button",
-          {
-            type: "button",
-            title: "Leave (Backspace)",
-            "aria-label": `Leave ${homeScopeName(scope)}`,
-            onclick: () => {
-              state.home.scopes.splice(i);
-              homeScopeChanged();
+          "span",
+          { class: "home-scope" },
+          el("span", { class: "home-scope-label" }, homeScopeName(scope)),
+          el(
+            "button",
+            {
+              type: "button",
+              title: "Leave (Backspace)",
+              "aria-label": `Leave ${homeScopeName(scope)}`,
+              onclick: () => {
+                state.home.scopes.splice(i);
+                homeScopeChanged();
+              },
             },
-          },
-          "×",
+            "×",
+          ),
         ),
       ),
-    ),
-  );
-  homeBox.placeholder(homePlaceholder());
+    );
+    homeBox.placeholder(homePlaceholder());
+  }
 }
 
 function renderHomeCategories() {
@@ -10533,6 +11115,7 @@ function activateHome(i = state.home.index) {
 
 /** Shows the home page afresh, with the caret in the finder. */
 function showHome() {
+  cancelHoverCard();
   state.view = "home";
   state.home = { query: "", scopes: [], hits: [], index: 0 };
   homeBox.set("");
@@ -10581,6 +11164,7 @@ function render() {
   }
   rebuildEntityIndex();
   updateModeBar();
+  updateModeBarCounts();
 
   const activeSessions = graph.sessions.filter((s) => !s.supersededBy);
   const waitingCount = countSessionsWaitingOnYou(graph);
@@ -10598,8 +11182,14 @@ function render() {
     facts.map(([text, urgent], i) => [i > 0 && " · ", el("span", { class: urgent && "status-urgent" }, text)]),
   );
 
-  if (graph.leaseError) showNotice("lease", `Cannot query session leases: ${graph.leaseError}`, { error: true });
-  else clearNotice("lease");
+  if (graph.leaseError) {
+    if (graph.leaseError !== dismissedLeaseError) {
+      showNotice("lease", `Cannot query session leases: ${graph.leaseError}`, { error: true });
+    }
+  } else {
+    dismissedLeaseError = null;
+    clearNotice("lease");
+  }
 
   if (state.view === "home") {
     renderHome();
@@ -10623,7 +11213,8 @@ async function loadConfig() {
     if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
     if (Array.isArray(cfg.harnesses)) state.harnesses = cfg.harnesses;
     state.configLoaded = true;
-    updateModeBar();
+    if (state.graph) render();
+    else updateModeBar();
     return true;
   } catch {
     // Keep built-in default keymap until connected.
@@ -10641,6 +11232,7 @@ function renderHomeWaiting() {
 /** Says how loading the graph goes; on home too, while there is no graph to show instead. */
 function setGraphStatus(text) {
   $("status").textContent = text;
+  if ($("home-status")) $("home-status").textContent = text;
   if (!state.graph) render();
 }
 
@@ -10681,11 +11273,16 @@ async function loadGraph() {
   if (seq !== state.graphLoadSeq) return "stale";
   state.unauth = false;
   state.offline = false;
+  state.historyError = null;
   clearNotice("connection");
   const beforeHist = state.graph?.historyCount;
   state.graph = nextGraph;
+  const liveIds = new Set(nextGraph.sessions.filter((s) => !s.supersededBy).map((s) => s.id));
+  for (const id of [...state.marked]) {
+    if (!liveIds.has(id)) state.marked.delete(id);
+  }
   if (
-    !state.folded.has("sec:history") &&
+    (!state.folded.has("sec:history") || state.view === "home" || state.history !== null) &&
     beforeHist !== undefined &&
     beforeHist !== state.graph.historyCount
   ) {
@@ -10699,16 +11296,34 @@ async function loadGraph() {
 async function loadHistory() {
   if (state.historyLoading) return;
   state.historyLoading = true;
+  state.historyError = null;
+  let loaded = null;
+  let error = null;
   try {
     const response = await fetch("/api/history");
-    if (!response.ok) return;
-    state.history = await response.json();
-    render();
+    if (!response.ok) {
+      error = `Could not load closed sessions (${response.status}).`;
+    } else {
+      const payload = await response.json();
+      loaded = {
+        ...(payload && typeof payload === "object" ? payload : {}),
+        sessions: Array.isArray(payload?.sessions) ? payload.sessions : [],
+        objects: Array.isArray(payload?.objects) ? payload.objects : [],
+        edges: Array.isArray(payload?.edges) ? payload.edges : [],
+      };
+    }
   } catch {
-    // Retry on next expand/update.
+    error = "Could not reach the Switchboard daemon.";
   } finally {
     state.historyLoading = false;
   }
+  if (loaded) {
+    state.history = loaded;
+    state.historyError = null;
+  } else {
+    state.historyError = error;
+  }
+  render();
 }
 
 async function signInFromHash() {
@@ -10844,14 +11459,20 @@ const homeBox = textBox({
 $("home-box").append(homeBox.node);
 // The keys the box answers to are named under the page, not between the box and its hits.
 $("home-foot").append(homeBox.foot);
+homeBox.input.setAttribute("role", "combobox");
+homeBox.input.setAttribute("aria-autocomplete", "list");
+homeBox.input.setAttribute("aria-expanded", "false");
 homeBox.input.setAttribute("aria-controls", "home-hits");
 homeBox.input.addEventListener("keydown", (e) => {
   if (e.isComposing) return;
   const home = state.home;
   const ctrl = e.ctrlKey && !e.metaKey && !e.altKey;
-  if (e.key === "ArrowDown" || (ctrl && e.key === "n")) {
+  const isIjkl = state.keymap.preset === "ijkl";
+  const downCtrl = isIjkl ? e.key === "n" || e.key === "k" : e.key === "n" || e.key === "j";
+  const upCtrl = isIjkl ? e.key === "p" || e.key === "i" : e.key === "p" || e.key === "k";
+  if (e.key === "ArrowDown" || (ctrl && downCtrl)) {
     selectHome(home.index + 1);
-  } else if (e.key === "ArrowUp" || (ctrl && e.key === "p")) {
+  } else if (e.key === "ArrowUp" || (ctrl && upCtrl)) {
     selectHome(home.index - 1);
   } else if (e.key === "Tab" && !e.shiftKey && home.hits[home.index]) {
     pivotHome(home.hits[home.index].node);
@@ -10863,8 +11484,10 @@ homeBox.input.addEventListener("keydown", (e) => {
     if (homeBox.value() !== "") {
       homeBox.set("");
       home.query = "";
-      rankHome(false);
-      renderHome();
+      if (state.graph) {
+        rankHome(false);
+        renderHome();
+      }
     } else if (home.scopes.length > 0) {
       home.scopes.pop();
       homeScopeChanged();
@@ -10990,7 +11613,7 @@ function connectEvents() {
     if (eventSource !== events) return;
     sseHadDisconnect = true;
     state.offline = true;
-    if ($("status")) $("status").textContent = "Reconnecting to daemon…";
+    setGraphStatus("Reconnecting to daemon…");
     showNotice("connection", "Disconnected from Switchboard daemon — reconnecting…");
     const closedState = typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
     if (events.readyState === closedState) {

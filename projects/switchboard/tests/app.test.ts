@@ -2654,7 +2654,7 @@ test("a session's overlaps button lets the user choose among several overlaps", 
 });
 
 test("home says why it has nothing to show while the graph cannot load", async () => {
-  const { doc } = await bootApp({
+  const { doc, fireKey } = await bootApp({
     hash: "",
     fetchImpl: async (url) =>
       url === "/api/graph"
@@ -2663,4 +2663,265 @@ test("home says why it has nothing to show while the graph cannot load", async (
   });
   assert.equal(doc.getElementById("home")!.hidden, false);
   assert.match(doc.getElementById("home-categories")!.textContent, /Could not load graph \(500\)/);
+  // Pressing Esc after typing while offline must clear text cleanly without crashing.
+  const input = doc.getElementById("home-find")!;
+  input.value = "offline search";
+  fireKey(input, "Escape");
+  assert.equal(input.value, "");
+});
+
+test("composer preserves mid-flight edits on send, guards warm status, resets insert on readOnly, and reuses turn DOM nodes", async () => {
+  let releaseSend!: () => void;
+  let releaseWarm!: () => void;
+  let convFetch = 0;
+  const g = sampleGraph();
+  g.sessions[0].controlMode = "resumableViaAcp";
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) {
+        convFetch += 1;
+        const turns =
+          convFetch === 1
+            ? [{ id: "t1", role: "user", text: "first turn" }]
+            : [
+                { id: "t1", role: "user", text: "first turn" },
+                { id: "t2", role: "user", text: "second turn" },
+              ];
+        return { ok: true, status: 200, json: async () => ({ turns, earlier: null }) };
+      }
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.type === "acpResume") {
+          await new Promise<void>((r) => {
+            releaseWarm = r;
+          });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (body.type === "sessionPrompt") {
+          await new Promise<void>((r) => {
+            releaseSend = r;
+          });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // 1. Keyed turn reconciliation reuses unchanged turn DOM nodes across transcript appends.
+  const firstTurnBefore = app.doc.querySelector("#slot-0 > .slot-body .turn.user")!;
+  assert.ok(firstTurnBefore);
+  g.sessions[0].modified += 5000;
+  vm.runInContext("render()", app.page);
+  await app.flushMicrotasks();
+  const turnsAfter = app.doc.querySelectorAll("#slot-0 > .slot-body .turn.user");
+  assert.equal(turnsAfter.length, 2);
+  assert.ok(turnsAfter[0] === firstTurnBefore, "unchanged earlier turn DOM node must be reused");
+
+  // 2. Warm finishing after Send began must not clobber Sending…, and newer draft typed mid-send survives.
+  const form = app.doc.querySelector("#slot-0 > .composer")!;
+  const ta = form.querySelector("textarea")!;
+  const statusEl = form.querySelector(".composer-status")!;
+  ta.focus();
+  assert.equal(statusEl.textContent, "Connecting ACP…");
+  ta.value = "first prompt";
+  form.requestSubmit();
+  assert.equal(statusEl.textContent, "Sending…");
+  releaseWarm();
+  await app.flushMicrotasks();
+  assert.equal(statusEl.textContent, "Sending…", "late ACP warm must not overwrite Sending… status");
+
+  ta.value = "follow-up already being typed";
+  ta.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  releaseSend();
+  await app.flushMicrotasks();
+  assert.equal(ta.value, "follow-up already being typed", "newer draft typed while sending must not be wiped");
+
+  // 3. Switching a focused session to readOnly blurs before disabling and exits insert mode.
+  ta.focus();
+  assert.equal(app.getState().mode, "insert");
+  g.sessions[0].controlMode = "readOnly";
+  vm.runInContext("render()", app.page);
+  assert.equal(ta.disabled, true);
+  assert.equal(app.getState().mode, "normal");
+});
+
+test("review verdict retries keep idempotency id, advance cursor durably, expose note buttons, and emit info notices", async () => {
+  const seenIds: string[] = [];
+  let verdictAttempt = 0;
+  const g = sampleGraph();
+  const makeReview = () => ({
+    state: "ready",
+    scope: { basis: "sessionStart", branch: "feat/wal", head: "abcdef1", worktree: "/repo" },
+    plan: { range: { kind: "session" }, pass: { kind: "full" }, files: [], dirs: [], only: [], exclude: [] },
+    files: [
+      {
+        path: "src/lib.rs",
+        owner: { kind: "session", session: "s1" },
+        blocks: [
+          { hash: "h1", startLine: 0, endLine: 4, kind: "function", change: "modified", text: "fn a() {}", said: null },
+          { hash: "h2", startLine: 10, endLine: 14, kind: "function", change: "modified", text: "fn b() {}", said: null },
+        ],
+      },
+    ],
+  });
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url.includes("/review")) return { ok: true, status: 200, json: async () => makeReview() };
+      if (url.includes("/leverage")) return { ok: true, status: 200, json: async () => ({ state: "unread", models: [] }) };
+      if (url === "/api/actions") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.type === "reviewMark") {
+          verdictAttempt += 1;
+          seenIds.push(body.id);
+          if (verdictAttempt === 1) {
+            throw new Error("offline");
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, feedback: { state: "none" } }) };
+        }
+        if (body.type === "leverageRead") {
+          return { ok: true, status: 200, json: async () => ({ ok: true, asked: "reading" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  vm.runInContext('showSlotTab("review")', app.page);
+  await app.flushMicrotasks();
+  vm.runInContext('giveReviewVerdict("comment")', app.page);
+  const noteInput = app.doc.querySelector(".review-note-text")!;
+  noteInput.value = "needs bounds check";
+  noteInput.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  const submitBtn = app.doc.querySelectorAll(".review-note button").find((b) => b.textContent === "Comment")!;
+  assert.ok(submitBtn, "review note form must expose explicit submit button");
+
+  // First attempt fails (unreachable); retry reuses exact same idempotency UUID and advances cursor with moved=true.
+  submitBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(seenIds.length, 1);
+  app.doc.querySelectorAll(".review-note button").find((b) => b.textContent === "Comment")!.click();
+  await app.flushMicrotasks();
+  assert.equal(seenIds.length, 2);
+  assert.equal(seenIds[0], seenIds[1], "retry of same review note must keep stable idempotency id");
+  assert.equal(vm.runInContext("paneReview.moved", app.page), true, "advancing after verdict must set moved=true");
+
+  // Benign leverageRead response ("reading") emits info notice, not error alert.
+  await vm.runInContext('askLeverageReading({ type: "session", id: "s1", scope: "live" }, false)', app.page);
+  const noticeItem = app.doc.querySelector("#notice .notice-item")!;
+  assert.ok(noticeItem && noticeItem.textContent.includes("readers are at it already"));
+  assert.equal(noticeItem.classList.contains("is-error"), false);
+  assert.equal(noticeItem.getAttribute("role"), "status");
+});
+
+test("rail navigation updates point in place, inbox/history/link/lease/cards handle keyboard and scope contracts", async () => {
+  const actions: Array<Record<string, unknown>> = [];
+  const g = sampleGraph({
+    leaseError: "tmux socket missing",
+    inbox: [
+      {
+        key: "session:s1",
+        kind: "agentWaiting",
+        severity: "medium",
+        title: "Primary waiting",
+        detail: "needs reply",
+        targetUri: "session:s1",
+        sessionId: "s1",
+        stateDigest: "d1",
+      },
+    ],
+  });
+  const historyData = {
+    sessions: [
+      {
+        ...g.sessions[0],
+        id: "h1",
+        title: "Archived session",
+        controlMode: "readOnly",
+      },
+    ],
+    objects: [],
+    edges: [],
+  };
+  const app = await bootApp({
+    fetchImpl: async (url, init) => {
+      if (url === "/api/config") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            bindings: { preset: "ijkl", normal: {}, leader: {} },
+          }),
+        };
+      }
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => g };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => historyData };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/actions") {
+        actions.push(JSON.parse(String(init?.body ?? "{}")));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // 1. Dismissing a lease error notice keeps it dismissed across unchanged graph renders.
+  const leaseClose = app.doc.querySelector('#notice [data-notice="lease"] .notice-close')!;
+  assert.ok(leaseClose);
+  leaseClose.click();
+  assert.equal(app.doc.querySelector('#notice [data-notice="lease"]'), null);
+  vm.runInContext("render()", app.page);
+  assert.equal(app.doc.querySelector('#notice [data-notice="lease"]'), null, "dismissed lease error must stay dismissed");
+
+  // 2. movePoint updates .is-point in place without replacing rail DOM nodes.
+  const firstRow = app.doc.getElementById("rail-list")!.children[0];
+  const secondRow = app.doc.getElementById("rail-list")!.children[1];
+  vm.runInContext("movePoint(1)", app.page);
+  assert.ok(app.doc.getElementById("rail-list")!.children[0] === firstRow);
+  assert.equal(firstRow.classList.contains("is-point"), false);
+  assert.equal(secondRow.classList.contains("is-point"), true);
+
+  // 3. openInboxEntry for non-review items resets slot.tab from review back to chat.
+  app.getState().slot.tab = "review";
+  vm.runInContext('openInboxEntry(state.graph.inbox[0])', app.page);
+  assert.equal(app.getState().slot.tab, "chat");
+
+  // 4. openActOnUri on closed history session omits live-only actions (watch, fork, move, link).
+  await vm.runInContext("loadHistory()", app.page);
+  vm.runInContext('openActOnUri("history:h1")', app.page);
+  const actKeys = app.getState().pickerAll.map((a: { key: string }) => a.key);
+  assert.ok(actKeys.includes("Enter") && actKeys.includes("e"));
+  assert.equal(actKeys.includes("w"), false);
+  assert.equal(actKeys.includes("f"), false);
+  assert.equal(actKeys.includes("m"), false);
+  vm.runInContext("closePicker()", app.page);
+
+  // 5. Link sheet supports ArrowDown selection among candidates.
+  vm.runInContext('openLinkNodesSheet("session:s1")', app.page);
+  const linkInput = app.doc.querySelector("#sheet-modal textarea")!;
+  app.fireKey(linkInput, "ArrowDown");
+  app.fireKey(linkInput, "Enter");
+  await app.flushMicrotasks();
+  const linkCall = actions.find((a) => a.type === "linkNodes");
+  assert.ok(linkCall && typeof linkCall.b === "string" && linkCall.b.includes(":"), "ArrowDown + Enter must link chosen candidate");
+
+  // 6. Clickable entity cards activate via keyboard Enter, ignoring Enter from nested buttons.
+  vm.runInContext('openTarget({ type: "workstream", id: "ws-1", scope: "live" })', app.page);
+  const card = app.doc.querySelector("#slot-0 .entity-card.is-clickable")!;
+  assert.equal(card.getAttribute("tabindex"), "0");
+  assert.equal(card.getAttribute("role"), "button");
+  const nestedBtn = card.querySelector("button");
+  if (nestedBtn) {
+    app.fireKey(nestedBtn, "Enter");
+    assert.equal(app.getState().slot.target.type, "workstream", "Enter on nested pill must not trigger card handler");
+  }
+  app.fireKey(card, "Enter");
+  assert.equal(app.getState().slot.target.type, "session");
 });
