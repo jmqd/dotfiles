@@ -596,6 +596,7 @@ pub struct Snapshot {
 struct CachedHead {
     modified: SystemTime,
     size: u64,
+    sidecar: Option<(SystemTime, u64)>,
     head: Option<Head>,
 }
 
@@ -679,6 +680,9 @@ pub struct Engine {
     heads: HashMap<PathBuf, CachedHead>,
     transcripts: HashMap<PathBuf, Loaded>,
     resolutions: HashMap<ObjectKey, (i64, Resolution)>,
+    /// Opaque `ObjectKey::id()` -> `ObjectKey` index for O(1) resolution
+    /// lookups.
+    resolution_ids: HashMap<String, ObjectKey>,
     worktrees: worktree::Cache,
     /// Branch each session was last seen on, by session id.
     branches: HashMap<String, String>,
@@ -716,7 +720,11 @@ pub struct Engine {
     pub(crate) triage_states: BTreeMap<String, TriageRecord>,
     pub(crate) watches: BTreeMap<String, Watch>,
     pub(crate) watch_events: Vec<WatchEvent>,
-    watches_in_flight: HashSet<String>,
+    /// Watch id -> generation of its in-flight evaluation task.
+    watches_in_flight: HashMap<String, u64>,
+    /// Watch id -> monotonic generation bumped on create/patch/delete.
+    watch_generations: HashMap<String, u64>,
+    next_watch_gen: u64,
     watched_open_ttl: i64,
     last_workstreams: Vec<WorkstreamView>,
     links: Option<Arc<Links>>,
@@ -731,16 +739,18 @@ pub struct Engine {
     fingerprint: String,
     marked: Marked,
     /// Replies the build under way needed and has yet to mark as used.
-    replies_used: Vec<String>,
+    replies_used: HashSet<String>,
     pub(crate) reviews: ReviewQueue,
     pruned: Option<Instant>,
-    /// Cached output of the last full refresh so HTTP mutations can republish
-    /// immediately without blocking on subprocesses, network, or disk scans.
+    /// Cached raw OS discovery of the last full refresh (before overlaying
+    /// ACP-hosted sessions) so `refresh_cached` can re-apply current hosted
+    /// state without turning closed ACP sessions into phantom live sessions.
     last_discovered: Option<(Vec<Discovered>, Option<String>)>,
     last_terminals: Vec<HashMap<PathBuf, String>>,
     last_assembled_meta: HashMap<String, CachedSessionMeta>,
     last_extra_worktrees: Vec<Worktree>,
     last_artifacts: BTreeMap<String, ArtifactView>,
+    artifact_titles: artifact::TitleCache,
     last_canon: HashMap<String, PathBuf>,
 }
 
@@ -797,6 +807,7 @@ impl Engine {
             heads: HashMap::new(),
             transcripts: HashMap::new(),
             resolutions: HashMap::new(),
+            resolution_ids: HashMap::new(),
             worktrees: worktree::Cache::default(),
             branches: HashMap::new(),
             branch_prs: HashMap::new(),
@@ -822,7 +833,9 @@ impl Engine {
             triage_states: BTreeMap::new(),
             watches: BTreeMap::new(),
             watch_events: Vec::new(),
-            watches_in_flight: HashSet::new(),
+            watches_in_flight: HashMap::new(),
+            watch_generations: HashMap::new(),
+            next_watch_gen: 0,
             watched_open_ttl: 30,
             last_workstreams: Vec::new(),
             links: None,
@@ -831,7 +844,7 @@ impl Engine {
             version: 0,
             fingerprint: String::new(),
             marked: Marked::default(),
-            replies_used: Vec::new(),
+            replies_used: HashSet::new(),
             reviews,
             pruned: None,
             last_discovered: None,
@@ -839,6 +852,7 @@ impl Engine {
             last_assembled_meta: HashMap::new(),
             last_extra_worktrees: Vec::new(),
             last_artifacts: BTreeMap::new(),
+            artifact_titles: artifact::TitleCache::new(),
             last_canon: HashMap::new(),
         };
         engine.load().await?;
@@ -854,15 +868,29 @@ impl Engine {
         self.watched_open_ttl = secs.clamp(1, OPEN_TTL);
     }
 
+    fn insert_resolution(&mut self, key: ObjectKey, fetched_at: i64, resolution: Resolution) {
+        self.resolution_ids.insert(key.id(), key.clone());
+        self.resolutions.insert(key, (fetched_at, resolution));
+    }
+
+    fn bump_watch_generation(&mut self, watch_id: &str) -> u64 {
+        self.next_watch_gen += 1;
+        let generation = self.next_watch_gen;
+        self.watch_generations
+            .insert(watch_id.to_owned(), generation);
+        self.watches_in_flight.remove(watch_id);
+        generation
+    }
+
     /// Reads the stored lookups, branches and replies that builds work from.
     async fn load(&mut self) -> Result<(), store::Error> {
-        self.resolutions = self
-            .store
-            .resolutions()
-            .await?
-            .into_iter()
-            .map(|stored| (stored.key, (stored.fetched_at, stored.resolution)))
-            .collect();
+        self.resolutions.clear();
+        self.resolution_ids.clear();
+
+        for stored in self.store.resolutions().await? {
+            self.insert_resolution(stored.key, stored.fetched_at, stored.resolution);
+        }
+
         self.branches = self.store.branches().await?.into_iter().collect();
         self.replies = self.store.replies().await?.into_iter().collect();
         self.pinned = self.store.pinned_edges().await?;
@@ -950,13 +978,15 @@ impl Engine {
         pins: &[(String, String, Option<String>)],
     ) -> Result<Vec<String>, String> {
         let mut ids = Vec::with_capacity(pins.len());
+        let mut edges = Vec::with_capacity(pins.len());
         let now = unix_seconds();
         for (session_id, target, note) in pins {
             let Ok((key, hint)) = actions::parse_pin_target(target) else {
                 continue;
             };
-            let id = key.id();
-            let edge = PinnedEdge {
+
+            ids.push(key.id());
+            edges.push(PinnedEdge {
                 session_id: session_id.clone(),
                 key,
                 hint,
@@ -964,16 +994,20 @@ impl Engine {
                     .as_deref()
                     .map(|n| n.trim().to_owned())
                     .filter(|n| !n.is_empty()),
-            };
-            self.store
-                .put_pinned_edge(&edge, now)
-                .await
-                .map_err(|e| e.to_string())?;
+            });
+        }
+
+        self.store
+            .put_pinned_edges(&edges, now)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        for edge in edges {
             self.pinned
                 .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
             self.pinned.push(edge);
-            ids.push(id);
         }
+
         Ok(ids)
     }
 
@@ -991,41 +1025,26 @@ impl Engine {
         if a_uri == b_uri {
             return Err("cannot link a node to itself".into());
         }
+
         // If linking a session to an object (by URL, owner/repo#N, or object:<id>),
         // also record a `pinned_edges` row so it behaves as a first-class Pinned edge.
-        if let Some(sid) = a_uri.strip_prefix("session:") {
-            if let Some((key, hint)) = b_pin.clone() {
-                let edge = PinnedEdge {
-                    session_id: sid.to_owned(),
-                    key,
-                    hint,
-                    note: norm_note.clone(),
-                };
-                self.store
-                    .put_pinned_edge(&edge, unix_seconds())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                self.pinned
-                    .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
-                self.pinned.push(edge);
-            }
-        } else if let Some(sid) = b_uri.strip_prefix("session:")
-            && let Some((key, hint)) = a_pin.clone()
-        {
-            let edge = PinnedEdge {
+        let pin_edge = if let Some(sid) = a_uri.strip_prefix("session:") {
+            b_pin.map(|(key, hint)| PinnedEdge {
                 session_id: sid.to_owned(),
                 key,
                 hint,
                 note: norm_note.clone(),
-            };
-            self.store
-                .put_pinned_edge(&edge, unix_seconds())
-                .await
-                .map_err(|e| e.to_string())?;
-            self.pinned
-                .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
-            self.pinned.push(edge);
-        }
+            })
+        } else if let Some(sid) = b_uri.strip_prefix("session:") {
+            a_pin.map(|(key, hint)| PinnedEdge {
+                session_id: sid.to_owned(),
+                key,
+                hint,
+                note: norm_note.clone(),
+            })
+        } else {
+            None
+        };
 
         let now = unix_seconds();
         let (first, second) = if a_uri <= b_uri {
@@ -1034,41 +1053,76 @@ impl Engine {
             (b_uri.clone(), a_uri.clone())
         };
         self.store
-            .put_node_edge(&first, &second, "linked", norm_note.as_deref(), now)
+            .put_node_edge_and_pin(
+                &first,
+                &second,
+                "linked",
+                norm_note.as_deref(),
+                pin_edge.as_ref(),
+                now,
+            )
             .await
             .map_err(|e| e.to_string())?;
+
+        if let Some(mut edge) = pin_edge {
+            let prev_note = self
+                .pinned
+                .iter()
+                .find(|p| p.session_id == edge.session_id && p.key == edge.key)
+                .and_then(|p| p.note.clone());
+
+            if edge.note.is_none() {
+                edge.note = prev_note;
+            }
+
+            self.pinned
+                .retain(|p| !(p.session_id == edge.session_id && p.key == edge.key));
+            self.pinned.push(edge);
+        }
+
+        let prev_edge_note = self
+            .node_edges
+            .iter()
+            .find(|e| e.a_uri == first && e.b_uri == second && e.kind == "linked")
+            .and_then(|e| e.note.clone());
+        let effective_note = norm_note.or(prev_edge_note);
         self.node_edges
             .retain(|e| !(e.a_uri == first && e.b_uri == second && e.kind == "linked"));
         self.node_edges.push(NodeEdgeRecord {
             a_uri: first,
             b_uri: second,
             kind: "linked".to_owned(),
-            note: norm_note,
+            note: effective_note,
             created_at: now,
         });
         Ok((a_uri, b_uri))
     }
 
     pub async fn unlink_nodes(&mut self, a: &str, b: &str) -> Result<bool, String> {
-        let a_trimmed = a.trim();
-        let b_trimmed = b.trim();
+        let a_norm = self
+            .normalize_link_endpoint(a)
+            .map(|(uri, _)| uri)
+            .unwrap_or_else(|_| a.trim().to_owned());
+        let b_norm = self
+            .normalize_link_endpoint(b)
+            .map(|(uri, _)| uri)
+            .unwrap_or_else(|_| b.trim().to_owned());
         let mut removed = self
             .store
-            .delete_node_edge(a_trimmed, b_trimmed)
+            .delete_node_edge(&a_norm, &b_norm)
             .await
             .map_err(|e| e.to_string())?;
         self.node_edges.retain(|e| {
-            !((e.a_uri == a_trimmed && e.b_uri == b_trimmed)
-                || (e.a_uri == b_trimmed && e.b_uri == a_trimmed))
+            !((e.a_uri == a_norm && e.b_uri == b_norm) || (e.a_uri == b_norm && e.b_uri == a_norm))
         });
         if let (Some(sid), Some(oid)) = (
-            a_trimmed.strip_prefix("session:"),
-            b_trimmed.strip_prefix("object:"),
+            a_norm.strip_prefix("session:"),
+            b_norm.strip_prefix("object:"),
         ) {
             removed |= self.unpin_object(sid, oid).await?;
         } else if let (Some(sid), Some(oid)) = (
-            b_trimmed.strip_prefix("session:"),
-            a_trimmed.strip_prefix("object:"),
+            b_norm.strip_prefix("session:"),
+            a_norm.strip_prefix("object:"),
         ) {
             removed |= self.unpin_object(sid, oid).await?;
         }
@@ -1082,9 +1136,8 @@ impl Engine {
         }
         if let Some(oid) = trimmed.strip_prefix("object:") {
             let key = self
-                .resolutions
-                .keys()
-                .find(|k| k.id() == oid)
+                .resolution_ids
+                .get(oid)
                 .cloned()
                 .or_else(|| {
                     self.pinned
@@ -1137,11 +1190,18 @@ impl Engine {
         };
         let removed = self
             .store
-            .delete_pinned_edge(session_id, &key)
+            .delete_pinned_edge_and_link(session_id, &key)
             .await
             .map_err(|e| e.to_string())?;
         self.pinned
             .retain(|p| !(p.session_id == session_id && p.key == key));
+        let session_uri = format!("session:{session_id}");
+        let object_uri = format!("object:{}", key.id());
+        self.node_edges.retain(|e| {
+            !((e.a_uri == session_uri && e.b_uri == object_uri)
+                || (e.a_uri == object_uri && e.b_uri == session_uri))
+        });
+
         Ok(removed)
     }
 
@@ -1215,10 +1275,22 @@ impl Engine {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                format!(
-                    "proj-{}",
-                    hex(&Sha256::digest(format!("{trimmed}:{now}").as_bytes())[..4])
-                )
+                let mut nonce = 0u64;
+
+                loop {
+                    let seed = if nonce == 0 {
+                        format!("{trimmed}:{now}")
+                    } else {
+                        format!("{trimmed}:{now}:{nonce}")
+                    };
+                    let candidate = format!("proj-{}", hex(&Sha256::digest(seed.as_bytes())[..4]));
+
+                    if !self.projects.contains_key(&candidate) {
+                        break candidate;
+                    }
+
+                    nonce += 1;
+                }
             });
         let created_at = self.projects.get(&pid).map_or(now, |p| p.created_at);
         let record = ProjectRecord {
@@ -1276,11 +1348,23 @@ impl Engine {
             .and_then(|wid| self.last_workstreams.iter().find(|w| w.id == wid).cloned());
 
         let wid = requested_id.unwrap_or_else(|| {
-            let seed = name.as_deref().unwrap_or("workstream");
-            format!(
-                "ws-{}",
-                hex(&Sha256::digest(format!("{seed}:{now}").as_bytes())[..4])
-            )
+            let seed_name = name.as_deref().unwrap_or("workstream");
+            let mut nonce = 0u64;
+
+            loop {
+                let seed = if nonce == 0 {
+                    format!("{seed_name}:{now}")
+                } else {
+                    format!("{seed_name}:{now}:{nonce}")
+                };
+                let candidate = format!("ws-{}", hex(&Sha256::digest(seed.as_bytes())[..4]));
+
+                if !self.durable_workstreams.contains_key(&candidate) {
+                    break candidate;
+                }
+
+                nonce += 1;
+            }
         });
 
         let final_name = name
@@ -1326,14 +1410,19 @@ impl Engine {
         if existing.is_none()
             && let Some(inf) = inferred
         {
-            for sid in inf.sessions {
-                if !self.workstream_sessions.contains_key(&sid) {
-                    self.store
-                        .put_workstream_session(&sid, Some(&wid), now)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    self.workstream_sessions.insert(sid, wid.clone());
-                }
+            let to_add: Vec<String> = inf
+                .sessions
+                .into_iter()
+                .filter(|sid| !self.workstream_sessions.contains_key(sid))
+                .collect();
+            let refs: Vec<&str> = to_add.iter().map(String::as_str).collect();
+            self.store
+                .put_workstream_sessions(&refs, Some(&wid), now)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            for sid in to_add {
+                self.workstream_sessions.insert(sid, wid.clone());
             }
         }
         Ok(wid)
@@ -1371,15 +1460,17 @@ impl Engine {
             }
         }
         let now = unix_seconds();
-        for sid in sessions {
-            let sid = sid.trim();
-            if sid.is_empty() {
-                continue;
-            }
-            self.store
-                .put_workstream_session(sid, target.as_deref(), now)
-                .await
-                .map_err(|e| e.to_string())?;
+        let trimmed: Vec<&str> = sessions
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.store
+            .put_workstream_sessions(&trimmed, target.as_deref(), now)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        for sid in trimmed {
             match &target {
                 Some(wid) => {
                     self.workstream_sessions.insert(sid.to_owned(), wid.clone());
@@ -1398,33 +1489,37 @@ impl Engine {
         disposition: Option<TriageDisposition>,
     ) -> Result<(), String> {
         let now = unix_seconds();
+        let mut puts = Vec::new();
+        let mut deletes = Vec::new();
+
         for (item_key, state_digest) in items {
             if item_key.trim().is_empty() {
                 continue;
             }
             match disposition {
-                Some(disp) => {
-                    let rec = TriageRecord {
-                        item_key: item_key.clone(),
-                        disposition: disp,
-                        state_digest: state_digest.clone(),
-                        updated_at: now,
-                    };
-                    self.store
-                        .put_triage_state(&rec)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    self.triage_states.insert(item_key.clone(), rec);
-                }
-                None => {
-                    self.store
-                        .delete_triage_state(item_key)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    self.triage_states.remove(item_key);
-                }
+                Some(disp) => puts.push(TriageRecord {
+                    item_key: item_key.clone(),
+                    disposition: disp,
+                    state_digest: state_digest.clone(),
+                    updated_at: now,
+                }),
+                None => deletes.push(item_key.as_str()),
             }
         }
+
+        self.store
+            .put_triage_states_batch(&puts, &deletes)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        for rec in puts {
+            self.triage_states.insert(rec.item_key.clone(), rec);
+        }
+
+        for key in deletes {
+            self.triage_states.remove(key);
+        }
+
         Ok(())
     }
 
@@ -1447,13 +1542,18 @@ impl Engine {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                format!(
-                    "watch-{}",
-                    hex(&Sha256::digest(
-                        format!("{target_session}:{raw_text}:{now}:{}", self.watches.len())
-                            .as_bytes()
-                    )[..4])
-                )
+                let mut nonce = self.watches.len() as u64;
+
+                loop {
+                    let seed = format!("{target_session}:{raw_text}:{now}:{nonce}");
+                    let candidate = format!("watch-{}", hex(&Sha256::digest(seed.as_bytes())[..4]));
+
+                    if !self.watches.contains_key(&candidate) {
+                        break candidate;
+                    }
+
+                    nonce += 1;
+                }
             });
         let last_eval = if evaluate_now {
             None
@@ -1483,6 +1583,7 @@ impl Engine {
             .put_raw_watch(&wid, &raw, watch.created_at, watch.updated_at)
             .await
             .map_err(|e| e.to_string())?;
+        self.bump_watch_generation(&wid);
         self.watches.insert(wid, watch.clone());
         Ok(watch)
     }
@@ -1500,15 +1601,27 @@ impl Engine {
             return Err(format!("unknown watch {id}"));
         };
         let now = unix_seconds();
+        let was_recompiled = recompiled.is_some();
+
         if let Some((raw_text, trigger)) = recompiled {
             watch.raw_text = raw_text;
             watch.trigger = trigger;
+
+            if !evaluate_now {
+                watch.baseline_fingerprint = current_fingerprint.clone();
+                watch.last_evaluated_fingerprint = current_fingerprint.clone();
+                watch.last_fired_fingerprint = None;
+            }
         }
         if let Some(rep) = repeat {
             watch.repeat = rep;
         }
         if let Some(st) = status {
-            if st == WatchStatus::Active && watch.status != WatchStatus::Active && !evaluate_now {
+            if st == WatchStatus::Active
+                && watch.status != WatchStatus::Active
+                && !evaluate_now
+                && !was_recompiled
+            {
                 watch.last_evaluated_fingerprint = current_fingerprint;
                 watch.last_fired_fingerprint = None;
             }
@@ -1526,6 +1639,7 @@ impl Engine {
             .put_raw_watch(&watch.id, &raw, watch.created_at, watch.updated_at)
             .await
             .map_err(|e| e.to_string())?;
+        self.bump_watch_generation(&watch.id);
         self.watches.insert(watch.id.clone(), watch.clone());
         Ok(watch)
     }
@@ -1537,7 +1651,8 @@ impl Engine {
             .await
             .map_err(|e| e.to_string())?;
         self.watches.remove(id);
-        self.watches_in_flight.remove(id);
+        self.bump_watch_generation(id);
+        self.watch_generations.remove(id);
         self.watch_events.retain(|ev| ev.watch_id != id);
         Ok(removed)
     }
@@ -1546,10 +1661,10 @@ impl Engine {
         // Age cached resolutions (`fetched_at = 0`) instead of deleting them,
         // so existing titles/CI stay visible while the next GitHub fetch runs.
         if let Some(oid) = subject_uri.and_then(|u| u.strip_prefix("object:")) {
-            for (k, (fetched_at, _)) in &mut self.resolutions {
-                if k.id() == oid {
-                    *fetched_at = 0;
-                }
+            if let Some(key) = self.resolution_ids.get(oid).cloned()
+                && let Some((fetched_at, _)) = self.resolutions.get_mut(&key)
+            {
+                *fetched_at = 0;
             }
         } else {
             for (fetched_at, res) in self.resolutions.values_mut() {
@@ -1579,7 +1694,9 @@ impl Engine {
             if due.len() >= limit {
                 break;
             }
-            if watch.status != WatchStatus::Active || self.watches_in_flight.contains(&watch.id) {
+
+            if watch.status != WatchStatus::Active || self.watches_in_flight.contains_key(&watch.id)
+            {
                 continue;
             }
             let (state_text, fp) = watch::scope_snapshot_and_fingerprint(watch, snapshot);
@@ -1591,11 +1708,14 @@ impl Engine {
             {
                 continue;
             }
-            self.watches_in_flight.insert(watch.id.clone());
+
+            let generation = self.watch_generations.get(&watch.id).copied().unwrap_or(0);
+            self.watches_in_flight.insert(watch.id.clone(), generation);
             due.push(DueWatchEval {
                 watch: watch.clone(),
                 fingerprint: fp,
                 state_text,
+                generation,
             });
         }
         due
@@ -1605,7 +1725,20 @@ impl Engine {
         &mut self,
         finished: WatchEvalFinished,
     ) -> Result<bool, String> {
-        self.watches_in_flight.remove(&finished.watch_id);
+        if self.watches_in_flight.get(&finished.watch_id).copied() == Some(finished.generation) {
+            self.watches_in_flight.remove(&finished.watch_id);
+        }
+
+        let current_gen = self
+            .watch_generations
+            .get(&finished.watch_id)
+            .copied()
+            .unwrap_or(0);
+
+        if finished.generation != current_gen {
+            return Ok(false);
+        }
+
         let WatchEvalResult::Evaluated { outcome, delivery } = finished.result else {
             return Ok(false);
         };
@@ -1626,6 +1759,8 @@ impl Engine {
         watch.last_evaluated_fingerprint = Some(finished.fingerprint.clone());
         watch.last_reason = Some(outcome.reason.clone());
         watch.updated_at = now;
+
+        let mut new_event: Option<(WatchEvent, String)> = None;
 
         if outcome.triggered
             && let Some(delivery_result) = delivery
@@ -1653,7 +1788,7 @@ impl Engine {
                 Err(why) => format!("failed: {why}"),
             };
             let event = WatchEvent {
-                id: ev_id.clone(),
+                id: ev_id,
                 watch_id: watch.id.clone(),
                 target_session: watch.target_session.clone(),
                 delivered_session: delivery_result.ok(),
@@ -1663,36 +1798,56 @@ impl Engine {
                 fired_at: now,
             };
             let raw_ev = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-            self.store
-                .put_raw_watch_event(&ev_id, &watch.id, now, &raw_ev)
-                .await
-                .map_err(|e| e.to_string())?;
+            new_event = Some((event, raw_ev));
+        }
+
+        let raw_watch = serde_json::to_string(&watch).map_err(|e| e.to_string())?;
+        let ev_param = new_event
+            .as_ref()
+            .map(|(ev, raw_ev)| (ev.id.as_str(), ev.fired_at, raw_ev.as_str()));
+        self.store
+            .put_raw_watch_and_event(
+                &watch.id,
+                &raw_watch,
+                watch.created_at,
+                watch.updated_at,
+                ev_param,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some((event, _)) = new_event {
             self.watch_events.insert(0, event);
             self.watch_events.truncate(50);
         }
 
-        let raw_watch = serde_json::to_string(&watch).map_err(|e| e.to_string())?;
-        self.store
-            .put_raw_watch(&watch.id, &raw_watch, watch.created_at, watch.updated_at)
-            .await
-            .map_err(|e| e.to_string())?;
         self.watches.insert(watch.id.clone(), watch);
         Ok(true)
     }
 
     /// Notes that the build under way needed the reply to `digest`.
     pub(crate) fn uses_reply(&mut self, digest: &str) {
-        if mark_due(self.marked.replies.get(digest), unix_seconds()) {
-            self.replies_used.push(digest.to_owned());
+        if self.replies.contains_key(digest)
+            && mark_due(self.marked.replies.get(digest), unix_seconds())
+        {
+            self.replies_used.insert(digest.to_owned());
         }
     }
 
     /// Marks the replies a build needed. Reading them happens in code that
     /// cannot wait for the database, so they are marked after it.
     async fn mark_replies(&mut self) -> Result<(), store::Error> {
+        let digests = std::mem::take(&mut self.replies_used);
+
+        if digests.is_empty() {
+            return Ok(());
+        }
+
         let now = unix_seconds();
-        for digest in std::mem::take(&mut self.replies_used) {
-            self.store.mark_used(Used::Reply(&digest), now).await?;
+        let batch: Vec<Used<'_>> = digests.iter().map(|d| Used::Reply(d.as_str())).collect();
+        self.store.mark_used_batch(&batch, now).await?;
+
+        for digest in digests {
             self.marked.replies.insert(digest, now);
         }
         Ok(())
@@ -1704,7 +1859,7 @@ impl Engine {
         if self.pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
             return Ok(());
         }
-        self.pruned = Some(Instant::now());
+
         // History shows a closed session for its whole window without
         // marking anything until the list is opened.
         let kept = (RETENTION + self.cfg.history).as_secs() as i64;
@@ -1713,13 +1868,73 @@ impl Engine {
             .map(|session| session.head.header.id.as_str())
             .collect();
         let pruned = self.store.prune(unix_seconds() - kept, &existing).await?;
+        self.pruned = Some(Instant::now());
+
         if pruned.total() > 0 {
             eprintln!(
                 "removed stale rows: {} transcripts, {} objects, {} branches, {} model replies",
                 pruned.transcripts, pruned.objects, pruned.branches, pruned.model_replies
             );
-            // What was read at start may name rows that are now gone.
-            self.load().await?;
+
+            // Reload only the tables that actually lost rows.
+            if pruned.objects > 0 {
+                self.resolutions.clear();
+                self.resolution_ids.clear();
+
+                for stored in self.store.resolutions().await? {
+                    self.insert_resolution(stored.key, stored.fetched_at, stored.resolution);
+                }
+            }
+
+            if pruned.branches > 0 {
+                self.branches = self.store.branches().await?.into_iter().collect();
+            }
+
+            if pruned.model_replies > 0 {
+                self.replies = self.store.replies().await?.into_iter().collect();
+            }
+
+            if pruned.transcripts > 0 {
+                self.pinned = self.store.pinned_edges().await?;
+                self.node_edges = self.store.node_edges().await?;
+                self.muted_overlaps = self.store.muted_overlaps().await?.into_iter().collect();
+                self.superseded = self
+                    .store
+                    .superseded_sessions()
+                    .await?
+                    .into_iter()
+                    .collect();
+                self.workstream_sessions = self
+                    .store
+                    .workstream_sessions()
+                    .await?
+                    .into_iter()
+                    .collect();
+            }
+
+            if pruned.triage_states > 0 {
+                self.triage_states = self
+                    .store
+                    .triage_states()
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.item_key.clone(), t))
+                    .collect();
+            }
+
+            if pruned.watch_events > 0 {
+                self.watch_events = self
+                    .store
+                    .raw_watch_events(50)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(_, raw)| serde_json::from_str::<WatchEvent>(&raw).ok())
+                    .collect();
+            }
+
+            if pruned.readings > 0 {
+                self.reviews.load(&self.store).await?;
+            }
         }
         // Trim in-memory caches so long-running daemons do not grow without bound.
         let mark_cutoff = unix_seconds() - kept;
@@ -1776,8 +1991,10 @@ impl Engine {
 
     /// Brings the graph of open sessions up to date and returns it.
     pub async fn refresh(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        let (sessions, lease_error) = self.discover().await;
-        self.last_discovered = Some((sessions.clone(), lease_error.clone()));
+        let (raw_sessions, lease_error) = self.discover_raw().await;
+        self.last_discovered = Some((raw_sessions.clone(), lease_error.clone()));
+        let mut sessions = raw_sessions;
+        self.apply_hosted_sessions(&mut sessions);
         let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
         let live: Vec<&Discovered> = sessions
             .iter()
@@ -1817,13 +2034,15 @@ impl Engine {
         let snapshot = self
             .build(&live, &shown, Thinking::Ask, RefreshMode::Cached)
             .await?;
+        self.replies_used.clear();
         Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
     }
 
     /// Sessions that are not open and were written within the history window,
     /// newest first. Open sessions take part only as relation targets.
     pub async fn history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
-        let (sessions, lease_error) = self.discover().await;
+        let (mut sessions, lease_error) = self.discover_raw().await;
+        self.apply_hosted_sessions(&mut sessions);
         let participants: Vec<&Discovered> = sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Live || self.in_history(s))
@@ -1867,11 +2086,21 @@ impl Engine {
         let Some((sessions, _)) = &self.last_discovered else {
             return;
         };
+
+        let hosted_ids: HashSet<&str> = self
+            .hosted
+            .sessions
+            .iter()
+            .map(|s| s.session.as_str())
+            .collect();
         let open: Vec<&Discovered> = sessions
             .iter()
-            .filter(|s| s.liveness == Liveness::Live)
+            .filter(|s| {
+                s.liveness == Liveness::Live || hosted_ids.contains(s.head.header.id.as_str())
+            })
             .collect();
-        let ids: HashSet<&str> = open.iter().map(|s| s.head.header.id.as_str()).collect();
+        let mut ids: HashSet<&str> = open.iter().map(|s| s.head.header.id.as_str()).collect();
+        ids.extend(hosted_ids);
         self.last_assembled_meta
             .retain(|id, _| ids.contains(id.as_str()));
         let mut paths: HashSet<&Path> = open.iter().map(|s| s.file.path.as_path()).collect();
@@ -1967,6 +2196,66 @@ impl Engine {
             }
         }
         let discover_prs = thinking == Thinking::Ask;
+
+        if discover_prs {
+            // Ensure active watches targeting discovered or manually linked PRs
+            // (and forced `evaluate_now` invalidations) are actually polled.
+            let has_untargeted_pr_watch = self.watches.values().any(|w| {
+                w.status == WatchStatus::Active
+                    && w.trigger.subject_uri.is_none()
+                    && (w.trigger.on.contains(&WatchEventKind::PrStateChanged)
+                        || w.trigger.on.contains(&WatchEventKind::AnyGraphChange))
+            });
+
+            for watch in self.watches.values() {
+                if watch.status != WatchStatus::Active {
+                    continue;
+                }
+
+                if let Some(oid) = watch
+                    .trigger
+                    .subject_uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("object:"))
+                    && let Some(key) = self.resolution_ids.get(oid)
+                {
+                    wanted.push(key.clone());
+                }
+            }
+
+            for key in self
+                .authored_prs
+                .iter()
+                .chain(self.review_requested_prs.iter())
+            {
+                let invalidated = self
+                    .resolutions
+                    .get(key)
+                    .is_some_and(|(fetched_at, _)| *fetched_at == 0);
+
+                if has_untargeted_pr_watch || invalidated {
+                    wanted.push(key.clone());
+                }
+            }
+
+            for edge in &self.node_edges {
+                for uri in [&edge.a_uri, &edge.b_uri] {
+                    if let Some(oid) = uri.strip_prefix("object:")
+                        && let Some(key) = self.resolution_ids.get(oid)
+                    {
+                        let invalidated = self
+                            .resolutions
+                            .get(key)
+                            .is_some_and(|(fetched_at, _)| *fetched_at == 0);
+
+                        if has_untargeted_pr_watch || invalidated {
+                            wanted.push(key.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         if mode == RefreshMode::Full {
             self.resolve(wanted, wanted_branches, discover_prs).await?;
         }
@@ -2009,6 +2298,7 @@ impl Engine {
 
         // Names, topic tags, and Opus-low short summaries; and which of the
         // objects each session links strongly it is about.
+        let mut detail_cache: HashMap<ObjectKey, ObjectDetail> = HashMap::new();
         let mut narrations = Vec::new();
         for (index, (session, parts)) in participants.iter().zip(&mut assembled).enumerate() {
             let mut strong = Vec::new();
@@ -2016,14 +2306,14 @@ impl Engine {
             for (key, edge) in &parts.edges {
                 let strongly = edge.kind >= EdgeKind::Viewed;
                 if strongly || named[index].contains(key) {
-                    let detail = self.object_detail(
-                        key,
-                        hints.get(key).copied().or(edge.hint),
-                        inferences.get(key),
-                    );
-                    linked.push(Linked::of(key, edge, &detail));
+                    let hint = hints.get(key).copied().or(edge.hint);
+                    let detail = detail_cache
+                        .entry(key.clone())
+                        .or_insert_with(|| self.object_detail(key, hint, inferences.get(key)));
+                    linked.push(Linked::of(key, edge, detail));
+
                     if strongly {
-                        strong.push(detail.view.label);
+                        strong.push(detail.view.label.clone());
                     }
                 }
             }
@@ -2158,9 +2448,11 @@ impl Engine {
             for (key, edge) in parts.edges {
                 let id = key.id();
                 let hint = hints.get(&key).copied().or(edge.hint);
-                let detail = details
-                    .entry(id.clone())
-                    .or_insert_with(|| self.object_detail(&key, hint, inferences.get(&key)));
+                let detail = details.entry(id.clone()).or_insert_with(|| {
+                    detail_cache
+                        .remove(&key)
+                        .unwrap_or_else(|| self.object_detail(&key, hint, inferences.get(&key)))
+                });
                 let refs = sightings.entry(id).or_default();
                 detail.sessions.push(ObjectSession {
                     session: view.id.clone(),
@@ -2220,7 +2512,7 @@ impl Engine {
                 for uri in [&edge.a_uri, &edge.b_uri] {
                     if let Some(oid) = uri.strip_prefix("object:")
                         && !details.contains_key(oid)
-                        && let Some(key) = self.resolutions.keys().find(|k| k.id() == oid)
+                        && let Some(key) = self.resolution_ids.get(oid)
                     {
                         details.insert(
                             oid.to_owned(),
@@ -2442,17 +2734,26 @@ impl Engine {
                 let transcripts_cloned = transcripts.clone();
                 let written_cloned = written.clone();
                 let home_cloned = self.cfg.home.clone();
-                let collected = tokio::task::spawn_blocking(move || {
-                    artifact::collect_artifacts(
+                let mut title_cache = if thinking == Thinking::Ask {
+                    std::mem::take(&mut self.artifact_titles)
+                } else {
+                    self.artifact_titles.clone()
+                };
+                let (collected, updated_titles) = tokio::task::spawn_blocking(move || {
+                    let collected = artifact::collect_artifacts(
                         &views_cloned,
                         &transcripts_cloned,
                         &written_cloned,
                         &home_cloned,
-                    )
+                        &mut title_cache,
+                    );
+
+                    (collected, title_cache)
                 })
                 .await
                 .unwrap_or_default();
                 if thinking == Thinking::Ask {
+                    self.artifact_titles = updated_titles;
                     self.last_artifacts.clone_from(&collected);
                 }
                 collected
@@ -2475,38 +2776,72 @@ impl Engine {
         };
         let canon = match mode {
             RefreshMode::Full => {
-                let mut paths_to_canon: HashSet<String> = HashSet::new();
+                let mut wt_roots: Vec<PathBuf> = Vec::new();
+                let mut needed: HashSet<String> = HashSet::new();
+
                 for v in &views {
                     if let Some(ref wt) = v.worktree {
-                        paths_to_canon.insert(wt.path.clone());
+                        wt_roots.push(PathBuf::from(&wt.path));
+                        needed.insert(wt.path.clone());
                     }
                 }
                 for wt in &extra_worktrees {
-                    paths_to_canon.insert(wt.root.clone());
+                    wt_roots.push(PathBuf::from(&wt.root));
+                    needed.insert(wt.root.clone());
                 }
                 for art in artifact_nodes.values() {
-                    paths_to_canon.insert(art.path.clone());
+                    let p = Path::new(&art.path);
+
+                    if !wt_roots.iter().any(|r| p.starts_with(r)) {
+                        needed.insert(art.path.clone());
+                    }
                 }
                 for files in written.values() {
                     for abs in files {
-                        paths_to_canon.insert(abs.clone());
-                    }
-                }
-                let resolved = tokio::task::spawn_blocking(move || {
-                    let mut map = HashMap::with_capacity(paths_to_canon.len());
-                    for raw in paths_to_canon {
-                        if let Ok(canon_path) = std::fs::canonicalize(&raw) {
-                            map.insert(raw, canon_path);
+                        let p = Path::new(abs);
+
+                        if !wt_roots.iter().any(|r| p.starts_with(r)) {
+                            needed.insert(abs.clone());
                         }
                     }
-                    map
-                })
-                .await
-                .unwrap_or_default();
-                if thinking == Thinking::Ask {
-                    self.last_canon.clone_from(&resolved);
                 }
-                resolved
+
+                let mut map: HashMap<String, PathBuf> = HashMap::with_capacity(needed.len());
+                let mut missing: Vec<String> = Vec::new();
+
+                for raw in needed {
+                    if let Some(cached) = self.last_canon.get(&raw) {
+                        map.insert(raw, cached.clone());
+                    } else {
+                        missing.push(raw);
+                    }
+                }
+
+                if !missing.is_empty() {
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(missing.len());
+
+                        for raw in missing {
+                            if let Ok(canon_path) = std::fs::canonicalize(&raw) {
+                                out.push((raw, canon_path));
+                            }
+                        }
+
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    for (raw, canon_path) in resolved {
+                        map.insert(raw, canon_path);
+                    }
+                }
+
+                if thinking == Thinking::Ask {
+                    self.last_canon.clone_from(&map);
+                }
+
+                map
             }
             RefreshMode::Cached => self.last_canon.clone(),
         };
@@ -2615,7 +2950,7 @@ impl Engine {
     /// Marks ACP-hosted sessions live and adds newly spawned ACP sessions whose
     /// transcript files have not yet been flushed to disk.
     fn apply_hosted_sessions(&self, sessions: &mut Vec<Discovered>) {
-        let acp_hosted: HashMap<String, acp::AcpSessionView> = self
+        let acp_hosted: BTreeMap<String, acp::AcpSessionView> = self
             .hosted
             .sessions
             .iter()
@@ -2672,22 +3007,31 @@ impl Engine {
     }
 
     /// Lists sessions across all configured roots and queries each harness for
-    /// open sessions. A failed omp lease query leaves leased sessions with
-    /// unknown liveness and returns the reason.
-    async fn discover(&mut self) -> (Vec<Discovered>, Option<String>) {
+    /// open sessions, without overlaying ACP-hosted sessions. A failed omp
+    /// lease query leaves leased sessions with unknown liveness and returns the
+    /// reason.
+    async fn discover_raw(&mut self) -> (Vec<Discovered>, Option<String>) {
         self.hosted = self
             .acp
             .as_ref()
             .map(|hub| hub.snapshot())
             .unwrap_or_default();
         let roots = self.cfg.roots.clone();
-        let (indices, files) = tokio::task::spawn_blocking(move || {
-            let indices: Vec<RootIndex> = roots
+        let (sidecar_stamps, files) = tokio::task::spawn_blocking(move || {
+            let stamps: Vec<Option<(SystemTime, u64)>> = roots
                 .iter()
-                .map(|r| RootIndex::load(r.harness, &r.base))
+                .map(|r| {
+                    let path = match r.harness {
+                        HarnessKind::Antigravity => Some(r.base.join("history.jsonl")),
+                        HarnessKind::Gemini => Some(r.base.join("projects.json")),
+                        _ => None,
+                    }?;
+                    let meta = std::fs::metadata(path).ok()?;
+                    Some((meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+                })
                 .collect();
             let files = discover::session_files(&roots);
-            (indices, files)
+            (stamps, files)
         })
         .await
         .unwrap_or_default();
@@ -2695,51 +3039,82 @@ impl Engine {
         self.heads.retain(|path, _| present.contains(path));
         // A transcript whose file is gone is dropped by `scan`.
 
+        struct HeadToRead {
+            root_idx: usize,
+            harness: HarnessKind,
+            path: PathBuf,
+            modified: SystemTime,
+            size: u64,
+            sidecar: Option<(SystemTime, u64)>,
+        }
         // Read any uncached or modified session headers off the Tokio worker thread.
-        let mut to_read: Vec<(usize, HarnessKind, PathBuf, SystemTime, u64)> = Vec::new();
+        let mut to_read: Vec<HeadToRead> = Vec::new();
+
         for file in &files {
             let harness = self.cfg.roots[file.root].harness;
+            let sidecar = sidecar_stamps.get(file.root).copied().flatten();
             let cached = self.heads.get(&file.path);
-            let missing_sidecar_cwd =
-                matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
-                    && cached.is_some_and(|c| {
-                        c.head
+            let sidecar_changed = matches!(harness, HarnessKind::Antigravity | HarnessKind::Gemini)
+                && cached.is_some_and(|c| {
+                    c.sidecar != sidecar
+                        && c.head
                             .as_ref()
                             .is_some_and(|h| h.header.cwd.trim().is_empty())
-                    });
+                });
+
             if cached.is_none_or(|c| c.modified != file.modified || c.size != file.size)
-                || missing_sidecar_cwd
+                || sidecar_changed
             {
-                to_read.push((
-                    file.root,
+                to_read.push(HeadToRead {
+                    root_idx: file.root,
                     harness,
-                    file.path.clone(),
-                    file.modified,
-                    file.size,
-                ));
+                    path: file.path.clone(),
+                    modified: file.modified,
+                    size: file.size,
+                    sidecar,
+                });
             }
         }
         if !to_read.is_empty() {
+            let needed_roots: HashSet<usize> = to_read
+                .iter()
+                .filter(|item| {
+                    matches!(item.harness, HarnessKind::Antigravity | HarnessKind::Gemini)
+                })
+                .map(|item| item.root_idx)
+                .collect();
+            let roots_for_index = self.cfg.roots.clone();
             let loaded_heads = tokio::task::spawn_blocking(move || {
+                let mut indices: HashMap<usize, RootIndex> = HashMap::new();
+
+                for root_idx in needed_roots {
+                    if let Some(root) = roots_for_index.get(root_idx) {
+                        indices.insert(root_idx, RootIndex::load(root.harness, &root.base));
+                    }
+                }
+
+                let empty_index = RootIndex::default();
+
                 to_read
                     .into_iter()
-                    .map(|(root_idx, harness, path, modified, size)| {
-                        let head = match discover::read_head_for(harness, &path, &indices[root_idx])
-                        {
-                            Ok(head) => head,
+                    .filter_map(|item| {
+                        let index = indices.get(&item.root_idx).unwrap_or(&empty_index);
+
+                        match discover::read_head_for(item.harness, &item.path, index) {
+                            Ok(head) => Some((
+                                item.path,
+                                CachedHead {
+                                    modified: item.modified,
+                                    size: item.size,
+                                    sidecar: item.sidecar,
+                                    head,
+                                },
+                            )),
                             Err(err) => {
-                                eprintln!("cannot read {}: {err}", path.display());
+                                eprintln!("cannot read {}: {err}", item.path.display());
                                 None
                             }
-                        };
-                        (
-                            path,
-                            CachedHead {
-                                modified,
-                                size,
-                                head,
-                            },
-                        )
+                        }
                     })
                     .collect::<Vec<_>>()
             })
@@ -2867,42 +3242,31 @@ impl Engine {
             tokio::join!(omp_fut, claude_fut, agy_fut, transcript_lsof_fut);
         let lease_error = held.as_ref().err().cloned();
 
-        let acp_hosted: HashSet<&str> = self
-            .hosted
-            .sessions
-            .iter()
-            .map(|s| s.session.as_str())
-            .collect();
-
-        let mut sessions: Vec<Discovered> = by_id
+        let sessions: Vec<Discovered> = by_id
             .into_iter()
             .map(|(id, (file, head))| {
                 let root = &self.cfg.roots[file.root];
-                let liveness = if acp_hosted.contains(id.as_str()) {
-                    Liveness::Live
-                } else {
-                    match root.harness {
-                        HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
-                            (Ok(held), true) if held.contains(&id) => Liveness::Live,
-                            (Ok(_), true) => Liveness::NotLive,
-                            (Err(_), true) | (_, false) => Liveness::Unknown,
-                        },
-                        HarnessKind::Claude => match &claude_live {
-                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                let liveness = match root.harness {
+                    HarnessKind::Omp | HarnessKind::Pi => match (&held, root.leased) {
+                        (Ok(held), true) if held.contains(&id) => Liveness::Live,
+                        (Ok(_), true) => Liveness::NotLive,
+                        (Err(_), true) | (_, false) => Liveness::Unknown,
+                    },
+                    HarnessKind::Claude => match &claude_live {
+                        Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                        Some(Ok(_)) => Liveness::NotLive,
+                        Some(Err(_)) | None => Liveness::Unknown,
+                    },
+                    HarnessKind::Antigravity => match &agy_live_ids {
+                        Some(Ok(live)) if live.contains(&id) => Liveness::Live,
+                        Some(Ok(_)) => Liveness::NotLive,
+                        Some(Err(_)) | None => Liveness::Unknown,
+                    },
+                    HarnessKind::Codex | HarnessKind::Gemini => {
+                        match open_transcript_paths.get(&file.root) {
+                            Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
                             Some(Ok(_)) => Liveness::NotLive,
                             Some(Err(_)) | None => Liveness::Unknown,
-                        },
-                        HarnessKind::Antigravity => match &agy_live_ids {
-                            Some(Ok(live)) if live.contains(&id) => Liveness::Live,
-                            Some(Ok(_)) => Liveness::NotLive,
-                            Some(Err(_)) | None => Liveness::Unknown,
-                        },
-                        HarnessKind::Codex | HarnessKind::Gemini => {
-                            match open_transcript_paths.get(&file.root) {
-                                Some(Ok(open)) if open.contains(&file.path) => Liveness::Live,
-                                Some(Ok(_)) => Liveness::NotLive,
-                                Some(Err(_)) | None => Liveness::Unknown,
-                            }
                         }
                     }
                 };
@@ -2914,7 +3278,6 @@ impl Engine {
             })
             .collect();
 
-        self.apply_hosted_sessions(&mut sessions);
         (sessions, lease_error)
     }
 
@@ -2953,11 +3316,20 @@ impl Engine {
                     repository.as_deref(),
                     &header.cwd,
                     true,
+                    Some((session.file.modified, session.file.size)),
                 )
                 .await?;
                 for path in &subagents {
-                    self.scan(harness, path, id, repository.as_deref(), &header.cwd, false)
-                        .await?;
+                    self.scan(
+                        harness,
+                        path,
+                        id,
+                        repository.as_deref(),
+                        &header.cwd,
+                        false,
+                        None,
+                    )
+                    .await?;
                 }
                 self.last_assembled_meta.insert(
                     id.clone(),
@@ -3042,6 +3414,10 @@ impl Engine {
 
     /// Brings one transcript's facts up to date, reading only what was
     /// appended. `session_id` is the session the transcript belongs to.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scan accepts optional pre-stat metadata from discovery to avoid redundant syscalls"
+    )]
     async fn scan(
         &mut self,
         harness: HarnessKind,
@@ -3050,61 +3426,109 @@ impl Engine {
         default_repo: Option<&str>,
         cwd: &str,
         human: bool,
+        known_meta: Option<(SystemTime, u64)>,
     ) -> Result<(), store::Error> {
-        let meta_path = path.to_path_buf();
-        let Ok(Ok(meta)) = tokio::task::spawn_blocking(move || std::fs::metadata(&meta_path)).await
-        else {
-            self.transcripts.remove(path);
-            return Ok(());
+        let (modified, size) = match known_meta {
+            Some((m, s)) => {
+                // Virtual ACP sessions have size 0 and no file on disk yet.
+                if s == 0
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".virtual"))
+                {
+                    self.transcripts.remove(path);
+                    return Ok(());
+                }
+
+                (m, s)
+            }
+            None => {
+                let meta_path = path.to_path_buf();
+
+                let Ok(Ok(meta)) =
+                    tokio::task::spawn_blocking(move || std::fs::metadata(&meta_path)).await
+                else {
+                    self.transcripts.remove(path);
+                    return Ok(());
+                };
+
+                (meta.modified().unwrap_or(UNIX_EPOCH), meta.len())
+            }
         };
         let stored_path = path.to_str();
         let now = unix_seconds();
-        if let Some(stored_path) = stored_path
-            && mark_due(self.marked.transcripts.get(path), now)
-        {
-            let used = Used::Transcript {
-                path: stored_path,
-                session_id,
-            };
-            self.store.mark_used(used, now).await?;
-            self.marked.transcripts.insert(path.to_owned(), now);
-        }
-        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+
         if self
             .transcripts
             .get(path)
-            .is_some_and(|l| l.modified == modified && l.size == meta.len())
+            .is_some_and(|l| l.modified == modified && l.size == size)
         {
+            if let Some(stored_path) = stored_path
+                && mark_due(self.marked.transcripts.get(path), now)
+            {
+                let used = Used::Transcript {
+                    path: stored_path,
+                    session_id,
+                };
+                self.store.mark_used(used, now).await?;
+                self.marked.transcripts.insert(path.to_owned(), now);
+            }
+
             return Ok(());
         }
-        let previous = match self.transcripts.remove(path) {
-            Some(loaded) => Some(loaded.facts),
+
+        let had_in_memory = self.transcripts.remove(path);
+        let (previous, had_stored) = match had_in_memory {
+            Some(loaded) => (Some(loaded), true),
             None => match stored_path {
-                Some(stored_path) => self.store.facts(stored_path).await?,
-                None => None,
+                Some(stored_path) => match self.store.facts(stored_path).await? {
+                    Some(facts) => (
+                        Some(Loaded {
+                            modified,
+                            size,
+                            facts,
+                        }),
+                        true,
+                    ),
+                    None => (None, false),
+                },
+                None => (None, false),
             },
         };
-        let before = previous.as_ref().map(|facts| facts.cursor.clone());
+        let before = previous.as_ref().map(|loaded| loaded.facts.cursor.clone());
         let scan_path = path.to_path_buf();
         let scan_repo = default_repo.map(str::to_owned);
         let scan_cwd = cwd.to_owned();
+        let prev_facts = previous.as_ref().map(|loaded| loaded.facts.clone());
         let facts = match tokio::task::spawn_blocking(move || {
             let context = Context {
                 default_repo: scan_repo.as_deref(),
                 human,
                 cwd: &scan_cwd,
             };
-            harness::scan(harness, &scan_path, previous, &context)
+
+            harness::scan(harness, &scan_path, prev_facts, &context)
         })
         .await
         {
             Ok(Ok(facts)) => facts,
             Ok(Err(err)) => {
                 eprintln!("cannot scan {}: {err}", path.display());
+
+                if let Some(loaded) = previous {
+                    self.transcripts.insert(path.to_owned(), loaded);
+                }
+
                 return Ok(());
             }
             Err(err) => {
                 eprintln!("cannot scan {}: {err}", path.display());
+
+                if let Some(loaded) = previous {
+                    self.transcripts.insert(path.to_owned(), loaded);
+                }
+
                 return Ok(());
             }
         };
@@ -3114,12 +3538,23 @@ impl Engine {
             self.store
                 .put_facts(stored_path, session_id, &facts, now)
                 .await?;
+            self.marked.transcripts.insert(path.to_owned(), now);
+        } else if had_stored
+            && let Some(stored_path) = stored_path
+            && mark_due(self.marked.transcripts.get(path), now)
+        {
+            let used = Used::Transcript {
+                path: stored_path,
+                session_id,
+            };
+            self.store.mark_used(used, now).await?;
+            self.marked.transcripts.insert(path.to_owned(), now);
         }
         self.transcripts.insert(
             path.to_owned(),
             Loaded {
                 modified,
-                size: meta.len(),
+                size,
                 facts,
             },
         );
@@ -3135,19 +3570,22 @@ impl Engine {
     ) -> Result<Option<String>, store::Error> {
         let id = &session.head.header.id;
         let now = unix_seconds();
-        if mark_due(self.marked.branches.get(id), now) {
+
+        if session.liveness == Liveness::Live
+            && let Some(branch) = sampled
+            && self.branches.get(id).map(String::as_str) != Some(branch)
+        {
+            self.store.put_branch(id, branch, now).await?;
+            self.branches.insert(id.clone(), branch.to_owned());
+            self.marked.branches.insert(id.clone(), now);
+        } else if self.branches.contains_key(id) && mark_due(self.marked.branches.get(id), now) {
             self.store.mark_used(Used::Branch(id), now).await?;
             self.marked.branches.insert(id.clone(), now);
         }
         if session.liveness != Liveness::Live {
             return Ok(self.branches.get(id).cloned());
         }
-        if let Some(branch) = sampled
-            && self.branches.get(id).map(String::as_str) != Some(branch)
-        {
-            self.store.put_branch(id, branch, now).await?;
-            self.branches.insert(id.clone(), branch.to_owned());
-        }
+
         Ok(sampled
             .map(str::to_owned)
             .or_else(|| self.branches.get(id).cloned()))
@@ -3189,12 +3627,25 @@ impl Engine {
         allow_pr_discovery: bool,
     ) -> Result<(), store::Error> {
         let now = unix_seconds();
+        let mut to_mark: Vec<ObjectKey> = Vec::new();
+        let mut seen_mark: HashSet<&ObjectKey> = HashSet::new();
+
         for key in &wanted {
             if matches!(key, ObjectKey::GitHub { .. } | ObjectKey::Commit { .. })
+                && self.resolutions.contains_key(key)
                 && mark_due(self.marked.objects.get(key), now)
+                && seen_mark.insert(key)
             {
-                self.store.mark_used(Used::Object(key), now).await?;
-                self.marked.objects.insert(key.clone(), now);
+                to_mark.push(key.clone());
+            }
+        }
+
+        if !to_mark.is_empty() {
+            let batch: Vec<Used<'_>> = to_mark.iter().map(Used::Object).collect();
+            self.store.mark_used_batch(&batch, now).await?;
+
+            for key in to_mark {
+                self.marked.objects.insert(key, now);
             }
         }
         if !self.may_resolve() {
@@ -3283,65 +3734,71 @@ impl Engine {
                 .await
             {
                 Ok(batch) => {
+                    let mut to_store: Vec<StoredResolution> = Vec::new();
+
                     for (key, resolution) in batch.objects {
-                        let stored = StoredResolution {
+                        to_store.push(StoredResolution {
                             key,
                             fetched_at: now,
                             resolution,
-                        };
-                        self.store.put_resolution(&stored).await?;
-                        self.resolutions
-                            .insert(stored.key, (stored.fetched_at, stored.resolution));
+                        });
                     }
                     let stamped = Instant::now();
+                    let mut branch_updates: Vec<((String, String), Option<ObjectKey>)> =
+                        Vec::with_capacity(batch.branches.len());
+
                     for (pair, found) in batch.branches {
                         let key = match found {
                             Some((key, source)) => {
-                                let stored = StoredResolution {
+                                let stored_key = key.clone();
+                                to_store.push(StoredResolution {
                                     key,
                                     fetched_at: now,
                                     resolution: Resolution::Resolved(Arc::new(source)),
-                                };
-                                self.store.put_resolution(&stored).await?;
-                                self.marked.objects.insert(stored.key.clone(), now);
-                                self.resolutions.insert(
-                                    stored.key.clone(),
-                                    (stored.fetched_at, stored.resolution),
-                                );
-                                Some(stored.key)
+                                });
+
+                                Some(stored_key)
                             }
                             None => None,
                         };
+                        branch_updates.push((pair, key));
+                    }
+
+                    let mut authored = BTreeSet::new();
+                    let mut review_req = BTreeSet::new();
+
+                    if run_discovery {
+                        for (key, source) in batch.authored_prs {
+                            authored.insert(key.clone());
+                            to_store.push(StoredResolution {
+                                key,
+                                fetched_at: now,
+                                resolution: Resolution::Resolved(Arc::new(source)),
+                            });
+                        }
+
+                        for (key, source) in batch.review_requested_prs {
+                            review_req.insert(key.clone());
+                            to_store.push(StoredResolution {
+                                key,
+                                fetched_at: now,
+                                resolution: Resolution::Resolved(Arc::new(source)),
+                            });
+                        }
+                    }
+
+                    self.store.put_resolutions(&to_store).await?;
+
+                    for stored in to_store {
+                        self.marked.objects.insert(stored.key.clone(), now);
+                        self.insert_resolution(stored.key, stored.fetched_at, stored.resolution);
+                    }
+
+                    for (pair, key) in branch_updates {
                         self.branch_prs.insert(pair, (stamped, key));
                     }
                     if run_discovery {
                         self.pr_discovery_at = Some(stamped);
-                        let mut authored = BTreeSet::new();
-                        for (key, source) in batch.authored_prs {
-                            authored.insert(key.clone());
-                            let stored = StoredResolution {
-                                key,
-                                fetched_at: now,
-                                resolution: Resolution::Resolved(Arc::new(source)),
-                            };
-                            self.store.put_resolution(&stored).await?;
-                            self.marked.objects.insert(stored.key.clone(), now);
-                            self.resolutions
-                                .insert(stored.key, (stored.fetched_at, stored.resolution));
-                        }
-                        let mut review_req = BTreeSet::new();
-                        for (key, source) in batch.review_requested_prs {
-                            review_req.insert(key.clone());
-                            let stored = StoredResolution {
-                                key,
-                                fetched_at: now,
-                                resolution: Resolution::Resolved(Arc::new(source)),
-                            };
-                            self.store.put_resolution(&stored).await?;
-                            self.marked.objects.insert(stored.key.clone(), now);
-                            self.resolutions
-                                .insert(stored.key, (stored.fetched_at, stored.resolution));
-                        }
                         self.authored_prs = authored;
                         self.review_requested_prs = review_req;
                     }
@@ -3677,34 +4134,52 @@ fn build_workstreams(
         out
     };
     let count_overlaps = |members: &[String]| -> usize {
+        if members.len() < 2 || overlaps.is_empty() {
+            return 0;
+        }
+
+        let member_set: HashSet<&str> = members.iter().map(String::as_str).collect();
+
         overlaps
             .iter()
-            .filter(|ov| members.contains(&ov.sessions[0]) && members.contains(&ov.sessions[1]))
+            .filter(|ov| {
+                member_set.contains(ov.sessions[0].as_str())
+                    && member_set.contains(ov.sessions[1].as_str())
+            })
             .count()
     };
 
     let mut assigned: HashSet<String> = HashSet::new();
     let mut workstreams = Vec::new();
     let mut claimed_initiatives: HashSet<usize> = HashSet::new();
+    let mut explicit_by_ws: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for (sid, target_wid) in explicit_sessions {
+        explicit_by_ws
+            .entry(target_wid.as_str())
+            .or_default()
+            .push(sid.as_str());
+    }
 
     // 1. Durable workstreams first (preserving explicit session assignments,
     // closed session history, lifecycle status, project, and decisions).
     for (wid, dws) in durable {
         let mut live_members = Vec::new();
         let mut closed_members = Vec::new();
-        for (sid, target_wid) in explicit_sessions {
-            if target_wid != wid {
-                continue;
-            }
-            if let Some(sv) = by_id.get(sid.as_str()) {
-                if sv.liveness == Liveness::Live {
-                    live_members.push(sid.clone());
+
+        if let Some(sids) = explicit_by_ws.get(wid.as_str()) {
+            for &sid in sids {
+                if let Some(sv) = by_id.get(sid) {
+                    if sv.liveness == Liveness::Live {
+                        live_members.push(sid.to_owned());
+                    } else {
+                        closed_members.push(sid.to_owned());
+                    }
+
+                    assigned.insert(sid.to_owned());
                 } else {
-                    closed_members.push(sid.clone());
+                    closed_members.push(sid.to_owned());
                 }
-                assigned.insert(sid.clone());
-            } else {
-                closed_members.push(sid.clone());
             }
         }
         let mut inferred_summary = None;
@@ -3991,8 +4466,8 @@ fn build_inbox(
                     .collect::<Vec<_>>()
                     .join(" · "),
             ),
-            target_uri: format!("overlap:{}:{}", ov.sessions[0], ov.sessions[1]),
-            session_id: Some(ov.sessions[0].clone()),
+            target_uri: format!("overlap:{}:{}", sa.id, sb.id),
+            session_id: Some(sa.id.clone()),
             object_id: None,
             request_id: None,
             options: Vec::new(),
@@ -4219,24 +4694,27 @@ fn build_worktree_nodes(
             };
             for abs in files {
                 let p = Path::new(abs);
-                let owned_rel = p
+                let rel_str = p
                     .strip_prefix(root_path)
                     .ok()
-                    .and_then(|r| r.to_str().map(str::to_owned))
+                    .and_then(|r| r.to_str())
                     .or_else(|| {
                         let cr = canon_root?;
                         let cp = canon.get(abs)?;
-                        cp.strip_prefix(cr).ok()?.to_str().map(str::to_owned)
+                        cp.strip_prefix(cr).ok()?.to_str()
                     });
-                let Some(rel_str) = owned_rel.filter(|s| !s.is_empty()) else {
+
+                let Some(rel_str) = rel_str.filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if node.file_writers.len() >= 200 && !node.file_writers.contains_key(&rel_str) {
-                    continue;
-                }
-                let entry = node.file_writers.entry(rel_str).or_default();
-                if !entry.contains(&v.id) {
-                    entry.push(v.id.clone());
+
+                if let Some(entry) = node.file_writers.get_mut(rel_str) {
+                    if !entry.contains(&v.id) {
+                        entry.push(v.id.clone());
+                    }
+                } else if node.file_writers.len() < 200 {
+                    node.file_writers
+                        .insert(rel_str.to_owned(), vec![v.id.clone()]);
                 }
             }
         }
@@ -4368,6 +4846,18 @@ fn build_graph_edges(
                 .push(oid.as_str());
         }
     }
+
+    let mut wt_by_repo_branch: BTreeMap<(&str, &str), Vec<&WorktreeNodeView>> = BTreeMap::new();
+
+    for wt in worktrees {
+        if let (Some(repo), Some(branch)) = (wt.repository.as_deref(), wt.branch.as_deref()) {
+            wt_by_repo_branch
+                .entry((repo, branch))
+                .or_default()
+                .push(wt);
+        }
+    }
+
     for (oid, detail) in details {
         let obj = &detail.view;
         let obj_uri = format!("object:{oid}");
@@ -4408,27 +4898,26 @@ fn build_graph_edges(
             }
             if let (Some(repo), Some(head)) =
                 (obj.repository.as_deref(), obj.head_branch.as_deref())
+                && let Some(matching_wts) = wt_by_repo_branch.get(&(repo, head))
             {
-                for wt in worktrees {
-                    if wt.repository.as_deref() == Some(repo) && wt.branch.as_deref() == Some(head)
-                    {
-                        push(GraphEdge {
-                            from: obj_uri.clone(),
-                            to: format!("worktree:{}", wt.id),
-                            kind: RelationKind::CheckedOutIn,
-                            main: true,
-                            weight: 6,
-                            label: Some(head.to_owned()),
-                            manual: false,
-                        });
-                    }
+                for wt in matching_wts {
+                    push(GraphEdge {
+                        from: obj_uri.clone(),
+                        to: format!("worktree:{}", wt.id),
+                        kind: RelationKind::CheckedOutIn,
+                        main: true,
+                        weight: 6,
+                        label: Some(head.to_owned()),
+                        manual: false,
+                    });
                 }
             }
         }
     }
 
     // 4. Slack <-> GitHub PR/Issue (`DiscussedIn`): co-mentioned in the same transcript entry
-    let mut by_entry: HashMap<(&str, &str), Vec<(&str, ObjectKind)>> = HashMap::new();
+    let mut by_entry: BTreeMap<(&str, &str), Vec<(&str, ObjectKind)>> = BTreeMap::new();
+
     for (oid, detail) in details {
         for os in &detail.sessions {
             for sighting in &os.sightings {
@@ -4683,6 +5172,7 @@ mod tests {
                 .complete_watch_eval(WatchEvalFinished {
                     watch_id: due.watch.id.clone(),
                     fingerprint: due.fingerprint.clone(),
+                    generation: due.generation,
                     result: WatchEvalResult::Evaluated {
                         outcome: WatchEvalOutcome {
                             triggered: false,
@@ -4730,6 +5220,7 @@ mod tests {
             .complete_watch_eval(WatchEvalFinished {
                 watch_id: created.id.clone(),
                 fingerprint: due[0].fingerprint.clone(),
+                generation: due[0].generation,
                 result: WatchEvalResult::Aborted,
             })
             .await
@@ -4751,6 +5242,7 @@ mod tests {
             .complete_watch_eval(WatchEvalFinished {
                 watch_id: created.id.clone(),
                 fingerprint: due[0].fingerprint.clone(),
+                generation: due[0].generation,
                 result: WatchEvalResult::Evaluated {
                     outcome: WatchEvalOutcome {
                         triggered: true,
@@ -4774,6 +5266,7 @@ mod tests {
             .complete_watch_eval(WatchEvalFinished {
                 watch_id: created.id.clone(),
                 fingerprint: due[0].fingerprint.clone(),
+                generation: due[0].generation,
                 result: WatchEvalResult::Evaluated {
                     outcome: WatchEvalOutcome {
                         triggered: true,
@@ -4794,6 +5287,7 @@ mod tests {
             .complete_watch_eval(WatchEvalFinished {
                 watch_id: created.id.clone(),
                 fingerprint: "next-fp".into(),
+                generation: due[0].generation,
                 result: WatchEvalResult::Evaluated {
                     outcome: WatchEvalOutcome {
                         triggered: true,
@@ -4808,6 +5302,100 @@ mod tests {
         assert!(changed);
         assert_eq!(engine.watches[&created.id].status, WatchStatus::Triggered);
         assert_eq!(engine.watches[&created.id].fire_count, 2);
+    }
+
+    #[tokio::test]
+    async fn patched_watch_discards_stale_in_flight_eval_and_updates_baseline() {
+        let (_dir, mut engine) = test_engine().await;
+        let snap = empty_snapshot();
+        let created = engine
+            .create_watch(
+                None,
+                "s1".into(),
+                "watch pr 1".into(),
+                sample_trigger("obj-1"),
+                WatchRepeat::Once,
+                Some("stale-baseline".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        let due = engine.due_watch_evaluations(&snap, 4);
+        assert_eq!(due.len(), 1);
+
+        // Recompiling while eval is in flight sets the new baseline and bumps
+        // generation.
+        let patched = engine
+            .patch_watch(
+                &created.id,
+                None,
+                None,
+                Some(("watch pr 2".into(), sample_trigger("obj-2"))),
+                Some("new-baseline".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            patched.baseline_fingerprint.as_deref(),
+            Some("new-baseline")
+        );
+        assert_eq!(
+            patched.last_evaluated_fingerprint.as_deref(),
+            Some("new-baseline")
+        );
+
+        // The stale in-flight completion from the pre-patch generation is
+        // discarded.
+        let recorded = engine
+            .complete_watch_eval(WatchEvalFinished {
+                watch_id: created.id.clone(),
+                fingerprint: due[0].fingerprint.clone(),
+                generation: due[0].generation,
+                result: WatchEvalResult::Evaluated {
+                    outcome: WatchEvalOutcome {
+                        triggered: true,
+                        reason: "old PR failed".into(),
+                        prompt: "fix old".into(),
+                    },
+                    delivery: Some(Ok("s1".into())),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(!recorded);
+        assert_eq!(engine.watches[&created.id].status, WatchStatus::Active);
+        assert_eq!(engine.watches[&created.id].fire_count, 0);
+        assert!(engine.watch_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlink_nodes_normalizes_urls_and_unpin_clears_node_edges() {
+        let (_dir, mut engine) = test_engine().await;
+        let url = "https://github.com/acme/widgets/pull/19";
+        let (a_uri, b_uri) = engine
+            .link_nodes("session:s1", url, Some("initial".into()))
+            .await
+            .unwrap();
+        assert_eq!(a_uri, "session:s1");
+        assert!(b_uri.starts_with("object:"));
+        // Re-linking without a note preserves the existing note in memory,
+        // matching SQL COALESCE.
+        engine.link_nodes("session:s1", url, None).await.unwrap();
+        assert_eq!(engine.node_edges[0].note.as_deref(), Some("initial"));
+        assert_eq!(engine.pinned[0].note.as_deref(), Some("initial"));
+
+        // Unpinning by canonical key also clears the matching manual node_edge.
+        assert!(engine.unpin_object("s1", "acme/widgets#19").await.unwrap());
+        assert!(engine.pinned.is_empty());
+        assert!(engine.node_edges.is_empty());
+
+        // Linking again and unlinking by raw URL normalizes the endpoint and
+        // removes both rows.
+        engine.link_nodes("session:s1", url, None).await.unwrap();
+        assert!(engine.unlink_nodes("session:s1", url).await.unwrap());
+        assert!(engine.pinned.is_empty());
+        assert!(engine.node_edges.is_empty());
     }
 
     fn live_view(id: &str, title: &str) -> SessionView {
@@ -4856,7 +5444,11 @@ mod tests {
                 both_edited: vec!["src/lib.rs".into()],
             }],
         };
-        let overlaps = [overlap("s2", "s1"), overlap("s1", "s2"), overlap("s1", "s0")];
+        let overlaps = [
+            overlap("s2", "s1"),
+            overlap("s1", "s2"),
+            overlap("s1", "s0"),
+        ];
         let inbox = build_inbox(
             &views,
             &BTreeMap::new(),
@@ -4872,7 +5464,10 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [("Alpha ↔ Bravo", Some("both edited src/lib.rs (uncommitted)"))]
+            [(
+                "Alpha ↔ Bravo",
+                Some("both edited src/lib.rs (uncommitted)")
+            )]
         );
     }
 

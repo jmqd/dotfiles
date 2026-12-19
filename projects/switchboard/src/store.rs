@@ -21,7 +21,7 @@ use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use turso::transaction::{Transaction, TransactionBehavior};
+use turso::transaction::TransactionBehavior;
 use turso::{Builder, Connection, Database};
 
 use crate::github::Resolution;
@@ -30,7 +30,7 @@ use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -157,6 +157,9 @@ CREATE TABLE leverage_readings (
     record     TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+",
+    "
+CREATE INDEX IF NOT EXISTS idx_watch_events_watch_id ON watch_events (watch_id);
 ",
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -377,7 +380,7 @@ impl Pruned {
 impl Store {
     /// Opens the database at `path`, creating or upgrading it at time `now`.
     pub async fn open(path: &Path, now: i64) -> Result<Store, Error> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             use std::os::unix::fs::DirBuilderExt;
             // Facts name private repositories and file paths. The mode applies
             // only to directories created here, never to one that exists.
@@ -484,11 +487,21 @@ impl Store {
         Ok(stored)
     }
 
-    /// Stores a lookup. An object is used when it is looked up, so the time
-    /// of the lookup is also when it was last used and, if new, created.
-    pub async fn put_resolution(&self, stored: &StoredResolution) -> Result<(), Error> {
-        self.conn
-            .execute(
+    /// Stores a batch of lookups in one transaction. An object is used when it
+    /// is looked up, so the time of the lookup is also when it was last used
+    /// and, if new, created.
+    pub async fn put_resolutions(&mut self, batch: &[StoredResolution]) -> Result<(), Error> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        for stored in batch {
+            tx.execute(
                 "INSERT INTO objects (key, fetched_at, resolution, created_at, used_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (key) DO UPDATE SET
@@ -503,6 +516,9 @@ impl Store {
                 ),
             )
             .await?;
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -592,19 +608,63 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_pinned_edge(
-        &self,
+    pub async fn put_pinned_edges(&mut self, edges: &[PinnedEdge], now: i64) -> Result<(), Error> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        for edge in edges {
+            let hint = edge.hint.as_ref().map(to_json).transpose()?;
+            tx.execute(
+                "INSERT INTO pinned_edges (session_id, key, hint, note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (session_id, key) DO UPDATE SET
+                     hint = excluded.hint, note = excluded.note",
+                (
+                    edge.session_id.as_str(),
+                    to_json(&edge.key)?,
+                    hint,
+                    edge.note.as_deref(),
+                    now,
+                ),
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_pinned_edge_and_link(
+        &mut self,
         session_id: &str,
         key: &ObjectKey,
     ) -> Result<bool, Error> {
-        let removed = self
+        let session_uri = format!("session:{session_id}");
+        let object_uri = format!("object:{}", key.id());
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let removed_pin = tx
             .execute(
                 "DELETE FROM pinned_edges WHERE session_id = ?1 AND key = ?2",
                 (session_id, to_json(key)?),
             )
             .await?;
-        Ok(removed > 0)
+        let removed_edge = tx
+            .execute(
+                "DELETE FROM node_edges WHERE (a_uri = ?1 AND b_uri = ?2) OR (a_uri = ?2 AND b_uri = ?1)",
+                (session_uri.as_str(), object_uri.as_str()),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(removed_pin > 0 || removed_edge > 0)
     }
 
     pub async fn muted_overlaps(&self) -> Result<Vec<[String; 2]>, Error> {
@@ -829,32 +889,44 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn put_workstream_session(
-        &self,
-        session_id: &str,
+    pub async fn put_workstream_sessions(
+        &mut self,
+        sessions: &[&str],
         workstream_id: Option<&str>,
         now: i64,
     ) -> Result<(), Error> {
-        match workstream_id.filter(|w| !w.trim().is_empty()) {
-            Some(ws_id) => {
-                self.conn
-                    .execute(
+        if sessions.is_empty() {
+            return Ok(());
+        }
+
+        let target = workstream_id.filter(|w| !w.trim().is_empty());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        for &session_id in sessions {
+            match target {
+                Some(ws_id) => {
+                    tx.execute(
                         "INSERT INTO workstream_sessions (session_id, workstream_id, created_at)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT (session_id) DO UPDATE SET workstream_id = excluded.workstream_id",
                         (session_id, ws_id, now),
                     )
                     .await?;
-            }
-            None => {
-                self.conn
-                    .execute(
+                }
+                None => {
+                    tx.execute(
                         "DELETE FROM workstream_sessions WHERE session_id = ?1",
                         (session_id,),
                     )
                     .await?;
+                }
             }
         }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -879,9 +951,22 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn put_triage_state(&self, record: &TriageRecord) -> Result<(), Error> {
-        self.conn
-            .execute(
+    pub async fn put_triage_states_batch(
+        &mut self,
+        puts: &[TriageRecord],
+        deletes: &[&str],
+    ) -> Result<(), Error> {
+        if puts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        for record in puts {
+            tx.execute(
                 "INSERT INTO triage_states (item_key, disposition, state_digest, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (item_key) DO UPDATE SET
@@ -896,15 +981,15 @@ impl Store {
                 ),
             )
             .await?;
-        Ok(())
-    }
+        }
 
-    pub async fn delete_triage_state(&self, item_key: &str) -> Result<bool, Error> {
-        let removed = self
-            .conn
-            .execute("DELETE FROM triage_states WHERE item_key = ?1", (item_key,))
-            .await?;
-        Ok(removed > 0)
+        for &item_key in deletes {
+            tx.execute("DELETE FROM triage_states WHERE item_key = ?1", (item_key,))
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn raw_watches(&self) -> Result<Vec<(String, String)>, Error> {
@@ -971,21 +1056,39 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn put_raw_watch_event(
-        &self,
+    pub async fn put_raw_watch_and_event(
+        &mut self,
         id: &str,
-        watch_id: &str,
-        fired_at: i64,
         record_json: &str,
+        created_at: i64,
+        updated_at: i64,
+        event: Option<(&str, i64, &str)>,
     ) -> Result<(), Error> {
-        self.conn
-            .execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        if let Some((ev_id, fired_at, ev_json)) = event {
+            tx.execute(
                 "INSERT INTO watch_events (id, watch_id, fired_at, record)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-                (id, watch_id, fired_at, record_json),
+                (ev_id, id, fired_at, ev_json),
             )
             .await?;
+        }
+
+        tx.execute(
+            "INSERT INTO watches (id, record, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET
+                 record = excluded.record,
+                 updated_at = excluded.updated_at",
+            (id, record_json, created_at, updated_at),
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1010,12 +1113,13 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn put_node_edge(
-        &self,
+    pub async fn put_node_edge_and_pin(
+        &mut self,
         a_uri: &str,
         b_uri: &str,
         kind: &str,
         note: Option<&str>,
+        pin: Option<&PinnedEdge>,
         now: i64,
     ) -> Result<(), Error> {
         let (first, second) = if a_uri <= b_uri {
@@ -1023,15 +1127,39 @@ impl Store {
         } else {
             (b_uri, a_uri)
         };
-        self.conn
-            .execute(
-                "INSERT INTO node_edges (a_uri, b_uri, kind, note, created_at)
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        if let Some(edge) = pin {
+            let hint = edge.hint.as_ref().map(to_json).transpose()?;
+            tx.execute(
+                "INSERT INTO pinned_edges (session_id, key, hint, note, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (a_uri, b_uri, kind) DO UPDATE SET
-                     note = COALESCE(excluded.note, node_edges.note)",
-                (first, second, kind, note, now),
+                 ON CONFLICT (session_id, key) DO UPDATE SET
+                     hint = excluded.hint,
+                     note = COALESCE(excluded.note, pinned_edges.note)",
+                (
+                    edge.session_id.as_str(),
+                    to_json(&edge.key)?,
+                    hint,
+                    edge.note.as_deref(),
+                    now,
+                ),
             )
             .await?;
+        }
+
+        tx.execute(
+            "INSERT INTO node_edges (a_uri, b_uri, kind, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (a_uri, b_uri, kind) DO UPDATE SET
+                 note = COALESCE(excluded.note, node_edges.note)",
+            (first, second, kind, note, now),
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1157,6 +1285,53 @@ impl Store {
         Ok(())
     }
 
+    pub async fn mark_used_batch(&mut self, rows: &[Used<'_>], now: i64) -> Result<(), Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        for row in rows {
+            match *row {
+                Used::Transcript { path, session_id } => {
+                    tx.execute(
+                        "UPDATE transcripts SET used_at = ?1, session_id = ?2 WHERE path = ?3",
+                        (now, session_id, path),
+                    )
+                    .await?;
+                }
+                Used::Object(key) => {
+                    tx.execute(
+                        "UPDATE objects SET used_at = ?1 WHERE key = ?2",
+                        (now, to_json(key)?),
+                    )
+                    .await?;
+                }
+                Used::Branch(session_id) => {
+                    tx.execute(
+                        "UPDATE branches SET used_at = ?1 WHERE session_id = ?2",
+                        (now, session_id),
+                    )
+                    .await?;
+                }
+                Used::Reply(digest) => {
+                    tx.execute(
+                        "UPDATE model_replies SET used_at = ?1 WHERE digest = ?2",
+                        (now, digest),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Removes rows that nothing needs any more:
     ///
     /// - any row no build has used since `cutoff`;
@@ -1169,8 +1344,6 @@ impl Store {
     /// directory that cannot be read lists nothing; and a file that cannot be
     /// examined is not taken as gone.
     pub async fn prune(&mut self, cutoff: i64, sessions: &HashSet<&str>) -> Result<Pruned, Error> {
-        let unused = |used_at: Option<i64>| used_at.is_some_and(|at| at < cutoff);
-
         // Read transcript rows first and check filesystem existence off the
         // Tokio worker thread before opening the write transaction.
         let mut rows = self
@@ -1217,7 +1390,14 @@ impl Store {
                 .execute("DELETE FROM transcripts WHERE path = ?1", (path,))
                 .await?;
         }
-        let of_deleted = |session: Option<&str>| session.is_some_and(|id| deleted.contains(id));
+
+        let mut branches = tx
+            .execute("DELETE FROM branches WHERE used_at < ?1", (cutoff,))
+            .await?;
+        let mut model_replies = tx
+            .execute("DELETE FROM model_replies WHERE used_at < ?1", (cutoff,))
+            .await?;
+
         for session_id in &deleted {
             tx.execute(
                 "DELETE FROM pinned_edges WHERE session_id = ?1",
@@ -1239,6 +1419,24 @@ impl Store {
                 (session_id.as_str(),),
             )
             .await?;
+            let session_uri = format!("session:{session_id}");
+            tx.execute(
+                "DELETE FROM node_edges WHERE a_uri = ?1 OR b_uri = ?1",
+                (session_uri.as_str(),),
+            )
+            .await?;
+            branches += tx
+                .execute(
+                    "DELETE FROM branches WHERE session_id = ?1",
+                    (session_id.as_str(),),
+                )
+                .await?;
+            model_replies += tx
+                .execute(
+                    "DELETE FROM model_replies WHERE session_id = ?1",
+                    (session_id.as_str(),),
+                )
+                .await?;
         }
         let triage_states = tx
             .execute("DELETE FROM triage_states WHERE updated_at < ?1", (cutoff,))
@@ -1252,26 +1450,9 @@ impl Store {
                 (cutoff,),
             )
             .await?;
-        let objects = sweep_tx(&tx, "objects", "key", "NULL", |_, _, used_at| {
-            unused(used_at)
-        })
-        .await?;
-        let branches = sweep_tx(
-            &tx,
-            "branches",
-            "session_id",
-            "session_id",
-            |_, session, used_at| unused(used_at) || of_deleted(session),
-        )
-        .await?;
-        let model_replies = sweep_tx(
-            &tx,
-            "model_replies",
-            "digest",
-            "session_id",
-            |_, session, used_at| unused(used_at) || of_deleted(session),
-        )
-        .await?;
+        let objects = tx
+            .execute("DELETE FROM objects WHERE used_at < ?1", (cutoff,))
+            .await?;
         tx.commit().await?;
         Ok(Pruned {
             transcripts,
@@ -1283,38 +1464,6 @@ impl Store {
             readings,
         })
     }
-}
-
-/// Deletes the rows of `table` inside `tx` for which `stale` holds, given the
-/// row's key, its session and when it was last used. Returns how many.
-async fn sweep_tx(
-    tx: &Transaction<'_>,
-    table: &'static str,
-    key: &'static str,
-    session: &'static str,
-    mut stale: impl FnMut(&str, Option<&str>, Option<i64>) -> bool,
-) -> Result<u64, Error> {
-    let mut rows = tx
-        .query(
-            &format!("SELECT {key}, {session}, used_at FROM {table}"),
-            (),
-        )
-        .await?;
-    let mut doomed = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let id: String = row.get(0)?;
-        let owner: Option<String> = row.get(1)?;
-        if stale(&id, owner.as_deref(), row.get(2)?) {
-            doomed.push(id);
-        }
-    }
-    drop(rows);
-    let delete = format!("DELETE FROM {table} WHERE {key} = ?1");
-    let mut removed = 0;
-    for id in doomed {
-        removed += tx.execute(&delete, (id,)).await?;
-    }
-    Ok(removed)
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, Error> {
@@ -1390,7 +1539,7 @@ mod tests {
         }
     }
 
-    async fn looked_up(store: &Store, number: u64, at: i64) {
+    async fn looked_up(store: &mut Store, number: u64, at: i64) {
         let stored = StoredResolution {
             key: object(number),
             fetched_at: at,
@@ -1398,7 +1547,7 @@ mod tests {
                 reason: "not found".into(),
             },
         };
-        store.put_resolution(&stored).await.unwrap();
+        store.put_resolutions(&[stored]).await.unwrap();
     }
 
     fn about(task: &'static str, session: Option<&str>) -> About {
@@ -1411,7 +1560,7 @@ mod tests {
     #[tokio::test]
     async fn a_row_says_when_it_was_made_rewritten_and_last_used_and_for_which_session() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s.db"), 50).await.unwrap();
+        let mut store = Store::open(&dir.path().join("s.db"), 50).await.unwrap();
         let facts = Facts::default();
 
         store
@@ -1430,8 +1579,8 @@ mod tests {
         store.put_branch("s1", "main", 100).await.unwrap();
         store.put_branch("s1", "feature", 200).await.unwrap();
         store.mark_used(Used::Branch("s1"), 300).await.unwrap();
-        looked_up(&store, 7, 100).await;
-        looked_up(&store, 7, 200).await;
+        looked_up(&mut store, 7, 100).await;
+        looked_up(&mut store, 7, 200).await;
         store
             .mark_used(Used::Object(&object(7)), 300)
             .await
@@ -1590,8 +1739,9 @@ mod tests {
         };
         store.mark_used(used, current).await.unwrap();
 
-        looked_up(&store, 1, old).await;
-        looked_up(&store, 2, current).await;
+        looked_up(&mut store, 1, old).await;
+        looked_up(&mut store, 2, current).await;
+
         for (session, at) in [
             ("kept", current),
             ("idle", old),
@@ -1679,7 +1829,7 @@ mod tests {
         };
         store.put_durable_workstream(&ws).await.unwrap();
         store
-            .put_workstream_session("s1", Some("ws-1"), 100)
+            .put_workstream_sessions(&["s1"], Some("ws-1"), 100)
             .await
             .unwrap();
 
@@ -1699,11 +1849,13 @@ mod tests {
 
         // Deleting a watch atomically clears its watch_events.
         store
-            .put_raw_watch("w-1", r#"{"id":"w-1"}"#, 100, 100)
-            .await
-            .unwrap();
-        store
-            .put_raw_watch_event("wev-1", "w-1", 100, r#"{"id":"wev-1"}"#)
+            .put_raw_watch_and_event(
+                "w-1",
+                r#"{"id":"w-1"}"#,
+                100,
+                100,
+                Some(("wev-1", 100, r#"{"id":"wev-1"}"#)),
+            )
             .await
             .unwrap();
         assert!(store.delete_raw_watch("w-1").await.unwrap());
@@ -1741,20 +1893,33 @@ mod tests {
             .await
             .unwrap();
         store
-            .put_workstream_session("s-gone", Some("ws-any"), 500)
+            .put_workstream_sessions(&["s-gone"], Some("ws-any"), 500)
             .await
             .unwrap();
         store
-            .put_triage_state(&TriageRecord {
-                item_key: "old-item".into(),
-                disposition: TriageDisposition::Seen,
-                state_digest: "d".into(),
-                updated_at: 100,
-            })
+            .put_node_edge_and_pin("session:s-gone", "object:abc", "linked", None, None, 500)
             .await
             .unwrap();
         store
-            .put_raw_watch_event("wev-old", "w-keep", 100, r#"{"id":"wev-old"}"#)
+            .put_triage_states_batch(
+                &[TriageRecord {
+                    item_key: "old-item".into(),
+                    disposition: TriageDisposition::Seen,
+                    state_digest: "d".into(),
+                    updated_at: 100,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        store
+            .put_raw_watch_and_event(
+                "w-keep",
+                r#"{"id":"w-keep"}"#,
+                500,
+                500,
+                Some(("wev-old", 100, r#"{"id":"wev-old"}"#)),
+            )
             .await
             .unwrap();
 
@@ -1763,6 +1928,7 @@ mod tests {
         assert_eq!(pruned.triage_states, 1);
         assert_eq!(pruned.watch_events, 1);
         assert!(store.pinned_edges().await.unwrap().is_empty());
+        assert!(store.node_edges().await.unwrap().is_empty());
         assert!(store.muted_overlaps().await.unwrap().is_empty());
         assert!(store.superseded_sessions().await.unwrap().is_empty());
         assert!(store.workstream_sessions().await.unwrap().is_empty());

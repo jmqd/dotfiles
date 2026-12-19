@@ -151,26 +151,34 @@ impl Worktree {
     }
 }
 
+/// How long a positive root or remote lookup is reused before re-probing.
+const LOOKUP_TTL: Duration = Duration::from_secs(300);
+/// Retry delay when `git status` fails while a prior sample is still kept.
+const STATUS_RETRY: Duration = Duration::from_secs(5);
+
 /// What a lookup found, or when it found nothing. Nothing is asked again once
-/// [`STATUS_TTL`] has passed: the directory may have become a repository or
-/// gained an `origin` since, and the lookup may only have failed or timed out.
+/// its TTL has passed: the directory may have become a repository, changed its
+/// `origin`, or the lookup may only have failed or timed out.
 enum Lookup {
-    Found(String),
+    Found(Instant, String),
     Missing(Instant),
 }
 
 impl Lookup {
     fn of(found: Option<String>) -> Lookup {
+        let now = Instant::now();
+
         match found {
-            Some(value) => Lookup::Found(value),
-            None => Lookup::Missing(Instant::now()),
+            Some(value) => Lookup::Found(now, value),
+            None => Lookup::Missing(now),
         }
     }
 
     /// The answer to reuse, or `None` when it is time to ask again.
     fn answer(&self) -> Option<Option<String>> {
         match self {
-            Lookup::Found(value) => Some(Some(value.clone())),
+            Lookup::Found(at, value) if at.elapsed() < LOOKUP_TTL => Some(Some(value.clone())),
+            Lookup::Found(_, _) => None,
             Lookup::Missing(at) if at.elapsed() < STATUS_TTL => Some(None),
             Lookup::Missing(_) => None,
         }
@@ -201,7 +209,7 @@ impl Cache {
             .roots
             .values()
             .filter_map(|lookup| match lookup {
-                Lookup::Found(root) => Some(root.clone()),
+                Lookup::Found(_, root) => Some(root.clone()),
                 Lookup::Missing(_) => None,
             })
             .collect();
@@ -225,33 +233,61 @@ impl Cache {
         {
             return paths.clone();
         }
-        let paths = git_out(git, root, &["worktree", "list", "--porcelain"])
-            .await
-            .map(|out| parse_worktree_list(&out))
-            .unwrap_or_default();
+
+        let raw = git_out(git, root, &["worktree", "list", "--porcelain"]).await;
+        let paths = match raw {
+            Some(out) => tokio::task::spawn_blocking(move || parse_worktree_list(&out))
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let now = Instant::now();
+        let known_repo = self.repos.get(root).and_then(Lookup::answer).flatten();
         self.sibling_worktrees
-            .insert(root.to_owned(), (Instant::now(), paths.clone()));
+            .insert(root.to_owned(), (now, paths.clone()));
+
+        for sib in &paths {
+            self.sibling_worktrees
+                .insert(sib.clone(), (now, paths.clone()));
+            self.roots
+                .entry(sib.clone())
+                .or_insert_with(|| Lookup::Found(now, sib.clone()));
+
+            if let Some(ref repo) = known_repo {
+                self.repos
+                    .entry(sib.clone())
+                    .or_insert_with(|| Lookup::Found(now, repo.clone()));
+            }
+        }
+
         paths
     }
 
     /// Resolves the worktree root and `origin` repository of `cwd`. When
     /// `live` is true, also refreshes branch and uncommitted file status.
     pub async fn probe(&mut self, git: &Path, cwd: &str, live: bool) -> Option<Worktree> {
-        if !Path::new(cwd).is_dir() {
+        let cwd_path = PathBuf::from(cwd);
+        let is_dir = tokio::task::spawn_blocking(move || cwd_path.is_dir())
+            .await
+            .unwrap_or(false);
+
+        if !is_dir {
             return None;
         }
         let root = match self.roots.get(cwd).and_then(Lookup::answer) {
             Some(known) => known?,
             None => {
-                let detected = git_out(git, cwd, &["rev-parse", "--show-toplevel"])
-                    .await
-                    .map(|out| {
-                        if Path::new(&out).is_dir() {
-                            out
-                        } else {
-                            cwd.to_owned()
-                        }
-                    });
+                let detected = match git_out(git, cwd, &["rev-parse", "--show-toplevel"]).await {
+                    Some(out) => {
+                        let out_check = PathBuf::from(&out);
+                        let valid = tokio::task::spawn_blocking(move || out_check.is_dir())
+                            .await
+                            .unwrap_or(false);
+
+                        Some(if valid { out } else { cwd.to_owned() })
+                    }
+                    None => None,
+                };
                 self.roots
                     .insert(cwd.to_owned(), Lookup::of(detected.clone()));
                 detected?
@@ -277,17 +313,44 @@ impl Cache {
         {
             sample.clone()
         } else {
-            let mut sample = git_status(git, &root)
-                .await
-                .map(|out| parse_porcelain_v2(&out, &root))
-                .unwrap_or_default();
-            if sample.branch.is_none() {
-                sample.branch = git_out(git, &root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+            match git_status(git, &root).await {
+                Some(out) => {
+                    let mut sample = parse_porcelain_v2(&out, &root);
+
+                    if sample.branch.is_none() {
+                        sample.branch =
+                            git_out(git, &root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+                    }
+
+                    self.samples
+                        .insert(root.clone(), (Instant::now(), sample.clone()));
+
+                    sample
+                }
+                None => {
+                    if let Some((at, prev)) = self.samples.get_mut(&root) {
+                        // Keep the last known status across transient git
+                        // failures, retrying soon.
+                        let retry_stamp = Instant::now()
+                            .checked_sub(STATUS_TTL.saturating_sub(STATUS_RETRY))
+                            .unwrap_or_else(Instant::now);
+                        *at = retry_stamp;
+                        prev.clone()
+                    } else {
+                        let sample = Sample {
+                            branch: git_out(git, &root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                                .await,
+                            ..Sample::default()
+                        };
+                        self.samples
+                            .insert(root.clone(), (Instant::now(), sample.clone()));
+
+                        sample
+                    }
+                }
             }
-            self.samples
-                .insert(root.clone(), (Instant::now(), sample.clone()));
-            sample
         };
+
         Some(Worktree {
             root,
             repository,
@@ -390,7 +453,7 @@ pub fn parse_porcelain_v2(output: &str, root: &str) -> Sample {
             None
         };
         if sample.modified_paths.len() >= MAX_DIRTY_PATHS {
-            continue;
+            break;
         }
         if let Some(rel) = rel.filter(|p| !p.is_empty()) {
             let joined: PathBuf = root_path.join(rel);
@@ -407,7 +470,7 @@ fn nth_field_rest(line: &str, skip: usize) -> Option<&str> {
     let mut rest = line;
     for _ in 0..skip {
         let space = rest.find(' ')?;
-        rest = rest[space + 1..].trim_start_matches(' ');
+        rest = &rest[space + 1..];
     }
     (!rest.is_empty()).then_some(rest)
 }
@@ -449,6 +512,10 @@ pub async fn read_worktree_diff(
             "core.quotePath=false",
             "--no-optional-locks",
             "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
             "--unified=3",
         ],
@@ -473,6 +540,10 @@ pub async fn read_worktree_diff(
                     "core.quotePath=false",
                     "--no-optional-locks",
                     "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
                     "--unified=3",
                 ],
                 None,
@@ -552,7 +623,21 @@ pub fn parse_unified_diff(
             if let Some(after) = line.strip_prefix("+++ b/")
                 && let Some(ref mut f) = current_file
             {
-                let clean = after.trim();
+                let clean = after.trim_end_matches('\t');
+
+                if !clean.is_empty() {
+                    f.path = clean.to_owned();
+                    f.writers = writers.get(&f.path).cloned().unwrap_or_default();
+                }
+
+                continue;
+            }
+
+            if let Some(after) = line.strip_prefix("--- a/")
+                && let Some(ref mut f) = current_file
+            {
+                let clean = after.trim_end_matches('\t');
+
                 if !clean.is_empty() {
                     f.path = clean.to_owned();
                     f.writers = writers.get(&f.path).cloned().unwrap_or_default();
@@ -560,6 +645,7 @@ pub fn parse_unified_diff(
                 continue;
             }
             if line.starts_with("--- ")
+                || line.starts_with("+++ ")
                 || line.starts_with("index ")
                 || line.starts_with("new file mode")
                 || line.starts_with("deleted file mode")
@@ -902,5 +988,32 @@ index 1111111..2222222 100644
             text.contains("+-- new sql comment"),
             "missing added line in {text:?}"
         );
+    }
+
+    #[test]
+    fn porcelain_v2_preserves_leading_spaces_in_dirty_filenames() {
+        let raw = "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb  leading.txt\0";
+        let sample = parse_porcelain_v2(raw, "/w");
+        assert!(
+            sample.modified_paths.contains("/w/ leading.txt"),
+            "got {:?}",
+            sample.modified_paths
+        );
+    }
+
+    #[test]
+    fn unified_diff_recovers_deleted_file_path_containing_b_slash_and_spaces() {
+        let diff = "\
+diff --git a/dir b/ leading.txt b/dir b/ leading.txt
+deleted file mode 100644
+index 1111111..0000000
+--- a/dir b/ leading.txt\t
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+";
+        let parsed = parse_unified_diff(diff, &BTreeMap::new());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "dir b/ leading.txt");
     }
 }

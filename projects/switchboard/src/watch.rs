@@ -124,6 +124,7 @@ pub struct DueWatchEval {
     pub watch: Watch,
     pub fingerprint: String,
     pub state_text: String,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +148,7 @@ pub enum WatchEvalResult {
 pub struct WatchEvalFinished {
     pub watch_id: String,
     pub fingerprint: String,
+    pub generation: u64,
     pub result: WatchEvalResult,
 }
 

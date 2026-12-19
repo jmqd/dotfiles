@@ -1,9 +1,9 @@
 //! First-class artifacts (plans, specs, reviews, CSVs, SVG/HTML mockups)
 //! written by sessions or stored in Antigravity brain directories.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -131,17 +131,36 @@ fn extract_title(path: &Path, kind: ArtifactKind) -> String {
         return fallback;
     };
     let mut buf = [0u8; HEADING_PROBE_BYTES];
-    let Ok(read) = file.read(&mut buf) else {
-        return fallback;
-    };
-    let end = if read == HEADING_PROBE_BYTES {
-        utf8_boundary_len(&buf[..read])
+    let mut filled = 0;
+    let mut eof = false;
+
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return fallback,
+        }
+    }
+
+    let end = if eof {
+        filled
     } else {
-        read
+        utf8_boundary_len(&buf[..filled])
     };
     let head = String::from_utf8_lossy(&buf[..end]);
-    for line in head.lines() {
-        let trimmed = line.trim();
+
+    for (idx, line) in head.lines().enumerate() {
+        let stripped = if idx == 0 {
+            line.strip_prefix('\u{FEFF}').unwrap_or(line)
+        } else {
+            line
+        };
+        let trimmed = stripped.trim();
+
         if let Some(rest) = trimmed
             .strip_prefix("# ")
             .or_else(|| trimmed.strip_prefix("#+TITLE:"))
@@ -156,13 +175,18 @@ fn extract_title(path: &Path, kind: ArtifactKind) -> String {
     fallback
 }
 
+/// Cached extracted artifact title by `(modified_ms, file_len)`.
+pub type TitleCache = HashMap<String, (u64, u64, String)>;
+
 /// Collects artifacts written by `views` (plus Antigravity `brain/<id>/*.md`
-/// artifacts), keyed by artifact id.
+/// artifacts), keyed by artifact id, reusing cached titles when files have not
+/// changed.
 pub fn collect_artifacts(
     views: &[SessionView],
     transcripts: &BTreeMap<String, (HarnessKind, PathBuf)>,
     written: &BTreeMap<String, BTreeSet<String>>,
     home: &Path,
+    title_cache: &mut TitleCache,
 ) -> BTreeMap<String, ArtifactView> {
     let mut by_path: BTreeMap<String, (ArtifactKind, BTreeSet<String>, Option<String>)> =
         BTreeMap::new();
@@ -194,7 +218,8 @@ pub fn collect_artifacts(
         {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() {
+
+                if classify_artifact(&path).is_some() {
                     candidates.push(path);
                 }
             }
@@ -218,6 +243,8 @@ pub fn collect_artifacts(
     }
 
     let mut out = BTreeMap::new();
+    let mut seen_paths = BTreeSet::new();
+
     for (path_str, (kind, sessions, workstream_id)) in by_path {
         let path = Path::new(&path_str);
         let Ok(meta) = fs::metadata(path) else {
@@ -231,13 +258,27 @@ pub fn collect_artifacts(
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_millis() as u64);
+        let len = meta.len();
+        seen_paths.insert(path_str.clone());
+        let title = match title_cache.get(&path_str) {
+            Some((cached_mod, cached_len, cached_title))
+                if *cached_mod == modified && *cached_len == len =>
+            {
+                cached_title.clone()
+            }
+            _ => {
+                let fresh = extract_title(path, kind);
+                title_cache.insert(path_str.clone(), (modified, len, fresh.clone()));
+                fresh
+            }
+        };
         let id = artifact_id(&path_str);
         out.insert(
             id.clone(),
             ArtifactView {
                 id,
                 display_path: display_path(path, home),
-                title: extract_title(path, kind),
+                title,
                 kind,
                 sessions: sessions.into_iter().collect(),
                 workstream_id,
@@ -246,6 +287,8 @@ pub fn collect_artifacts(
             },
         );
     }
+
+    title_cache.retain(|path, _| seen_paths.contains(path));
     out
 }
 

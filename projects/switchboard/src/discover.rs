@@ -68,7 +68,12 @@ pub fn default_roots(home: &Path) -> Vec<Root> {
         true,
     )];
     let mut profiles: Vec<PathBuf> = fs::read_dir(home.join(".omp/profiles"))
-        .map(|dir| dir.flatten().map(|entry| entry.path()).collect())
+        .map(|dir| {
+            dir.flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .collect()
+        })
         .unwrap_or_default();
     profiles.sort();
     for profile in profiles {
@@ -215,12 +220,17 @@ pub fn read_head(path: &Path) -> io::Result<Option<Head>> {
     let title = transcript::slot_title(&line)
         .map(|title| plain_title(&title))
         .filter(|title| !title.is_empty());
-    if transcript::header(&line).is_none() {
-        // Current files put the title slot first and the header second.
-        line.clear();
-        reader.read_until(b'\n', &mut line)?;
-    }
-    Ok(transcript::header(&line).map(|header| Head { header, title }))
+    let header = match transcript::header(&line) {
+        Some(header) => Some(header),
+        None => {
+            // Current files put the title slot first and the header second.
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            transcript::header(&line)
+        }
+    };
+
+    Ok(header.map(|header| Head { header, title }))
 }
 
 pub fn read_head_for(
@@ -254,23 +264,44 @@ fn plain_title(title: &str) -> String {
 
 /// Maps each session file to the terminal that last opened it.
 pub fn terminals(root: &Root) -> HashMap<PathBuf, String> {
-    let mut by_session = HashMap::new();
+    let mut by_session: HashMap<PathBuf, (SystemTime, String)> = HashMap::new();
+
+    if root.terminal_sessions.as_os_str().is_empty() {
+        return HashMap::new();
+    }
+
     let Ok(entries) = fs::read_dir(&root.terminal_sessions) else {
-        return by_session;
+        return HashMap::new();
     };
     for entry in entries.flatten() {
         let Ok(crumb) = fs::read_to_string(entry.path()) else {
             continue;
         };
+
         // Line 1 is the cwd, line 2 the session file.
-        if let Some(session) = crumb.lines().nth(1) {
-            by_session.insert(
-                PathBuf::from(session),
-                entry.file_name().to_string_lossy().into_owned(),
-            );
+        let Some(session) = crumb.lines().nth(1) else {
+            continue;
+        };
+
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let key = PathBuf::from(session);
+        let replace = by_session
+            .get(&key)
+            .is_none_or(|(held_mod, held_name)| (modified, &name) > (*held_mod, held_name));
+
+        if replace {
+            by_session.insert(key, (modified, name));
         }
     }
     by_session
+        .into_iter()
+        .map(|(path, (_, name))| (path, name))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -284,10 +315,9 @@ const LEASE_BATCH: usize = 2000;
 /// The sessions among `ids` that a running omp owns. Asking does not claim
 /// the lease, so it never makes a running session fork.
 pub async fn held_leases(omp: &Path, ids: &[&str]) -> Result<HashSet<String>, String> {
-    let mut held = HashSet::new();
-    for batch in ids.chunks(LEASE_BATCH) {
+    if ids.len() <= LEASE_BATCH {
         let mut args = vec!["session", "lease", "--json", "--"];
-        args.extend_from_slice(batch);
+        args.extend_from_slice(ids);
         let output = run(omp, &args, None, None, Duration::from_secs(20)).await?;
         if !output.success {
             return Err(format!(
@@ -297,7 +327,53 @@ pub async fn held_leases(omp: &Path, ids: &[&str]) -> Result<HashSet<String>, St
         }
         let reply: LeaseReply = serde_json::from_str(&output.stdout)
             .map_err(|err| format!("omp session lease printed unexpected output: {err}"))?;
-        held.extend(reply.held);
+        return Ok(reply.held.into_iter().collect());
+    }
+
+    let mut held = HashSet::new();
+    let mut chunks = ids.chunks(LEASE_BATCH);
+    let mut in_flight = tokio::task::JoinSet::new();
+    const CONCURRENCY: usize = 4;
+    let spawn_batch = |set: &mut tokio::task::JoinSet<Result<Vec<String>, String>>,
+                       omp: PathBuf,
+                       batch: &[&str]| {
+        let owned: Vec<String> = batch.iter().map(|s| (*s).to_owned()).collect();
+        set.spawn(async move {
+            let mut args: Vec<&str> = Vec::with_capacity(owned.len() + 4);
+            args.extend_from_slice(&["session", "lease", "--json", "--"]);
+            args.extend(owned.iter().map(String::as_str));
+            let output = run(&omp, &args, None, None, Duration::from_secs(20)).await?;
+
+            if !output.success {
+                return Err(format!(
+                    "omp session lease failed: {}",
+                    output.stderr.trim()
+                ));
+            }
+
+            let reply: LeaseReply = serde_json::from_str(&output.stdout)
+                .map_err(|err| format!("omp session lease printed unexpected output: {err}"))?;
+
+            Ok(reply.held)
+        });
+    };
+
+    for _ in 0..CONCURRENCY {
+        let Some(batch) = chunks.next() else {
+            break;
+        };
+
+        spawn_batch(&mut in_flight, omp.to_path_buf(), batch);
+    }
+
+    while let Some(joined) = in_flight.join_next().await {
+        let batch_held =
+            joined.map_err(|err| format!("omp session lease task stopped: {err}"))??;
+        held.extend(batch_held);
+
+        if let Some(batch) = chunks.next() {
+            spawn_batch(&mut in_flight, omp.to_path_buf(), batch);
+        }
     }
     Ok(held)
 }

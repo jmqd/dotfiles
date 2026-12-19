@@ -2105,6 +2105,7 @@ fn start_watch_evals(
         tokio::spawn(async move {
             let watch_id = due.watch.id.clone();
             let fingerprint = due.fingerprint.clone();
+            let generation = due.generation;
             // Run evaluation and delivery in an inner task so a panic still
             // reports completion and clears `watches_in_flight`.
             let eval = tokio::spawn(async move {
@@ -2118,7 +2119,11 @@ fn start_watch_evals(
                     .graph
                     .watches
                     .iter()
-                    .any(|w| w.id == due.watch.id && w.status == watch::WatchStatus::Active);
+                    .any(|w| {
+                        w.id == due.watch.id
+                            && w.status == watch::WatchStatus::Active
+                            && w.updated_at == due.watch.updated_at
+                    });
                 let delivery = if outcome.triggered && still_active {
                     let prompt_id = format!("watch-{}-{}", due.watch.id, due.watch.fire_count + 1);
                     Some(
@@ -2143,6 +2148,7 @@ fn start_watch_evals(
                 tx.send(watch::WatchEvalFinished {
                     watch_id,
                     fingerprint,
+                    generation,
                     result,
                 })
                 .await,
