@@ -1,17 +1,17 @@
 {
-  "version": "0.74.0",
+  "version": "0.74.1",
   "sources": {
     "aarch64-darwin": {
-      "url": "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.0/gemini-cli-bundle.zip",
-      "hash": "sha256-tMbh9+7DMdF8ix3JZQaVPDXH3Brz4bLstNR/Yq4rpVI="
+      "url": "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.1/gemini-cli-bundle.zip",
+      "hash": "sha256-fTw1ipk8tSbJbhjVDL6lQo8ZL5J900nVr5/eWS/zdxs="
     },
     "aarch64-linux": {
-      "url": "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.0/gemini-cli-bundle.zip",
-      "hash": "sha256-tMbh9+7DMdF8ix3JZQaVPDXH3Brz4bLstNR/Yq4rpVI="
+      "url": "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.1/gemini-cli-bundle.zip",
+      "hash": "sha256-fTw1ipk8tSbJbhjVDL6lQo8ZL5J900nVr5/eWS/zdxs="
     },
     "x86_64-linux": {
-      "url": "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.0/gemini-cli-bundle.zip",
-      "hash": "sha256-tMbh9+7DMdF8ix3JZQaVPDXH3Brz4bLstNR/Yq4rpVI="
+      "url": "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.1/gemini-cli-bundle.zip",
+      "hash": "sha256-fTw1ipk8tSbJbhjVDL6lQo8ZL5J900nVr5/eWS/zdxs="
     }
   }
 }
