@@ -6,13 +6,15 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
-use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command as AsyncCommand;
 
 use crate::acp::DeliveryMode;
 use crate::auth::{Ticket, Token};
@@ -361,6 +363,7 @@ pub fn parse_pin_target(raw: &str) -> Result<(ObjectKey, Option<KindHint>), Stri
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         && let Ok(number) = num_str.parse::<u64>()
         && number > 0
+        && number <= i32::MAX as u64
     {
         return Ok((
             ObjectKey::GitHub {
@@ -381,17 +384,62 @@ pub fn parse_pin_target(raw: &str) -> Result<(ObjectKey, Option<KindHint>), Stri
     Err("expected a GitHub reference, https:// URL, or slack:// URL".into())
 }
 
-/// Opens an allowlisted URL via the configured host opener (`/usr/bin/open` or `xdg-open`).
+/// Opens an allowlisted URL via the configured host opener (`/usr/bin/open` or
+/// `xdg-open`). Waits briefly for immediate failures (missing binary, bad exit)
+/// while detaching cleanly if the opener stays alive hosting a browser window.
 pub async fn open_external_url(open_bin: &Path, url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if !is_allowed_external_url(trimmed) {
         return Err("only https:// and slack:// URLs may be opened".into());
     }
-    let output = run(open_bin, &[trimmed], None, None, Duration::from_secs(10)).await?;
-    if !output.success {
-        return Err(program_failed(open_bin, &output.stderr));
+
+    let mut cmd = AsyncCommand::new(open_bin);
+    cmd.arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("cannot start {}: {err}", open_bin.display()))?;
+    let stderr_task = child.stderr.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            drop((&mut pipe).take(64 * 1024).read_to_end(&mut kept).await);
+            drop(tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await);
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    });
+
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => {
+            if status.success() {
+                Ok(())
+            } else {
+                let stderr = match stderr_task {
+                    Some(task) => tokio::time::timeout(Duration::from_millis(200), task)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+
+                Err(program_failed(open_bin, &stderr))
+            }
+        }
+        Ok(Err(err)) => Err(format!("{} failed: {err}", open_bin.display())),
+        Err(_) => {
+            // Opener stayed alive (e.g. `xdg-open` launching a foreground
+            // browser); detach and reap it in the background so it does not
+            // become a zombie or fail the request with a 502.
+            tokio::spawn(async move {
+                drop(child.wait().await);
+            });
+
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// Why a host program failed, as the page shows it: the program's name,
@@ -411,12 +459,19 @@ fn program_failed(program: &Path, stderr: &str) -> String {
 /// this machine.
 pub fn editor_path(path: &str) -> Result<&str, String> {
     let path = path.trim();
-    let local = Path::new(path).is_absolute()
+    let parsed = Path::new(path);
+    let local = parsed.is_absolute()
         && !path.chars().any(char::is_control)
-        // Emacs's `substitute-in-file-name` resets `//` to `/` and `/~` to `$HOME`,
-        // which would otherwise bypass the leading-TRAMP check (e.g. `//ssh:host:/etc/passwd`).
+        // Emacs's `substitute-in-file-name` resets `//` to `/` and `/~` to
+        // `$HOME`, and `expand-file-name` collapses `..` (e.g.
+        // `/foo/../ssh:host:/etc/passwd`), any of which would bypass the
+        // leading-TRAMP check.
         && !path.contains("//")
         && !path.contains("/~")
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+        && parsed
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
         // Emacs reads a first part with a colon in it, as in
         // `/ssh:host:/etc/passwd`, as a file on another machine, and
         // connects to that machine.
@@ -545,15 +600,13 @@ pub fn remove_daemon_info(state_dir: &Path) {
 }
 
 /// Calls kill(2) directly: NixOS has no `/bin/kill` to spawn.
+/// Another user's process (`EPERM`) cannot be this user's daemon.
 fn pid_is_alive(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return false;
     };
-    match test_kill_process(pid) {
-        Ok(()) => true,
-        // The process exists but belongs to another user.
-        Err(err) => err == Errno::PERM,
-    }
+
+    test_kill_process(pid).is_ok()
 }
 
 pub fn daemon_port(state_dir: &Path) -> Option<u16> {
@@ -658,9 +711,11 @@ fn decode_http_body(head: &str, raw_body: &[u8]) -> Result<String, String> {
     }
     let mut out = Vec::new();
     let mut pos = 0;
+    let mut terminated = false;
+
     while pos < raw_body.len() {
         let Some(rel_end) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err("truncated chunked response".into());
         };
         let len_str = String::from_utf8_lossy(&raw_body[pos..pos + rel_end]);
         let hex_part = len_str.split(';').next().unwrap_or_default().trim();
@@ -668,13 +723,28 @@ fn decode_http_body(head: &str, raw_body: &[u8]) -> Result<String, String> {
             .map_err(|_| format!("invalid chunk size {hex_part:?}"))?;
         pos += rel_end + 2;
         if size == 0 {
+            terminated = true;
             break;
         }
-        if pos + size > raw_body.len() {
+
+        let Some(end) = pos.checked_add(size) else {
+            return Err("truncated chunked response".into());
+        };
+
+        let Some(next) = end.checked_add(2) else {
+            return Err("truncated chunked response".into());
+        };
+
+        if next > raw_body.len() || &raw_body[end..next] != b"\r\n" {
             return Err("truncated chunked response".into());
         }
-        out.extend_from_slice(&raw_body[pos..pos + size]);
-        pos += size + 2;
+
+        out.extend_from_slice(&raw_body[pos..end]);
+        pos = next;
+    }
+
+    if !terminated {
+        return Err("truncated chunked response".into());
     }
     String::from_utf8(out).map_err(|e| e.to_string())
 }
@@ -782,6 +852,8 @@ mod tests {
         let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_http_body(head, raw).expect("decode"), "hello world");
+        assert!(decode_http_body(head, b"5\r\nhello\r\n").is_err());
+        assert!(decode_http_body(head, b"5\r\nhelloXX").is_err());
     }
 
     #[test]
@@ -795,6 +867,9 @@ mod tests {
     #[test]
     fn the_editor_is_given_only_local_absolute_paths() {
         assert_eq!(editor_path(" /src/app/main.rs "), Ok("/src/app/main.rs"));
+        // Dot-segment traversal could collapse into a leading TRAMP prefix.
+        assert!(editor_path("/foo/../ssh:host:/etc/passwd").is_err());
+        assert!(editor_path("/src/./main.rs").is_err());
         // A colon further in is part of an ordinary file name.
         assert_eq!(
             editor_path("/src/notes/10:30.md"),

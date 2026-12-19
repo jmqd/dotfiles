@@ -147,7 +147,14 @@ impl Control {
 
     /// Pasted text goes as given: the user sends it from the terminal.
     pub fn paste(text: &str) -> Result<Control, String> {
-        required("text", text, MAX_PASTE)?;
+        if text.trim().is_empty() {
+            return Err("a text is required".into());
+        }
+
+        if text.chars().count() > MAX_PASTE {
+            return Err(format!("the text holds at most {MAX_PASTE} characters"));
+        }
+
         Ok(Control::Paste {
             text: text.to_owned(),
         })

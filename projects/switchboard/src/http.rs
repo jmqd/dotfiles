@@ -6,6 +6,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -19,11 +20,12 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodFilter, get, on, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
@@ -171,11 +173,11 @@ pub enum Job {
     },
 }
 
-/// Cached history snapshot paired with the live graph version at which it was
-/// built. `version: None` marks the cache stale while keeping the snapshot
+/// Cached history snapshot paired with the monotonic history epoch at which it
+/// was built. `epoch: None` marks the cache stale while keeping the snapshot
 /// available for in-flight `?scope=history` reads.
 pub struct CachedHistory {
-    pub version: Option<u64>,
+    pub epoch: Option<u64>,
     pub snapshot: Arc<Snapshot>,
 }
 
@@ -184,6 +186,9 @@ pub struct Shared {
     pub snapshot: RwLock<Arc<Snapshot>>,
     /// The history list as last built; object lookups in it refer to this.
     pub history: RwLock<Option<CachedHistory>>,
+    /// Monotonic epoch bumped whenever live snapshots change or history is
+    /// invalidated, preventing a concurrent build from caching a stale result.
+    pub history_epoch: AtomicU64,
     /// Held while the history list is built, so that callers who need it
     /// at once wait for one build instead of queueing one each.
     pub history_build: tokio::sync::Mutex<()>,
@@ -311,27 +316,30 @@ impl Shared {
         }
     }
 
-    /// The cached history list, when it was built at the live version.
+    /// The cached history list, when it was built at the current history epoch.
     fn current_history(&self) -> Option<Arc<Snapshot>> {
-        let live_version = self.live().graph.version;
+        let epoch = self.history_epoch.load(Ordering::Acquire);
+
         self.history
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .filter(|cached| cached.version == Some(live_version))
+            .filter(|cached| cached.epoch == Some(epoch))
             .map(|cached| Arc::clone(&cached.snapshot))
     }
 
     /// Marks any cached history snapshot stale so the next lookup refreshes it
     /// without breaking active `?scope=history` detail reads.
     pub fn invalidate_history(&self) {
+        self.history_epoch.fetch_add(1, Ordering::AcqRel);
+
         if let Some(cached) = self
             .history
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            cached.version = None;
+            cached.epoch = None;
         }
     }
 }
@@ -438,7 +446,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
         )
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/login", post(login))
-        .route(&format!("{TICKET_PATH}{{ticket}}"), get(redeem))
+        .route(
+            &format!("{TICKET_PATH}{{ticket}}"),
+            on(MethodFilter::GET, redeem),
+        )
         .route("/api/config", get(ui_config))
         .route("/api/transform", post(transform_prompt_http))
         .route("/api/actions", post(dispatch_action))
@@ -1176,7 +1187,7 @@ async fn session_control(
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let control_id = match body.get("id") {
-        None => None,
+        None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(given)) if links::valid_id(given) => Some(given.clone()),
         Some(_) => return failure(StatusCode::BAD_REQUEST, "malformed control id"),
     };
@@ -1367,14 +1378,28 @@ impl Message {
     }
 
     /// Whether the message is one of the commands Switchboard carries out as
-    /// a control for the session it names.
-    fn is_typed_control(&self) -> bool {
-        control::slash_command(&self.typed).is_some_and(|command| {
-            matches!(
-                control::typed_control(command.name, command.args, false),
-                Some(TypedOutcome::Control(_))
-            )
-        })
+    /// a control (including malformed or terminal-only forms, or known omp
+    /// aliases for those commands), which must not silently fork a terminal
+    /// session.
+    async fn is_typed_control(&self, shared: &Shared, cwd: &str) -> bool {
+        let Some(command) = control::slash_command(&self.typed) else {
+            return false;
+        };
+
+        if control::typed_control(command.name, command.args, false).is_some() {
+            return true;
+        }
+
+        if !cwd.is_empty()
+            && let Ok(commands) = shared.command_probe.commands(cwd).await
+            && commands
+                .iter()
+                .any(|info| control::is_typed(&info.name) && info.answers_to(command.name))
+        {
+            return true;
+        }
+
+        false
     }
 }
 
@@ -1410,7 +1435,8 @@ async fn ensure_history(shared: &Shared) -> Result<Arc<Snapshot>, HistoryError> 
     if let Some(cached) = shared.current_history() {
         return Ok(cached);
     }
-    let live_version = shared.live().graph.version;
+
+    let epoch = shared.history_epoch.load(Ordering::Acquire);
     let (reply, answer) = oneshot::channel();
     shared
         .jobs
@@ -1421,8 +1447,9 @@ async fn ensure_history(shared: &Shared) -> Result<Arc<Snapshot>, HistoryError> 
         .await
         .map_err(|_| HistoryError::ShuttingDown)?
         .map_err(HistoryError::Failed)?;
+    let fresh_epoch = (shared.history_epoch.load(Ordering::Acquire) == epoch).then_some(epoch);
     *shared.history.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedHistory {
-        version: Some(live_version),
+        epoch: fresh_epoch,
         snapshot: Arc::clone(&built),
     });
     Ok(built)
@@ -1462,6 +1489,8 @@ async fn lookup_session_meta(
 }
 
 async fn command_checked(shared: &Shared, id: &str, order: Order) -> Result<(), Response> {
+    shared.acp.settle(id).await;
+
     if shared.acp.is_hosted(id) {
         let outcome = match &order {
             Order::Abort => shared.acp.cancel(id).await.map_err(PromptError::Refused),
@@ -1472,7 +1501,8 @@ async fn command_checked(shared: &Shared, id: &str, order: Order) -> Result<(), 
         };
         return outcome.map_err(|why| Undelivered::from(why).response());
     }
-    if shared.live().transcripts.contains_key(id) {
+
+    if shared.links.is_connected(id) || shared.live().transcripts.contains_key(id) {
         let action = match order {
             Order::Abort => Action::Abort,
             Order::Control { control, id } => Action::Control { control, id },
@@ -1681,9 +1711,10 @@ async fn deliver_prompt(
             resumed: true,
         });
     }
+
     // A control for a terminal's session would act on the fork instead, and
     // leave the terminal's copy superseded.
-    if when_held == WhenHeld::Refuse || message.is_typed_control() {
+    if when_held == WhenHeld::Refuse || message.is_typed_control(shared, &cwd_raw).await {
         return Err(unconnected());
     }
     let auto_fork = shared
@@ -1695,7 +1726,9 @@ async fn deliver_prompt(
         AutoFork::Created(sid) => (sid, true),
         AutoFork::Reused(sid) => (sid, false),
     };
-    to_hosted(shared, &forked, message, id, deliver_as).await?;
+
+    // Record the superseding link as soon as the fork exists, so a later
+    // prompt failure or timeout never leaves an unlinked orphan fork.
     if created_fork {
         let (reply, answer) = oneshot::channel();
         if shared
@@ -1713,6 +1746,9 @@ async fn deliver_prompt(
             drop(answer.await);
         }
     }
+
+    to_hosted(shared, &forked, message, id, deliver_as).await?;
+
     Ok(Delivered {
         session: forked,
         superseded: Some(session),
@@ -2411,9 +2447,41 @@ const SUPERSEDED_HOPS: usize = 8;
 async fn standing_for(shared: &Shared, session: String) -> String {
     let mut current = session;
     for _ in 0..SUPERSEDED_HOPS {
-        match with_session(shared, &current, |view| view.superseded_by.clone()).await {
-            Some(Some(next)) if next != current => current = next,
-            Some(_) | None => break,
+        if let Some(view) = shared
+            .live()
+            .graph
+            .sessions
+            .iter()
+            .find(|s| s.id == current)
+        {
+            match &view.superseded_by {
+                Some(next) if *next != current => {
+                    current = next.clone();
+                    continue;
+                }
+                _ => break,
+            }
+        }
+
+        // A newly hosted session not yet in the live snapshot is never
+        // superseded in history; avoid a cold history scan on every prompt.
+        if shared.acp.is_hosted(&current) {
+            break;
+        }
+
+        let Ok(hist) = ensure_history(shared).await else {
+            break;
+        };
+
+        match hist
+            .graph
+            .sessions
+            .iter()
+            .find(|s| s.id == current)
+            .and_then(|s| s.superseded_by.clone())
+        {
+            Some(next) if next != current => current = next,
+            _ => break,
         }
     }
     current
@@ -3116,12 +3184,24 @@ async fn dispatch_action(
                     "expected 1 to 50 valid session ids",
                 );
             }
-            let mut closed = Vec::new();
-            for sid in sessions {
-                if shared.acp.close_session(&sid).await.is_ok() {
-                    closed.push(sid);
+
+            let mut set = JoinSet::new();
+
+            for (idx, sid) in sessions.into_iter().enumerate() {
+                let acp = Arc::clone(&shared.acp);
+                set.spawn(async move { (idx, acp.close_session(&sid).await.is_ok(), sid) });
+            }
+
+            let mut results = Vec::new();
+
+            while let Some(res) = set.join_next().await {
+                if let Ok((idx, true, sid)) = res {
+                    results.push((idx, sid));
                 }
             }
+
+            results.sort_by_key(|(idx, _)| *idx);
+            let closed: Vec<String> = results.into_iter().map(|(_, sid)| sid).collect();
             Json(json!({ "ok": true, "closed": closed })).into_response()
         }
         DaemonAction::LinkNodes { a, b, note } => {

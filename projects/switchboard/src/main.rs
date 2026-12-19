@@ -563,18 +563,25 @@ fn config(common: Common) -> Result<Config, String> {
     };
     let state_dir = match common.state_dir {
         Some(dir) => dir,
-        None => std::env::var_os("SWITCHBOARD_STATE_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .unwrap_or_else(|| {
-                std::env::var_os("XDG_STATE_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|dir| dir.is_absolute())
-                    .unwrap_or_else(|| home.join(".local/state"))
-                    .join("switchboard")
-            }),
+        None => match std::env::var_os("SWITCHBOARD_STATE_DIR").filter(|v| !v.is_empty()) {
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()
+                        .map_err(|err| format!("cannot resolve SWITCHBOARD_STATE_DIR: {err}"))?
+                        .join(path)
+                }
+            }
+            None => std::env::var_os("XDG_STATE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or_else(|| home.join(".local/state"))
+                .join("switchboard"),
+        },
     };
     let readers = (!common.no_llm && !common.review_models.is_empty()).then(|| {
         Arc::new(leverage::Readers {
@@ -914,22 +921,39 @@ fn resolve_cli_path(raw: &str, flag: &str) -> Result<String, String> {
             .join(p)
     };
     let resolved = if abs.exists() {
-        std::fs::canonicalize(&abs).unwrap_or(abs)
+        std::fs::canonicalize(&abs).unwrap_or_else(|_| normalize_lexical(&abs))
     } else if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
         if parent.exists() {
             std::fs::canonicalize(parent)
                 .map(|p| p.join(name))
-                .unwrap_or(abs)
+                .unwrap_or_else(|_| normalize_lexical(&abs))
         } else {
-            abs
+            normalize_lexical(&abs)
         }
     } else {
-        abs
+        normalize_lexical(&abs)
     };
     resolved
         .into_os_string()
         .into_string()
         .map_err(|_| format!("{flag} {raw} is not UTF-8"))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+
+    out
 }
 
 fn require_valid_id(id: &str, label: &str) -> Result<(), String> {
@@ -1131,7 +1155,6 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
         }
         DaemonAction::UnpinObject { session, object } => {
             require_valid_id(&session, "session id")?;
-            require_valid_id(&object, "object id")?;
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let _ = engine.unpin_object(&session, &object).await?;
             println!("{}", actions::ok_response(None, None));
@@ -1260,6 +1283,20 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             if let Some(ref wid) = id {
                 require_valid_id(wid, "watch id")?;
             }
+
+            let text = text.trim().to_owned();
+
+            if text.is_empty() {
+                return Err("watch description cannot be empty".into());
+            }
+
+            if evaluate_now {
+                return Err(
+                    "switchboard serve is not running for this state directory; cannot evaluate watch offline"
+                        .into(),
+                );
+            }
+
             let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
             let snap = engine.refresh().await.map_err(|e| e.to_string())?;
             let runner = engine.runner();
@@ -1562,16 +1599,27 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let (version, _) = tokio_watch::channel(first.graph.version);
     let (jobs, mut pending_jobs) = mpsc::channel(8);
     let (stop, stopped) = tokio_watch::channel(false);
+    let mut hosts: Vec<String> = [HOST_NAME, "localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .map(|host| format!("{host}:{port}"))
+        .collect();
+
+    if port == 80 {
+        hosts.extend(
+            [HOST_NAME, "localhost", "127.0.0.1", "[::1]"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+
     let shared = Arc::new(http::Shared {
         snapshot: RwLock::new(first),
         history: RwLock::new(None),
+        history_epoch: std::sync::atomic::AtomicU64::new(0),
         history_build: tokio::sync::Mutex::new(()),
         version,
         jobs,
-        hosts: [HOST_NAME, "localhost", "127.0.0.1", "[::1]"]
-            .iter()
-            .map(|host| format!("{host}:{port}"))
-            .collect(),
+        hosts,
         token,
         cookie: format!("switchboard-{port}"),
         links: Arc::clone(&links),
@@ -1615,10 +1663,15 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let mut ticks = tokio::time::interval(poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
-    // Coalesce follow-up full refreshes requested by rapid HTTP mutations so
-    // HTTP replies return immediately after cached republishing.
+    // Coalesce follow-up full refreshes requested by rapid HTTP mutations or
+    // bursts of session/ACP change signals.
     const MUTATION_REFRESH_COALESCE: Duration = Duration::from_millis(25);
+    const SIGNAL_REFRESH_COALESCE: Duration = Duration::from_millis(50);
     let mut refresh_at: Option<tokio::time::Instant> = None;
+    let schedule_refresh = |refresh_at: &mut Option<tokio::time::Instant>, delay: Duration| {
+        let soon = tokio::time::Instant::now() + delay;
+        *refresh_at = Some(refresh_at.map_or(soon, |prev| prev.min(soon)));
+    };
     // Created once: a signal that arrives during a refresh must still be seen.
     let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
@@ -1642,20 +1695,13 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
-            // A session finished a message: show it now, not at the next look.
+            // A session finished a message or changed state: coalesce rapid
+            // bursts.
             () = links.changed() => {
-                refresh_at = None;
-                start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
-                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
-                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                schedule_refresh(&mut refresh_at, SIGNAL_REFRESH_COALESCE);
             }
             () = acp.changed() => {
-                refresh_at = None;
-                start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
-                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
-                start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
+                schedule_refresh(&mut refresh_at, SIGNAL_REFRESH_COALESCE);
             }
             Some((session, target)) = async {
                 match pins.as_mut() {
@@ -1668,9 +1714,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         shared.invalidate_history();
                         start_reviews(&mut engine, &shared, &review_tx);
                         publish_cached(&mut engine, &shared).await;
-                        refresh_at.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
-                        });
+                        schedule_refresh(&mut refresh_at, MUTATION_REFRESH_COALESCE);
                     }
                     Err(err) => eprintln!("cannot pin {target:?} for {session}: {err}"),
                 }
@@ -1680,9 +1724,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 if let Err(err) = engine.answered(digest, reply).await {
                     eprintln!("cannot store a model reply: {err}");
                 }
-                refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
-                publish(&mut engine, &shared).await;
+                publish_cached(&mut engine, &shared).await;
                 start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
@@ -1745,9 +1788,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         start_reviews(&mut engine, &shared, &review_tx);
                         publish_cached(&mut engine, &shared).await;
                         if needs_full_refresh {
-                            refresh_at.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + MUTATION_REFRESH_COALESCE
-                            });
+                            schedule_refresh(&mut refresh_at, MUTATION_REFRESH_COALESCE);
                         } else {
                             start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
                             start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
@@ -1759,12 +1800,24 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             () = &mut shutdown => break,
         }
     }
+
+    // Close engine-loop receivers immediately so any in-flight HTTP handlers
+    // waiting on `jobs` fail cleanly with ShuttingDown instead of deadlocking
+    // graceful server shutdown.
+    drop(pending_jobs);
+    drop(pins);
     actions::remove_daemon_info(&state_dir);
     stop.send_replace(true);
     acp.shutdown_all().await;
-    for server in servers {
-        if let Err(err) = server.await {
-            eprintln!("server task failed: {err}");
+
+    for mut server in servers {
+        match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("server task failed: {err}"),
+            Err(_) => {
+                eprintln!("server shutdown timed out; aborting remaining connections");
+                server.abort();
+            }
         }
     }
     Ok(())
@@ -1962,11 +2015,17 @@ fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
 fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
     let version = snapshot.graph.version;
     *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-    shared.version.send_if_modified(|held| {
+    let changed = shared.version.send_if_modified(|held| {
         let changed = *held != version;
         *held = version;
         changed
     });
+
+    if changed {
+        shared
+            .history_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 async fn publish(engine: &mut Engine, shared: &http::Shared) {

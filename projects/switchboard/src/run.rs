@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -136,6 +137,32 @@ pub async fn run_measured<S: AsRef<OsStr>>(
     })
 }
 
+/// Kills the spawned process group on drop unless disarmed after a clean exit.
+/// Running each child in its own process group ensures grandchildren cannot
+/// outlive a timeout or output-limit cut and keep pipes open.
+struct PgrpGuard {
+    pgid: Option<Pid>,
+    active: bool,
+}
+
+impl PgrpGuard {
+    fn kill_now(&self) {
+        if let Some(pgid) = self.pgid
+            && kill_process_group(pgid, Signal::KILL).is_err()
+        {
+            // Group already exited or cannot be signaled.
+        }
+    }
+}
+
+impl Drop for PgrpGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.kill_now();
+        }
+    }
+}
+
 async fn execute<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
@@ -156,6 +183,7 @@ async fn execute<S: AsRef<OsStr>>(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
@@ -163,6 +191,11 @@ async fn execute<S: AsRef<OsStr>>(
     let mut child = command
         .spawn()
         .map_err(|err| format!("cannot start {name}: {err}"))?;
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
+    let mut guard = PgrpGuard { pgid, active: true };
     let stdin_pipe = child.stdin.take();
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(format!("cannot read from {name}"));
@@ -194,7 +227,10 @@ async fn execute<S: AsRef<OsStr>>(
             if printed > keep {
                 stdout.truncate(keep);
                 match past {
-                    Past::Fails | Past::Killed => drop(child.start_kill()),
+                    Past::Fails | Past::Killed => {
+                        guard.kill_now();
+                        drop(child.start_kill());
+                    }
                     Past::Counted => {
                         let rest = tokio::io::copy(&mut pipe, &mut tokio::io::sink())
                             .await
@@ -236,6 +272,11 @@ async fn execute<S: AsRef<OsStr>>(
             .wait()
             .await
             .map_err(|err| format!("{name} failed: {err}"))?;
+
+        if !(printed > keep && matches!(past, Past::Killed)) {
+            guard.active = false;
+        }
+
         Ok::<_, String>(Raw {
             status,
             stdout,
@@ -348,5 +389,17 @@ mod tests {
         };
         assert_eq!(measured.stdout.len(), 10);
         assert_eq!((measured.bytes, measured.success), (100_000, true));
+    }
+
+    #[tokio::test]
+    async fn cutting_a_run_kills_grandchildren_holding_stderr_open() {
+        let started = std::time::Instant::now();
+        let cut = prefix("sleep 30 & head -c 10000 /dev/zero", 10).await;
+        assert_eq!((cut.stdout.len(), cut.end), (10, End::Cut));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "grandchild held stderr open: {:?}",
+            started.elapsed()
+        );
     }
 }

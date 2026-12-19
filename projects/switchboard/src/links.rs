@@ -304,6 +304,15 @@ impl Links {
 
     /// Has the session do `action`, and waits for it to say it did.
     pub async fn command(&self, session: &str, action: Action) -> Result<(), CommandError> {
+        struct PendingGuard<'a> {
+            links: &'a Links,
+            request: String,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.links.lock().pending.remove(&self.request);
+            }
+        }
         let (request, commands, answered) = {
             let mut state = self.lock();
             let link = state
@@ -318,6 +327,10 @@ impl Links {
                 .pending
                 .insert(request.clone(), Pending { connection, answer });
             (request, commands, answered)
+        };
+        let _guard = PendingGuard {
+            links: self,
+            request: request.clone(),
         };
         let frame = match &action {
             Action::Prompt {
@@ -348,9 +361,16 @@ impl Links {
                 "action": "control", "control": control, "promptId": id,
             }),
         };
+        let encoded = frame.to_string();
+
+        if encoded.len() > LINE_BYTES {
+            return Err(CommandError::Refused(format!(
+                "command frame exceeds {LINE_BYTES} bytes"
+            )));
+        }
+
         let send_and_wait = async {
-            if commands.send(frame.to_string()).await.is_err() {
-                self.lock().pending.remove(&request);
+            if commands.send(encoded).await.is_err() {
                 return Err(CommandError::NotConnected);
             }
             match answered.await {
@@ -363,10 +383,7 @@ impl Links {
         };
         match tokio::time::timeout(ANSWER, send_and_wait).await {
             Ok(outcome) => outcome,
-            Err(_) => {
-                self.lock().pending.remove(&request);
-                Err(CommandError::Unanswered)
-            }
+            Err(_) => Err(CommandError::Unanswered),
         }
     }
 

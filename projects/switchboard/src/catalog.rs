@@ -22,6 +22,9 @@ const FRESH: Duration = Duration::from_secs(300);
 /// How long a failed probe is not tried again.
 const FAILED: Duration = Duration::from_secs(60);
 const PROBE_LIMIT: Duration = Duration::from_secs(20);
+/// Upper bound on cached directory probe slots so ephemeral worktrees do not
+/// grow the map without bound.
+const MAX_SLOTS: usize = 64;
 const REQUEST: &str = "{\"id\":\"switchboard-commands\",\"type\":\"get_available_commands\"}\n";
 
 /// What omp said in a directory: its commands, or that it could not say.
@@ -62,13 +65,27 @@ impl CommandProbe {
 
     /// The commands omp offers in `cwd`.
     pub async fn commands(&self, cwd: &str) -> Probed {
-        let slot = Arc::clone(
-            self.slots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(cwd.to_owned())
-                .or_default(),
-        );
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+
+            if !slots.contains_key(cwd) && slots.len() >= MAX_SLOTS {
+                slots.retain(|_, s| {
+                    s.try_lock()
+                        .map_or(true, |guard| guard.as_ref().is_some_and(Answer::stands))
+                });
+
+                if slots.len() >= MAX_SLOTS
+                    && let Some(evict) = slots
+                        .iter()
+                        .find(|(_, s)| s.try_lock().is_ok())
+                        .map(|(k, _)| k.clone())
+                {
+                    slots.remove(&evict);
+                }
+            }
+
+            Arc::clone(slots.entry(cwd.to_owned()).or_default())
+        };
         let mut answer = slot.lock().await;
         if let Some(answer) = answer.as_ref().filter(|answer| answer.stands()) {
             return answer.probed.clone();
@@ -101,10 +118,13 @@ async fn probe(omp: &Path, cwd: &Path) -> Result<Vec<CommandInfo>, String> {
     )
     .await?;
     commands_in(&output.stdout).unwrap_or_else(|| {
-        Err(format!(
-            "omp gave no command list: {}",
-            output.stderr.trim()
-        ))
+        let stderr = output.stderr.trim();
+
+        if stderr.is_empty() {
+            Err("omp gave no command list".into())
+        } else {
+            Err(format!("omp gave no command list: {stderr}"))
+        }
     })
 }
 

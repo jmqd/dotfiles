@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control::{CommandInfo, Control, ModeChange, ThinkingLevel, commands_from};
 use crate::discover;
@@ -36,6 +36,8 @@ const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long omp is given to finish its session once its input is closed.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PARTIAL_CHARS: usize = 8_000;
+/// Minimum interval between non-empty streamed partial broadcasts per session.
+const PARTIAL_THROTTLE: Duration = Duration::from_millis(80);
 /// The most of an agent's stderr kept, to say why it failed.
 const STDERR_TAIL: usize = 8 * 1024;
 /// How long the end of an agent's stderr is waited for once its output has
@@ -398,9 +400,84 @@ struct HostedSession {
     cwd: String,
     created_at: u64,
     partial: String,
-    taken_prompts: Vec<String>,
+    partial_dirty: bool,
+    partial_flush_scheduled: bool,
+    last_partial_sent: Option<tokio::time::Instant>,
+    taken_prompts: VecDeque<String>,
+    in_flight_ids: HashMap<String, watch::Receiver<Option<Result<(), PromptError>>>>,
     peer: Arc<RpcPeer>,
     turns: Turns,
+}
+
+/// Guards an in-flight idempotent prompt or control id so concurrent retries
+/// wait for the first attempt's real outcome instead of assuming success.
+struct InFlightId<'a> {
+    hub: &'a AcpHub,
+    session_id: String,
+    id: String,
+    done: Option<watch::Sender<Option<Result<(), PromptError>>>>,
+}
+
+impl InFlightId<'_> {
+    fn finish(mut self, outcome: &Result<(), PromptError>) {
+        if let Some(tx) = self.done.take() {
+            {
+                let mut state = self.hub.lock();
+
+                if let Some(hosted) = state.sessions.get_mut(&self.session_id) {
+                    hosted.in_flight_ids.remove(&self.id);
+
+                    if !matches!(outcome, Err(PromptError::Refused(_))) {
+                        record_taken_id(hosted, &self.id);
+                    }
+                }
+            }
+            drop(tx.send(Some(outcome.clone())));
+        }
+    }
+}
+
+impl Drop for InFlightId<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done.take() {
+            {
+                let mut state = self.hub.lock();
+
+                if let Some(hosted) = state.sessions.get_mut(&self.session_id) {
+                    hosted.in_flight_ids.remove(&self.id);
+                }
+            }
+            drop(tx.send(Some(Err(PromptError::Refused("request cancelled".into())))));
+        }
+    }
+}
+
+/// Removes a pending RPC waiter from `peer.pending` if the caller is dropped
+/// before an answer arrives.
+struct PendingRpcGuard<'a> {
+    peer: &'a RpcPeer,
+    id: u64,
+}
+
+impl Drop for PendingRpcGuard<'_> {
+    fn drop(&mut self) {
+        self.peer.forget(self.id);
+    }
+}
+
+/// Prunes closed compaction waiters when `compact()` finishes or is cancelled.
+struct CompactionGuard<'a> {
+    peer: &'a RpcPeer,
+}
+
+impl Drop for CompactionGuard<'_> {
+    fn drop(&mut self) {
+        self.peer
+            .compaction_ends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|waiter| !waiter.is_closed());
+    }
 }
 
 /// What the daemon knows of a session's turns, which its protocol decides.
@@ -602,8 +679,8 @@ struct RpcPeer {
     commands: Mutex<Vec<CommandInfo>>,
     /// The end of what the agent wrote to stderr.
     stderr: Arc<Mutex<VecDeque<u8>>>,
-    /// Waiters for the end of omp's manual compaction under way.
-    compaction_ends: Mutex<Vec<oneshot::Sender<Value>>>,
+    /// Waiters for the end of omp's manual compaction under way, FIFO.
+    compaction_ends: Mutex<VecDeque<oneshot::Sender<Value>>>,
 }
 
 /// An agent process that no session is registered for yet. Dropping it ends
@@ -755,11 +832,12 @@ impl RpcPeer {
         timeout: Duration,
         what: &str,
     ) -> Result<Value, RpcError> {
+        let _guard = PendingRpcGuard { peer: self, id };
+
         match tokio::time::timeout(timeout, answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(self.exited()),
             Err(_) => {
-                self.forget(id);
                 let protocol = match self.protocol {
                     Protocol::Acp => "ACP",
                     Protocol::OmpRpc => "omp",
@@ -967,8 +1045,7 @@ impl RpcPeer {
         }
         let mut leader_gone = matches!(mc.child.try_wait(), Ok(Some(_)));
         if let Some(pgid) = mc.pgid
-            && signal_pgrp(&mut mc.child, pgid, Signal::TERM, &mut leader_gone)
-                == SignalState::Signaled
+            && signal_pgrp(&mut mc.child, pgid, Signal::TERM, &mut leader_gone) != SignalState::Gone
         {
             signal_pgrp(&mut mc.child, pgid, Signal::KILL, &mut leader_gone);
         }
@@ -996,7 +1073,7 @@ impl AcpHub {
             bins,
             state: Mutex::default(),
             views: watch::Sender::new(Arc::default()),
-            partials: broadcast::Sender::new(64),
+            partials: broadcast::Sender::new(256),
             changed: Notify::new(),
             resumed: Notify::new(),
             forked: Notify::new(),
@@ -1064,11 +1141,18 @@ impl AcpHub {
     }
 
     /// Terminates all hosted ACP sessions cleanly on daemon shutdown.
-    pub async fn shutdown_all(&self) {
+    pub async fn shutdown_all(self: &Arc<Self>) {
         let sessions: Vec<String> = self.lock().sessions.keys().cloned().collect();
+        let mut set = JoinSet::new();
+
         for sid in sessions {
-            drop(self.close_session(&sid).await);
+            let hub = Arc::clone(self);
+            set.spawn(async move {
+                drop(hub.close_session(&sid).await);
+            });
         }
+
+        while set.join_next().await.is_some() {}
     }
 
     /// The harnesses a session can be started on, in the order they are
@@ -1118,10 +1202,14 @@ impl AcpHub {
                 "the agent's new session {full_id} is hosted already"
             ));
         }
-        if let Some((text, prompt_id)) = initial_prompt {
-            self.prompt(&full_id, text, prompt_id, DeliveryMode::FollowUp)
+
+        if let Some((text, prompt_id)) = initial_prompt
+            && let Err(err) = self
+                .prompt(&full_id, text, prompt_id, DeliveryMode::FollowUp)
                 .await
-                .map_err(|err| err.to_string())?;
+        {
+            drop(self.close_session(&full_id).await);
+            return Err(err.to_string());
         }
         Ok(full_id)
     }
@@ -1280,10 +1368,12 @@ impl AcpHub {
         }
         if let Some(text) = initial_prompt
             && !text.trim().is_empty()
-        {
-            self.prompt(&full_id, text, None, DeliveryMode::FollowUp)
+            && let Err(err) = self
+                .prompt(&full_id, text, None, DeliveryMode::FollowUp)
                 .await
-                .map_err(|err| err.to_string())?;
+        {
+            drop(self.close_session(&full_id).await);
+            return Err(err.to_string());
         }
         Ok(full_id)
     }
@@ -1348,89 +1438,204 @@ impl AcpHub {
         prompt_id: Option<String>,
         delivery: DeliveryMode,
     ) -> Result<(), PromptError> {
-        enum Route {
-            Offer(Arc<RpcPeer>, String),
+        enum Route<'a> {
+            Wait(watch::Receiver<Option<Result<(), PromptError>>>),
+            Offer {
+                peer: Arc<RpcPeer>,
+                raw_id: String,
+                in_flight: Option<InFlightId<'a>>,
+            },
             Omp {
                 peer: Arc<RpcPeer>,
                 id: u64,
                 answer: oneshot::Receiver<Result<Value, RpcError>>,
                 starts_turn: bool,
+                in_flight: Option<InFlightId<'a>>,
             },
-            Refused(String),
+            Refused {
+                why: String,
+                in_flight: Option<InFlightId<'a>>,
+            },
         }
         let route = {
             let mut state = self.lock();
             let hosted = state.sessions.get_mut(session_id).ok_or_else(not_hosted)?;
-            if let Some(pid) = &prompt_id
-                && !take_id(hosted, pid)
-            {
-                return Ok(());
+
+            if hosted.peer.tx.is_closed() {
+                return Err(PromptError::Refused(hosted.peer.closed_input()));
             }
-            let peer = Arc::clone(&hosted.peer);
-            let route = match &mut hosted.turns {
-                Turns::Acp(turns) if turns.working && turns.supports_steering => {
-                    Route::Offer(peer, hosted.raw_id.clone())
-                }
-                Turns::Acp(_) => {
-                    self.prompt_or_queue(&mut state, session_id, text);
+
+            if let Some(pid) = &prompt_id {
+                if hosted.taken_prompts.iter().any(|taken| taken == pid) {
                     return Ok(());
                 }
-                // Decided and queued under the lock, so that of two prompts
-                // sent at once only one takes the session for idle, and omp
-                // reads them in the order decided. omp reads
-                // `streamingBehavior` only during a turn.
-                Turns::Omp(turns) => {
-                    let (id, answer) = peer.expect_answer();
-                    let starts_turn = !turns.working();
-                    let frame = json!({
-                        "type": "prompt",
-                        "message": &text,
-                        "streamingBehavior": match delivery {
-                            DeliveryMode::Steer => "steer",
-                            DeliveryMode::FollowUp | DeliveryMode::Aside => "followUp",
-                        },
-                    });
-                    match peer.send_numbered(id, frame) {
-                        Ok(()) => {
-                            if starts_turn {
-                                // The session works from now, before omp
-                                // says its turn has started.
-                                turns.admitting.push(id);
-                            }
-                            Route::Omp {
-                                peer,
-                                id,
-                                answer,
-                                starts_turn,
-                            }
+
+                if let Some(wait) = hosted.in_flight_ids.get(pid) {
+                    Route::Wait(wait.clone())
+                } else {
+                    match &mut hosted.turns {
+                        Turns::Acp(turns) if !(turns.working && turns.supports_steering) => {
+                            record_taken_id(hosted, pid);
+                            self.prompt_or_queue(&mut state, session_id, text);
+                            return Ok(());
                         }
-                        Err(err) => Route::Refused(err.message()),
+                        _ => {
+                            let (tx, rx) = watch::channel(None);
+                            hosted.in_flight_ids.insert(pid.clone(), rx);
+                            let in_flight = Some(InFlightId {
+                                hub: self,
+                                session_id: session_id.to_owned(),
+                                id: pid.clone(),
+                                done: Some(tx),
+                            });
+                            let peer = Arc::clone(&hosted.peer);
+                            let route = match &mut hosted.turns {
+                                Turns::Acp(_) => Route::Offer {
+                                    peer,
+                                    raw_id: hosted.raw_id.clone(),
+                                    in_flight,
+                                },
+                                Turns::Omp(turns) => {
+                                    let (id, answer) = peer.expect_answer();
+                                    let starts_turn = !turns.working();
+                                    let frame = json!({
+                                        "type": "prompt",
+                                        "message": &text,
+                                        "streamingBehavior": match delivery {
+                                            DeliveryMode::Steer => "steer",
+                                            DeliveryMode::FollowUp | DeliveryMode::Aside => "followUp",
+                                        },
+                                    });
+
+                                    match peer.send_numbered(id, frame) {
+                                        Ok(()) => {
+                                            if starts_turn {
+                                                turns.admitting.push(id);
+                                            }
+
+                                            Route::Omp {
+                                                peer,
+                                                id,
+                                                answer,
+                                                starts_turn,
+                                                in_flight,
+                                            }
+                                        }
+                                        Err(err) => Route::Refused {
+                                            why: err.message(),
+                                            in_flight,
+                                        },
+                                    }
+                                }
+                            };
+
+                            if matches!(
+                                route,
+                                Route::Omp {
+                                    starts_turn: true,
+                                    ..
+                                }
+                            ) {
+                                self.publish(&state);
+                                self.changed.notify_one();
+                            }
+
+                            route
+                        }
                     }
                 }
-            };
-            if matches!(
-                route,
-                Route::Omp {
-                    starts_turn: true,
-                    ..
+            } else {
+                let peer = Arc::clone(&hosted.peer);
+                let route = match &mut hosted.turns {
+                    Turns::Acp(turns) if turns.working && turns.supports_steering => Route::Offer {
+                        peer,
+                        raw_id: hosted.raw_id.clone(),
+                        in_flight: None,
+                    },
+                    Turns::Acp(_) => {
+                        self.prompt_or_queue(&mut state, session_id, text);
+                        return Ok(());
+                    }
+                    // Decided and queued under the lock, so that of two prompts
+                    // sent at once only one takes the session for idle, and omp
+                    // reads them in the order decided. omp reads
+                    // `streamingBehavior` only during a turn.
+                    Turns::Omp(turns) => {
+                        let (id, answer) = peer.expect_answer();
+                        let starts_turn = !turns.working();
+                        let frame = json!({
+                            "type": "prompt",
+                            "message": &text,
+                            "streamingBehavior": match delivery {
+                                DeliveryMode::Steer => "steer",
+                                DeliveryMode::FollowUp | DeliveryMode::Aside => "followUp",
+                            },
+                        });
+
+                        match peer.send_numbered(id, frame) {
+                            Ok(()) => {
+                                if starts_turn {
+                                    // The session works from now, before omp
+                                    // says its turn has started.
+                                    turns.admitting.push(id);
+                                }
+
+                                Route::Omp {
+                                    peer,
+                                    id,
+                                    answer,
+                                    starts_turn,
+                                    in_flight: None,
+                                }
+                            }
+                            Err(err) => Route::Refused {
+                                why: err.message(),
+                                in_flight: None,
+                            },
+                        }
+                    }
+                };
+
+                if matches!(
+                    route,
+                    Route::Omp {
+                        starts_turn: true,
+                        ..
+                    }
+                ) {
+                    self.publish(&state);
+                    // The graph shows a turn from its start.
+                    self.changed.notify_one();
                 }
-            ) {
-                self.publish(&state);
-                // The graph shows a turn from its start.
-                self.changed.notify_one();
+
+                route
             }
-            route
         };
-        let sent = match route {
-            Route::Offer(peer, raw_id) => {
-                self.offer_to_turn(session_id, &peer, raw_id, text, delivery)
-                    .await
+        let (sent, in_flight) = match route {
+            Route::Wait(mut rx) => {
+                let outcome = match rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard) => guard
+                        .clone()
+                        .unwrap_or_else(|| Err(PromptError::Refused("request cancelled".into()))),
+                    Err(_) => Err(PromptError::Refused("request cancelled".into())),
+                };
+                return outcome;
             }
+            Route::Offer {
+                peer,
+                raw_id,
+                in_flight,
+            } => (
+                self.offer_to_turn(session_id, &peer, raw_id, text, delivery)
+                    .await,
+                in_flight,
+            ),
             Route::Omp {
                 peer,
                 id,
                 answer,
                 starts_turn,
+                in_flight,
             } => {
                 let acknowledged = peer.answer(id, answer, self.ack_timeout, "prompt").await;
                 // A prompt that starts no turn does not keep the session
@@ -1443,22 +1648,16 @@ impl AcpHub {
                 if starts_turn && turnless {
                     self.change_omp(session_id, |turns| turns.admitting.retain(|a| *a != id));
                 }
-                acknowledged.map(drop).map_err(PromptError::from)
+
+                (acknowledged.map(drop).map_err(PromptError::from), in_flight)
             }
-            Route::Refused(why) => Err(PromptError::Refused(why)),
+            Route::Refused { why, in_flight } => (Err(PromptError::Refused(why)), in_flight),
         };
-        if let (Err(PromptError::Refused(_)), Some(pid)) = (&sent, &prompt_id) {
-            self.release_id(session_id, pid);
+
+        if let Some(in_flight) = in_flight {
+            in_flight.finish(&sent);
         }
         sent
-    }
-
-    /// Lets the id of a message or control that was not carried out be
-    /// used again: the page sends a retry under the id of the first try.
-    fn release_id(&self, session_id: &str, id: &str) {
-        if let Some(hosted) = self.lock().sessions.get_mut(session_id) {
-            hosted.taken_prompts.retain(|taken| taken != id);
-        }
     }
 
     /// Offers `text` to the turn an ACP agent is in by `_session/steering`,
@@ -1507,6 +1706,7 @@ impl AcpHub {
         };
         if turns.working {
             turns.waiting.push_back(text);
+            self.publish(state);
             return;
         }
         turns.working = true;
@@ -1531,28 +1731,48 @@ impl AcpHub {
                 {
                     eprintln!("ACP prompt on {sid} ended with error: {err}");
                 }
-                let (next, stale_perms) = {
+
+                let (next, stale_perms, still_owner) = {
                     let mut state = hub.lock();
-                    // Gone when the session was closed or its agent exited.
-                    let next = state.sessions.get_mut(&sid).and_then(|hosted| {
-                        hosted.partial.clear();
-                        let Turns::Acp(turns) = &mut hosted.turns else {
-                            return None;
-                        };
-                        let next = turns.waiting.pop_front();
-                        turns.working = next.is_some();
-                        next
-                    });
-                    let stale_perms = take_permissions(&mut state, &sid);
-                    hub.publish(&state);
-                    (next, stale_perms)
+                    // Only mutate the session if this peer still owns it; a
+                    // late-finishing peer must not clobber a resumed session.
+                    let mut still_owner = false;
+                    let next = state
+                        .sessions
+                        .get_mut(&sid)
+                        .filter(|hosted| Arc::ptr_eq(&hosted.peer, &peer))
+                        .and_then(|hosted| {
+                            still_owner = true;
+                            hosted.partial.clear();
+                            hosted.partial_dirty = false;
+                            hosted.last_partial_sent = None;
+
+                            let Turns::Acp(turns) = &mut hosted.turns else {
+                                return None;
+                            };
+
+                            let next = turns.waiting.pop_front();
+                            turns.working = next.is_some();
+                            next
+                        });
+                    let stale_perms = take_permissions_for_peer(&mut state, &sid, &peer);
+
+                    if still_owner || !stale_perms.is_empty() {
+                        hub.publish(&state);
+                    }
+
+                    (next, stale_perms, still_owner)
                 };
                 withdraw(stale_perms);
-                drop(hub.partials.send(Partial {
-                    session: sid.clone(),
-                    text: String::new(),
-                }));
-                hub.changed.notify_one();
+
+                if still_owner {
+                    drop(hub.partials.send(Partial {
+                        session: sid.clone(),
+                        text: String::new(),
+                    }));
+                    hub.changed.notify_one();
+                }
+
                 match next {
                     Some(waiting) => text = waiting,
                     None => break,
@@ -1683,15 +1903,66 @@ impl AcpHub {
         control: &Control,
         id: Option<&str>,
     ) -> Result<(), PromptError> {
-        let (harness, peer) = {
+        enum ControlRoute<'a> {
+            Wait(watch::Receiver<Option<Result<(), PromptError>>>),
+            Run {
+                harness: HarnessKind,
+                peer: Arc<RpcPeer>,
+                in_flight: Option<InFlightId<'a>>,
+            },
+        }
+        let route = {
             let mut state = self.lock();
             let hosted = state.sessions.get_mut(session_id).ok_or_else(not_hosted)?;
-            if let Some(id) = id
-                && !take_id(hosted, id)
-            {
-                return Ok(());
+
+            if hosted.peer.tx.is_closed() {
+                return Err(PromptError::Refused(hosted.peer.closed_input()));
             }
-            (hosted.harness, Arc::clone(&hosted.peer))
+
+            if let Some(cid) = id {
+                if hosted.taken_prompts.iter().any(|taken| taken == cid) {
+                    return Ok(());
+                }
+
+                if let Some(wait) = hosted.in_flight_ids.get(cid) {
+                    ControlRoute::Wait(wait.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    hosted.in_flight_ids.insert(cid.to_owned(), rx);
+
+                    ControlRoute::Run {
+                        harness: hosted.harness,
+                        peer: Arc::clone(&hosted.peer),
+                        in_flight: Some(InFlightId {
+                            hub: self,
+                            session_id: session_id.to_owned(),
+                            id: cid.to_owned(),
+                            done: Some(tx),
+                        }),
+                    }
+                }
+            } else {
+                ControlRoute::Run {
+                    harness: hosted.harness,
+                    peer: Arc::clone(&hosted.peer),
+                    in_flight: None,
+                }
+            }
+        };
+        let (harness, peer, in_flight) = match route {
+            ControlRoute::Wait(mut rx) => {
+                return match rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard) => guard
+                        .clone()
+                        .unwrap_or_else(|| Err(PromptError::Refused("request cancelled".into()))),
+                    Err(_) => Err(PromptError::Refused("request cancelled".into())),
+                };
+            }
+            ControlRoute::Run {
+                harness,
+                peer,
+                in_flight,
+            } => (harness, peer, in_flight),
         };
         let done = match peer.protocol {
             Protocol::Acp => Err(PromptError::Refused(format!(
@@ -1700,8 +1971,9 @@ impl AcpHub {
             ))),
             Protocol::OmpRpc => self.control_omp(peer, control).await,
         };
-        if let (Err(PromptError::Refused(_)), Some(id)) = (&done, id) {
-            self.release_id(session_id, id);
+
+        if let Some(in_flight) = in_flight {
+            in_flight.finish(&done);
         }
         done
     }
@@ -1772,8 +2044,10 @@ impl AcpHub {
         peer.compaction_ends
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(end_tx);
+            .push_back(end_tx);
+        let _compaction_guard = CompactionGuard { peer };
         let (id, mut answer) = peer.send_command(frame)?;
+        let _rpc_guard = PendingRpcGuard { peer, id };
         let outcome = tokio::select! {
             answered = &mut answer => match answered {
                 Ok(answered) => answered.map(drop).map_err(PromptError::from),
@@ -1785,13 +2059,7 @@ impl AcpHub {
             },
             () = tokio::time::sleep(self.ack_timeout) => Err(PromptError::Unanswered),
         };
-        // An answer that comes later is not waited for.
-        peer.forget(id);
         drop(ended);
-        peer.compaction_ends
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|waiter| !waiter.is_closed());
         outcome
     }
 
@@ -2009,7 +2277,11 @@ impl AcpHub {
                 cwd,
                 created_at,
                 partial: String::new(),
-                taken_prompts: Vec::new(),
+                partial_dirty: false,
+                partial_flush_scheduled: false,
+                last_partial_sent: None,
+                taken_prompts: VecDeque::new(),
+                in_flight_ids: HashMap::new(),
                 peer: Arc::clone(&starting.peer),
                 turns,
             },
@@ -2017,6 +2289,84 @@ impl AcpHub {
         self.publish(&state);
         self.changed.notify_one();
         true
+    }
+
+    /// Appends `delta` to `session`'s partial buffer (if `peer` still owns it)
+    /// and broadcasts updates at most once per [`PARTIAL_THROTTLE`], coalescing
+    /// bursty token deltas while never delaying empty clears.
+    fn emit_partial(self: &Arc<Self>, session: &str, peer: &Arc<RpcPeer>, delta: &str) {
+        let immediate = {
+            let mut state = self.lock();
+
+            let Some(hosted) = state.sessions.get_mut(session) else {
+                return;
+            };
+
+            if !Arc::ptr_eq(&hosted.peer, peer) {
+                return;
+            }
+
+            hosted.partial.push_str(delta);
+            trim_tail_chars(&mut hosted.partial, MAX_PARTIAL_CHARS);
+            let now = tokio::time::Instant::now();
+
+            if hosted
+                .last_partial_sent
+                .is_none_or(|at| now.saturating_duration_since(at) >= PARTIAL_THROTTLE)
+            {
+                hosted.last_partial_sent = Some(now);
+                hosted.partial_dirty = false;
+                Some(hosted.partial.clone())
+            } else {
+                hosted.partial_dirty = true;
+
+                if !hosted.partial_flush_scheduled {
+                    hosted.partial_flush_scheduled = true;
+                    let wait = PARTIAL_THROTTLE.saturating_sub(
+                        hosted
+                            .last_partial_sent
+                            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+                    );
+                    let hub = Arc::clone(self);
+                    let sid = session.to_owned();
+                    let peer = Arc::clone(peer);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let text = {
+                            let mut state = hub.lock();
+
+                            let Some(hosted) = state.sessions.get_mut(&sid) else {
+                                return;
+                            };
+
+                            if !Arc::ptr_eq(&hosted.peer, &peer) {
+                                return;
+                            }
+
+                            hosted.partial_flush_scheduled = false;
+
+                            if !hosted.partial_dirty || hosted.partial.is_empty() {
+                                return;
+                            }
+
+                            hosted.partial_dirty = false;
+                            hosted.last_partial_sent = Some(tokio::time::Instant::now());
+                            hosted.partial.clone()
+                        };
+                        drop(hub.partials.send(Partial { session: sid, text }));
+                    });
+                }
+
+                None
+            }
+        };
+
+        if let Some(text) = immediate {
+            drop(self.partials.send(Partial {
+                session: session.to_owned(),
+                text,
+            }));
+        }
     }
 
     /// Takes one message an ACP agent wrote; `acp_message` leaves out of
@@ -2033,7 +2383,7 @@ impl AcpHub {
             // Response to a request Switchboard sent.
             (None, Some(id_val)) => {
                 let Some(num) = id_val.as_u64() else { return };
-                let outcome = if let Some(err) = msg.get("error") {
+                let outcome = if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
                     let code = err.get("code").and_then(Value::as_i64);
                     let reason = err
                         .get("message")
@@ -2070,19 +2420,7 @@ impl AcpHub {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     if !delta.is_empty() {
-                        let text = {
-                            let mut state = self.lock();
-                            let Some(hosted) = state.sessions.get_mut(&full_id) else {
-                                return;
-                            };
-                            hosted.partial.push_str(delta);
-                            trim_tail_chars(&mut hosted.partial, MAX_PARTIAL_CHARS);
-                            hosted.partial.clone()
-                        };
-                        drop(self.partials.send(Partial {
-                            session: full_id,
-                            text,
-                        }));
+                        self.emit_partial(&full_id, peer, delta);
                     }
                 } else if kind == "available_commands_update" {
                     if let Some(update) = update {
@@ -2144,6 +2482,17 @@ impl AcpHub {
                     return;
                 }
                 let mut state = self.lock();
+
+                if !state
+                    .sessions
+                    .get(&full_id)
+                    .is_some_and(|hosted| Arc::ptr_eq(&hosted.peer, peer))
+                {
+                    drop(state);
+                    refuse(peer, rpc_id);
+                    return;
+                }
+
                 state.counter += 1;
                 let request_id = format!("perm-{}", state.counter);
                 let view = PermissionView {
@@ -2187,7 +2536,17 @@ impl AcpHub {
                 let Some(id) = frame["id"].as_str().and_then(command_number) else {
                     return;
                 };
-                let outcome = if frame["success"] == true {
+
+                let success = frame["success"] == true;
+                let turnless = !success || frame["data"]["agentInvoked"] == false;
+
+                if turnless {
+                    self.on_omp_session(peer, true, |_, turns| {
+                        turns.admitting.retain(|a| *a != id);
+                    });
+                }
+
+                let outcome = if success {
                     Ok(frame.get_mut("data").map_or(Value::Null, Value::take))
                 } else {
                     Err(RpcError::Refused {
@@ -2222,9 +2581,10 @@ impl AcpHub {
                 if frame["isTerminal"] == false {
                     return;
                 }
-                let ended = self.on_omp_session(peer, true, |partial, turns| {
+
+                let ended = self.on_omp_session(peer, true, |hosted, turns| {
                     turns.running = false;
-                    partial.clear();
+                    hosted.clear();
                 });
                 if let Some((session, ())) = ended {
                     drop(self.partials.send(Partial {
@@ -2242,22 +2602,28 @@ impl AcpHub {
                 let Some(delta) = event["delta"].as_str().filter(|d| !d.is_empty()) else {
                     return;
                 };
-                let streamed = self.on_omp_session(peer, false, |partial, _| {
-                    partial.push_str(delta);
-                    trim_tail_chars(partial, MAX_PARTIAL_CHARS);
-                    partial.clone()
-                });
-                if let Some((session, text)) = streamed {
-                    drop(self.partials.send(Partial { session, text }));
+
+                let session = {
+                    let state = self.lock();
+
+                    state
+                        .sessions
+                        .iter()
+                        .find(|(_, hosted)| Arc::ptr_eq(&hosted.peer, peer))
+                        .map(|(id, _)| id.clone())
+                };
+
+                if let Some(session) = session {
+                    self.emit_partial(&session, peer, delta);
                 }
             }
             "message_end" => {
                 if frame["message"]["role"] == "assistant" {
                     // The message is in the transcript now, which the page
                     // shows instead.
-                    let cleared = self.on_omp_session(peer, false, |partial, _| {
-                        let had = !partial.is_empty();
-                        partial.clear();
+                    let cleared = self.on_omp_session(peer, false, |hosted, _| {
+                        let had = !hosted.partial.is_empty();
+                        hosted.clear();
                         had
                     });
                     if let Some((session, true)) = cleared {
@@ -2270,15 +2636,18 @@ impl AcpHub {
                 self.changed.notify_one();
             }
             "manual_compaction_end" => {
-                let waiters = std::mem::take(
-                    &mut *peer
-                        .compaction_ends
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                );
-                for waiter in waiters {
-                    drop(waiter.send(frame.clone()));
+                let mut waiters = peer
+                    .compaction_ends
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+
+                while let Some(waiter) = waiters.pop_front() {
+                    if waiter.send(frame.clone()).is_ok() {
+                        break;
+                    }
                 }
+
+                drop(waiters);
                 self.changed.notify_one();
             }
             "tool_execution_end" | "auto_compaction_end" => {
@@ -2343,7 +2712,7 @@ impl AcpHub {
         &self,
         peer: &Arc<RpcPeer>,
         publish: bool,
-        change: impl FnOnce(&mut String, &mut OmpTurns) -> R,
+        change: impl FnOnce(&mut HostedPartial<'_>, &mut OmpTurns) -> R,
     ) -> Option<(String, R)> {
         let mut state = self.lock();
         let (session, hosted) = state
@@ -2352,13 +2721,21 @@ impl AcpHub {
             .find(|(_, hosted)| Arc::ptr_eq(&hosted.peer, peer))?;
         let HostedSession {
             partial,
+            partial_dirty,
+            last_partial_sent,
             turns: Turns::Omp(turns),
             ..
         } = hosted
         else {
             return None;
         };
-        let changed = change(partial, turns);
+
+        let mut hp = HostedPartial {
+            partial,
+            partial_dirty,
+            last_partial_sent,
+        };
+        let changed = change(&mut hp, turns);
         let session = session.clone();
         if publish {
             self.publish(&state);
@@ -2718,17 +3095,32 @@ fn not_hosted() -> PromptError {
     PromptError::Refused("session is not hosted over ACP".into())
 }
 
-/// Takes `id` for a message or control about to be carried out; `false`
-/// when it was taken already, and nothing is to be done.
-fn take_id(hosted: &mut HostedSession, id: &str) -> bool {
+struct HostedPartial<'a> {
+    partial: &'a mut String,
+    partial_dirty: &'a mut bool,
+    last_partial_sent: &'a mut Option<tokio::time::Instant>,
+}
+
+impl HostedPartial<'_> {
+    fn clear(&mut self) {
+        self.partial.clear();
+        *self.partial_dirty = false;
+        *self.last_partial_sent = None;
+    }
+}
+
+/// Records `id` as a completed or unanswered prompt/control id, keeping the
+/// 64 most recent entries.
+fn record_taken_id(hosted: &mut HostedSession, id: &str) {
     if hosted.taken_prompts.iter().any(|taken| taken == id) {
-        return false;
+        return;
     }
-    hosted.taken_prompts.push(id.to_owned());
+
+    hosted.taken_prompts.push_back(id.to_owned());
+
     if hosted.taken_prompts.len() > 64 {
-        hosted.taken_prompts.remove(0);
+        hosted.taken_prompts.pop_front();
     }
-    true
 }
 
 /// Takes the permission requests of `session_id` that still wait for an
@@ -2737,6 +3129,19 @@ fn take_permissions(state: &mut HubState, session_id: &str) -> Vec<PendingPermis
     state
         .permissions
         .extract_if(|_, p| p.view.session == session_id)
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// Takes the permission requests of `session_id` belonging to `peer`.
+fn take_permissions_for_peer(
+    state: &mut HubState,
+    session_id: &str,
+    peer: &Arc<RpcPeer>,
+) -> Vec<PendingPermission> {
+    state
+        .permissions
+        .extract_if(|_, p| p.view.session == session_id && Arc::ptr_eq(&p.peer, peer))
         .map(|(_, p)| p)
         .collect()
 }
@@ -2939,7 +3344,11 @@ struct AcpUpdateKind {
 /// Parses a message an ACP agent wrote, leaving out of graph-only
 /// `session/update` notifications what `handle_incoming` passes over.
 fn acp_message(line: &[u8]) -> Option<Value> {
-    if let Ok(update) = serde_json::from_slice::<AcpGraphUpdate>(line)
+    let maybe_update = std::str::from_utf8(line)
+        .map_or(true, |s| s.contains("session/update") || s.contains("\\u"));
+
+    if maybe_update
+        && let Ok(update) = serde_json::from_slice::<AcpGraphUpdate>(line)
         && !update.has_id
         && update.method == "session/update"
         && !matches!(
@@ -2994,7 +3403,16 @@ struct OmpMessageDelta {
 /// `handle_omp_frame` passes over. A frame of those kinds that does not
 /// have the shape `OmpBulkFrame` expects is parsed whole.
 fn omp_frame(line: &[u8]) -> Option<Value> {
-    if let Ok(frame) = serde_json::from_slice::<OmpBulkFrame>(line)
+    let maybe_bulk = std::str::from_utf8(line).map_or(true, |s| {
+        s.contains("agent_end")
+            || s.contains("message_update")
+            || s.contains("message_end")
+            || s.contains("tool_execution_end")
+            || s.contains("\\u")
+    });
+
+    if maybe_bulk
+        && let Ok(frame) = serde_json::from_slice::<OmpBulkFrame>(line)
         && matches!(
             frame.kind.as_str(),
             "agent_end" | "message_update" | "message_end" | "tool_execution_end"
@@ -3037,10 +3455,19 @@ async fn read_lines(
         }
         line.shrink_to(LINE_KEPT);
     }
+
     // What the agent said as it exited explains the requests it leaves
     // unanswered. A process it left running may hold stderr open, so the
-    // wait is short.
-    drop(tokio::time::timeout(STDERR_DRAIN, output.stderr).await);
+    // wait is short and the task is aborted if it times out.
+    let mut stderr = output.stderr;
+
+    if tokio::time::timeout(STDERR_DRAIN, &mut stderr)
+        .await
+        .is_err()
+    {
+        stderr.abort();
+    }
+
     peer.pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())

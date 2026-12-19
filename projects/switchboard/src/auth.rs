@@ -4,13 +4,16 @@
 //! this machine is not enough to use it: a caller must show the token kept in
 //! the state directory, which only the user can read.
 
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+static TICKET_REDEEM_LOCK: Mutex<()> = Mutex::new(());
 
 const FILE: &str = "token";
 const TICKET_FILE: &str = "login.ticket";
@@ -77,23 +80,48 @@ impl Ticket {
     /// ticket that is accepted or has run out is used up; a wrong guess
     /// leaves it for the browser it was made for.
     pub fn redeem(state_dir: &Path, shown: &str) -> bool {
+        let _guard = TICKET_REDEEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = state_dir.join(TICKET_FILE);
-        let Ok(issued) = std::fs::read_to_string(&path) else {
+
+        let Ok(mut file) = File::open(&path) else {
             return false;
         };
-        let in_time = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
+
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+
+        let mut issued = String::new();
+
+        if file.read_to_string(&mut issued).is_err() {
+            return false;
+        }
+
+        let same_inode = || {
+            std::fs::metadata(&path)
+                .is_ok_and(|cur| cur.dev() == meta.dev() && cur.ino() == meta.ino())
+        };
+        let in_time = meta
+            .modified()
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age <= TICKET_TTL));
         if !in_time {
-            drop(std::fs::remove_file(&path));
+            if same_inode() {
+                drop(std::fs::remove_file(&path));
+            }
+
             return false;
         }
         // Digests are compared, as for the token.
         if digest(issued.trim()) != digest(shown) {
             return false;
         }
-        // Removing it is what makes it work once: of two requests that show
-        // it at the same moment, only the one that removes the file signs in.
+
+        // Check inode before unlinking so a newly issued ticket that replaced
+        // this one concurrently is never deleted on our behalf.
+        if !same_inode() {
+            return false;
+        }
+
         std::fs::remove_file(&path).is_ok()
     }
 }
@@ -110,6 +138,7 @@ impl Token {
         let path = state_dir.join(FILE);
         if !path.exists() {
             let fresh = state_dir.join(format!("{FILE}.{}", std::process::id()));
+            drop(std::fs::remove_file(&fresh));
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
