@@ -1,9 +1,9 @@
 {
-  "version": "1.156.8.1774",
+  "version": "1.159.4.1815",
   "sources": {
     "aarch64-darwin": {
       "url": "https://dl.google.com/release2/j33ro/release/Gemini.dmg",
-      "hash": "sha256-V2MtEn9w50DcbZTNOBQ4iyl8VCkLybHXVHT5CaucFt0="
+      "hash": "sha256-QhQ6L+L/TRA3E8UCWw0Ysu1IFu0F0kaenXHS2oh5Ps0="
     }
   }
 }
