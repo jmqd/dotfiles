@@ -50,6 +50,9 @@ static NSString *readToken(NSString *stateDir) {
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic, assign) BOOL pollInFlight;
+@property(nonatomic, assign) NSUInteger loadedPort;
+@property(nonatomic, copy) NSString *loadedToken;
 /// The window does not show the dashboard signed in: the daemon did not
 /// answer, or there was no token yet. The poll loads it again once it can.
 @property(nonatomic, assign) BOOL awaitingDaemon;
@@ -57,8 +60,7 @@ static NSString *readToken(NSString *stateDir) {
 
 @implementation SwitchboardAppDelegate
 
-- (NSURL *)dashboardURL {
-  NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
+- (NSURL *)dashboardURLForPort:(NSUInteger)port {
   NSString *urlStr =
       [NSString stringWithFormat:@"http://switchboard.localhost:%lu/", (unsigned long)port];
   return [NSURL URLWithString:urlStr];
@@ -67,13 +69,17 @@ static NSString *readToken(NSString *stateDir) {
 - (void)loadDashboardWithCookie {
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
   NSString *token = readToken(self.stateDir);
-  NSURL *url = [self dashboardURL];
+  NSURL *url = [self dashboardURLForPort:port];
   if (!token) {
     self.awaitingDaemon = YES;
+    self.loadedPort = 0;
+    self.loadedToken = nil;
     [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
     return;
   }
   self.awaitingDaemon = NO;
+  self.loadedPort = port;
+  self.loadedToken = token;
   NSString *cookieName = [NSString stringWithFormat:@"switchboard-%lu", (unsigned long)port];
   NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
     NSHTTPCookieName : cookieName,
@@ -190,6 +196,7 @@ static NSString *readToken(NSString *stateDir) {
   NSString *why = error.localizedDescription ?: @"";
   why = [why stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
   why = [why stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+  why = [why stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
   NSString *page = [NSString
       stringWithFormat:
           @"<!doctype html><meta charset=\"utf-8\">"
@@ -230,9 +237,11 @@ static NSString *readToken(NSString *stateDir) {
 }
 
 - (void)pollWaitingCount {
+  if (self.pollInFlight) return;
   NSString *token = readToken(self.stateDir);
   if (!token) {
-    self.awaitingDaemon = YES;
+    self.statusItem.button.title = @"SB";
+    if (self.loadedToken == nil) self.awaitingDaemon = YES;
     return;
   }
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
@@ -246,19 +255,30 @@ static NSString *readToken(NSString *stateDir) {
       forHTTPHeaderField:@"Authorization"];
   req.timeoutInterval = 3.0;
 
+  self.pollInFlight = YES;
   NSURLSessionDataTask *task = [NSURLSession.sharedSession
       dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-          if (error || !data || ![response isKindOfClass:[NSHTTPURLResponse class]] ||
-              ((NSHTTPURLResponse *)response).statusCode != 200) {
+          NSInteger statusCode = [response isKindOfClass:[NSHTTPURLResponse class]]
+                                     ? ((NSHTTPURLResponse *)response).statusCode
+                                     : 0;
+          if (error || !data || statusCode != 200) {
             dispatch_async(dispatch_get_main_queue(), ^{
-              self.awaitingDaemon = YES;
+              self.pollInFlight = NO;
+              // Do not flip awaitingDaemon on a transient poll timeout when the
+              // dashboard is already loaded: the page's own SSE reconnects
+              // without wiping unsaved drafts or scroll state.
               self.statusItem.button.title = @"SB";
             });
             return;
           }
           id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-          if (![json isKindOfClass:[NSDictionary class]]) return;
+          if (![json isKindOfClass:[NSDictionary class]]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+              self.pollInFlight = NO;
+            });
+            return;
+          }
           // Sessions that wait, each once, excluding superseded copies.
           NSMutableSet<NSString *> *waitingSessions = [NSMutableSet set];
           NSArray *sessions = json[@"sessions"];
@@ -283,11 +303,14 @@ static NSString *readToken(NSString *stateDir) {
           }
           NSUInteger waiting = waitingSessions.count;
           dispatch_async(dispatch_get_main_queue(), ^{
+            self.pollInFlight = NO;
             self.statusItem.button.title =
                 waiting > 0 ? [NSString stringWithFormat:@"SB · %lu", (unsigned long)waiting]
                             : @"SB";
-            // The daemon answers now, so the dashboard can be shown.
-            if (self.awaitingDaemon) [self reloadPage:nil];
+            // Load/reload only when startup failed, or the daemon moved port or rotated its token.
+            BOOL needsReload = self.awaitingDaemon || self.loadedPort != port ||
+                               ![token isEqualToString:self.loadedToken];
+            if (needsReload) [self reloadPage:nil];
           });
         }];
   [task resume];
@@ -327,6 +350,13 @@ static NSString *readToken(NSString *stateDir) {
                                                   selector:@selector(pollWaitingCount)
                                                   userInfo:nil
                                                    repeats:YES];
+  self.pollTimer.tolerance = 1.0;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+  (void)notification;
+  [self.pollTimer invalidate];
+  self.pollTimer = nil;
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
