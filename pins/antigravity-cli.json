@@ -1,17 +1,17 @@
 {
-  "version": "1.6.0",
+  "version": "1.6.1",
   "sources": {
     "aarch64-darwin": {
-      "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.0/agy_cli_mac_arm64.tar.gz",
-      "hash": "sha256-WDBnOoCnA1SsQThhBTbJmZSXPeei91RaCa2XUQG96rA="
+      "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_mac_arm64.tar.gz",
+      "hash": "sha256-kwi79gamUah7zjqlVMKarU9OP3zsOvDBsQmadEbfzK8="
     },
     "aarch64-linux": {
-      "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.0/agy_cli_linux_arm64.tar.gz",
-      "hash": "sha256-tjjKR+TWrM9IFFUGHNgQja6ouJrJL3ZZSqBt7Wo7Sug="
+      "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_arm64.tar.gz",
+      "hash": "sha256-ylB1redWA1wRHE56lDh+KKpR0H4uun883r1EoBrolao="
     },
     "x86_64-linux": {
-      "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.0/agy_cli_linux_x64.tar.gz",
-      "hash": "sha256-+of5ctKExpzC2tLtPwgMej7yKTq0l5isbzOKzX24tMY="
+      "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz",
+      "hash": "sha256-dz1+a9zUjV1SLgn/oQC1bTJHqV1XD0Gtcv5M5N0vljs="
     }
   }
 }
