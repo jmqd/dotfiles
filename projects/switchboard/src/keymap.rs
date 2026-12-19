@@ -118,7 +118,8 @@ impl KeymapConfig {
                 BindMode::Normal => &mut self.normal,
                 BindMode::Leader => &mut self.leader,
             };
-            if binding.command == "none" {
+
+            if binding.command.eq_ignore_ascii_case("none") {
                 map.remove(&binding.keys);
             } else {
                 map.insert(binding.keys.clone(), binding.command.clone());
@@ -138,6 +139,50 @@ pub struct BindingOverride {
     pub mode: BindMode,
     pub keys: String,
     pub command: String,
+}
+
+fn is_valid_bind_keys(mode: BindMode, keys: &str) -> bool {
+    if keys.is_empty()
+        || keys
+            .chars()
+            .any(|ch| ch.is_control() || (ch.is_whitespace() && ch != ' '))
+    {
+        return false;
+    }
+
+    match mode {
+        BindMode::Normal => keys == " " || !keys.contains(' '),
+        BindMode::Leader => {
+            let bytes = keys.as_bytes();
+            let mut i = 0;
+
+            loop {
+                if i >= bytes.len() {
+                    return false;
+                }
+
+                // Each chord key is either Space (" ") or a non-empty non-space
+                // token.
+                if bytes[i] == b' ' {
+                    i += 1;
+                } else {
+                    while i < bytes.len() && bytes[i] != b' ' {
+                        i += 1;
+                    }
+                }
+
+                if i == bytes.len() {
+                    return true;
+                }
+
+                if bytes[i] != b' ' {
+                    return false;
+                }
+
+                i += 1;
+            }
+        }
+    }
 }
 
 impl FromStr for BindingOverride {
@@ -170,6 +215,13 @@ impl FromStr for BindingOverride {
                 "invalid --bind {raw:?}: keys and command must be non-empty"
             ));
         }
+
+        if !is_valid_bind_keys(mode, keys) {
+            return Err(format!(
+                "invalid --bind {raw:?}: keys cannot contain control chars or malformed spaces"
+            ));
+        }
+
         Ok(BindingOverride {
             mode,
             keys: keys.to_owned(),
@@ -191,14 +243,8 @@ mod tests {
             hjkl.normal.get("i").map(String::as_str),
             Some("mode.insert")
         );
-        assert_eq!(
-            hjkl.normal.get(".").map(String::as_str),
-            Some("entity.act")
-        );
-        assert_eq!(
-            hjkl.leader.get(".").map(String::as_str),
-            Some("entity.act")
-        );
+        assert_eq!(hjkl.normal.get(".").map(String::as_str), Some("entity.act"));
+        assert_eq!(hjkl.leader.get(".").map(String::as_str), Some("entity.act"));
         assert_eq!(
             hjkl.leader.get("n").map(String::as_str),
             Some("sidebar.inbox")
@@ -207,10 +253,7 @@ mod tests {
             hjkl.leader.get("t").map(String::as_str),
             Some("sidebar.watches")
         );
-        assert_eq!(
-            hjkl.leader.get(" ").map(String::as_str),
-            Some("picker.all")
-        );
+        assert_eq!(hjkl.leader.get(" ").map(String::as_str), Some("picker.all"));
         // `s` alone is bound to nothing: the menu waits for the key after
         // it, so `n` there is never a key of the page.
         assert_eq!(hjkl.leader.get("s"), None);
@@ -278,5 +321,20 @@ mod tests {
         );
         let chord: BindingOverride = "leader:w ==slot.equalize".parse().expect("parse");
         assert_eq!(chord.keys, "w =");
+
+        // Case-insensitive `none` unbinds; invalid key whitespace is rejected.
+        let mut cfg = KeymapConfig::from_preset(KeymapPreset::Hjkl);
+        let unbind: BindingOverride = "normal:j=NONE".parse().expect("parse");
+        cfg.apply_overrides(&[unbind]);
+        assert!(!cfg.normal.contains_key("j"));
+        assert!("normal:  =nav.down".parse::<BindingOverride>().is_err());
+        assert!(
+            "leader:g  c=group.consolidate"
+                .parse::<BindingOverride>()
+                .is_err()
+        );
+        assert!("leader:g  =picker.all".parse::<BindingOverride>().is_ok());
+        assert!("normal:j\t=nav.down".parse::<BindingOverride>().is_err());
+        assert!("normal: =mode.leader".parse::<BindingOverride>().is_ok());
     }
 }

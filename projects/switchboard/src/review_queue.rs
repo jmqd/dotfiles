@@ -20,7 +20,7 @@ use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
 use crate::leverage::{
     self, Answer, Answered, Fruitless, Outcome, Readers, Reading, Record, Said, Subject,
 };
-use crate::review::{self, Program, Queue, Review, Reviewed, StatedPlan, Tools, Unavailable};
+use crate::review::{self, BlockCount, CountOutcome, Reviewed, Tools};
 use crate::store::{self, Store};
 
 /// Scans under way at most, so that a daemon with many sessions does not
@@ -167,6 +167,7 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanKey {
     worktree: String,
+    branch: Option<String>,
     head: Option<String>,
     started: Option<String>,
 }
@@ -301,13 +302,14 @@ pub struct ReviewQueue {
 
 /// Whether something of `work` waits on the human, given its reading.
 fn waits(work: &Work, reading: Glance) -> bool {
-    let answered = matches!(reading, Glance::Ready { open: 0, .. });
+    let answered = matches!(reading, Glance::Ready { open: 0, .. } | Glance::Empty);
+
     match work.blocks {
         Blocks::Counted { pending, .. } => {
             pending > 0 || matches!(reading, Glance::Ready { open, .. } if open > 0)
         }
         // With no count of blocks, the reading's flags are all there is to
-        // go by: answered, the work is read.
+        // go by: answered or empty, the work is settled.
         Blocks::Unknown { .. } => !answered,
     }
 }
@@ -411,6 +413,7 @@ impl ReviewQueue {
             }
             let key = ScanKey {
                 worktree: worktree.path.clone(),
+                branch: session.branch.clone(),
                 head: worktree.head_oid.clone(),
                 started: session.created.clone(),
             };
@@ -698,26 +701,14 @@ impl ReviewQueue {
     }
 }
 
-/// What trueflow lists of a review, as a count and a reading time. A
-/// queue longer than the page is sent holds blocks whose lines are not
-/// known here: they are taken to be as long as the ones that are.
-fn counted(queue: &Queue) -> Blocks {
-    let listed: Vec<u64> = queue
-        .files
-        .iter()
-        .flat_map(|file| &file.blocks)
-        .map(|block| {
-            let lines = block.end_line.saturating_sub(block.start_line).max(1);
-            SECONDS_A_BLOCK + SECONDS_A_LINE * lines as u64
-        })
-        .collect();
-    let seconds: u64 = listed.iter().sum();
-    let seconds = match listed.len() {
-        0 => 0,
-        count => seconds * queue.pending as u64 / count as u64,
-    };
+/// What trueflow lists of a review, as a count and a reading time.
+fn counted(count: &BlockCount) -> Blocks {
+    let seconds = SECONDS_A_BLOCK
+        .saturating_mul(count.pending as u64)
+        .saturating_add(SECONDS_A_LINE.saturating_mul(count.lines));
+
     Blocks::Counted {
-        pending: queue.pending,
+        pending: count.pending,
         seconds,
     }
 }
@@ -781,32 +772,15 @@ pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Opti
         worktree: &worktree.path,
         started: view.created.as_deref(),
     };
-    let writers = snapshot.writers(&worktree.path);
-    let (scope, blocks) =
-        match review::review(tools, &reviewed, &writers, StatedPlan::default()).await {
-            Review::Ready(queue) => {
-                let blocks = counted(&queue);
-                (queue.scope, blocks)
-            }
-            Review::NoChanges { .. } => return None,
-            // git can still say which commits are the session's.
-            Review::Unavailable(Unavailable::Failed {
-                program: Program::Trueflow,
-                detail,
-            }) => {
-                let scope = review::scope_of(tools.git, &reviewed).await.ok()?;
-                (scope, Blocks::Unknown { why: detail })
-            }
-            Review::Unavailable(
-                Unavailable::NoRepository
-                | Unavailable::NoStart
-                | Unavailable::Plan { .. }
-                | Unavailable::Failed {
-                    program: Program::Git,
-                    ..
-                },
-            ) => return None,
-        };
+    let (scope, blocks) = match review::count_blocks(tools, &reviewed).await {
+        CountOutcome::Ready(count) => {
+            let blocks = counted(&count);
+            (count.scope, blocks)
+        }
+        CountOutcome::NoChanges | CountOutcome::Unavailable => return None,
+        // git still said which commits are the session's.
+        CountOutcome::TrueflowFailed { scope, detail } => (scope, Blocks::Unknown { why: detail }),
+    };
     let subject = Subject {
         worktree: scope.worktree.clone(),
         base: scope.base().cloned(),
@@ -989,6 +963,7 @@ mod tests {
         ] {
             let key = ScanKey {
                 worktree: wt.to_owned(),
+                branch: Some("feat/test".into()),
                 head: Some(head.clone()),
                 started: Some("2026-12-05T00:00:00Z".into()),
             };
@@ -1005,5 +980,37 @@ mod tests {
             .map(|e| e.session)
             .collect();
         assert_eq!(ordered, ["s-a", "s-b", "s-none", "s-z"]);
+    }
+
+    #[test]
+    fn switching_branch_at_same_head_triggers_rescan_and_empty_reading_settles_unknown_blocks() {
+        let head = "c".repeat(40);
+        let mut sessions = vec![live_session("s1", "/wt/a", &head)];
+        let mut queue = ReviewQueue::new(Settings {
+            scan: true,
+            readers: None,
+            auto: false,
+        });
+        let due = queue.due_scans(&sessions);
+        assert_eq!(due.len(), 1);
+        let (sid, key) = due.into_iter().next().unwrap();
+        let work = sample_work(
+            "/wt/a",
+            &head,
+            Some(1),
+            Blocks::Unknown {
+                why: "trueflow unavailable".into(),
+            },
+        );
+        queue.scanned(sid, key, Some(work.clone()));
+        assert!(queue.due_scans(&sessions).is_empty());
+
+        // Switching branch at the exact same HEAD OID invalidates the scan key.
+        sessions[0].branch = Some("feat/renamed".into());
+        assert_eq!(queue.due_scans(&sessions).len(), 1);
+
+        // An empty leverage reading settles unknown-block work so it leaves the
+        // queue.
+        assert!(!waits(&work, Glance::Empty));
     }
 }

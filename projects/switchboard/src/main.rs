@@ -2168,9 +2168,20 @@ fn start_watch_evals(
             // Run evaluation and delivery in an inner task so a panic still
             // reports completion and clears `watches_in_flight`.
             let eval = tokio::spawn(async move {
-                let outcome =
-                    watch::evaluate_watch(runner.as_deref(), &due.watch, &snap, &due.state_text)
-                        .await;
+                let outcome = match watch::evaluate_watch(
+                    runner.as_deref(),
+                    &due.watch,
+                    &snap,
+                    &due.state_text,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        eprintln!("watch evaluation for {} failed: {err}", due.watch.id);
+                        return watch::WatchEvalResult::Aborted;
+                    }
+                };
                 let still_active = shared
                     .snapshot
                     .read()

@@ -241,23 +241,31 @@ enum StatedPass {
     },
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// A plan as a model or the page writes it, in the shape a [`Plan`] is
 /// sent in. Nothing in it is taken as given: a model may name a file that
 /// is not there, and the page may send anything.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatedPlan {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     range: StatedRange,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     files: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     dirs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     only: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     exclude: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pass: StatedPass,
 }
 
@@ -791,13 +799,13 @@ async fn resolve(git: &Git<'_>, scope: &Scope, stated: StatedPlan) -> Result<Pla
         },
     };
     // A file gone from the working tree may be one the range removes: it
-    // is then in the commit the range starts from.
+    // is then in the commit the range starts from (or HEAD for uncommitted
+    // deletions).
     let before = match (&range, &scope.basis) {
         (Range::Session, Basis::Branch { base, .. } | Basis::SessionStart { base }) => Some(base),
         (Range::Since { commit }, _) => Some(commit),
-        (Range::Session, Basis::NewRepository) | (Range::Uncommitted | Range::Everything, _) => {
-            None
-        }
+        (Range::Uncommitted, _) => Some(&scope.head),
+        (Range::Session, Basis::NewRepository) | (Range::Everything, _) => None,
     };
     let files = named_paths(git, before, stated.files, Entry::File).await?;
     let dirs = named_paths(git, before, stated.dirs, Entry::Folder).await?;
@@ -1344,6 +1352,81 @@ pub async fn review(
     }
 }
 
+/// Pending block count for the background review queue, without running
+/// `trueflow log` or resolving per-file session ownership.
+pub struct BlockCount {
+    pub scope: Scope,
+    pub pending: usize,
+    pub lines: u64,
+}
+
+/// Outcome of counting pending review blocks for one session.
+pub enum CountOutcome {
+    Ready(BlockCount),
+    NoChanges,
+    TrueflowFailed { scope: Scope, detail: String },
+    Unavailable,
+}
+
+/// Counts pending blocks of `reviewed`'s default session review using only
+/// `git` scope resolution and `trueflow review --json`.
+pub async fn count_blocks(tools: &Tools<'_>, reviewed: &Reviewed<'_>) -> CountOutcome {
+    let git = Git {
+        bin: tools.git,
+        root: reviewed.worktree,
+    };
+
+    let Ok(scope) = scope(&git, reviewed.started).await else {
+        return CountOutcome::Unavailable;
+    };
+
+    if let Basis::SessionStart { base } = &scope.basis
+        && *base == scope.head
+    {
+        return CountOutcome::NoChanges;
+    }
+
+    let plan = Plan {
+        range: Range::Session,
+        files: Vec::new(),
+        dirs: Vec::new(),
+        only: Vec::new(),
+        exclude: Vec::new(),
+        pass: Pass::Full,
+    };
+    let told = listing(&scope, &plan);
+    let args: Vec<&str> = ["review", "--json"]
+        .into_iter()
+        .chain(told.iter().map(String::as_str))
+        .collect();
+    let stdout = match trueflow_out(tools.trueflow, scope.worktree.as_str(), &args).await {
+        Ok(out) => out,
+        Err(detail) => return CountOutcome::TrueflowFailed { scope, detail },
+    };
+    let files: Vec<WireFile> = match serde_json::from_str(&stdout) {
+        Ok(files) => files,
+        Err(err) => {
+            return CountOutcome::TrueflowFailed {
+                scope,
+                detail: format!("it printed what is not a review: {err}"),
+            };
+        }
+    };
+    let (pending, lines) = files.iter().flat_map(|file| &file.blocks).fold(
+        (0usize, 0u64),
+        |(count, total_lines), block| {
+            let block_lines = block.end_line.saturating_sub(block.start_line).max(1) as u64;
+            (count + 1, total_lines.saturating_add(block_lines))
+        },
+    );
+
+    CountOutcome::Ready(BlockCount {
+        scope,
+        pending,
+        lines,
+    })
+}
+
 /// Which commits of the working tree `reviewed` runs in are its work.
 pub async fn scope_of(git: &Path, reviewed: &Reviewed<'_>) -> Result<Scope, Unavailable> {
     let git = Git {
@@ -1582,10 +1665,11 @@ impl Mark {
             Verdict::Rejected | Verdict::Comment => self.note.as_deref()?,
         };
         // trueflow counts lines from zero and names the line after the last.
-        let lines = if self.end_line <= self.start_line + 1 {
-            format!("line {}", self.start_line + 1)
+        let first_line = self.start_line.saturating_add(1);
+        let lines = if self.end_line <= first_line {
+            format!("line {first_line}")
         } else {
-            format!("lines {}-{}", self.start_line + 1, self.end_line)
+            format!("lines {first_line}-{}", self.end_line)
         };
         let commit = &self.head.as_str()[..12];
         let (place, verdict) = match self.change {

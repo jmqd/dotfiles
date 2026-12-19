@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::object::{EdgeKind, ObjectKey};
 use crate::store::{self, About};
-use crate::transcript::{Sighting, clip};
+use crate::transcript::{EvidenceError, Sighting, clip};
 
 /// Pause after a model call fails outright.
 const MODEL_BACKOFF: Duration = Duration::from_secs(300);
@@ -205,20 +205,22 @@ impl Engine {
                     && !self.replies.contains_key(*digest)
                     && !self.unanswerable.contains(*digest)
             })
-            .take(room)
             .cloned()
             .collect();
         let mut asks = Vec::new();
         for digest in digests {
+            if asks.len() >= room {
+                break;
+            }
+
             let (about, ask) = &self.wanted[&digest];
             let prompt = match ask {
-                Ask::Ready(prompt) => Some(prompt.clone()),
+                Ask::Ready(prompt) => Ok(prompt.clone()),
                 Ask::SlackThread {
                     harness,
                     path,
                     place,
                 } => harness::read_entry(*harness, path, place)
-                    .ok()
                     .map(|entry| model::paste_prompt(&entry.text)),
                 Ask::SlackTitle {
                     harness,
@@ -226,18 +228,20 @@ impl Engine {
                     place,
                     url,
                 } => harness::read_entry(*harness, path, place)
-                    .ok()
                     .map(|entry| model::link_title_prompt(url, &entry.text)),
             };
             match prompt {
-                Some(prompt) => {
+                Ok(prompt) => {
                     self.in_flight.insert(digest.clone(), about.clone());
                     asks.push((digest, prompt));
                 }
                 // The entry was rewritten away; the question cannot be put.
-                None => {
+                Err(EvidenceError::Unavailable) => {
                     self.unanswerable.insert(digest);
                 }
+                // Transient I/O error: retry on a future pass instead of
+                // poisoning.
+                Err(EvidenceError::Io(_)) => {}
             }
         }
         asks
@@ -274,7 +278,7 @@ impl Engine {
     pub(crate) fn narrate(
         &mut self,
         session: &Discovered,
-        strong_objects: &[String],
+        strong_objects: &[(String, String)],
         thinking: Thinking,
     ) -> Narration {
         let (base_title, origin, topic) = self.base_title(session);
@@ -295,7 +299,10 @@ impl Engine {
                     first_prompt: facts.first_prompt.as_deref(),
                     recent_prompts: &facts.recent_prompts,
                     last_assistant: facts.last_assistant.as_deref(),
-                    objects: strong_objects.iter().map(String::as_str).collect(),
+                    objects: strong_objects
+                        .iter()
+                        .map(|(k, l)| (k.as_str(), l.as_str()))
+                        .collect(),
                 };
                 let key = digest.key(model);
                 let prompt = (!self.replies.contains_key(&key)).then(|| digest.prompt());
@@ -439,8 +446,9 @@ impl Engine {
 
     /// What the model says about which of `offered` the session is about.
     fn picked(&mut self, session: &Discovered, offered: &[&Linked], thinking: Thinking) -> Pick {
-        // One object leaves nothing to choose.
-        if offered.len() < 2 {
+        // One strongly-linked object leaves nothing to choose, whereas a
+        // single frequently-mentioned PR still needs the model to confirm it.
+        if offered.is_empty() || (offered.len() == 1 && offered[0].evidence >= EdgeKind::Viewed) {
             return Pick::None;
         }
         let (Some(model), Some(facts)) = (self.cfg.model.as_ref(), self.facts(session)) else {
@@ -531,29 +539,12 @@ impl Engine {
         if narrations.iter().any(|n| n.pending) {
             return previous;
         }
-        let labels: Vec<Vec<String>> = assembled
-            .iter()
-            .map(|parts| {
-                parts
-                    .edges
-                    .iter()
-                    .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-                    .map(|(key, edge)| {
-                        self.object_detail(key, edge.hint, inferences.get(key))
-                            .view
-                            .label
-                    })
-                    .collect()
-            })
-            .collect();
+
         // The grouping is asked for again when a session comes or goes, is
         // renamed, gains its summary, or links a new object.
         let mut parts: Vec<String> = Vec::new();
-        for ((session, narration), parts_of) in participants
-            .iter()
-            .zip(narrations)
-            .zip(assembled)
-        {
+
+        for ((session, narration), parts_of) in participants.iter().zip(narrations).zip(assembled) {
             parts.push(session.head.header.id.clone());
             parts.push(narration.title.clone());
             parts.push(
@@ -582,6 +573,21 @@ impl Engine {
             // An unusable reply groups nothing.
             Some(reply) => model::initiatives(reply, participants.len()).unwrap_or_default(),
             None => {
+                let labels: Vec<Vec<String>> = assembled
+                    .iter()
+                    .map(|parts| {
+                        parts
+                            .edges
+                            .iter()
+                            .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
+                            .map(|(key, edge)| {
+                                self.object_detail(key, edge.hint, inferences.get(key))
+                                    .view
+                                    .label
+                            })
+                            .collect()
+                    })
+                    .collect();
                 let members: Vec<Member<'_>> = participants
                     .iter()
                     .enumerate()
@@ -618,18 +624,28 @@ impl Engine {
         if let Some(known) = self.pastes.get(digest) {
             return known.clone();
         }
-        let facts = (|| {
-            let reply = self.replies.get(digest)?;
-            let entry = harness::read_entry(harness, path, place).ok()?;
-            let lines = model::numbered_lines(&entry.text);
-            let thread = model::pasted_thread(reply, lines.len())??;
-            let pasted = &lines[thread.first_line..=thread.last_line];
-            Some(PasteFacts {
-                hashes: model::line_hashes(pasted),
-                first_line: pasted.first().copied().unwrap_or_default().to_owned(),
-                thread,
-            })
-        })();
+
+        let reply = self.replies.get(digest)?;
+        let entry = match harness::read_entry(harness, path, place) {
+            Ok(entry) => entry,
+            Err(EvidenceError::Io(_)) => return None,
+            Err(EvidenceError::Unavailable) => {
+                self.pastes.insert(digest.to_owned(), None);
+                return None;
+            }
+        };
+        let lines = model::numbered_lines(&entry.text);
+        let facts = model::pasted_thread(reply, lines.len())
+            .flatten()
+            .map(|thread| {
+                let pasted = &lines[thread.first_line..=thread.last_line];
+
+                PasteFacts {
+                    hashes: model::line_hashes(pasted),
+                    first_line: pasted.first().copied().unwrap_or_default().to_owned(),
+                    thread,
+                }
+            });
         self.pastes.insert(digest.to_owned(), facts.clone());
         facts
     }
@@ -672,7 +688,10 @@ impl Engine {
                 let digest = model::digest(&model, "slack-thread", &[path_text, entry]);
                 self.uses_reply(&digest);
                 if !self.replies.contains_key(&digest) {
-                    undecided.insert((index, entry.clone()));
+                    if !self.unanswerable.contains(&digest) {
+                        undecided.insert((index, entry.clone()));
+                    }
+
                     if shown[index] {
                         let place = candidate.place.clone();
                         let about = About {

@@ -1892,6 +1892,9 @@ impl Engine {
 
             if pruned.model_replies > 0 {
                 self.replies = self.store.replies().await?.into_iter().collect();
+                self.pastes
+                    .retain(|digest, _| self.replies.contains_key(digest));
+                self.unanswerable.clear();
             }
 
             if pruned.transcripts > 0 {
@@ -2313,7 +2316,7 @@ impl Engine {
                     linked.push(Linked::of(key, edge, detail));
 
                     if strongly {
-                        strong.push(detail.view.label.clone());
+                        strong.push((key.canonical(), detail.view.label.clone()));
                     }
                 }
             }
@@ -3764,26 +3767,38 @@ impl Engine {
                         branch_updates.push((pair, key));
                     }
 
-                    let mut authored = BTreeSet::new();
-                    let mut review_req = BTreeSet::new();
+                    let mut authored = None;
+                    let mut review_req = None;
 
                     if run_discovery {
-                        for (key, source) in batch.authored_prs {
-                            authored.insert(key.clone());
-                            to_store.push(StoredResolution {
-                                key,
-                                fetched_at: now,
-                                resolution: Resolution::Resolved(Arc::new(source)),
-                            });
+                        if let Some(prs) = batch.authored_prs {
+                            let mut set = BTreeSet::new();
+
+                            for (key, source) in prs {
+                                set.insert(key.clone());
+                                to_store.push(StoredResolution {
+                                    key,
+                                    fetched_at: now,
+                                    resolution: Resolution::Resolved(Arc::new(source)),
+                                });
+                            }
+
+                            authored = Some(set);
                         }
 
-                        for (key, source) in batch.review_requested_prs {
-                            review_req.insert(key.clone());
-                            to_store.push(StoredResolution {
-                                key,
-                                fetched_at: now,
-                                resolution: Resolution::Resolved(Arc::new(source)),
-                            });
+                        if let Some(prs) = batch.review_requested_prs {
+                            let mut set = BTreeSet::new();
+
+                            for (key, source) in prs {
+                                set.insert(key.clone());
+                                to_store.push(StoredResolution {
+                                    key,
+                                    fetched_at: now,
+                                    resolution: Resolution::Resolved(Arc::new(source)),
+                                });
+                            }
+
+                            review_req = Some(set);
                         }
                     }
 
@@ -3799,8 +3814,14 @@ impl Engine {
                     }
                     if run_discovery {
                         self.pr_discovery_at = Some(stamped);
-                        self.authored_prs = authored;
-                        self.review_requested_prs = review_req;
+
+                        if let Some(set) = authored {
+                            self.authored_prs = set;
+                        }
+
+                        if let Some(set) = review_req {
+                            self.review_requested_prs = set;
+                        }
                     }
                 }
                 Err(err) => {

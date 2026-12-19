@@ -95,10 +95,12 @@ pub type BranchLookup = ((String, String), Option<(ObjectKey, Source)>);
 pub struct BatchResult {
     pub objects: Vec<(ObjectKey, Resolution)>,
     pub branches: Vec<BranchLookup>,
-    /// Open PRs discovered via `author:@me` when `discover_prs` is enabled.
-    pub authored_prs: Vec<(ObjectKey, Source)>,
-    /// Open PRs discovered via `review-requested:@me` when `discover_prs` is enabled.
-    pub review_requested_prs: Vec<(ObjectKey, Source)>,
+    /// Open PRs discovered via `author:@me` when `discover_prs` is enabled and
+    /// the search succeeded; `None` when not requested or the search errored.
+    pub authored_prs: Option<Vec<(ObjectKey, Source)>>,
+    /// Open PRs discovered via `review-requested:@me` when `discover_prs` is
+    /// enabled and the search succeeded; `None` when not requested or errored.
+    pub review_requested_prs: Option<Vec<(ObjectKey, Source)>>,
 }
 
 /// Items (objects + branch queries) per GraphQL request.
@@ -114,22 +116,61 @@ const PULL_REQUEST_FIELDS: &str = "__typename number title prState: state isDraf
     reviewThreads(last: 20) { totalCount nodes { isResolved isOutdated \
         comments(first: 1) { nodes { url path line bodyText author { login } } } } } \
     commits(last: 1) { nodes { commit { statusCheckRollup { state \
-        contexts(first: 20) { nodes { __typename \
+        contexts(first: 100) { nodes { __typename \
             ... on CheckRun { name conclusion status detailsUrl } \
             ... on StatusContext { context state targetUrl } } } } } } }";
 
-fn thread_fields() -> String {
-    format!(
-        "__typename ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} \
-         ... on Issue {{ number title issueState: state url createdAt updatedAt author {{ login }} }}"
-    )
-}
+const THREAD_FIELDS: &str = "__typename ... on PullRequest { ...PrFields } \
+    ... on Issue { number title issueState: state url createdAt updatedAt author { login } }";
 
 const COMMIT_FIELDS: &str = "__typename \
     ... on Commit { oid messageHeadline url committedDate author { name user { login } } }";
 
-/// Runs one GraphQL query and returns its `(data, top_level_errors)`.
-async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), String> {
+struct GraphQlError {
+    message: String,
+    kind: Option<String>,
+    path: Vec<String>,
+}
+
+impl GraphQlError {
+    fn is_transient(&self) -> bool {
+        if matches!(
+            self.kind.as_deref(),
+            Some("RATE_LIMITED" | "FORBIDDEN" | "SERVICE_UNAVAILABLE")
+        ) {
+            return true;
+        }
+
+        let lower = self.message.to_ascii_lowercase();
+
+        lower.contains("rate limit")
+            || lower.contains("saml")
+            || lower.contains("sso")
+            || lower.contains("abuse")
+            || lower.contains("timeout")
+    }
+
+    fn is_not_found(&self) -> bool {
+        self.kind.as_deref() == Some("NOT_FOUND")
+    }
+}
+
+fn non_not_found_error<'a>(errors: &'a [GraphQlError], path: &[&str]) -> Option<&'a str> {
+    errors.iter().find_map(|err| {
+        if err.is_not_found() || err.path.is_empty() || err.path.len() > path.len() {
+            return None;
+        }
+
+        err.path
+            .iter()
+            .zip(path)
+            .all(|(actual, expected)| actual == expected)
+            .then_some(err.message.as_str())
+    })
+}
+
+/// Runs one GraphQL query and returns its `(data, errors)`.
+async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<GraphQlError>), String> {
     let output = run(
         gh,
         &["api", "graphql", "-f", &format!("query={query}")],
@@ -150,12 +191,34 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), String>
             })
         )
     })?;
-    let errors: Vec<String> = body
+    let errors: Vec<GraphQlError> = body
         .get("errors")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|e| e.get("message").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|e| {
+                    let message = e.get("message").and_then(Value::as_str)?.to_owned();
+                    let kind = e.get("type").and_then(Value::as_str).map(str::to_owned);
+                    let path = e
+                        .get("path")
+                        .and_then(Value::as_array)
+                        .map(|segs| {
+                            segs.iter()
+                                .filter_map(|seg| match seg {
+                                    Value::String(s) => Some(s.clone()),
+                                    Value::Number(n) => Some(n.to_string()),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    Some(GraphQlError {
+                        message,
+                        kind,
+                        path,
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -163,9 +226,10 @@ async fn graphql(gh: &Path, query: &str) -> Result<(Value, Vec<String>), String>
         Some(data) if data.is_object() => Ok((data, errors)),
         _ => Err(format!(
             "gh api graphql returned no data: {}",
-            errors
-                .first()
-                .map_or_else(|| first_line(&body.to_string()).to_owned(), Clone::clone)
+            errors.first().map_or_else(
+                || first_line(&body.to_string()).to_owned(),
+                |e| e.message.clone()
+            )
         )),
     }
 }
@@ -185,16 +249,40 @@ pub async fn resolve_batch(
     branches: &[(String, String)],
     discover_prs: bool,
 ) -> Result<BatchResult, String> {
+    let mut objects = Vec::new();
     let mut by_repo: BTreeMap<&str, Vec<RepoItem<'_>>> = BTreeMap::new();
+    let mut needs_pr_fragment = discover_prs;
+
     for key in keys {
         match key {
             ObjectKey::GitHub { repo, number } => {
+                if *number == 0 || *number > i32::MAX as u64 {
+                    objects.push((
+                        key.clone(),
+                        Resolution::Unresolved {
+                            reason: "invalid GitHub number".into(),
+                        },
+                    ));
+                    continue;
+                }
+
+                needs_pr_fragment = true;
                 by_repo
                     .entry(repo.as_str())
                     .or_default()
                     .push(RepoItem::Object(format!("t{number}"), key));
             }
             ObjectKey::Commit { repo, sha } => {
+                if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    objects.push((
+                        key.clone(),
+                        Resolution::Unresolved {
+                            reason: "invalid commit sha".into(),
+                        },
+                    ));
+                    continue;
+                }
+
                 by_repo
                     .entry(repo.as_str())
                     .or_default()
@@ -204,6 +292,7 @@ pub async fn resolve_batch(
         }
     }
     for (idx, (repo, branch)) in branches.iter().enumerate() {
+        needs_pr_fragment = true;
         by_repo
             .entry(repo.as_str())
             .or_default()
@@ -211,15 +300,15 @@ pub async fn resolve_batch(
     }
     if by_repo.is_empty() && !discover_prs {
         return Ok(BatchResult {
-            objects: Vec::new(),
+            objects,
             branches: Vec::new(),
-            authored_prs: Vec::new(),
-            review_requested_prs: Vec::new(),
+            authored_prs: None,
+            review_requested_prs: None,
         });
     }
 
-    let tf = thread_fields();
     let mut query = String::from("query {");
+
     for (index, (repo, items)) in by_repo.iter().enumerate() {
         let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
         // GraphQL string literals accept JSON escapes.
@@ -231,7 +320,7 @@ pub async fn resolve_batch(
         for item in items {
             match item {
                 RepoItem::Object(alias, ObjectKey::GitHub { number, .. }) => query.push_str(
-                    &format!(" {alias}: issueOrPullRequest(number: {number}) {{ {tf} }}"),
+                    &format!(" {alias}: issueOrPullRequest(number: {number}) {{ {THREAD_FIELDS} }}"),
                 ),
                 RepoItem::Object(alias, ObjectKey::Commit { sha, .. }) => query.push_str(&format!(
                     " {alias}: object(expression: {}) {{ {COMMIT_FIELDS} }}",
@@ -243,7 +332,7 @@ pub async fn resolve_batch(
                 ) => {}
                 RepoItem::Branch(alias, branch) => query.push_str(&format!(
                     " {alias}: pullRequests(headRefName: {}, first: 5, \
-                     orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {PULL_REQUEST_FIELDS} }} }}",
+                     orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ ...PrFields }} }}",
                     Value::from(*branch)
                 )),
             }
@@ -251,26 +340,29 @@ pub async fn resolve_batch(
         query.push_str(" }");
     }
     if discover_prs {
-        query.push_str(&format!(
+        query.push_str(
             " authored: search(query: \"is:pr is:open author:@me\", type: ISSUE, first: 30) \
-             {{ nodes {{ ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} }} }} \
+             { nodes { ... on PullRequest { ...PrFields } } } \
              reviewRequested: search(query: \"is:pr is:open review-requested:@me\", type: ISSUE, first: 30) \
-             {{ nodes {{ ... on PullRequest {{ {PULL_REQUEST_FIELDS} }} }} }}"
-        ));
+             { nodes { ... on PullRequest { ...PrFields } } }",
+        );
     }
     query.push_str(" }");
+
+    if needs_pr_fragment {
+        query.push_str(&format!(
+            " fragment PrFields on PullRequest {{ {PULL_REQUEST_FIELDS} }}"
+        ));
+    }
 
     let (data, errors) = graphql(gh, &query).await?;
     // If GitHub returned rate-limit / SAML / auth errors alongside all-null data,
     // fail the batch instead of caching transient errors as "not found" for 30m.
-    let transient_error = errors.iter().find(|e| {
-        let lower = e.to_ascii_lowercase();
-        lower.contains("rate limit")
-            || lower.contains("saml")
-            || lower.contains("sso")
-            || lower.contains("abuse")
-            || lower.contains("timeout")
-    });
+    let transient_error = errors
+        .iter()
+        .find(|e| e.is_transient())
+        .map(|e| e.message.as_str());
+
     if let Some(err) = transient_error
         && data
             .as_object()
@@ -279,36 +371,60 @@ pub async fn resolve_batch(
         return Err(format!("gh api graphql error: {err}"));
     }
 
-    let mut objects = Vec::new();
     let mut branch_out = Vec::new();
+
     for (index, (repo, items)) in by_repo.iter().enumerate() {
-        let aliased = &data[format!("r{index}")];
+        let repo_alias = format!("r{index}");
+        let aliased = &data[&repo_alias];
         // Tolerate unaliased `{ repository: ... }` fixtures from stand-in scripts.
         let repository = if aliased.is_null() && by_repo.len() == 1 {
             &data["repository"]
         } else {
             aliased
         };
+        let repo_transient = repository.is_null()
+            && (transient_error.is_some()
+                || non_not_found_error(&errors, &[repo_alias.as_str()]).is_some());
+
+        if repo_transient {
+            // Do not cache transient/permission repo failures as permanent
+            // misses.
+            continue;
+        }
+
         for item in items {
             match item {
                 RepoItem::Object(alias, key) => {
-                    let resolution = if repository.is_null() {
-                        Resolution::Unresolved {
-                            reason: transient_error
-                                .cloned()
-                                .unwrap_or_else(|| "repository not found or not accessible".into()),
-                        }
-                    } else {
-                        match source(&repository[alias]) {
-                            Some(src) => Resolution::Resolved(Arc::new(src)),
-                            None => Resolution::Unresolved {
+                    if repository.is_null() {
+                        objects.push((
+                            (*key).clone(),
+                            Resolution::Unresolved {
+                                reason: "repository not found or not accessible".into(),
+                            },
+                        ));
+                    } else if let Some(src) = source(&repository[alias]) {
+                        objects.push(((*key).clone(), Resolution::Resolved(Arc::new(src))));
+                    } else if non_not_found_error(&errors, &[repo_alias.as_str(), alias.as_str()])
+                        .is_none()
+                    {
+                        objects.push((
+                            (*key).clone(),
+                            Resolution::Unresolved {
                                 reason: "not found".into(),
                             },
-                        }
-                    };
-                    objects.push(((*key).clone(), resolution));
+                        ));
+                    }
                 }
                 RepoItem::Branch(alias, branch) => {
+                    if !repository.is_null()
+                        && repository[alias].is_null()
+                        && repository["pullRequests"].is_null()
+                        && non_not_found_error(&errors, &[repo_alias.as_str(), alias.as_str()])
+                            .is_some()
+                    {
+                        continue;
+                    }
+
                     let conn = if !repository[alias].is_null() {
                         &repository[alias]
                     } else {
@@ -347,8 +463,13 @@ pub async fn resolve_batch(
         }
     }
 
-    let authored_prs = parse_search_prs(&data["authored"]);
-    let review_requested_prs = parse_search_prs(&data["reviewRequested"]);
+    let authored_prs = (discover_prs && non_not_found_error(&errors, &["authored"]).is_none())
+        .then(|| parse_search_prs(&data["authored"]))
+        .flatten();
+    let review_requested_prs = (discover_prs
+        && non_not_found_error(&errors, &["reviewRequested"]).is_none())
+    .then(|| parse_search_prs(&data["reviewRequested"]))
+    .flatten();
 
     Ok(BatchResult {
         objects,
@@ -358,10 +479,8 @@ pub async fn resolve_batch(
     })
 }
 
-fn parse_search_prs(conn: &Value) -> Vec<(ObjectKey, Source)> {
-    let Some(nodes) = conn["nodes"].as_array() else {
-        return Vec::new();
-    };
+fn parse_search_prs(conn: &Value) -> Option<Vec<(ObjectKey, Source)>> {
+    let nodes = conn["nodes"].as_array()?;
     let mut out = Vec::new();
     for node in nodes {
         let Some(src) = source(node) else {
@@ -379,7 +498,8 @@ fn parse_search_prs(conn: &Value) -> Vec<(ObjectKey, Source)> {
         };
         out.push((ObjectKey::GitHub { repo, number }, src));
     }
-    out
+
+    Some(out)
 }
 
 fn repo_from_github_url(url: &str) -> Option<String> {
@@ -416,15 +536,16 @@ fn source(node: &Value) -> Option<Source> {
                 .as_str()
                 .filter(|s| !s.is_empty() && *s != "UNKNOWN")
                 .map(str::to_lowercase);
+            let url = text(&node["url"])?;
             let mut anchors = Vec::new();
-            let ci_state = parse_ci(node, &mut anchors);
+            let ci_state = parse_ci(node, &url, &mut anchors);
             let unresolved_threads = parse_review_threads(node, &mut anchors);
             let closing_issues = parse_closing_issues(node);
             Some(Source {
                 kind: SourceKind::PullRequest,
                 title: text(&node["title"])?,
                 state: Some(state),
-                url: text(&node["url"])?,
+                url,
                 author: login,
                 created_at: text(&node["createdAt"]),
                 updated_at: text(&node["updatedAt"]),
@@ -486,7 +607,7 @@ fn source(node: &Value) -> Option<Source> {
     }
 }
 
-fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
+fn parse_ci(node: &Value, pr_url: &str, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
     let rollup = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
     let state = match rollup["state"].as_str()? {
         "SUCCESS" => CiState::Success,
@@ -494,6 +615,8 @@ fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
         "FAILURE" | "ERROR" => CiState::Failure,
         _ => return None,
     };
+    let fallback_url = || (!pr_url.is_empty()).then(|| format!("{pr_url}/checks"));
+
     if let Some(contexts) = rollup["contexts"]["nodes"].as_array() {
         for ctx in contexts {
             match ctx["__typename"].as_str() {
@@ -509,12 +632,16 @@ fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
                         )
                     );
                     if failed
-                        && let Some(url) = ctx["detailsUrl"].as_str().filter(|u| !u.is_empty())
+                        && let Some(url) = ctx["detailsUrl"]
+                            .as_str()
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_owned)
+                            .or_else(fallback_url)
                     {
                         let name = ctx["name"].as_str().unwrap_or("check");
                         anchors.push(ObjectAnchor {
                             kind: AnchorKind::CheckRun,
-                            url: url.to_owned(),
+                            url,
                             label: Some(ellipsize(&format!("check failed: {name}"), 60)),
                             path: None,
                             line: None,
@@ -523,12 +650,18 @@ fn parse_ci(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> Option<CiState> {
                 }
                 Some("StatusContext") => {
                     let failed = matches!(ctx["state"].as_str(), Some("FAILURE" | "ERROR"));
-                    if failed && let Some(url) = ctx["targetUrl"].as_str().filter(|u| !u.is_empty())
+
+                    if failed
+                        && let Some(url) = ctx["targetUrl"]
+                            .as_str()
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_owned)
+                            .or_else(fallback_url)
                     {
                         let name = ctx["context"].as_str().unwrap_or("status");
                         anchors.push(ObjectAnchor {
                             kind: AnchorKind::CheckRun,
-                            url: url.to_owned(),
+                            url,
                             label: Some(ellipsize(&format!("check failed: {name}"), 60)),
                             path: None,
                             line: None,
@@ -589,8 +722,7 @@ fn parse_review_threads(node: &Value, anchors: &mut Vec<ObjectAnchor>) -> u32 {
             .filter(|n| *n > 0);
         let snippet = comment["bodyText"]
             .as_str()
-            .map(|b| b.lines().next().unwrap_or_default().trim())
-            .filter(|b| !b.is_empty());
+            .and_then(|b| b.lines().map(str::trim).find(|line| !line.is_empty()));
         let mut parts = Vec::new();
         if let Some(author) = author {
             parts.push(format!("@{author}"));
@@ -790,6 +922,119 @@ mod tests {
                 ("feat/two-open".into(), Some(30)),
                 ("feat/closed-then-open".into(), Some(35)),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_batch_filters_invalid_keys_skips_transient_path_errors_and_uses_checks_fallback()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let payload = json!({
+            "data": {
+                "r0": {
+                    "t42": {
+                        "__typename": "PullRequest",
+                        "number": 42,
+                        "title": "Add checks fallback",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/widgets/pull/42",
+                        "reviewThreads": {
+                            "nodes": [{
+                                "isResolved": false,
+                                "isOutdated": false,
+                                "comments": {
+                                    "nodes": [{
+                                        "url": "https://github.com/acme/widgets/pull/42#discussion_r1",
+                                        "path": "src/a.rs",
+                                        "line": 9,
+                                        "bodyText": "\n\nFirst real line\nSecond line",
+                                        "author": { "login": "bob" }
+                                    }]
+                                }
+                            }]
+                        },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "ci",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED",
+                                                "detailsUrl": null
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    },
+                    "t99": null
+                },
+                "authored": null
+            },
+            "errors": [
+                {
+                    "type": "FORBIDDEN",
+                    "path": ["r0", "t99"],
+                    "message": "Resource protected by SAML enforcement"
+                }
+            ]
+        });
+        let script = format!("#!/bin/sh\ncat <<'EOF'\n{payload}\nEOF\n");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let keys = vec![
+            ObjectKey::GitHub {
+                repo: "acme/widgets".into(),
+                number: 0,
+            },
+            ObjectKey::Commit {
+                repo: "acme/widgets".into(),
+                sha: "not-hex!".into(),
+            },
+            ObjectKey::GitHub {
+                repo: "acme/widgets".into(),
+                number: 42,
+            },
+            ObjectKey::GitHub {
+                repo: "acme/widgets".into(),
+                number: 99,
+            },
+        ];
+        let result = resolve_batch(&gh, &keys, &[], true).await.unwrap();
+        // t99 had a FORBIDDEN path error and must be omitted rather than cached
+        // as not found.
+        assert!(
+            !result
+                .objects
+                .iter()
+                .any(|(k, _)| matches!(k, ObjectKey::GitHub { number: 99, .. }))
+        );
+        assert!(result.authored_prs.is_none());
+        let resolved_42 = result
+            .objects
+            .iter()
+            .find_map(|(k, r)| match (k, r) {
+                (ObjectKey::GitHub { number: 42, .. }, Resolution::Resolved(src)) => Some(src),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            resolved_42.anchors[0].url,
+            "https://github.com/acme/widgets/pull/42/checks"
+        );
+        assert_eq!(
+            resolved_42.anchors[1].label.as_deref(),
+            Some("@bob · src/a.rs:9 · First real line")
         );
     }
 }

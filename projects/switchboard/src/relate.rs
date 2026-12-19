@@ -137,22 +137,39 @@ pub struct Overlap {
     pub details: Vec<OverlapDetail>,
 }
 
-fn non_housekeeping<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<&'a String> {
+fn is_housekeeping(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+
+    HOUSEKEEPING
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(name))
+}
+
+fn non_housekeeping<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
     paths
-        .filter(|path| {
-            let name = path.rsplit('/').next().unwrap_or_default().to_lowercase();
-            !HOUSEKEEPING.contains(&name.as_str())
-        })
+        .filter(|path| !is_housekeeping(path))
+        .map(String::as_str)
         .collect()
 }
 
 /// For each subject, the indexes of the subjects it relates to and why.
 pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
     let mut related = vec![Vec::new(); subjects.len()];
-    let files: Vec<BTreeSet<&String>> = subjects
+    let files: Vec<BTreeSet<&str>> = subjects
         .iter()
         .map(|subject| non_housekeeping(subject.files.iter()))
         .collect();
+    let placed: Vec<BTreeSet<&str>> = subjects
+        .iter()
+        .zip(&files)
+        .map(|(subject, paths)| {
+            paths
+                .iter()
+                .map(|path| in_repository(path, subject.worktree))
+                .collect()
+        })
+        .collect();
+
     for (i, a) in subjects.iter().enumerate() {
         for (j, b) in subjects.iter().enumerate().skip(i + 1) {
             let (mut for_a, mut for_b) = (Vec::new(), Vec::new());
@@ -177,8 +194,11 @@ pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
                     shared.push(Reason::SharedObject { object: key.id() });
                 }
             }
-            if let (Some(repo), Some(branch)) = (a.repository, a.branch)
-                && b.repository == Some(repo)
+
+            let same_repo =
+                matches!((a.repository, b.repository), (Some(ra), Some(rb)) if ra == rb);
+
+            if let (true, Some(branch)) = (same_repo, a.branch)
                 && b.branch == Some(branch)
                 && !TRUNKS.contains(&branch)
             {
@@ -186,15 +206,29 @@ pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
                     branch: branch.to_owned(),
                 });
             }
-            let common: Vec<&String> = files[i].intersection(&files[j]).copied().collect();
-            let smaller = files[i].len().min(files[j].len());
-            if common.len() >= FILE_OVERLAP_MIN_FILES
-                && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
-            {
-                shared.push(Reason::FileOverlap {
-                    shared: common.len(),
-                    files: common.into_iter().take(FILE_EXAMPLES).cloned().collect(),
-                });
+
+            let (set_a, set_b) = if same_repo {
+                (&placed[i], &placed[j])
+            } else {
+                (&files[i], &files[j])
+            };
+            let smaller = set_a.len().min(set_b.len());
+
+            if smaller >= FILE_OVERLAP_MIN_FILES {
+                let common: Vec<&str> = set_a.intersection(set_b).copied().collect();
+
+                if common.len() >= FILE_OVERLAP_MIN_FILES
+                    && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
+                {
+                    shared.push(Reason::FileOverlap {
+                        shared: common.len(),
+                        files: common
+                            .into_iter()
+                            .take(FILE_EXAMPLES)
+                            .map(str::to_owned)
+                            .collect(),
+                    });
+                }
             }
             for_a.extend(shared.iter().cloned());
             for_b.extend(shared);
@@ -212,6 +246,8 @@ pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
 /// outside the worktree stays as it is.
 fn in_repository<'a>(path: &'a str, worktree: Option<&str>) -> &'a str {
     worktree
+        .map(|root| root.trim_end_matches('/'))
+        .filter(|root| !root.is_empty())
         .and_then(|root| path.strip_prefix(root))
         .and_then(|rest| rest.strip_prefix('/'))
         .unwrap_or(path)
@@ -230,23 +266,24 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
     let written: Vec<BTreeSet<&str>> = subjects
         .iter()
         .map(|subject| {
-            non_housekeeping(subject.files.iter())
-                .into_iter()
-                .map(String::as_str)
-                .collect()
+            if subject.live {
+                non_housekeeping(subject.files.iter())
+            } else {
+                BTreeSet::new()
+            }
         })
         .collect();
     let touched: Vec<BTreeSet<&str>> = subjects
         .iter()
         .zip(&written)
         .map(|(subject, wrote)| {
+            if !subject.live {
+                return BTreeSet::new();
+            }
+
             let mut set = wrote.clone();
             if let Some(dirty) = subject.dirty_files {
-                set.extend(
-                    non_housekeeping(dirty.iter())
-                        .into_iter()
-                        .map(String::as_str),
-                );
+                set.extend(non_housekeeping(dirty.iter()));
             }
             set
         })
@@ -255,6 +292,10 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
         .iter()
         .zip(&touched)
         .map(|(subject, paths)| {
+            if !subject.live {
+                return BTreeSet::new();
+            }
+
             paths
                 .iter()
                 .map(|path| in_repository(path, subject.worktree))
@@ -333,19 +374,23 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
             } else {
                 (&touched[i], &touched[j])
             };
-            let common: Vec<&str> = set_a.intersection(set_b).copied().collect();
             let smaller = set_a.len().min(set_b.len());
-            if common.len() >= FILE_OVERLAP_MIN_FILES
-                && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
-            {
-                details.push(OverlapDetail::CrossBranchFiles {
-                    shared: common.len(),
-                    files: common
-                        .into_iter()
-                        .take(FILE_EXAMPLES)
-                        .map(str::to_owned)
-                        .collect(),
-                });
+
+            if smaller >= FILE_OVERLAP_MIN_FILES {
+                let common: Vec<&str> = set_a.intersection(set_b).copied().collect();
+
+                if common.len() >= FILE_OVERLAP_MIN_FILES
+                    && common.len() as f64 / smaller as f64 >= FILE_OVERLAP_MIN
+                {
+                    details.push(OverlapDetail::CrossBranchFiles {
+                        shared: common.len(),
+                        files: common
+                            .into_iter()
+                            .take(FILE_EXAMPLES)
+                            .map(str::to_owned)
+                            .collect(),
+                    });
+                }
             }
 
             if !details.is_empty() {
@@ -590,6 +635,34 @@ mod tests {
                 shared: 3,
                 files: outside.iter().cloned().collect(),
             }]
+        );
+
+        // `relate()` also normalizes paths across sibling worktrees (even with
+        // trailing `/`).
+        let trailing = [
+            Subject {
+                worktree: Some("/src/wt1/"),
+                ..wrote[0].clone()
+            },
+            Subject {
+                worktree: Some("/src/wt2/"),
+                ..wrote[1].clone()
+            },
+        ];
+        let rel = relate(&trailing);
+        assert_eq!(
+            rel[0],
+            [(
+                1,
+                vec![Reason::FileOverlap {
+                    shared: 3,
+                    files: vec![
+                        "src/db.rs".into(),
+                        "src/lock.rs".into(),
+                        "src/wal.rs".into(),
+                    ],
+                }]
+            )]
         );
     }
 }

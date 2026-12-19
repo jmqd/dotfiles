@@ -23,7 +23,6 @@ const OFFERED: usize = 8;
 /// reviewer types on.
 const SUGGESTION_CHARS: usize = 90;
 const TITLE_CHARS: usize = 120;
-const PATH_CHARS: usize = 160;
 const UNCLEAR_CHARS: usize = 300;
 
 /// What a plan can say, as both questions put it to the model. The kinds
@@ -90,10 +89,8 @@ fn session_part(reviewed: &str, title: &str, brief: &Brief) -> String {
                 Owner::Shared { .. } => "several sessions'",
                 Owner::Unknown => "no session's",
             };
-            text.push_str(&format!(
-                "- {} ({lines}; {by})\n",
-                one_line(&file.path, PATH_CHARS)
-            ));
+            let path_line = file.path.replace(['\r', '\n'], " ");
+            text.push_str(&format!("- {path_line} ({lines}; {by})\n"));
         }
         if brief.more > 0 {
             text.push_str(&format!("- and {} more files\n", brief.more));

@@ -289,14 +289,11 @@ fn resolve_numbered_mention<'a>(
         .map(|(_, _, _, detail)| detail)
 }
 
-/// Expands `@pr#<n>`, `@issue#<n>`, `@object:<id>`, `@session:<id>`,
-/// `@worktree:<id>`, `@workstream:<id>`, and `@artifact:<id>` tokens in `text`
-/// into a structured context appendix and returns external objects to auto-pin.
-pub async fn expand_mentions(
+async fn resolve_mentions(
     text: &str,
     snapshot: &Snapshot,
     session_id: Option<&str>,
-) -> ExpandedMentions {
+) -> (Vec<String>, Vec<String>) {
     let mut blocks: Vec<String> = Vec::new();
     let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
     let mut pin_targets: Vec<String> = Vec::new();
@@ -312,7 +309,10 @@ pub async fn expand_mentions(
     for raw_tok in
         text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
     {
-        let tok = raw_tok.trim_end_matches(['.', ':', '!', '?', '\'', '"']);
+        let tok = raw_tok
+            .trim_matches(['`', '\'', '"'])
+            .trim_end_matches(['.', ':', '!', '?', '`', '\'', '"']);
+
         if !tok.starts_with('@') || tok.len() < 3 {
             continue;
         }
@@ -337,11 +337,19 @@ pub async fn expand_mentions(
                 push_pin_target(&mut pin_targets, detail);
             }
         } else if let Some(sid) = tok.strip_prefix("@session:") {
-            if let Some(sess) = snapshot
-                .graph
-                .sessions
-                .iter()
-                .find(|s| s.id == sid || s.id.starts_with(sid))
+            if !sid.is_empty()
+                && let Some(sess) = snapshot
+                    .graph
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .or_else(|| {
+                        snapshot
+                            .graph
+                            .sessions
+                            .iter()
+                            .find(|s| s.id.starts_with(sid))
+                    })
             {
                 blocks.push(format_session_mention(tok, sess));
             }
@@ -386,6 +394,19 @@ pub async fn expand_mentions(
             blocks.push(line);
         }
     }
+
+    (blocks, pin_targets)
+}
+
+/// Expands `@pr#<n>`, `@issue#<n>`, `@object:<id>`, `@session:<id>`,
+/// `@worktree:<id>`, `@workstream:<id>`, and `@artifact:<id>` tokens in `text`
+/// into a structured context appendix and returns external objects to auto-pin.
+pub async fn expand_mentions(
+    text: &str,
+    snapshot: &Snapshot,
+    session_id: Option<&str>,
+) -> ExpandedMentions {
+    let (blocks, pin_targets) = resolve_mentions(text, snapshot, session_id).await;
 
     if blocks.is_empty() {
         return ExpandedMentions {
@@ -515,13 +536,10 @@ pub async fn build_neighborhood_context(
         }
     }
 
-    let mentions = expand_mentions(draft, snapshot, session_id).await;
-    if mentions.text != draft
-        && let Some((_, appendix)) = mentions
-            .text
-            .split_once("Referenced Switchboard Context:\n")
-    {
-        sections.push(format!("Explicit @-mentions:\n{appendix}"));
+    let (blocks, _) = resolve_mentions(draft, snapshot, session_id).await;
+
+    if !blocks.is_empty() {
+        sections.push(format!("Explicit @-mentions:\n{}", blocks.join("\n")));
     }
 
     clip(&sections.join("\n"), CONTEXT_CHARS_MAX)
@@ -613,18 +631,9 @@ pub fn parse_transform_reply(reply: &str) -> Option<String> {
     struct Reply {
         transformed: String,
     }
-    if let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}'))
-        && let Ok(parsed) = serde_json::from_str::<Reply>(reply.get(start..=end)?)
-    {
-        let clean = parsed.transformed.trim();
-        if !clean.is_empty() {
-            return Some(clean.to_owned());
-        }
-    }
-    let clean = reply.trim();
-    // Do not treat malformed JSON (including markdown-fenced JSON) as a valid plain prompt.
-    let looks_json = clean.starts_with('{') || clean.starts_with("```json");
-    (!clean.is_empty() && !looks_json).then(|| clean.to_owned())
+    let parsed: Reply = model::object(reply)?;
+    let clean = parsed.transformed.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
 }
 
 #[cfg(test)]
@@ -661,6 +670,12 @@ mod tests {
             parse_transform_reply("```json\n{\"transformed\": \"Check src/wal.rs line 42\"}\n```")
                 .as_deref(),
             Some("Check src/wal.rs line 42")
+        );
+        // Provider error banners without the requested JSON object are
+        // rejected.
+        assert_eq!(
+            parse_transform_reply("RESOURCE_EXHAUSTED (code 429): no capacity"),
+            None
         );
     }
 

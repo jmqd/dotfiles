@@ -45,6 +45,8 @@ const NAME_CHARS: usize = 120;
 const LINE_CHARS: usize = 400;
 /// Characters of one part of a flag.
 const PART_CHARS: usize = 900;
+/// Characters of a path in a report.
+const PATH_CHARS: usize = 512;
 /// Earlier answers the editor is shown.
 const ANSWERED_MAX: usize = 30;
 
@@ -513,11 +515,20 @@ fn reader_prompt(brief: &str, change: &Change) -> String {
     )
 }
 
-/// The brief asks for a queue, so a reply without one is no answer: omp
-/// prints why its provider refused, or that its time ran out, where the
-/// answer would be.
+/// The brief asks for a queue section, so a reply without one is no answer:
+/// omp prints why its provider refused (which may itself mention a request
+/// queue), or that its time ran out, where the answer would be.
 fn answered(reply: &str) -> Said {
-    if reply.to_ascii_lowercase().contains("queue") {
+    let has_queue = reply.lines().any(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        (trimmed.starts_with('#') && lower.contains("queue"))
+            || lower.starts_with("queue:")
+            || lower.starts_with("**queue")
+    });
+
+    if has_queue {
         return Said::Answered {
             reply: reply.trim().to_owned(),
         };
@@ -630,6 +641,14 @@ struct StatedName {
     doubt: Option<String>,
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatedFlag {
@@ -651,7 +670,7 @@ struct StatedFlag {
     instead: Option<String>,
     #[serde(default)]
     ask: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     readers: Vec<Value>,
 }
 
@@ -659,11 +678,11 @@ struct StatedFlag {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatedReport {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     story: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     calls: Vec<StatedCall>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     names: Vec<StatedName>,
     /// Not defaulted: a reply that names no queue, not even an empty one,
     /// is not a report.
@@ -684,11 +703,26 @@ fn stated(text: Option<String>, chars: usize) -> Option<String> {
     (!nothing).then(|| clip(text, chars))
 }
 
-/// A number a model wrote as one, or in quotes.
+/// A number a model wrote as one, or in quotes (including `"reader 1"` /
+/// `"#1"`).
 fn number(value: &Value) -> Option<u64> {
     match value {
         Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.trim().parse().ok(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+
+            if let Ok(n) = trimmed.parse() {
+                return Some(n);
+            }
+
+            let lower = trimmed.to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("reader")
+                .map(str::trim)
+                .unwrap_or(lower.as_str());
+            let rest = rest.strip_prefix('#').map(str::trim).unwrap_or(rest);
+            rest.parse().ok()
+        }
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
@@ -696,18 +730,25 @@ fn number(value: &Value) -> Option<u64> {
 /// Where a model says something is. A path that leaves the working tree,
 /// or a line no file has, is no place.
 fn place(path: Option<String>, line: &Value) -> Option<Place> {
-    let path = path?;
-    // A model may cite `path:line` in one string.
+    let path = stated(path, PATH_CHARS)?;
+    // A model may cite `path:line` or `path:start-end` in one string.
     let (path, cited) = match path.rsplit_once(':') {
-        Some((before, after)) if after.trim().parse::<u32>().is_ok() => {
-            (before, after.trim().parse::<u32>().ok())
+        Some((before, after)) => {
+            let start = after.trim().split('-').next().unwrap_or_default().trim();
+
+            if let Ok(parsed) = start.parse::<u32>() {
+                (before, (parsed > 0).then_some(parsed))
+            } else {
+                (path.as_str(), None)
+            }
         }
-        Some(_) | None => (path.as_str(), None),
+        None => (path.as_str(), None),
     };
     let line = number(line)
         .and_then(|line| u32::try_from(line).ok())
-        .or(cited)
-        .filter(|line| *line > 0);
+        .filter(|line| *line > 0)
+        .or(cited);
+
     Some(Place {
         path: TreePath::parse(path.trim())?,
         line,
@@ -831,59 +872,141 @@ impl Readers {
             }
         };
         let prompt: Arc<str> = reader_prompt(&brief, &change).into();
-        let tasks: Vec<_> = self
-            .models
-            .iter()
-            .map(|model| {
-                let (runner, prompt) = (self.runner(model), Arc::clone(&prompt));
-                let repository = PathBuf::from(&subject.worktree);
-                tokio::spawn(async move {
-                    let started = Instant::now();
-                    let said = match model::read(&runner, &prompt, &repository, READER_LIMIT).await
-                    {
-                        Ok(reply) => answered(&reply),
-                        Err(why) => Said::Failed { why },
-                    };
-                    (started.elapsed().as_secs(), said)
-                })
-            })
-            .collect();
-        let mut readers = Vec::with_capacity(tasks.len());
-        for (model, task) in self.models.iter().zip(tasks) {
-            let (seconds, said) = task.await.unwrap_or_else(|_| {
-                let why = "the reader stopped before it answered".to_owned();
-                (0, Said::Failed { why })
-            });
-            readers.push(Reader {
-                model: model.clone(),
-                seconds,
-                said,
+        let mut set = tokio::task::JoinSet::new();
+
+        for (idx, model) in self.models.iter().enumerate() {
+            let (runner, prompt) = (self.runner(model), Arc::clone(&prompt));
+            let repository = PathBuf::from(&subject.worktree);
+            set.spawn(async move {
+                let started = Instant::now();
+                let said = match model::read(&runner, &prompt, &repository, READER_LIMIT).await {
+                    Ok(reply) => answered(&reply),
+                    Err(why) => Said::Failed { why },
+                };
+
+                (idx, started.elapsed().as_secs(), said)
             });
         }
-        let editor = readers
+
+        let mut slots: Vec<Option<(u64, Said)>> = vec![None; self.models.len()];
+
+        while let Some(res) = set.join_next().await {
+            if let Ok((idx, seconds, said)) = res
+                && let Some(slot) = slots.get_mut(idx)
+            {
+                *slot = Some((seconds, said));
+            }
+        }
+
+        let readers: Vec<Reader> = self
+            .models
             .iter()
-            .find(|reader| matches!(reader.said, Said::Answered { .. }));
-        let Some(editor) = editor else {
+            .zip(slots)
+            .map(|(model, slot)| {
+                let (seconds, said) = slot.unwrap_or_else(|| {
+                    (
+                        0,
+                        Said::Failed {
+                            why: "the reader stopped before it answered".to_owned(),
+                        },
+                    )
+                });
+
+                Reader {
+                    model: model.clone(),
+                    seconds,
+                    said,
+                }
+            })
+            .collect();
+        let editors: Vec<&Reader> = readers
+            .iter()
+            .filter(|reader| matches!(reader.said, Said::Answered { .. }))
+            .collect();
+
+        if editors.is_empty() {
             return Reading {
                 readers,
                 outcome: Outcome::Failed {
                     why: "no reader answered".to_owned(),
                 },
             };
-        };
+        }
+
         let prompt = editor_prompt(&brief, &readers, earlier);
-        let merged = model::ask_within(&self.runner(&editor.model), &prompt, EDITOR_LIMIT).await;
-        let outcome = match merged {
-            Ok(reply) => match report(&reply, &readers) {
-                Some(report) => Outcome::Ready { report },
-                None => Outcome::Failed {
-                    why: "the editor's reply was not a report".to_owned(),
+        let mut last_failure = String::from("the editor's reply was not a report");
+
+        for editor in editors {
+            match model::ask_within(&self.runner(&editor.model), &prompt, EDITOR_LIMIT).await {
+                Ok(reply) => match report(&reply, &readers) {
+                    Some(report) => {
+                        return Reading {
+                            readers,
+                            outcome: Outcome::Ready { report },
+                        };
+                    }
+                    None => {
+                        last_failure = "the editor's reply was not a report".to_owned();
+                    }
                 },
+                Err(why) => {
+                    last_failure = format!("the merge failed: {why}");
+                }
+            }
+        }
+
+        Reading {
+            readers,
+            outcome: Outcome::Failed { why: last_failure },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn answered_requires_queue_structure_and_place_parses_ranges_and_null_strings() {
+        assert!(matches!(
+            answered("HTTP 429: request queue full, retry later"),
+            Said::Failed { .. }
+        ));
+        assert!(matches!(
+            answered("## Queue\n1. Foo"),
+            Said::Answered { .. }
+        ));
+        assert!(matches!(answered("Queue: none."), Said::Answered { .. }));
+
+        assert_eq!(place(Some("none".into()), &json!(12)), None);
+        assert_eq!(
+            place(Some("src/lib.rs:42-55".into()), &json!(0)),
+            Some(Place {
+                path: TreePath::parse("src/lib.rs").unwrap(),
+                line: Some(42),
+            })
+        );
+        assert_eq!(number(&json!("reader 2")), Some(2));
+        assert_eq!(number(&json!("#1")), Some(1));
+    }
+
+    #[test]
+    fn report_accepts_null_optional_arrays() {
+        let readers = vec![Reader {
+            model: "m1".into(),
+            seconds: 1,
+            said: Said::Answered {
+                reply: "## Queue\n".into(),
             },
-            Err(why) => Outcome::Failed {
-                why: format!("the merge failed: {why}"),
-            },
-        };
-        Reading { readers, outcome }
+        }];
+        let parsed = report(
+            r#"{"story": null, "calls": null, "names": null, "flags": []}"#,
+            &readers,
+        )
+        .unwrap();
+        assert!(parsed.flags.is_empty());
+        assert!(parsed.story.is_empty());
     }
 }

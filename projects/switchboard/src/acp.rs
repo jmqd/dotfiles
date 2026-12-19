@@ -1732,18 +1732,25 @@ impl AcpHub {
                     eprintln!("ACP prompt on {sid} ended with error: {err}");
                 }
 
-                let (next, stale_perms, still_owner) = {
+                let (next, stale_perms, still_owner, flushed) = {
                     let mut state = hub.lock();
                     // Only mutate the session if this peer still owns it; a
                     // late-finishing peer must not clobber a resumed session.
                     let mut still_owner = false;
+                    let mut flushed = None;
                     let next = state
                         .sessions
                         .get_mut(&sid)
                         .filter(|hosted| Arc::ptr_eq(&hosted.peer, &peer))
                         .and_then(|hosted| {
                             still_owner = true;
-                            hosted.partial.clear();
+
+                            if hosted.partial_dirty && !hosted.partial.is_empty() {
+                                flushed = Some(std::mem::take(&mut hosted.partial));
+                            } else {
+                                hosted.partial.clear();
+                            }
+
                             hosted.partial_dirty = false;
                             hosted.last_partial_sent = None;
 
@@ -1761,11 +1768,18 @@ impl AcpHub {
                         hub.publish(&state);
                     }
 
-                    (next, stale_perms, still_owner)
+                    (next, stale_perms, still_owner, flushed)
                 };
                 withdraw(stale_perms);
 
                 if still_owner {
+                    if let Some(text) = flushed {
+                        drop(hub.partials.send(Partial {
+                            session: sid.clone(),
+                            text,
+                        }));
+                    }
+
                     drop(hub.partials.send(Partial {
                         session: sid.clone(),
                         text: String::new(),
@@ -2584,9 +2598,17 @@ impl AcpHub {
 
                 let ended = self.on_omp_session(peer, true, |hosted, turns| {
                     turns.running = false;
-                    hosted.clear();
+                    hosted.clear()
                 });
-                if let Some((session, ())) = ended {
+
+                if let Some((session, flushed)) = ended {
+                    if let Some(text) = flushed {
+                        drop(self.partials.send(Partial {
+                            session: session.clone(),
+                            text,
+                        }));
+                    }
+
                     drop(self.partials.send(Partial {
                         session,
                         text: String::new(),
@@ -2623,10 +2645,18 @@ impl AcpHub {
                     // shows instead.
                     let cleared = self.on_omp_session(peer, false, |hosted, _| {
                         let had = !hosted.partial.is_empty();
-                        hosted.clear();
-                        had
+                        let flushed = hosted.clear();
+                        (had, flushed)
                     });
-                    if let Some((session, true)) = cleared {
+
+                    if let Some((session, (true, flushed))) = cleared {
+                        if let Some(text) = flushed {
+                            drop(self.partials.send(Partial {
+                                session: session.clone(),
+                                text,
+                            }));
+                        }
+
                         drop(self.partials.send(Partial {
                             session,
                             text: String::new(),
@@ -3102,10 +3132,16 @@ struct HostedPartial<'a> {
 }
 
 impl HostedPartial<'_> {
-    fn clear(&mut self) {
+    /// Clears partial state and returns any buffered throttled text that has
+    /// not been broadcast yet so callers can flush it before sending an empty
+    /// terminator.
+    fn clear(&mut self) -> Option<String> {
+        let flushed =
+            (*self.partial_dirty && !self.partial.is_empty()).then(|| std::mem::take(self.partial));
         self.partial.clear();
         *self.partial_dirty = false;
         *self.last_partial_sent = None;
+        flushed
     }
 }
 
