@@ -11,6 +11,7 @@ paths = [
   '''(^|/)\.direnv/''',
   '''(^|/)result($|/)''',
   '''(^|/)\.trueflow/''',
+  '''(^|/)target/''',
 ]
 
 [[allowlists]]
