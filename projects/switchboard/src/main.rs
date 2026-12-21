@@ -1612,7 +1612,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         );
     }
 
-    let shared = Arc::new(http::Shared {
+    let shared = Arc::new(http::AppState {
         snapshot: RwLock::new(first),
         history: RwLock::new(None),
         history_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -1633,10 +1633,10 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         suggester,
         keymap,
         transforms,
-        suggested: http::Suggested::default(),
+        suggested: http::SuggestionCache::default(),
         state_dir: state_dir.clone(),
         stopped: stopped.clone(),
-        reads: http::Reads::default(),
+        reads: http::ReadPool::default(),
     });
 
     let app = http::router(Arc::clone(&shared));
@@ -1775,12 +1775,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 }
             }
             Some(job) = pending_jobs.recv() => match job {
-                http::Job::History { reply } => {
+                http::EngineRequest::History { reply } => {
                     let built = engine.history().await.map_err(|e| e.to_string());
                     // The requester may have gone away; nothing is owed then.
                     drop(reply.send(built));
                 }
-                http::Job::Mutate { mutation, reply } => {
+                http::EngineRequest::Mutate { mutation, reply } => {
                     let needs_full_refresh = mutation_needs_full_refresh(&mutation);
                     let outcome = apply_mutation(&mut engine, *mutation).await;
                     if outcome.is_ok() {
@@ -2012,7 +2012,7 @@ fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
     }
 }
 
-fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
+fn store_snapshot(shared: &http::AppState, snapshot: Arc<engine::Snapshot>) {
     let version = snapshot.graph.version;
     *shared.snapshot.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
     let changed = shared.version.send_if_modified(|held| {
@@ -2028,14 +2028,14 @@ fn store_snapshot(shared: &http::Shared, snapshot: Arc<engine::Snapshot>) {
     }
 }
 
-async fn publish(engine: &mut Engine, shared: &http::Shared) {
+async fn publish(engine: &mut Engine, shared: &http::AppState) {
     match engine.refresh().await {
         Ok(snapshot) => store_snapshot(shared, snapshot),
         Err(err) => eprintln!("refresh failed: {err}"),
     }
 }
 
-async fn publish_cached(engine: &mut Engine, shared: &http::Shared) {
+async fn publish_cached(engine: &mut Engine, shared: &http::AppState) {
     match engine.refresh_cached().await {
         Ok(snapshot) => store_snapshot(shared, snapshot),
         Err(err) => eprintln!("cached refresh failed: {err}"),
@@ -2082,7 +2082,7 @@ enum ReviewDone {
 /// graph before, which a new session joins one look later.
 fn start_reviews(
     engine: &mut Engine,
-    shared: &Arc<http::Shared>,
+    shared: &Arc<http::AppState>,
     done: &mpsc::Sender<ReviewDone>,
 ) -> bool {
     let snapshot = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));
@@ -2153,7 +2153,7 @@ const WATCH_EVAL_CALLS: usize = 4;
 fn start_watch_evals(
     engine: &mut Engine,
     runner: Option<&Arc<llm::LlmRunner>>,
-    shared: &Arc<http::Shared>,
+    shared: &Arc<http::AppState>,
     watch_tx: &mpsc::Sender<watch::WatchEvalFinished>,
 ) {
     let snap = Arc::clone(&shared.snapshot.read().unwrap_or_else(|e| e.into_inner()));

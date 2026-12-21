@@ -161,7 +161,7 @@ pub enum Mutation {
 }
 
 /// Work only the engine's owner can do, asked for by a request handler.
-pub enum Job {
+pub enum EngineRequest {
     /// Build the history list.
     History {
         reply: oneshot::Sender<Result<Arc<Snapshot>, String>>,
@@ -181,7 +181,7 @@ pub struct CachedHistory {
     pub snapshot: Arc<Snapshot>,
 }
 
-pub struct Shared {
+pub struct AppState {
     /// Open sessions.
     pub snapshot: RwLock<Arc<Snapshot>>,
     /// The history list as last built; object lookups in it refer to this.
@@ -193,7 +193,7 @@ pub struct Shared {
     /// at once wait for one build instead of queueing one each.
     pub history_build: tokio::sync::Mutex<()>,
     pub version: watch::Sender<u64>,
-    pub jobs: mpsc::Sender<Job>,
+    pub jobs: mpsc::Sender<EngineRequest>,
     /// `Host` header values that name this server.
     pub hosts: Vec<String>,
     pub token: Token,
@@ -218,14 +218,14 @@ pub struct Shared {
     pub suggester: Option<Arc<crate::llm::LlmRunner>>,
     pub keymap: KeymapConfig,
     pub transforms: TransformConfig,
-    pub suggested: Suggested,
+    pub suggested: SuggestionCache,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
     pub state_dir: std::path::PathBuf,
     /// Flips to `true` on daemon shutdown so open `/api/events` SSE streams end cleanly.
     pub stopped: watch::Receiver<bool>,
     /// Transcript reads the page asked for.
-    pub reads: Reads,
+    pub reads: ReadPool,
 }
 
 /// Transcript reads that run at once. A read the page has given up on still
@@ -234,15 +234,15 @@ pub struct Shared {
 /// finish multiplies that.
 const READS_AT_ONCE: usize = 4;
 
-pub struct Reads(Arc<Semaphore>);
+pub struct ReadPool(Arc<Semaphore>);
 
-impl Default for Reads {
-    fn default() -> Reads {
-        Reads(Arc::new(Semaphore::new(READS_AT_ONCE)))
+impl Default for ReadPool {
+    fn default() -> ReadPool {
+        ReadPool(Arc::new(Semaphore::new(READS_AT_ONCE)))
     }
 }
 
-impl Reads {
+impl ReadPool {
     /// Runs `read` on a blocking thread once one of the slots is free, and
     /// holds the slot until `read` returns, whether or not the caller still
     /// waits for it.
@@ -270,9 +270,9 @@ const SUGGESTED_MAX: usize = 32;
 /// Suggestions already made, by the question that led to them, so that
 /// asking again about work that has not changed does not wait on the model.
 #[derive(Default)]
-pub struct Suggested(Mutex<VecDeque<(String, Vec<Suggestion>)>>);
+pub struct SuggestionCache(Mutex<VecDeque<(String, Vec<Suggestion>)>>);
 
-impl Suggested {
+impl SuggestionCache {
     // A poisoned lock still holds a complete list: entries are added whole.
     fn get(&self, question: &str) -> Option<Vec<Suggestion>> {
         let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,7 +298,7 @@ enum Scope {
     History,
 }
 
-impl Shared {
+impl AppState {
     // A poisoned lock still holds a complete value: writers only swap the Arc.
     fn live(&self) -> Arc<Snapshot> {
         Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
@@ -344,7 +344,7 @@ impl Shared {
     }
 }
 
-pub fn router(shared: Arc<Shared>) -> Router {
+pub fn router(shared: Arc<AppState>) -> Router {
     Router::new()
         .route(
             "/",
@@ -522,7 +522,7 @@ const PUBLIC: [&str; 14] = [
 
 /// Refuses requests that a foreign page or a rebound DNS name could make, and
 /// requests for anything private that do not carry the token.
-async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
+async fn guard(State(shared): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     // Scoped so the borrow of the request ends before the handler runs.
     let refusal = {
         let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
@@ -593,7 +593,7 @@ struct Login {
 }
 
 /// Trades the token for a cookie, which the browser then sends by itself.
-async fn login(State(shared): State<Arc<Shared>>, Json(body): Json<Login>) -> Response {
+async fn login(State(shared): State<Arc<AppState>>, Json(body): Json<Login>) -> Response {
     if !shared.token.matches(&body.token) {
         return failure(StatusCode::UNAUTHORIZED, "wrong token");
     }
@@ -605,7 +605,7 @@ async fn login(State(shared): State<Arc<Shared>>, Json(body): Json<Login>) -> Re
 }
 
 /// Scripts cannot read it, other sites cannot send it, and it lasts a year.
-fn sign_in_cookie(shared: &Shared) -> String {
+fn sign_in_cookie(shared: &AppState) -> String {
     format!(
         "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
         shared.cookie,
@@ -618,7 +618,7 @@ fn sign_in_cookie(shared: &Shared) -> String {
 /// dashboard, not a redirect: a browser follows a redirect as part of the
 /// visit that began elsewhere, and leaves a `SameSite=Strict` cookie out of
 /// it.
-async fn redeem(State(shared): State<Arc<Shared>>, Path(ticket): Path<String>) -> Response {
+async fn redeem(State(shared): State<Arc<AppState>>, Path(ticket): Path<String>) -> Response {
     if !Ticket::redeem(&shared.state_dir, &ticket) {
         return (
             StatusCode::FORBIDDEN,
@@ -643,7 +643,7 @@ fn failure(status: StatusCode, what: &str) -> Response {
     (status, Json(json!({ "error": what }))).into_response()
 }
 
-async fn graph(State(shared): State<Arc<Shared>>) -> Response {
+async fn graph(State(shared): State<Arc<AppState>>) -> Response {
     graph_json(&shared.live())
 }
 
@@ -678,7 +678,10 @@ struct DrawQuery {
     cluster: Option<String>,
 }
 
-async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQuery>) -> Response {
+async fn graph_svg(
+    State(shared): State<Arc<AppState>>,
+    Query(query): Query<DrawQuery>,
+) -> Response {
     let drawing = svg::render(
         &shared.live().graph,
         &svg::Filter {
@@ -691,7 +694,7 @@ async fn graph_svg(State(shared): State<Arc<Shared>>, Query(query): Query<DrawQu
 }
 
 /// Sessions that are not open and were written within the history window.
-async fn history(State(shared): State<Arc<Shared>>) -> Response {
+async fn history(State(shared): State<Arc<AppState>>) -> Response {
     match ensure_history(&shared).await {
         Ok(snapshot) => graph_json(&snapshot),
         Err(HistoryError::Failed(reason)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &reason),
@@ -718,7 +721,7 @@ struct ConversationQuery {
 
 /// The end of a session's conversation, or an earlier page of it.
 async fn conversation(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<ConversationQuery>,
 ) -> Response {
@@ -758,7 +761,7 @@ struct EntryQuery {
 
 /// Returns the full unclipped text of one conversation entry or tool result.
 async fn session_entry(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path((id, entry_id)): Path<(String, String)>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
@@ -796,7 +799,7 @@ struct ObjectQuery {
 }
 
 async fn object(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<ObjectQuery>,
 ) -> Response {
@@ -811,7 +814,7 @@ async fn object(
 }
 
 async fn worktree_diff(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
@@ -828,7 +831,7 @@ async fn worktree_diff(
 }
 
 async fn artifact_detail(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
@@ -872,7 +875,7 @@ struct PatchWatchRequest {
     evaluate_now: bool,
 }
 
-async fn list_watches(State(shared): State<Arc<Shared>>) -> Response {
+async fn list_watches(State(shared): State<Arc<AppState>>) -> Response {
     let snap = shared.live();
     Json(json!({
         "watches": snap.graph.watches,
@@ -882,7 +885,7 @@ async fn list_watches(State(shared): State<Arc<Shared>>) -> Response {
 }
 
 async fn post_watch(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Json(req): Json<CreateWatchRequest>,
 ) -> Response {
     create_watch_action(
@@ -897,7 +900,7 @@ async fn post_watch(
 }
 
 async fn patch_watch_http(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<PatchWatchRequest>,
 ) -> Response {
@@ -912,7 +915,10 @@ async fn patch_watch_http(
     .await
 }
 
-async fn delete_watch_http(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+async fn delete_watch_http(
+    State(shared): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
     if !bridge::valid_id(&id) {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
@@ -920,7 +926,7 @@ async fn delete_watch_http(State(shared): State<Arc<Shared>>, Path(id): Path<Str
 }
 
 async fn create_watch_action(
-    shared: &Shared,
+    shared: &AppState,
     id: Option<String>,
     session: String,
     text: String,
@@ -979,7 +985,7 @@ async fn create_watch_action(
 }
 
 async fn update_watch_action(
-    shared: &Shared,
+    shared: &AppState,
     id: String,
     status: Option<WatchStatus>,
     repeat: Option<WatchRepeat>,
@@ -1042,7 +1048,7 @@ struct SightingBody {
 }
 
 async fn sighting(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path((id, index)): Path<(String, usize)>,
     Query(query): Query<ObjectQuery>,
 ) -> Response {
@@ -1123,7 +1129,7 @@ struct Prompt {
 /// Types `text` into an open or resumable session as its user. Unlike a
 /// reply from the page, it never forks a session a terminal holds.
 async fn prompt(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<Prompt>,
 ) -> Response {
@@ -1153,7 +1159,7 @@ async fn prompt(
     }
 }
 
-async fn auto_pin_mentions(shared: &Shared, session: &str, targets: &[String]) {
+async fn auto_pin_mentions(shared: &AppState, session: &str, targets: &[String]) {
     let pins: Vec<(String, String, Option<String>)> = targets
         .iter()
         .filter(|target| actions::parse_pin_target(target).is_ok())
@@ -1168,7 +1174,7 @@ async fn auto_pin_mentions(shared: &Shared, session: &str, targets: &[String]) {
     auto_pin_mentions_batch(shared, pins).await;
 }
 
-async fn auto_pin_mentions_batch(shared: &Shared, pins: Vec<(String, String, Option<String>)>) {
+async fn auto_pin_mentions_batch(shared: &AppState, pins: Vec<(String, String, Option<String>)>) {
     if pins.is_empty() {
         return;
     }
@@ -1176,7 +1182,7 @@ async fn auto_pin_mentions_batch(shared: &Shared, pins: Vec<(String, String, Opt
 }
 
 /// Stops the turn an open session is in.
-async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+async fn abort(State(shared): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     command(&shared, &id, Order::Abort).await
 }
 
@@ -1184,7 +1190,7 @@ async fn abort(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Res
 /// mode, or (in a terminal) take text into its composer. An `id` beside the
 /// control names it, so that a retry after an unknown outcome acts once.
 async fn session_control(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
@@ -1206,7 +1212,7 @@ async fn session_control(
 }
 
 /// The slash commands a session offers, and who runs each.
-async fn session_commands(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+async fn session_commands(State(shared): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let commands: Vec<CommandView> = if let Some(commands) = shared.acp.commands(&id) {
         commands
             .into_iter()
@@ -1225,7 +1231,7 @@ async fn session_commands(State(shared): State<Arc<Shared>>, Path(id): Path<Stri
 
 /// The user's magic words, as the magic-words extension last told a
 /// terminal session; omp sessions are the ones that expand them.
-async fn magic_words(State(shared): State<Arc<Shared>>) -> Response {
+async fn magic_words(State(shared): State<Arc<AppState>>) -> Response {
     Json(json!({ "magicWords": shared.bridge.magic_words() })).into_response()
 }
 
@@ -1239,7 +1245,7 @@ struct TerminalCommands {
     complete: bool,
 }
 
-async fn terminal_commands(shared: &Shared, session: &str) -> TerminalCommands {
+async fn terminal_commands(shared: &AppState, session: &str) -> TerminalCommands {
     let cwd = shared
         .live()
         .graph
@@ -1303,7 +1309,7 @@ struct TerminalOnly {
 
 /// Reads `typed`, the message as the user wrote it, as a slash command for
 /// a terminal session; `None` when it is an ordinary message.
-async fn terminal_slash(shared: &Shared, session: &str, typed: &str) -> Option<TerminalSlash> {
+async fn terminal_slash(shared: &AppState, session: &str, typed: &str) -> Option<TerminalSlash> {
     let command = control::slash_command(typed)?;
     let terminal_only = |known| {
         Some(TerminalSlash::TerminalOnly(TerminalOnly {
@@ -1366,7 +1372,7 @@ impl Message {
     /// The text sent to a session the daemon runs. A command the session
     /// knows goes as typed: @-mention context appended to it would become
     /// its arguments.
-    fn for_hosted(self, shared: &Shared, session: &str) -> String {
+    fn for_hosted(self, shared: &AppState, session: &str) -> String {
         let known = control::slash_command(&self.typed)
             .is_some_and(|command| shared.acp.knows_command(session, command.name));
         match self.expanded {
@@ -1384,7 +1390,7 @@ impl Message {
     /// a control (including malformed or terminal-only forms, or known omp
     /// aliases for those commands), which must not silently fork a terminal
     /// session.
-    async fn is_typed_control(&self, shared: &Shared, cwd: &str) -> bool {
+    async fn is_typed_control(&self, shared: &AppState, cwd: &str) -> bool {
         let Some(command) = control::slash_command(&self.typed) else {
             return false;
         };
@@ -1415,7 +1421,7 @@ enum Order {
     },
 }
 
-async fn command(shared: &Shared, id: &str, order: Order) -> Response {
+async fn command(shared: &AppState, id: &str, order: Order) -> Response {
     match command_checked(shared, id, order).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(resp) => resp,
@@ -1430,7 +1436,7 @@ enum HistoryError {
 /// The history list at the live version: the cached one, else one built
 /// now. Each build holds every session of the history window, so one runs
 /// at a time, and whoever waited for it takes its result.
-async fn ensure_history(shared: &Shared) -> Result<Arc<Snapshot>, HistoryError> {
+async fn ensure_history(shared: &AppState) -> Result<Arc<Snapshot>, HistoryError> {
     if let Some(cached) = shared.current_history() {
         return Ok(cached);
     }
@@ -1443,7 +1449,7 @@ async fn ensure_history(shared: &Shared) -> Result<Arc<Snapshot>, HistoryError> 
     let (reply, answer) = oneshot::channel();
     shared
         .jobs
-        .send(Job::History { reply })
+        .send(EngineRequest::History { reply })
         .await
         .map_err(|_| HistoryError::ShuttingDown)?;
     let built = answer
@@ -1473,7 +1479,11 @@ fn infer_harness_from_id(id: &str) -> HarnessKind {
 }
 
 /// Reads `read` off the session `id`, open or in the history list.
-async fn with_session<T>(shared: &Shared, id: &str, read: impl Fn(&SessionView) -> T) -> Option<T> {
+async fn with_session<T>(
+    shared: &AppState,
+    id: &str,
+    read: impl Fn(&SessionView) -> T,
+) -> Option<T> {
     if let Some(view) = shared.live().graph.sessions.iter().find(|s| s.id == id) {
         return Some(read(view));
     }
@@ -1482,7 +1492,7 @@ async fn with_session<T>(shared: &Shared, id: &str, read: impl Fn(&SessionView) 
 }
 
 async fn lookup_session_meta(
-    shared: &Shared,
+    shared: &AppState,
     id: &str,
 ) -> Option<(HarnessKind, String, ControlMode)> {
     with_session(shared, id, |view| {
@@ -1491,7 +1501,7 @@ async fn lookup_session_meta(
     .await
 }
 
-async fn command_checked(shared: &Shared, id: &str, order: Order) -> Result<(), Response> {
+async fn command_checked(shared: &AppState, id: &str, order: Order) -> Result<(), Response> {
     shared.acp.settle(id).await;
 
     if shared.acp.is_hosted(id) {
@@ -1626,7 +1636,7 @@ enum WhenHeld {
 /// closed session, and continuing one a terminal holds without the
 /// extension in a fork when `when_held` allows.
 async fn deliver_prompt(
-    shared: &Shared,
+    shared: &AppState,
     session: String,
     message: Message,
     id: Option<String>,
@@ -1738,7 +1748,7 @@ async fn deliver_prompt(
         let (reply, answer) = oneshot::channel();
         if shared
             .jobs
-            .send(Job::Mutate {
+            .send(EngineRequest::Mutate {
                 mutation: Box::new(Mutation::MarkSuperseded {
                     donor: session.clone(),
                     survivor: forked.clone(),
@@ -1766,7 +1776,7 @@ async fn deliver_prompt(
 /// channel, so the commands Switchboard carries out go as controls, whose
 /// outcome omp answers; the forms only omp offers go to it as text.
 async fn to_hosted(
-    shared: &Shared,
+    shared: &AppState,
     session: &str,
     message: Message,
     id: Option<String>,
@@ -1792,7 +1802,7 @@ async fn to_hosted(
 
 /// The name of the command Switchboard carries out that `name` stands for
 /// in a session the daemon runs, alias or not.
-fn hosted_typed_name(shared: &Shared, session: &str, name: &str) -> Option<String> {
+fn hosted_typed_name(shared: &AppState, session: &str, name: &str) -> Option<String> {
     if control::is_typed(name) {
         return Some(name.to_owned());
     }
@@ -1816,7 +1826,7 @@ fn resume_failure(why: ResumeError) -> Response {
 }
 
 async fn dispatch_session_prompt(
-    shared: &Shared,
+    shared: &AppState,
     session: String,
     text: String,
     id: Option<String>,
@@ -1841,7 +1851,7 @@ async fn dispatch_session_prompt(
 /// Delivers a fired watch's follow-up prompt into `target_session` (following
 /// any `superseded_by` chain and waking/forking via ACP if needed).
 pub async fn deliver_watch_prompt(
-    shared: &Shared,
+    shared: &AppState,
     target_session: &str,
     text: String,
     prompt_id: String,
@@ -1875,7 +1885,7 @@ struct ReviewQuery {
 /// The blocks of a session's work that have no approval, or why they
 /// cannot be listed.
 async fn session_review(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<ReviewQuery>,
 ) -> Response {
@@ -1926,7 +1936,7 @@ enum Unreadable {
 /// The change a leverage reading of the review of `view`, narrowed as
 /// `stated` asks, is of.
 async fn reading_subject(
-    shared: &Shared,
+    shared: &AppState,
     view: &SessionView,
     stated: StatedPlan,
 ) -> Result<leverage::Subject, Unreadable> {
@@ -1955,7 +1965,7 @@ async fn reading_subject(
 /// The leverage reading of the commits a session's review reads: what the
 /// models returned, that they are at it, or that nothing has read them.
 async fn session_leverage(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<ReviewQuery>,
 ) -> Response {
@@ -2004,7 +2014,7 @@ async fn ask_model(runner: &llm::LlmRunner, prompt: &str) -> Result<String, Stri
 /// What a model is told of the work of the session `id`, and the session's
 /// title. `None` when the list `scope` names does not hold the session.
 async fn review_brief(
-    shared: &Shared,
+    shared: &AppState,
     scope: Scope,
     id: &str,
 ) -> Option<Result<(String, Brief), Unavailable>> {
@@ -2054,7 +2064,7 @@ enum Planning {
 /// plan, and checks the plan against the session's working tree. Nothing
 /// is recorded: the plan comes back for the page to ask a review with.
 async fn review_plan(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<EntryQuery>,
     Json(body): Json<Intent>,
@@ -2126,7 +2136,7 @@ enum Suggestions {
 /// each answer with the plan it comes to, so that taking one as it stands
 /// needs no second question.
 async fn review_suggestions(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
@@ -2173,7 +2183,7 @@ async fn review_suggestions(
 
 /// The list that names the session `id`: the open sessions, else the
 /// history.
-async fn snapshot_of(shared: &Shared, id: &str) -> Option<Arc<Snapshot>> {
+async fn snapshot_of(shared: &AppState, id: &str) -> Option<Arc<Snapshot>> {
     let live = shared.live();
     if live.graph.sessions.iter().any(|s| s.id == id) {
         return Some(live);
@@ -2231,7 +2241,7 @@ enum Feedback {
 /// record stands whether or not anyone hears of it, and the answer says
 /// which happened.
 async fn review_mark(
-    shared: &Shared,
+    shared: &AppState,
     session: String,
     mark: Mark,
     own: bool,
@@ -2295,7 +2305,7 @@ struct Told<'a> {
 /// work, so the note goes to whoever wrote the file, which need not be
 /// the session under review, and to no one when that is not known.
 async fn tell_owner(
-    shared: &Shared,
+    shared: &AppState,
     snapshot: &Snapshot,
     about: &Told<'_>,
     text: String,
@@ -2348,7 +2358,7 @@ async fn tell_owner(
 /// Asks for a leverage reading of the commits the review of `session`
 /// reads, narrowed as `stated` asks.
 async fn leverage_read(
-    shared: &Shared,
+    shared: &AppState,
     session: String,
     stated: StatedPlan,
     again: bool,
@@ -2389,7 +2399,7 @@ struct FlagAnswer {
 /// of a rejection or a comment. The answer stands whether or not anyone
 /// hears of it, and the reply says which happened.
 async fn leverage_answer(
-    shared: &Shared,
+    shared: &AppState,
     session: String,
     own: bool,
     said: FlagAnswer,
@@ -2450,7 +2460,7 @@ const SUPERSEDED_HOPS: usize = 8;
 
 /// The session that continues `session`'s work: the one that took its
 /// place, and so on, or `session` itself when none did.
-async fn standing_for(shared: &Shared, session: String) -> String {
+async fn standing_for(shared: &AppState, session: String) -> String {
     let mut current = session;
     for _ in 0..SUPERSEDED_HOPS {
         if let Some(view) = shared
@@ -2493,7 +2503,7 @@ async fn standing_for(shared: &Shared, session: String) -> String {
     current
 }
 
-async fn ui_config(State(shared): State<Arc<Shared>>) -> Response {
+async fn ui_config(State(shared): State<Arc<AppState>>) -> Response {
     Json(json!({
         "keymap": shared.keymap.preset,
         "bindings": &shared.keymap,
@@ -2518,14 +2528,14 @@ struct TransformRequest {
 }
 
 async fn transform_prompt_http(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Json(req): Json<TransformRequest>,
 ) -> Response {
     run_transform_action(&shared, req.session, req.draft, req.pipeline, req.steps).await
 }
 
 async fn run_transform_action(
-    shared: &Shared,
+    shared: &AppState,
     session: Option<String>,
     draft: String,
     pipeline: Option<String>,
@@ -2556,11 +2566,11 @@ async fn run_transform_action(
 
 /// Has the engine's owner apply `mutation`. `Err` is the answer to send
 /// when it was refused or the daemon is stopping.
-async fn mutate(shared: &Shared, mutation: Mutation) -> Result<serde_json::Value, Response> {
+async fn mutate(shared: &AppState, mutation: Mutation) -> Result<serde_json::Value, Response> {
     let (reply, answer) = oneshot::channel();
     if shared
         .jobs
-        .send(Job::Mutate {
+        .send(EngineRequest::Mutate {
             mutation: Box::new(mutation),
             reply,
         })
@@ -2576,7 +2586,7 @@ async fn mutate(shared: &Shared, mutation: Mutation) -> Result<serde_json::Value
     }
 }
 
-async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
+async fn run_mutation(shared: &AppState, mutation: Mutation) -> Response {
     match mutate(shared, mutation).await {
         Ok(payload) => Json(payload).into_response(),
         Err(refused) => refused,
@@ -2585,7 +2595,7 @@ async fn run_mutation(shared: &Shared, mutation: Mutation) -> Response {
 
 /// Unified daemon endpoint for session control, graph curation and host actions.
 async fn dispatch_action(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
     Json(action): Json<DaemonAction>,
 ) -> Response {
     match action {
@@ -3232,7 +3242,7 @@ async fn dispatch_action(
 /// `version` when the graph changes, `links`/`acp` when sessions connect,
 /// request permissions or start/end turns, and `partial` as one writes.
 async fn events(
-    State(shared): State<Arc<Shared>>,
+    State(shared): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let versions = WatchStream::new(shared.version.subscribe())
         .map(|version| Event::default().event("version").data(version.to_string()));
