@@ -2,7 +2,7 @@
 //! commands and magic words a session knows.
 //!
 //! One `Control` drives both transports: the omp extension in a terminal
-//! session (`links.rs`) and omp's RPC mode for sessions the daemon runs
+//! session (`bridge.rs`) and omp's RPC mode for sessions the daemon runs
 //! (`acp.rs`). Each transport says which controls it cannot carry.
 
 use std::collections::HashSet;

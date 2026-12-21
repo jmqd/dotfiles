@@ -13,11 +13,11 @@ use sha2::{Digest, Sha256};
 use crate::acp::{self, AcpHub};
 use crate::actions;
 use crate::artifact::{self, ArtifactView};
+use crate::bridge::Bridge;
 use crate::discover::{self, Head, Root, SessionFile};
 use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
-use crate::links::Links;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
 use crate::review::Writer;
@@ -727,7 +727,7 @@ pub struct Engine {
     next_watch_gen: u64,
     watched_open_ttl: i64,
     last_workstreams: Vec<WorkstreamView>,
-    links: Option<Arc<Links>>,
+    bridge: Option<Arc<Bridge>>,
     acp: Option<Arc<AcpHub>>,
     /// What the hub hosted when the refresh under way began. A graph is made
     /// from this one reading, so that its sessions, their activity and its
@@ -838,7 +838,7 @@ impl Engine {
             next_watch_gen: 0,
             watched_open_ttl: 30,
             last_workstreams: Vec::new(),
-            links: None,
+            bridge: None,
             acp: None,
             hosted: Arc::default(),
             version: 0,
@@ -859,8 +859,8 @@ impl Engine {
         Ok(engine)
     }
 
-    pub fn attach_runtime(&mut self, links: Arc<Links>, acp: Arc<AcpHub>) {
-        self.links = Some(links);
+    pub fn attach_runtime(&mut self, bridge: Arc<Bridge>, acp: Arc<AcpHub>) {
+        self.bridge = Some(bridge);
         self.acp = Some(acp);
     }
 
@@ -3928,7 +3928,7 @@ impl Engine {
             let waits = self.hosted.permissions.iter().any(|p| p.session == id);
             (hosted.working, waits)
         });
-        let bridge_attached = self.links.as_ref().is_some_and(|l| l.is_connected(&id));
+        let bridge_attached = self.bridge.as_ref().is_some_and(|b| b.is_connected(&id));
         let control_mode = ControlMode::classify(
             harness,
             session.liveness == Liveness::Live,

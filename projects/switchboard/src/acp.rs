@@ -23,10 +23,10 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::bridge::Partial;
 use crate::control::{CommandInfo, Control, ModeChange, ThinkingLevel, commands_from};
 use crate::discover;
 use crate::harness::HarnessKind;
-use crate::links::Partial;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(20);

@@ -5,6 +5,7 @@ mod acp;
 mod actions;
 mod artifact;
 mod auth;
+mod bridge;
 mod catalog;
 mod control;
 mod conversation;
@@ -16,7 +17,6 @@ mod http;
 mod intent;
 mod keymap;
 mod leverage;
-mod links;
 mod model;
 mod object;
 mod refs;
@@ -957,7 +957,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn require_valid_id(id: &str, label: &str) -> Result<(), String> {
-    if !links::valid_id(id) {
+    if !bridge::valid_id(id) {
         return Err(format!("malformed {label}"));
     }
     Ok(())
@@ -1577,12 +1577,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
     // After the engine: holding the database is what makes this the one
     // daemon of the state directory, and so the owner of its socket.
-    let links = links::Links::new();
-    links
+    let bridge = bridge::Bridge::new();
+    bridge
         .listen(&state_dir)
         .map_err(|err| format!("cannot listen for sessions: {err}"))?;
     let acp = AcpHub::new(acp_bins);
-    engine.attach_runtime(Arc::clone(&links), Arc::clone(&acp));
+    engine.attach_runtime(Arc::clone(&bridge), Arc::clone(&acp));
     engine.set_watched_open_ttl((poll.as_secs() as i64).clamp(1, 30));
     let runner = engine.runner().map(Arc::new);
     let suggester = engine.suggester().map(Arc::new);
@@ -1622,7 +1622,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         hosts,
         token,
         cookie: format!("switchboard-{port}"),
-        links: Arc::clone(&links),
+        bridge: Arc::clone(&bridge),
         acp: Arc::clone(&acp),
         command_probe,
         open_bin,
@@ -1659,7 +1659,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
     start_reviews(&mut engine, &shared, &review_tx);
 
-    let mut pins = links.take_pins();
+    let mut pins = bridge.take_pins();
     let mut ticks = tokio::time::interval(poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
@@ -1697,7 +1697,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
             }
             // A session finished a message or changed state: coalesce rapid
             // bursts.
-            () = links.changed() => {
+            () = bridge.changed() => {
                 schedule_refresh(&mut refresh_at, SIGNAL_REFRESH_COALESCE);
             }
             () = acp.changed() => {

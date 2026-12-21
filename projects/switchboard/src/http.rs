@@ -33,6 +33,7 @@ use crate::acp::{AcpHub, AutoFork, DeliveryMode, PromptError, ResumeError, WorkD
 use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
+use crate::bridge::{self, Action, Bridge, CommandError};
 use crate::catalog::{CommandProbe, ProbeFailed};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
 use crate::engine::{SessionView, Snapshot};
@@ -40,7 +41,6 @@ use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, Reading};
 use crate::keymap::KeymapConfig;
 use crate::leverage;
-use crate::links::{self, Action, CommandError, Links};
 use crate::model;
 use crate::object::EdgeKind;
 use crate::review::{
@@ -201,7 +201,7 @@ pub struct Shared {
     /// carries it: two daemons on one machine keep separate sign-ins.
     pub cookie: String,
     /// Connections from the sessions themselves.
-    pub links: Arc<Links>,
+    pub bridge: Arc<Bridge>,
     /// Sessions hosted directly by Switchboard: omp over its RPC mode, other
     /// agents over ACP.
     pub acp: Arc<AcpHub>,
@@ -762,7 +762,7 @@ async fn session_entry(
     Path((id, entry_id)): Path<(String, String)>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
-    if !links::valid_id(&entry_id) {
+    if !bridge::valid_id(&entry_id) {
         return failure(StatusCode::BAD_REQUEST, "malformed entry id");
     }
     let Some((harness, path)) = shared
@@ -913,7 +913,7 @@ async fn patch_watch_http(
 }
 
 async fn delete_watch_http(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    if !links::valid_id(&id) {
+    if !bridge::valid_id(&id) {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
     run_mutation(&shared, Mutation::DeleteWatch { id }).await
@@ -928,11 +928,12 @@ async fn create_watch_action(
     evaluate_now: bool,
 ) -> Response {
     if let Some(ref wid) = id
-        && !links::valid_id(wid)
+        && !bridge::valid_id(wid)
     {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
-    if !links::valid_id(&session) {
+
+    if !bridge::valid_id(&session) {
         return failure(StatusCode::BAD_REQUEST, "malformed session id");
     }
     if text.trim().is_empty() {
@@ -985,7 +986,7 @@ async fn update_watch_action(
     text: Option<String>,
     evaluate_now: bool,
 ) -> Response {
-    if !links::valid_id(&id) {
+    if !bridge::valid_id(&id) {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
     let snap = shared.live();
@@ -1132,7 +1133,8 @@ async fn prompt(
             "a message holds 1 to 32000 characters",
         );
     }
-    if body.id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+
+    if body.id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
         return failure(StatusCode::BAD_REQUEST, "malformed message id");
     }
     let live = shared.live();
@@ -1188,7 +1190,7 @@ async fn session_control(
 ) -> Response {
     let control_id = match body.get("id") {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(given)) if links::valid_id(given) => Some(given.clone()),
+        Some(serde_json::Value::String(given)) if bridge::valid_id(given) => Some(given.clone()),
         Some(_) => return failure(StatusCode::BAD_REQUEST, "malformed control id"),
     };
     match serde_json::from_value::<Control>(body) {
@@ -1213,7 +1215,7 @@ async fn session_commands(State(shared): State<Arc<Shared>>, Path(id): Path<Stri
                 runs: Runs::Agent,
             })
             .collect()
-    } else if shared.links.is_connected(&id) {
+    } else if shared.bridge.is_connected(&id) {
         terminal_commands(&shared, &id).await.commands
     } else {
         Vec::new()
@@ -1224,7 +1226,7 @@ async fn session_commands(State(shared): State<Arc<Shared>>, Path(id): Path<Stri
 /// The user's magic words, as the magic-words extension last told a
 /// terminal session; omp sessions are the ones that expand them.
 async fn magic_words(State(shared): State<Arc<Shared>>) -> Response {
-    Json(json!({ "magicWords": shared.links.magic_words() })).into_response()
+    Json(json!({ "magicWords": shared.bridge.magic_words() })).into_response()
 }
 
 /// The commands a terminal session offers.
@@ -1249,7 +1251,7 @@ async fn terminal_commands(shared: &Shared, session: &str) -> TerminalCommands {
         Some(cwd) => shared.command_probe.commands(&cwd).await,
         None => Err(ProbeFailed),
     };
-    let listed = shared.links.listed_commands(session);
+    let listed = shared.bridge.listed_commands(session);
     let from_omp = probed.as_deref().unwrap_or_default();
     let mut commands: Vec<CommandView> = control::typed_commands()
         .map(|info| CommandView {
@@ -1314,7 +1316,7 @@ async fn terminal_slash(shared: &Shared, session: &str, typed: &str) -> Option<T
     } else {
         // The extension's own list answers without asking omp.
         let listed = shared
-            .links
+            .bridge
             .listed_commands(session)
             .is_some_and(|listed| listed.iter().any(|info| info.answers_to(command.name)));
         if listed {
@@ -1332,7 +1334,8 @@ async fn terminal_slash(shared: &Shared, session: &str, typed: &str) -> Option<T
             None => return terminal_only(false),
         }
     };
-    let plan_active = shared.links.plan_active(session);
+    let plan_active = shared.bridge.plan_active(session);
+
     Some(
         match control::typed_control(&canonical, command.args, plan_active)? {
             TypedOutcome::Control(control) => TerminalSlash::Control(control),
@@ -1502,12 +1505,12 @@ async fn command_checked(shared: &Shared, id: &str, order: Order) -> Result<(), 
         return outcome.map_err(|why| Undelivered::from(why).response());
     }
 
-    if shared.links.is_connected(id) || shared.live().transcripts.contains_key(id) {
+    if shared.bridge.is_connected(id) || shared.live().transcripts.contains_key(id) {
         let action = match order {
             Order::Abort => Action::Abort,
             Order::Control { control, id } => Action::Control { control, id },
         };
-        return match shared.links.command(id, action).await {
+        return match shared.bridge.command(id, action).await {
             Ok(()) => Ok(()),
             Err(CommandError::NotConnected) => Err(failure(
                 StatusCode::CONFLICT,
@@ -1644,7 +1647,8 @@ async fn deliver_prompt(
         to_hosted(shared, &session, message, id, deliver_as).await?;
         return Ok(Delivered::to(session));
     }
-    if shared.links.is_connected(&session) {
+
+    if shared.bridge.is_connected(&session) {
         let action = match terminal_slash(shared, &session, &message.typed).await {
             Some(TerminalSlash::Control(control)) => Action::Control {
                 control,
@@ -1665,7 +1669,8 @@ async fn deliver_prompt(
         // A control belongs to this terminal's session; a fork made below
         // would carry it out somewhere else.
         let control = matches!(action, Action::Control { .. });
-        match shared.links.command(&session, action).await {
+
+        match shared.bridge.command(&session, action).await {
             Ok(()) => return Ok(Delivered::to(session)),
             Err(CommandError::Unanswered) => return Err(Undelivered::Unanswered),
             Err(CommandError::Refused(why)) => return Err(gateway(why)),
@@ -2527,7 +2532,7 @@ async fn run_transform_action(
 ) -> Response {
     if let Some(ref sid) = session
         && !sid.is_empty()
-        && !links::valid_id(sid)
+        && !bridge::valid_id(sid)
     {
         return failure(StatusCode::BAD_REQUEST, "malformed session id");
     }
@@ -2588,7 +2593,7 @@ async fn dispatch_action(
             target,
             note,
         } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             if let Err(why) = actions::parse_pin_target(&target) {
@@ -2605,25 +2610,25 @@ async fn dispatch_action(
             .await
         }
         DaemonAction::UnpinObject { session, object } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             run_mutation(&shared, Mutation::UnpinObject { session, object }).await
         }
         DaemonAction::MuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| links::valid_id(s)) || sessions[0] == sessions[1] {
+            if !sessions.iter().all(|s| bridge::valid_id(s)) || sessions[0] == sessions[1] {
                 return failure(StatusCode::BAD_REQUEST, "expected two distinct session ids");
             }
             run_mutation(&shared, Mutation::MuteOverlap { sessions }).await
         }
         DaemonAction::UnmuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| links::valid_id(s)) {
+            if !sessions.iter().all(|s| bridge::valid_id(s)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             run_mutation(&shared, Mutation::UnmuteOverlap { sessions }).await
         }
         DaemonAction::MarkSuperseded { donor, survivor } => {
-            if !links::valid_id(&donor) || !links::valid_id(&survivor) || donor == survivor {
+            if !bridge::valid_id(&donor) || !bridge::valid_id(&survivor) || donor == survivor {
                 return failure(
                     StatusCode::BAD_REQUEST,
                     "expected distinct donor and survivor ids",
@@ -2632,7 +2637,7 @@ async fn dispatch_action(
             run_mutation(&shared, Mutation::MarkSuperseded { donor, survivor }).await
         }
         DaemonAction::UnmarkSuperseded { donor } => {
-            if !links::valid_id(&donor) {
+            if !bridge::valid_id(&donor) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             shared.acp.clear_auto_fork(&donor);
@@ -2671,7 +2676,7 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             if text.trim().is_empty() || text.chars().count() > PROMPT_CHARS {
@@ -2680,7 +2685,8 @@ async fn dispatch_action(
                     "a message holds 1 to 32000 characters",
                 );
             }
-            if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+
+            if id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
             dispatch_session_prompt(&shared, session, text, id, deliver_as.unwrap_or_default())
@@ -2817,7 +2823,7 @@ async fn dispatch_action(
             }
         }
         DaemonAction::AcpResume { session, cwd } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             let (harness, known_cwd) = lookup_session_meta(&shared, &session)
@@ -2839,7 +2845,7 @@ async fn dispatch_action(
             cwd,
             prompt,
         } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             let (harness, known_cwd) = lookup_session_meta(&shared, &session)
@@ -2868,7 +2874,7 @@ async fn dispatch_action(
             request_id,
             option_id,
         } => {
-            if !links::valid_id(&session)
+            if !bridge::valid_id(&session)
                 || request_id.trim().is_empty()
                 || option_id.trim().is_empty()
             {
@@ -2890,10 +2896,11 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
-            if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+
+            if id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
             // Without a plan the review is of the session's own commits.
@@ -2911,7 +2918,7 @@ async fn dispatch_action(
             plan,
             again,
         } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             let stated = plan.map(|plan| *plan).unwrap_or_default();
@@ -2928,10 +2935,11 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
-            if !links::valid_id(&session) {
+            if !bridge::valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
-            if id.as_deref().is_some_and(|id| !links::valid_id(id)) {
+
+            if id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
             // Without a plan the review is of the session's own commits.
@@ -2956,14 +2964,14 @@ async fn dispatch_action(
         }
         DaemonAction::UpsertProject { id, name, hue } => {
             if let Some(ref pid) = id
-                && !links::valid_id(pid)
+                && !bridge::valid_id(pid)
             {
                 return failure(StatusCode::BAD_REQUEST, "malformed project id");
             }
             run_mutation(&shared, Mutation::UpsertProject { id, name, hue }).await
         }
         DaemonAction::DeleteProject { id } => {
-            if !links::valid_id(&id) {
+            if !bridge::valid_id(&id) {
                 return failure(StatusCode::BAD_REQUEST, "malformed project id");
             }
             run_mutation(&shared, Mutation::DeleteProject { id }).await
@@ -2977,7 +2985,7 @@ async fn dispatch_action(
             decisions,
         } => {
             if let Some(ref wid) = id
-                && !links::valid_id(wid)
+                && !bridge::valid_id(wid)
             {
                 return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
             }
@@ -2995,7 +3003,7 @@ async fn dispatch_action(
             .await
         }
         DaemonAction::DeleteWorkstream { id } => {
-            if !links::valid_id(&id) {
+            if !bridge::valid_id(&id) {
                 return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
             }
             run_mutation(&shared, Mutation::DeleteWorkstream { id }).await
@@ -3008,12 +3016,13 @@ async fn dispatch_action(
             if let Some(s) = session {
                 sessions.push(s);
             }
-            if sessions.is_empty() || !sessions.iter().all(|s| links::valid_id(s)) {
+
+            if sessions.is_empty() || !sessions.iter().all(|s| bridge::valid_id(s)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             if let Some(ref wid) = workstream_id
                 && !wid.is_empty()
-                && !links::valid_id(wid)
+                && !bridge::valid_id(wid)
             {
                 return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
             }
@@ -3058,7 +3067,7 @@ async fn dispatch_action(
             evaluate_now,
         } => update_watch_action(&shared, id, status, repeat, text, evaluate_now).await,
         DaemonAction::DeleteWatch { id } => {
-            if !links::valid_id(&id) {
+            if !bridge::valid_id(&id) {
                 return failure(StatusCode::BAD_REQUEST, "malformed watch id");
             }
             run_mutation(&shared, Mutation::DeleteWatch { id }).await
@@ -3076,7 +3085,7 @@ async fn dispatch_action(
         } => {
             if sessions.is_empty()
                 || sessions.len() > 50
-                || !sessions.iter().all(|s| links::valid_id(s))
+                || !sessions.iter().all(|s| bridge::valid_id(s))
             {
                 return failure(
                     StatusCode::BAD_REQUEST,
@@ -3177,7 +3186,7 @@ async fn dispatch_action(
         DaemonAction::BatchCloseAcp { sessions } => {
             if sessions.is_empty()
                 || sessions.len() > 50
-                || !sessions.iter().all(|s| links::valid_id(s))
+                || !sessions.iter().all(|s| bridge::valid_id(s))
             {
                 return failure(
                     StatusCode::BAD_REQUEST,
@@ -3226,14 +3235,14 @@ async fn events(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let versions = WatchStream::new(shared.version.subscribe())
         .map(|version| Event::default().event("version").data(version.to_string()));
-    let links = WatchStream::new(shared.links.views())
+    let bridge_views = WatchStream::new(shared.bridge.views())
         .filter_map(|views| Event::default().event("links").json_data(&*views).ok());
     let acp_state = WatchStream::new(shared.acp.views())
         .filter_map(|views| Event::default().event("acp").json_data(&*views).ok());
     // A reader that fell behind skips to the newer text.
-    let link_partials = BroadcastStream::new(shared.links.partials()).filter_map(|p| p.ok());
+    let bridge_partials = BroadcastStream::new(shared.bridge.partials()).filter_map(|p| p.ok());
     let acp_partials = BroadcastStream::new(shared.acp.partials()).filter_map(|p| p.ok());
-    let partials = link_partials
+    let partials = bridge_partials
         .merge(acp_partials)
         .filter_map(|partial| Event::default().event("partial").json_data(partial).ok());
     // Terminate SSE stream cleanly when daemon shutdown fires so graceful shutdown never hangs.
@@ -3242,7 +3251,7 @@ async fn events(
         .map(|_| None);
     Sse::new(
         versions
-            .merge(links)
+            .merge(bridge_views)
             .merge(acp_state)
             .merge(partials)
             .map(Some)

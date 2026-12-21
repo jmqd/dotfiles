@@ -45,7 +45,7 @@ const ANSWER: Duration = Duration::from_secs(10);
 /// A connected session, as the page sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LinkView {
+pub struct BridgeView {
     pub session: String,
     /// The agent is in the middle of a turn.
     pub working: bool,
@@ -116,9 +116,9 @@ pub enum CommandError {
     Refused(String),
 }
 
-pub struct Links {
+pub struct Bridge {
     state: Mutex<State>,
-    views: watch::Sender<Arc<Vec<LinkView>>>,
+    views: watch::Sender<Arc<Vec<BridgeView>>>,
     partials: broadcast::Sender<Partial>,
     pins: mpsc::UnboundedSender<(String, String)>,
     pins_rx: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
@@ -130,7 +130,7 @@ struct State {
     /// Source of connection and request ids.
     counter: u64,
     /// The connection that speaks for each session.
-    sessions: HashMap<String, Link>,
+    sessions: HashMap<String, BridgeConn>,
     /// Commands sent and not yet answered, by request id.
     pending: HashMap<String, Pending>,
     /// The magic words a session last reported. They are the user's, not a
@@ -138,9 +138,9 @@ struct State {
     magic_words: Vec<MagicWord>,
 }
 
-struct Link {
+struct BridgeConn {
     connection: u64,
-    view: LinkView,
+    view: BridgeView,
     listed: Arc<[CommandInfo]>,
     commands: mpsc::Sender<String>,
 }
@@ -210,10 +210,11 @@ fn read_magic_words(words: Vec<serde_json::Value>) -> Vec<MagicWord> {
         .collect()
 }
 
-impl Links {
-    pub fn new() -> Arc<Links> {
+impl Bridge {
+    pub fn new() -> Arc<Bridge> {
         let (pins, pins_rx) = mpsc::unbounded_channel();
-        Arc::new(Links {
+
+        Arc::new(Bridge {
             state: Mutex::default(),
             views: watch::Sender::new(Arc::default()),
             partials: broadcast::Sender::new(64),
@@ -233,20 +234,22 @@ impl Links {
     /// Accepts sessions on the socket in `state_dir` until the process ends.
     pub fn listen(self: &Arc<Self>, state_dir: &Path) -> io::Result<()> {
         let path = state_dir.join(SOCKET);
+
         // A socket file outlives the daemon that made it. The caller holds the
         // database, so no other daemon is listening on this one.
         match std::fs::remove_file(&path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             Ok(()) | Err(_) => {}
         }
+
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let links = Arc::clone(self);
+        let bridge = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
-                        tokio::spawn(Arc::clone(&links).serve(stream));
+                        tokio::spawn(Arc::clone(&bridge).serve(stream));
                     }
                     Err(err) => {
                         eprintln!("cannot accept a session connection: {err}");
@@ -255,11 +258,12 @@ impl Links {
                 }
             }
         });
+
         Ok(())
     }
 
     /// The connected sessions, sorted by id; changes as they come and go.
-    pub fn views(&self) -> watch::Receiver<Arc<Vec<LinkView>>> {
+    pub fn views(&self) -> watch::Receiver<Arc<Vec<BridgeView>>> {
         self.views.subscribe()
     }
 
@@ -280,8 +284,8 @@ impl Links {
 
     /// Whether a connected session said its plan mode is on.
     pub fn plan_active(&self, session: &str) -> bool {
-        self.lock().sessions.get(session).is_some_and(|link| {
-            link.view
+        self.lock().sessions.get(session).is_some_and(|conn| {
+            conn.view
                 .modes
                 .as_ref()
                 .is_some_and(|modes| modes.plan == ModeState::Active)
@@ -294,7 +298,7 @@ impl Links {
         self.lock()
             .sessions
             .get(session)
-            .map(|link| Arc::clone(&link.listed))
+            .map(|conn| Arc::clone(&conn.listed))
     }
 
     /// The magic words a session last reported, empty until one has.
@@ -305,31 +309,32 @@ impl Links {
     /// Has the session do `action`, and waits for it to say it did.
     pub async fn command(&self, session: &str, action: Action) -> Result<(), CommandError> {
         struct PendingGuard<'a> {
-            links: &'a Links,
+            bridge: &'a Bridge,
             request: String,
         }
         impl Drop for PendingGuard<'_> {
             fn drop(&mut self) {
-                self.links.lock().pending.remove(&self.request);
+                self.bridge.lock().pending.remove(&self.request);
             }
         }
         let (request, commands, answered) = {
             let mut state = self.lock();
-            let link = state
+            let conn = state
                 .sessions
                 .get(session)
                 .ok_or(CommandError::NotConnected)?;
-            let (connection, commands) = (link.connection, link.commands.clone());
+            let (connection, commands) = (conn.connection, conn.commands.clone());
             state.counter += 1;
             let request = format!("r{}", state.counter);
             let (answer, answered) = oneshot::channel();
             state
                 .pending
                 .insert(request.clone(), Pending { connection, answer });
+
             (request, commands, answered)
         };
         let _guard = PendingGuard {
-            links: self,
+            bridge: self,
             request: request.clone(),
         };
         let frame = match &action {
@@ -342,6 +347,7 @@ impl Links {
                     "type": "command", "requestId": request, "session": session,
                     "action": "prompt", "text": text, "promptId": id,
                 });
+
                 if *deliver_as != DeliveryMode::FollowUp
                     && let Some(obj) = f.as_object_mut()
                 {
@@ -350,6 +356,7 @@ impl Links {
                         serde_json::to_value(deliver_as).unwrap_or_default(),
                     );
                 }
+
                 f
             }
             Action::Abort => json!({
@@ -373,14 +380,17 @@ impl Links {
             if commands.send(encoded).await.is_err() {
                 return Err(CommandError::NotConnected);
             }
+
             match answered.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(why)) => Err(CommandError::Refused(why)),
-                // The connection closed and took the waiting answer with it. The
-                // session may have acted first, so this is not "nothing sent".
+                // The connection closed and took the waiting answer with it.
+                // The session may have acted first, so this is not "nothing
+                // sent".
                 Err(_) => Err(CommandError::Unanswered),
             }
         };
+
         match tokio::time::timeout(ANSWER, send_and_wait).await {
             Ok(outcome) => outcome,
             Err(_) => Err(CommandError::Unanswered),
@@ -393,17 +403,19 @@ impl Links {
     }
 
     fn publish(&self, state: &State) {
-        let mut views: Vec<LinkView> = state
+        let mut views: Vec<BridgeView> = state
             .sessions
             .values()
-            .map(|link| link.view.clone())
+            .map(|conn| conn.view.clone())
             .collect();
         views.sort_by(|a, b| a.session.cmp(&b.session));
         self.views.send_if_modified(|held| {
             let differs = **held != views;
+
             if differs {
                 *held = Arc::new(views);
             }
+
             differs
         });
     }
@@ -425,6 +437,7 @@ impl Links {
         let mut listed: Arc<[CommandInfo]> = Arc::from([]);
         let mut heard = Instant::now();
         let mut pings = tokio::time::interval(PING);
+
         loop {
             let line = tokio::select! {
                 frame = received.recv() => {
@@ -448,6 +461,7 @@ impl Links {
                 write.write_all(b"\n").await?;
                 write.flush().await
             };
+
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(5), write_io).await,
                 Ok(Ok(()))
@@ -455,16 +469,19 @@ impl Links {
                 break;
             }
         }
+
         reader.abort();
         let mut state = self.lock();
+
         if let Some(session) = session
             && state
                 .sessions
                 .get(&session)
-                .is_some_and(|link| link.connection == connection)
+                .is_some_and(|conn| conn.connection == connection)
         {
             state.sessions.remove(&session);
         }
+
         // Dropping an answer tells its waiter the session is gone.
         state
             .pending
@@ -494,7 +511,9 @@ impl Links {
                 if !valid_id(&session) {
                     return false;
                 }
+
                 let mut state = self.lock();
+
                 // A terminal that switched session stops speaking for the
                 // one it left.
                 if let Some(left) = bound.take()
@@ -502,11 +521,12 @@ impl Links {
                     && state
                         .sessions
                         .get(&left)
-                        .is_some_and(|link| link.connection == connection)
+                        .is_some_and(|conn| conn.connection == connection)
                 {
                     state.sessions.remove(&left);
                 }
-                let view = LinkView {
+
+                let view = BridgeView {
                     session: session.clone(),
                     working,
                     active_tool: short(active_tool, 128),
@@ -521,7 +541,7 @@ impl Links {
                 };
                 state.sessions.insert(
                     session.clone(),
-                    Link {
+                    BridgeConn {
                         connection,
                         view,
                         listed: Arc::clone(listed),
@@ -538,14 +558,16 @@ impl Links {
                 *listed = Arc::from(commands_from(&entries, CommandInfo::from_omp));
                 let magic_words = read_magic_words(magic_words);
                 let mut state = self.lock();
+
                 if !magic_words.is_empty() {
                     state.magic_words = magic_words;
                 }
+
                 if let Some(session) = bound.as_deref()
-                    && let Some(link) = state.sessions.get_mut(session)
-                    && link.connection == connection
+                    && let Some(conn) = state.sessions.get_mut(session)
+                    && conn.connection == connection
                 {
-                    link.listed = Arc::clone(listed);
+                    conn.listed = Arc::clone(listed);
                 }
             }
             Frame::Partial { text } => {
@@ -554,7 +576,8 @@ impl Links {
                         .lock()
                         .sessions
                         .get(&session)
-                        .is_some_and(|link| link.connection == connection);
+                        .is_some_and(|conn| conn.connection == connection);
+
                     if owns {
                         // Nobody may be watching; that is not a failure.
                         drop(self.partials.send(Partial { session, text }));
@@ -571,7 +594,8 @@ impl Links {
                         .lock()
                         .sessions
                         .get(&session)
-                        .is_some_and(|link| link.connection == connection);
+                        .is_some_and(|conn| conn.connection == connection);
+
                     if owns {
                         drop(self.pins.send((session, target)));
                     }
@@ -587,6 +611,7 @@ impl Links {
                     .pending
                     .get(&request_id)
                     .is_some_and(|pending| pending.connection == connection);
+
                 if ours && let Some(pending) = state.pending.remove(&request_id) {
                     let outcome = if ok {
                         Ok(())
@@ -599,6 +624,7 @@ impl Links {
             }
             Frame::Pong | Frame::Unknown => {}
         }
+
         true
     }
 }
@@ -616,9 +642,11 @@ pub fn valid_id(id: &str) -> bool {
 async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
+
     loop {
         line.clear();
         let mut limited = (&mut reader).take(LINE_BYTES as u64 + 1);
+
         match limited.read_until(b'\n', &mut line).await {
             Ok(read) if read > 0 && line.ends_with(b"\n") => {}
             Ok(read) if read > LINE_BYTES => {
@@ -628,6 +656,7 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
             // The end of the stream, or an error reading it.
             Ok(_) | Err(_) => return,
         }
+
         let frame = match serde_json::from_slice::<Frame>(&line) {
             Ok(frame) => frame,
             Err(err) => {
@@ -637,6 +666,7 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
                 return;
             }
         };
+
         if frames.send(frame).await.is_err() {
             return;
         }
@@ -651,6 +681,7 @@ mod tests {
     fn a_session_id_is_a_short_name_without_path_or_markup_characters() {
         assert!(valid_id("01a23f91-8379-7408-bf0d-68035ac89916"));
         assert!(valid_id("claude:01a23f91-8379-7408-bf0d-68035ac89916"));
+
         for bad in ["", "a/b", "..", "a b", "<x>", &"a".repeat(129)] {
             assert!(!valid_id(bad), "{bad:?}");
         }
