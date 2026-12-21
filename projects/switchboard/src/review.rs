@@ -391,7 +391,7 @@ pub struct Said {
 /// read, in seconds.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Reading {
+pub struct ReadEstimate {
     pub seconds: u64,
     pub why: Vec<String>,
 }
@@ -411,7 +411,7 @@ pub struct BlockView {
     pub cut: bool,
     pub said: Option<Said>,
     /// Present in a focused pass.
-    pub reading: Option<Reading>,
+    pub reading: Option<ReadEstimate>,
 }
 
 /// Who is taken to have written a file of a review. What is known is which
@@ -903,7 +903,7 @@ struct WireBlock {
     change: Change,
     /// Not printed with the block: a focused pass says it of its cards.
     #[serde(skip)]
-    reading: Option<Reading>,
+    reading: Option<ReadEstimate>,
 }
 
 #[derive(Deserialize)]
@@ -990,7 +990,7 @@ fn picked(full: Vec<WireFile>, pass: WireFocused) -> Result<(Vec<WireFile>, Focu
             start_line,
             end_line,
             change,
-            reading: Some(Reading {
+            reading: Some(ReadEstimate {
                 seconds: card.estimated_seconds,
                 why: card.why,
             }),

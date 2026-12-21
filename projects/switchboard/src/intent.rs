@@ -129,13 +129,13 @@ pub fn plan_prompt(reviewed: &str, title: &str, brief: &Brief, words: &str) -> S
 
 /// How a model read a reviewer's words.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Reading {
+pub enum IntentParse {
     Plan(StatedPlan),
     /// The words do not settle a plan; this says what is open.
     Unclear(String),
 }
 
-pub fn reading(reply: &str) -> Option<Reading> {
+pub fn parse_intent(reply: &str) -> Option<IntentParse> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Reply {
@@ -150,8 +150,8 @@ pub fn reading(reply: &str) -> Option<Reading> {
         .map(|why| one_line(&why, UNCLEAR_CHARS))
         .filter(|why| !why.is_empty());
     match (reply.plan, unclear) {
-        (Some(plan), None) => Some(Reading::Plan(plan)),
-        (None, Some(why)) => Some(Reading::Unclear(why)),
+        (Some(plan), None) => Some(IntentParse::Plan(plan)),
+        (None, Some(why)) => Some(IntentParse::Unclear(why)),
         (Some(_), Some(_)) | (None, None) => None,
     }
 }

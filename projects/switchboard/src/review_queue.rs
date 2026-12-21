@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
 use crate::leverage::{
-    self, Answer, Answered, Fruitless, Outcome, Readers, Reading, Record, Said, Subject,
+    self, Answer, Answered, Fruitless, LeverageRun, Outcome, Readers, Record, Said, Subject,
 };
 use crate::review::{self, BlockCount, CountOutcome, Reviewed, Tools};
 use crate::store::{self, Store};
@@ -610,7 +610,7 @@ impl ReviewQueue {
         store: &Store,
         job: Job,
         started_at: i64,
-        reading: Reading,
+        reading: LeverageRun,
         now: i64,
     ) -> Result<(), store::Error> {
         self.reading = None;

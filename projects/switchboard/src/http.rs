@@ -38,7 +38,7 @@ use crate::catalog::{CommandProbe, ProbeFailed};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
 use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
-use crate::intent::{self, Reading};
+use crate::intent::{self, IntentParse};
 use crate::keymap::KeymapConfig;
 use crate::leverage;
 use crate::llm;
@@ -2077,12 +2077,12 @@ async fn review_plan(
     let prompt = intent::plan_prompt(&id, &title, &brief, words);
     let planning = match ask_model(runner, &prompt).await {
         Err(why) => Planning::Failed { why },
-        Ok(reply) => match intent::reading(&reply) {
+        Ok(reply) => match intent::parse_intent(&reply) {
             None => Planning::Failed {
                 why: "the model's reply was not a plan".to_owned(),
             },
-            Some(Reading::Unclear(why)) => Planning::Unclear { why },
-            Some(Reading::Plan(stated)) => {
+            Some(IntentParse::Unclear(why)) => Planning::Unclear { why },
+            Some(IntentParse::Plan(stated)) => {
                 match review::plan(&shared.git_bin, &brief.scope, stated).await {
                     Ok(plan) => Planning::Planned { plan },
                     Err(Unavailable::Plan { detail }) => Planning::Unclear { why: detail },

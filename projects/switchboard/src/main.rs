@@ -2071,7 +2071,7 @@ enum ReviewDone {
     Read {
         job: review_queue::Job,
         started_at: i64,
-        reading: leverage::Reading,
+        reading: leverage::LeverageRun,
     },
 }
 
@@ -2128,7 +2128,8 @@ fn start_reviews(
         let read = tokio::spawn(async move { readers.read(&subject, &earlier).await });
         let reading = read.await.unwrap_or_else(|err| {
             eprintln!("the reading for {} stopped: {err}", job.session);
-            leverage::Reading {
+
+            leverage::LeverageRun {
                 readers: Vec::new(),
                 outcome: leverage::Outcome::Failed {
                     why: "the reading stopped before it ended".to_owned(),

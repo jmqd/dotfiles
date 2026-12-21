@@ -157,7 +157,8 @@ pub struct Flag {
     pub instead: String,
     /// The one question for the human.
     pub ask: String,
-    /// The readers that raised it, by their place among [`Reading::readers`].
+    /// The readers that raised it, by their place among
+    /// [`LeverageRun::readers`].
     pub raised_by: Vec<usize>,
 }
 
@@ -220,7 +221,7 @@ pub enum Outcome {
 
 /// What came of reading a change once.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Reading {
+pub struct LeverageRun {
     pub readers: Vec<Reader>,
     pub outcome: Outcome,
 }
@@ -848,8 +849,8 @@ impl Readers {
     /// the merge. `earlier` are the flags of earlier readings of the same
     /// work that the human has answered. Each reader is a model call that
     /// may take minutes; nothing is written anywhere.
-    pub async fn read(&self, subject: &Subject, earlier: &[Answered]) -> Reading {
-        let failed = |why: String| Reading {
+    pub async fn read(&self, subject: &Subject, earlier: &[Answered]) -> LeverageRun {
+        let failed = |why: String| LeverageRun {
             readers: Vec::new(),
             outcome: Outcome::Failed { why },
         };
@@ -865,7 +866,7 @@ impl Readers {
         let change = match change(&self.git, subject).await {
             Ok(change) => change,
             Err(outcome) => {
-                return Reading {
+                return LeverageRun {
                     readers: Vec::new(),
                     outcome,
                 };
@@ -925,7 +926,7 @@ impl Readers {
             .collect();
 
         if editors.is_empty() {
-            return Reading {
+            return LeverageRun {
                 readers,
                 outcome: Outcome::Failed {
                     why: "no reader answered".to_owned(),
@@ -940,7 +941,7 @@ impl Readers {
             match llm::ask_within(&self.runner(&editor.model), &prompt, EDITOR_LIMIT).await {
                 Ok(reply) => match report(&reply, &readers) {
                     Some(report) => {
-                        return Reading {
+                        return LeverageRun {
                             readers,
                             outcome: Outcome::Ready { report },
                         };
@@ -955,7 +956,7 @@ impl Readers {
             }
         }
 
-        Reading {
+        LeverageRun {
             readers,
             outcome: Outcome::Failed { why: last_failure },
         }
