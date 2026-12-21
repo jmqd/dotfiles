@@ -2159,7 +2159,7 @@ async fn review_suggestions(
     }
     let offered = match ask_model(runner, &prompt).await {
         Err(why) => return Json(Suggestions::Failed { why }).into_response(),
-        Ok(reply) => intent::offered(&reply),
+        Ok(reply) => intent::parse_suggestions(&reply),
     };
     let Some(offered) = offered else {
         let why = "the model's reply was not a list of suggestions".to_owned();

@@ -16,7 +16,8 @@ use crate::engine::{
 };
 use crate::harness::{self, HarnessKind};
 use crate::llm::{
-    self, Initiative, LlmRunner, Member, Offered, PastedThread, SessionDigest, SessionObjects,
+    self, CandidateObject, Initiative, LlmRunner, Member, PastedThread, SessionDigest,
+    SessionObjects,
 };
 use crate::object::{EdgeKind, ObjectKey};
 use crate::store::{self, About};
@@ -468,7 +469,7 @@ impl Engine {
             offered: offered
                 .iter()
                 .zip(&names)
-                .map(|(object, name)| Offered {
+                .map(|(object, name)| CandidateObject {
                     key: name,
                     what: kind_words(object.kind),
                     title: &object.title,

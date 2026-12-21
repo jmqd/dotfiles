@@ -181,14 +181,14 @@ pub fn suggestions_prompt(reviewed: &str, title: &str, brief: &Brief) -> String 
 
 /// An answer a model expects of the reviewer, and the plan it read it as.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Offered {
+pub struct SuggestedPlan {
     pub words: String,
     pub plan: StatedPlan,
 }
 
 /// The answers a reply suggests, the likeliest first. One whose plan is
 /// not in the shape of a plan is left out, as is one said twice.
-pub fn offered(reply: &str) -> Option<Vec<Offered>> {
+pub fn parse_suggestions(reply: &str) -> Option<Vec<SuggestedPlan>> {
     #[derive(Deserialize)]
     struct One {
         words: String,
@@ -199,7 +199,8 @@ pub fn offered(reply: &str) -> Option<Vec<Offered>> {
         suggestions: Vec<One>,
     }
     let reply: Reply = extract_json(reply)?;
-    let mut offered: Vec<Offered> = Vec::new();
+    let mut offered: Vec<SuggestedPlan> = Vec::new();
+
     for one in reply.suggestions {
         let words = one.words.split_whitespace().collect::<Vec<_>>().join(" ");
         let fits = !words.is_empty() && words.chars().count() <= SUGGESTION_CHARS;
@@ -209,7 +210,9 @@ pub fn offered(reply: &str) -> Option<Vec<Offered>> {
         let (true, false, Ok(plan)) = (fits, said, serde_json::from_value(one.plan)) else {
             continue;
         };
-        offered.push(Offered { words, plan });
+
+        offered.push(SuggestedPlan { words, plan });
+
         if offered.len() == OFFERED {
             break;
         }

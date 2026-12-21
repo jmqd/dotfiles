@@ -445,7 +445,7 @@ pub fn session_summary(reply: &str) -> Option<SessionSummary> {
 }
 
 /// A linked object as the question about a session's main objects offers it.
-pub struct Offered<'a> {
+pub struct CandidateObject<'a> {
     /// The object's own name, which stays when GitHub fills in its title.
     pub key: &'a str,
     /// The kind of thing it is, in words.
@@ -462,7 +462,7 @@ pub struct SessionObjects<'a> {
     pub first_prompt: &'a str,
     pub recent_prompts: &'a [String],
     /// Strongest evidence first. The reply picks by position.
-    pub offered: Vec<Offered<'a>>,
+    pub offered: Vec<CandidateObject<'a>>,
 }
 
 impl SessionObjects<'_> {

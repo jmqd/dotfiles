@@ -1681,10 +1681,11 @@ impl AcpHub {
                 params["_meta"] = json!({ "steering": { "queue": "followUp" } });
             }
         }
-        match offer(peer, params).await? {
-            Offered::Taken => Ok(()),
+
+        match try_inject(peer, params).await? {
+            InjectOutcome::Taken => Ok(()),
             // The turn ended before the agent read the message.
-            Offered::NoTurn => {
+            InjectOutcome::NoTurn => {
                 let mut state = self.lock();
                 if !state.sessions.contains_key(session_id) {
                     return Err(not_hosted());
@@ -3207,20 +3208,20 @@ fn changes_graph(kind: &str, update: Option<&Value>) -> bool {
 }
 
 /// What an agent did with a message offered to the turn it is in.
-enum Offered {
+enum InjectOutcome {
     Taken,
     /// No turn is running any more; the message needs a prompt of its own.
     NoTurn,
 }
 
 /// Offers a message to the running turn by `_session/steering`.
-async fn offer(peer: &RpcPeer, params: Value) -> Result<Offered, PromptError> {
+async fn try_inject(peer: &RpcPeer, params: Value) -> Result<InjectOutcome, PromptError> {
     let reply = peer
         .request_rpc("_session/steering", params, SESSION_RPC_TIMEOUT)
         .await?;
     match reply["outcome"].as_str() {
-        Some("injected") => Ok(Offered::Taken),
-        Some("promptRequired") => Ok(Offered::NoTurn),
+        Some("injected") => Ok(InjectOutcome::Taken),
+        Some("promptRequired") => Ok(InjectOutcome::NoTurn),
         _ => Err(PromptError::Refused(
             reply["reason"]
                 .as_str()
