@@ -150,7 +150,8 @@ CREATE TABLE node_edges (
 );
 CREATE INDEX IF NOT EXISTS idx_watch_events_fired ON watch_events (fired_at DESC, id);
 ",
-    // One row for each change that was read, named by `leverage::Subject::id`.
+    // One row for each change that was read, named by
+    // `leverage::ReviewTarget::id`.
     "
 CREATE TABLE leverage_readings (
     id         TEXT PRIMARY KEY,

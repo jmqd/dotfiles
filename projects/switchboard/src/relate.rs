@@ -48,7 +48,7 @@ pub const TRUNKS: [&str; 3] = ["main", "master", "HEAD"];
 
 /// What relating needs to know about a session.
 #[derive(Clone)]
-pub struct Subject<'a> {
+pub struct SessionInput<'a> {
     pub id: &'a str,
     pub path: &'a Path,
     pub live: bool,
@@ -153,7 +153,7 @@ fn non_housekeeping<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<&'a
 }
 
 /// For each subject, the indexes of the subjects it relates to and why.
-pub fn relate(subjects: &[Subject<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
+pub fn relate(subjects: &[SessionInput<'_>]) -> Vec<Vec<(usize, Vec<Reason>)>> {
     let mut related = vec![Vec::new(); subjects.len()];
     let files: Vec<BTreeSet<&str>> = subjects
         .iter()
@@ -262,7 +262,7 @@ fn in_repository<'a>(path: &'a str, worktree: Option<&str>) -> &'a str {
 /// edited that are uncommitted now show them stepping on each other; that,
 /// or a branch or active pull request shared from separate checkouts, makes
 /// an overlap high.
-pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
+pub fn overlaps(subjects: &[SessionInput<'_>]) -> Vec<Overlap> {
     let written: Vec<BTreeSet<&str>> = subjects
         .iter()
         .map(|subject| {
@@ -406,7 +406,7 @@ pub fn overlaps(subjects: &[Subject<'_>]) -> Vec<Overlap> {
     found
 }
 
-fn descends_from(child: &Subject<'_>, parent: &Subject<'_>) -> bool {
+fn descends_from(child: &SessionInput<'_>, parent: &SessionInput<'_>) -> bool {
     [child.parent, child.continuation_of]
         .into_iter()
         .flatten()
@@ -429,7 +429,7 @@ mod tests {
         let main = BTreeSet::from(["/w/src/main.rs".to_owned()]);
 
         let clean = [
-            Subject {
+            SessionInput {
                 id: "s1",
                 path: Path::new("/t/1.jsonl"),
                 live: true,
@@ -443,7 +443,7 @@ mod tests {
                 active_prs: vec![],
                 files: &empty,
             },
-            Subject {
+            SessionInput {
                 id: "s2",
                 path: Path::new("/t/2.jsonl"),
                 live: true,
@@ -465,13 +465,13 @@ mod tests {
         // The worktree's uncommitted files and its pull request belong to
         // both sessions; each edited a file of its own.
         let apart = [
-            Subject {
+            SessionInput {
                 dirty_files: Some(&dirty),
                 active_prs: vec![&pr],
                 files: &lib,
                 ..clean[0].clone()
             },
-            Subject {
+            SessionInput {
                 dirty_files: Some(&dirty),
                 active_prs: vec![&pr],
                 files: &main,
@@ -497,7 +497,7 @@ mod tests {
         // Both edited `src/lib.rs`, and it is still uncommitted.
         let colliding = [
             apart[0].clone(),
-            Subject {
+            SessionInput {
                 files: &dirty,
                 ..apart[1].clone()
             },
@@ -514,11 +514,11 @@ mod tests {
 
         // Once `src/lib.rs` is committed, what both edited is settled.
         let committed = [
-            Subject {
+            SessionInput {
                 dirty_files: Some(&main),
                 ..colliding[0].clone()
             },
-            Subject {
+            SessionInput {
                 dirty_files: Some(&main),
                 ..colliding[1].clone()
             },
@@ -527,7 +527,7 @@ mod tests {
 
         // From separate checkouts, one active pull request is still a collision.
         let checkouts = [
-            Subject {
+            SessionInput {
                 worktree: Some("/w2"),
                 ..apart[0].clone()
             },
@@ -547,7 +547,7 @@ mod tests {
         };
         let (in_one, in_two) = (under("/src/wt1"), under("/src/wt2"));
         let wrote = [
-            Subject {
+            SessionInput {
                 id: "s1",
                 path: Path::new("/t/1.jsonl"),
                 live: true,
@@ -561,7 +561,7 @@ mod tests {
                 active_prs: vec![],
                 files: &in_one,
             },
-            Subject {
+            SessionInput {
                 id: "s2",
                 path: Path::new("/t/2.jsonl"),
                 live: true,
@@ -593,12 +593,12 @@ mod tests {
 
         // Left uncommitted counts as much as written by the session.
         let left_dirty = [
-            Subject {
+            SessionInput {
                 dirty_files: Some(&in_one),
                 files: &none,
                 ..wrote[0].clone()
             },
-            Subject {
+            SessionInput {
                 dirty_files: Some(&in_two),
                 files: &none,
                 ..wrote[1].clone()
@@ -609,7 +609,7 @@ mod tests {
         // The same names in two repositories are different files.
         let two_repositories = [
             wrote[0].clone(),
-            Subject {
+            SessionInput {
                 repository: Some("acme/gadgets"),
                 ..wrote[1].clone()
             },
@@ -619,11 +619,11 @@ mod tests {
         // A file outside both worktrees is the same file by its full path.
         let outside = under("/tmp/shared");
         let both_outside = [
-            Subject {
+            SessionInput {
                 files: &outside,
                 ..wrote[0].clone()
             },
-            Subject {
+            SessionInput {
                 files: &outside,
                 ..wrote[1].clone()
             },
@@ -640,11 +640,11 @@ mod tests {
         // `relate()` also normalizes paths across sibling worktrees (even with
         // trailing `/`).
         let trailing = [
-            Subject {
+            SessionInput {
                 worktree: Some("/src/wt1/"),
                 ..wrote[0].clone()
             },
-            Subject {
+            SessionInput {
                 worktree: Some("/src/wt2/"),
                 ..wrote[1].clone()
             },

@@ -19,7 +19,7 @@ use crate::github::{self, CiState, RecordKind, Resolution, ReviewDecision, State
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
-use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, Subject};
+use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, SessionInput};
 use crate::review::Writer;
 use crate::review_queue::{self, ReviewQueue};
 use crate::store::{
@@ -2353,10 +2353,10 @@ impl Engine {
             }
         };
 
-        let subjects: Vec<Subject<'_>> = participants
+        let subjects: Vec<SessionInput<'_>> = participants
             .iter()
             .zip(&assembled)
-            .map(|(session, parts)| Subject {
+            .map(|(session, parts)| SessionInput {
                 id: &session.head.header.id,
                 path: &session.file.path,
                 live: session.liveness == Liveness::Live,

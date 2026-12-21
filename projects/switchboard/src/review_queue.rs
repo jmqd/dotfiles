@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
 use crate::leverage::{
-    self, Answer, Answered, Fruitless, LeverageRun, Outcome, Readers, Record, Said, Subject,
+    self, Answer, Answered, Fruitless, LeverageRun, Outcome, Readers, Record, ReviewTarget, Said,
 };
 use crate::review::{self, BlockCount, CountOutcome, Reviewed, Tools};
 use crate::store::{self, Store};
@@ -77,7 +77,7 @@ pub struct Changed {
 #[serde(rename_all = "camelCase")]
 pub struct Work {
     /// The commits, as a reading of all of them names them.
-    pub subject: Subject,
+    pub subject: ReviewTarget,
     pub branch: Option<String>,
     /// The commits may hold other sessions' work as well: the session has
     /// no branch of its own.
@@ -187,7 +187,7 @@ struct Scanned {
 /// A reading to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
-    pub subject: Subject,
+    pub subject: ReviewTarget,
     /// The session whose review it is read for.
     pub session: String,
 }
@@ -246,7 +246,7 @@ pub struct Published {
 }
 
 impl Published {
-    pub fn state(&self, subject: &Subject) -> State<'_> {
+    pub fn state(&self, subject: &ReviewTarget) -> State<'_> {
         let id = subject.id();
         if let Some((reading, since)) = &self.reading
             && *reading == id
@@ -267,7 +267,7 @@ impl Published {
         self.records.get(id)
     }
 
-    fn glance(&self, subject: &Subject) -> Glance {
+    fn glance(&self, subject: &ReviewTarget) -> Glance {
         match self.state(subject) {
             State::Off => Glance::Off,
             State::Unread => Glance::Unread,
@@ -320,7 +320,7 @@ fn shown(session: &SessionView) -> bool {
 
 /// Whether two changes are the same work at whatever head: the commits of
 /// one working tree after one commit, narrowed alike.
-fn same_work(a: &Subject, b: &Subject) -> bool {
+fn same_work(a: &ReviewTarget, b: &ReviewTarget) -> bool {
     a.worktree == b.worktree && a.base == b.base && a.paths == b.paths
 }
 
@@ -500,7 +500,7 @@ impl ReviewQueue {
 
     /// Asks for a reading of `subject` for the review of `session`. A
     /// change that was read is read `again` only when asked to.
-    pub fn ask(&mut self, subject: Subject, session: String, again: bool) -> Asked {
+    pub fn ask(&mut self, subject: ReviewTarget, session: String, again: bool) -> Asked {
         if self.settings.readers.is_none() {
             return Asked::Off;
         }
@@ -527,7 +527,7 @@ impl ReviewQueue {
     /// kept with the reading of `subject` itself, when it was read before,
     /// else with the latest reading of the same work at another head. A
     /// reading holds the answers of those before it, so one is enough.
-    fn earlier(&self, subject: &Subject) -> Vec<Answered> {
+    fn earlier(&self, subject: &ReviewTarget) -> Vec<Answered> {
         if let Some(held) = self.published.records.get(&subject.id()) {
             return held.answered();
         }
@@ -547,7 +547,7 @@ impl ReviewQueue {
 
     /// Whether the same work as `subject` was read, at whatever head, in
     /// the [`READ_SPACING_SECONDS`] before `now`, in seconds since 1970.
-    fn read_lately(&self, subject: &Subject, now: i64) -> bool {
+    fn read_lately(&self, subject: &ReviewTarget, now: i64) -> bool {
         self.published.records.values().any(|record| {
             same_work(&record.subject, subject)
                 && now.saturating_sub(record.finished_at) < READ_SPACING_SECONDS
@@ -715,7 +715,7 @@ fn counted(count: &BlockCount) -> Blocks {
 
 /// How many commits `subject` holds and how much they change, each absent
 /// when git does not say.
-async fn size(git: &Path, subject: &Subject) -> (Option<u64>, Option<Changed>) {
+async fn size(git: &Path, subject: &ReviewTarget) -> (Option<u64>, Option<Changed>) {
     let worktree = subject.worktree.as_str();
     let head = subject.head.as_str();
     let Some(base) = &subject.base else {
@@ -781,7 +781,7 @@ pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Opti
         // git still said which commits are the session's.
         CountOutcome::TrueflowFailed { scope, detail } => (scope, Blocks::Unknown { why: detail }),
     };
-    let subject = Subject {
+    let subject = ReviewTarget {
         worktree: scope.worktree.clone(),
         base: scope.base().cloned(),
         head: scope.head.clone(),
@@ -850,7 +850,7 @@ mod tests {
 
     fn sample_work(worktree: &str, head_hex: &str, commits: Option<u64>, blocks: Blocks) -> Work {
         Work {
-            subject: Subject {
+            subject: ReviewTarget {
                 worktree: worktree.to_owned(),
                 base: None,
                 head: Oid::parse(head_hex).unwrap(),

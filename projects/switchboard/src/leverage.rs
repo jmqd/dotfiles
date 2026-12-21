@@ -54,7 +54,7 @@ const ANSWERED_MAX: usize = 30;
 /// up to `head`, narrowed to `paths` when any are named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Subject {
+pub struct ReviewTarget {
     pub worktree: String,
     /// Absent when no commit is older than the work: the change is then
     /// all that `head` holds.
@@ -72,9 +72,9 @@ pub enum NotCommits {
     Everything,
 }
 
-impl Subject {
+impl ReviewTarget {
     /// What a review of `plan` in the working tree of `scope` reads.
-    pub fn of(scope: &Scope, plan: &Plan) -> Result<Subject, NotCommits> {
+    pub fn of(scope: &Scope, plan: &Plan) -> Result<ReviewTarget, NotCommits> {
         let base = match &plan.range {
             Range::Session => scope.base().cloned(),
             Range::Since { commit } => Some(commit.clone()),
@@ -84,7 +84,8 @@ impl Subject {
         let mut paths: Vec<TreePath> = plan.files.iter().chain(&plan.dirs).cloned().collect();
         paths.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         paths.dedup();
-        Ok(Subject {
+
+        Ok(ReviewTarget {
             worktree: scope.worktree.clone(),
             base,
             head: scope.head.clone(),
@@ -261,7 +262,7 @@ pub struct Fruitless {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
-    pub subject: Subject,
+    pub subject: ReviewTarget,
     /// The session whose review it was read for.
     pub session: String,
     /// Seconds since 1970.
@@ -428,7 +429,7 @@ async fn git_diff(bin: &Path, worktree: &str, args: &[&str]) -> Result<(String, 
     }
 }
 
-async fn change(bin: &Path, subject: &Subject) -> Result<Change, Outcome> {
+async fn change(bin: &Path, subject: &ReviewTarget) -> Result<Change, Outcome> {
     let failed = |why: String| Outcome::Failed { why };
     let worktree = subject.worktree.as_str();
     let head = subject.head.as_str();
@@ -849,7 +850,7 @@ impl Readers {
     /// the merge. `earlier` are the flags of earlier readings of the same
     /// work that the human has answered. Each reader is a model call that
     /// may take minutes; nothing is written anywhere.
-    pub async fn read(&self, subject: &Subject, earlier: &[Answered]) -> LeverageRun {
+    pub async fn read(&self, subject: &ReviewTarget, earlier: &[Answered]) -> LeverageRun {
         let failed = |why: String| LeverageRun {
             readers: Vec::new(),
             outcome: Outcome::Failed { why },

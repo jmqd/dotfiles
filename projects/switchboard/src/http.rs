@@ -141,7 +141,7 @@ pub enum Mutation {
     },
     /// Have models read `subject` for the review of `session`.
     AskReading {
-        subject: leverage::Subject,
+        subject: leverage::ReviewTarget,
         session: String,
         again: bool,
     },
@@ -1939,7 +1939,7 @@ async fn reading_subject(
     shared: &AppState,
     view: &SessionView,
     stated: StatedPlan,
-) -> Result<leverage::Subject, Unreadable> {
+) -> Result<leverage::ReviewTarget, Unreadable> {
     let Some(worktree) = &view.worktree else {
         return Err(Unreadable::Unavailable(Unavailable::NoRepository));
     };
@@ -1954,8 +1954,9 @@ async fn reading_subject(
     let plan = review::plan(&shared.git_bin, &scope, stated)
         .await
         .map_err(Unreadable::Unavailable)?;
-    let subject =
-        leverage::Subject::of(&scope, &plan).map_err(|range| Unreadable::NotCommits { range })?;
+    let subject = leverage::ReviewTarget::of(&scope, &plan)
+        .map_err(|range| Unreadable::NotCommits { range })?;
+
     if subject.empty() {
         return Err(Unreadable::NoChanges);
     }
