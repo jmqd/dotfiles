@@ -15,8 +15,8 @@ use crate::engine::{
     SightingRef, StateView, Summary, SummaryOrigin, Thinking, TitleOrigin,
 };
 use crate::harness::{self, HarnessKind};
-use crate::model::{
-    self, Initiative, Member, Offered, PastedThread, Runner, SessionDigest, SessionObjects,
+use crate::llm::{
+    self, Initiative, LlmRunner, Member, Offered, PastedThread, SessionDigest, SessionObjects,
 };
 use crate::object::{EdgeKind, ObjectKey};
 use crate::store::{self, About};
@@ -165,20 +165,20 @@ pub(crate) struct PasteFacts {
 
 impl Engine {
     /// How to reach the model; `None` when model use is off.
-    pub fn runner(&self) -> Option<Runner> {
+    pub fn runner(&self) -> Option<LlmRunner> {
         self.cfg.model.clone().map(|model| self.reach(model))
     }
 
     /// How to reach the model that suggests what might be typed into a box;
     /// `None` when model use is off.
-    pub fn suggester(&self) -> Option<Runner> {
+    pub fn suggester(&self) -> Option<LlmRunner> {
         let model = self.cfg.model.as_ref()?;
         let model = self.cfg.suggest_model.as_ref().unwrap_or(model);
         Some(self.reach(model.clone()))
     }
 
-    fn reach(&self, model: String) -> Runner {
-        Runner {
+    fn reach(&self, model: String) -> LlmRunner {
+        LlmRunner {
             omp: self.cfg.omp.clone(),
             model,
             cwd: self.cfg.state_dir.clone(),
@@ -221,14 +221,14 @@ impl Engine {
                     path,
                     place,
                 } => harness::read_entry(*harness, path, place)
-                    .map(|entry| model::paste_prompt(&entry.text)),
+                    .map(|entry| llm::paste_prompt(&entry.text)),
                 Ask::SlackTitle {
                     harness,
                     path,
                     place,
                     url,
                 } => harness::read_entry(*harness, path, place)
-                    .map(|entry| model::link_title_prompt(url, &entry.text)),
+                    .map(|entry| llm::link_title_prompt(url, &entry.text)),
             };
             match prompt {
                 Ok(prompt) => {
@@ -332,7 +332,7 @@ impl Engine {
         match self
             .replies
             .get(&key)
-            .and_then(|reply| model::session_summary(reply))
+            .and_then(|reply| llm::session_summary(reply))
         {
             Some(written) => {
                 let (title, title_origin) = if need_name {
@@ -404,7 +404,7 @@ impl Engine {
         let by_evidence: Vec<ObjectKey> = offered
             .iter()
             .take_while(|object| Some(object.evidence) == strongest)
-            .take(model::MAIN_OBJECTS)
+            .take(llm::MAIN_OBJECTS)
             .map(|object| object.key.clone())
             .collect();
         // The question numbers the objects in an order that stays when one
@@ -482,7 +482,7 @@ impl Engine {
         let answer = self
             .replies
             .get(&key)
-            .map(|reply| model::main_objects(reply, offered.len()));
+            .map(|reply| llm::main_objects(reply, offered.len()));
         // Written only for a question that is going to be put.
         let prompt = (answer.is_none() && thinking == Thinking::Ask).then(|| question.prompt());
         self.uses_reply(&key);
@@ -566,12 +566,12 @@ impl Engine {
             parts.push(String::new());
         }
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let key = model::digest(&model, "initiatives", &parts);
+        let key = llm::digest(&model, "initiatives", &parts);
         self.uses_reply(&key);
 
         match self.replies.get(&key) {
             // An unusable reply groups nothing.
-            Some(reply) => model::initiatives(reply, participants.len()).unwrap_or_default(),
+            Some(reply) => llm::initiatives(reply, participants.len()).unwrap_or_default(),
             None => {
                 let labels: Vec<Vec<String>> = assembled
                     .iter()
@@ -602,7 +602,7 @@ impl Engine {
                         objects: labels[index].iter().map(String::as_str).collect(),
                     })
                     .collect();
-                let prompt = model::initiatives_prompt(&members, &previous);
+                let prompt = llm::initiatives_prompt(&members, &previous);
                 let about = About {
                     task: "initiatives",
                     session_id: None,
@@ -634,14 +634,14 @@ impl Engine {
                 return None;
             }
         };
-        let lines = model::numbered_lines(&entry.text);
-        let facts = model::pasted_thread(reply, lines.len())
+        let lines = llm::numbered_lines(&entry.text);
+        let facts = llm::pasted_thread(reply, lines.len())
             .flatten()
             .map(|thread| {
                 let pasted = &lines[thread.first_line..=thread.last_line];
 
                 PasteFacts {
-                    hashes: model::line_hashes(pasted),
+                    hashes: llm::line_hashes(pasted),
                     first_line: pasted.first().copied().unwrap_or_default().to_owned(),
                     thread,
                 }
@@ -685,7 +685,7 @@ impl Engine {
                 .unwrap_or_default();
             for candidate in candidates {
                 let entry = &candidate.place.entry_id;
-                let digest = model::digest(&model, "slack-thread", &[path_text, entry]);
+                let digest = llm::digest(&model, "slack-thread", &[path_text, entry]);
                 self.uses_reply(&digest);
                 if !self.replies.contains_key(&digest) {
                     if !self.unanswerable.contains(&digest) {
@@ -744,7 +744,7 @@ impl Engine {
         }
         for a in 0..loose.len() {
             for b in a + 1..loose.len() {
-                if model::same_thread(&loose[a].facts.hashes, &loose[b].facts.hashes) {
+                if llm::same_thread(&loose[a].facts.hashes, &loose[b].facts.hashes) {
                     let (a_lead, b_lead) = (lead(&mut leader, a), lead(&mut leader, b));
                     leader[a_lead.max(b_lead)] = a_lead.min(b_lead);
                 }
@@ -757,7 +757,7 @@ impl Engine {
         for members in clusters.values() {
             let fingerprint = members
                 .iter()
-                .map(|member| model::fingerprint(&loose[*member].facts.hashes))
+                .map(|member| llm::fingerprint(&loose[*member].facts.hashes))
                 .min()
                 .unwrap_or_default();
             let key = ObjectKey::SlackPaste { fingerprint };
@@ -829,12 +829,12 @@ impl Engine {
                     continue;
                 }
                 let digest =
-                    model::digest(&model, "slack-title", &[&key.canonical(), path_text, entry]);
+                    llm::digest(&model, "slack-title", &[&key.canonical(), path_text, entry]);
                 self.uses_reply(&digest);
                 match self
                     .replies
                     .get(&digest)
-                    .map(|reply| model::link_title(reply))
+                    .map(|reply| llm::link_title(reply))
                 {
                     Some(Some(Some(title))) => {
                         inferences.insert(

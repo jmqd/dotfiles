@@ -8,7 +8,7 @@
 
 use serde::Deserialize;
 
-use crate::model::object;
+use crate::llm::extract_json;
 use crate::review::{Basis, Brief, Owner, StatedPlan};
 use crate::transcript::clip;
 
@@ -144,7 +144,7 @@ pub fn reading(reply: &str) -> Option<Reading> {
         #[serde(default)]
         unclear: Option<String>,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
     let unclear = reply
         .unclear
         .map(|why| one_line(&why, UNCLEAR_CHARS))
@@ -198,7 +198,7 @@ pub fn offered(reply: &str) -> Option<Vec<Offered>> {
     struct Reply {
         suggestions: Vec<One>,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
     let mut offered: Vec<Offered> = Vec::new();
     for one in reply.suggestions {
         let words = one.words.split_whitespace().collect::<Vec<_>>().join(" ");

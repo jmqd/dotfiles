@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::model::{self, Runner};
+use crate::llm::{self, LlmRunner};
 use crate::object::hex;
 use crate::review::{Oid, Plan, Range, Scope, TreePath, Verdict};
 use crate::run::{run, run_measured};
@@ -760,7 +760,7 @@ fn place(path: Option<String>, line: &Value) -> Option<Place> {
 /// was decided, what rests on it, what could be done instead and what to
 /// ask fails the brief's test and is dropped.
 fn report(reply: &str, readers: &[Reader]) -> Option<Report> {
-    let said: StatedReport = model::object(reply)?;
+    let said: StatedReport = llm::extract_json(reply)?;
     let story = said
         .story
         .into_iter()
@@ -836,8 +836,8 @@ fn report(reply: &str, readers: &[Reader]) -> Option<Report> {
 }
 
 impl Readers {
-    fn runner(&self, model: &str) -> Runner {
-        Runner {
+    fn runner(&self, model: &str) -> LlmRunner {
+        LlmRunner {
             omp: self.omp.clone(),
             model: model.to_owned(),
             cwd: self.state_dir.clone(),
@@ -879,7 +879,7 @@ impl Readers {
             let repository = PathBuf::from(&subject.worktree);
             set.spawn(async move {
                 let started = Instant::now();
-                let said = match model::read(&runner, &prompt, &repository, READER_LIMIT).await {
+                let said = match llm::read(&runner, &prompt, &repository, READER_LIMIT).await {
                     Ok(reply) => answered(&reply),
                     Err(why) => Said::Failed { why },
                 };
@@ -937,7 +937,7 @@ impl Readers {
         let mut last_failure = String::from("the editor's reply was not a report");
 
         for editor in editors {
-            match model::ask_within(&self.runner(&editor.model), &prompt, EDITOR_LIMIT).await {
+            match llm::ask_within(&self.runner(&editor.model), &prompt, EDITOR_LIMIT).await {
                 Ok(reply) => match report(&reply, &readers) {
                     Some(report) => {
                         return Reading {

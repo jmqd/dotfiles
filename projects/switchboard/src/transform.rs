@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::artifact;
 use crate::engine::{ObjectDetail, ObjectKind, SessionView, Snapshot};
-use crate::model::{self, Runner};
+use crate::llm::{self, LlmRunner};
 use crate::object::EdgeKind;
 use crate::transcript::clip;
 
@@ -546,7 +546,7 @@ pub async fn build_neighborhood_context(
 }
 
 pub async fn run_transform_pipeline(
-    runner: Option<&Runner>,
+    runner: Option<&LlmRunner>,
     cfg: &TransformConfig,
     session_id: Option<&str>,
     draft: &str,
@@ -606,7 +606,7 @@ pub async fn run_transform_pipeline(
          Graph neighborhood context:\n{budgeted_context}\n\n\
          Draft prompt:\n{draft_for_model}\n"
     );
-    let reply = model::ask(runner, &prompt).await?;
+    let reply = llm::ask(runner, &prompt).await?;
     let transformed = parse_transform_reply(&reply)
         .ok_or_else(|| "transform returned malformed output".to_owned())?;
 
@@ -631,7 +631,7 @@ pub fn parse_transform_reply(reply: &str) -> Option<String> {
     struct Reply {
         transformed: String,
     }
-    let parsed: Reply = model::object(reply)?;
+    let parsed: Reply = llm::extract_json(reply)?;
     let clean = parsed.transformed.trim();
     (!clean.is_empty()).then(|| clean.to_owned())
 }

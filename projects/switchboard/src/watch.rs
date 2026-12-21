@@ -14,7 +14,7 @@ use crate::engine::{
     Activity, ObjectDetail, ObjectKind, OverlapView, SessionView, Snapshot, StateView,
 };
 use crate::github::{CiState, ReviewDecision};
-use crate::model::{self, Runner};
+use crate::llm::{self, LlmRunner};
 use crate::object::{AnchorKind, EdgeKind, hex};
 use crate::transcript::clip;
 use crate::worktree::{WorktreeNodeView, WorktreeView};
@@ -157,7 +157,7 @@ pub async fn compile_watch(
     target_session: &str,
     explicit_repeat: Option<WatchRepeat>,
     snapshot: &Snapshot,
-    runner: Option<&Runner>,
+    runner: Option<&LlmRunner>,
 ) -> Result<(EventTrigger, WatchRepeat), String> {
     let cleaned = clip(raw_text.trim(), WATCH_TEXT_MAX);
     if cleaned.is_empty() {
@@ -166,7 +166,8 @@ pub async fn compile_watch(
 
     if let Some(runner) = runner {
         let prompt = build_compile_prompt(&cleaned, target_session, snapshot);
-        if let Ok(reply) = model::ask(runner, &prompt).await
+
+        if let Ok(reply) = llm::ask(runner, &prompt).await
             && let Some((trigger, model_repeat)) =
                 parse_compiled_watch(&reply, &cleaned, target_session, snapshot)
         {
@@ -344,7 +345,7 @@ pub fn parse_compiled_watch(
         #[serde(default)]
         repeat: Option<String>,
     }
-    let parsed: Reply = model::object(reply)?;
+    let parsed: Reply = llm::extract_json(reply)?;
     let condition = clip(parsed.condition.trim(), 1_000);
     let prompt_template = clip(parsed.prompt_template.trim(), 2_500);
     if condition.is_empty() || prompt_template.is_empty() {
@@ -876,7 +877,7 @@ pub fn scope_snapshot_and_fingerprint(watch: &Watch, snapshot: &Snapshot) -> (St
 }
 
 pub async fn evaluate_watch(
-    runner: Option<&Runner>,
+    runner: Option<&LlmRunner>,
     watch: &Watch,
     snapshot: &Snapshot,
     state_text: &str,
@@ -911,7 +912,7 @@ pub async fn evaluate_watch(
             .saturating_sub(meta.chars().count())
             .saturating_sub(1);
         let prompt = format!("{header}{meta}{}\n", clip(state_text, state_budget));
-        let reply = model::ask(runner, &prompt).await?;
+        let reply = llm::ask(runner, &prompt).await?;
         return parse_eval_reply(&reply, watch, state_text)
             .ok_or_else(|| "watch evaluator returned malformed output".to_owned());
     }
@@ -991,7 +992,7 @@ pub fn parse_eval_reply(reply: &str, watch: &Watch, state_text: &str) -> Option<
         #[serde(default)]
         prompt: Option<String>,
     }
-    let parsed: Reply = model::object(reply)?;
+    let parsed: Reply = llm::extract_json(reply)?;
     let reason = parsed
         .reason
         .map(|r| clip(r.trim(), 240))

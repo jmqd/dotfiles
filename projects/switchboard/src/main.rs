@@ -17,7 +17,7 @@ mod http;
 mod intent;
 mod keymap;
 mod leverage;
-mod model;
+mod llm;
 mod object;
 mod refs;
 mod relate;
@@ -761,7 +761,7 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
                 break;
             }
             for (digest, prompt) in asks {
-                let reply = model::ask(&runner, &prompt).await;
+                let reply = llm::ask(&runner, &prompt).await;
                 engine
                     .answered(digest, reply)
                     .await
@@ -2045,7 +2045,7 @@ async fn publish_cached(engine: &mut Engine, shared: &http::Shared) {
 /// Starts the questions the latest build wants answered, up to the limit.
 fn start_asks(
     engine: &mut Engine,
-    runner: Option<&Arc<model::Runner>>,
+    runner: Option<&Arc<llm::LlmRunner>>,
     answers: &mpsc::Sender<(String, Result<String, String>)>,
     calls: &mut usize,
 ) {
@@ -2054,7 +2054,7 @@ fn start_asks(
         *calls += 1;
         let (runner, answers) = (Arc::clone(runner), answers.clone());
         tokio::spawn(async move {
-            let reply = model::ask(&runner, &prompt).await;
+            let reply = llm::ask(&runner, &prompt).await;
             // The daemon may be shutting down; the reply is then not needed.
             drop(answers.send((digest, reply)).await);
         });
@@ -2151,7 +2151,7 @@ const WATCH_EVAL_CALLS: usize = 4;
 /// Starts due edge-triggered watch evaluations on background tasks.
 fn start_watch_evals(
     engine: &mut Engine,
-    runner: Option<&Arc<model::Runner>>,
+    runner: Option<&Arc<llm::LlmRunner>>,
     shared: &Arc<http::Shared>,
     watch_tx: &mpsc::Sender<watch::WatchEvalFinished>,
 ) {

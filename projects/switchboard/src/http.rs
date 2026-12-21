@@ -41,7 +41,7 @@ use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, Reading};
 use crate::keymap::KeymapConfig;
 use crate::leverage;
-use crate::model;
+use crate::llm;
 use crate::object::EdgeKind;
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
@@ -212,10 +212,10 @@ pub struct Shared {
     /// Asked which commits are a session's and what in them needs review.
     pub git_bin: std::path::PathBuf,
     pub trueflow_bin: std::path::PathBuf,
-    pub runner: Option<Arc<crate::model::Runner>>,
+    pub runner: Option<Arc<crate::llm::LlmRunner>>,
     /// The model asked what might be typed into a box: a quicker one, since
     /// the answer is waited on with the box already open.
-    pub suggester: Option<Arc<crate::model::Runner>>,
+    pub suggester: Option<Arc<crate::llm::LlmRunner>>,
     pub keymap: KeymapConfig,
     pub transforms: TransformConfig,
     pub suggested: Suggested,
@@ -1991,8 +1991,8 @@ async fn session_leverage(
 /// no answer.
 const MODEL_WAIT: Duration = Duration::from_secs(45);
 
-async fn ask_model(runner: &model::Runner, prompt: &str) -> Result<String, String> {
-    match tokio::time::timeout(MODEL_WAIT, model::ask(runner, prompt)).await {
+async fn ask_model(runner: &llm::LlmRunner, prompt: &str) -> Result<String, String> {
+    match tokio::time::timeout(MODEL_WAIT, llm::ask(runner, prompt)).await {
         Ok(reply) => reply,
         Err(_) => Err(format!(
             "the model did not answer within {}s",
@@ -2141,7 +2141,8 @@ async fn review_suggestions(
     let prompt = intent::suggestions_prompt(&id, &title, &brief);
     // The question holds all that decides the answer: the commits, the
     // files they change, and who wrote them.
-    let question = model::digest(&runner.model, "review-suggestions", &[&prompt]);
+    let question = llm::digest(&runner.model, "review-suggestions", &[&prompt]);
+
     if let Some(suggestions) = shared.suggested.get(&question) {
         return Json(Suggestions::Ready { suggestions }).into_response();
     }

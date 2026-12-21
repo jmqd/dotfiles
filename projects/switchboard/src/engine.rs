@@ -798,7 +798,7 @@ impl Engine {
         let store = Store::open(&cfg.state_dir.join("switchboard.db"), unix_seconds()).await?;
         // Every model process runs under the settings kept there.
         if cfg.model.is_some() || cfg.reviews.readers.is_some() {
-            crate::model::settle(&cfg.state_dir)?;
+            crate::llm::write_config(&cfg.state_dir)?;
         }
         let reviews = ReviewQueue::new(cfg.reviews.clone());
         let mut engine = Engine {
@@ -3856,11 +3856,11 @@ impl Engine {
                     HarnessKind::Omp | HarnessKind::Pi => TitleOrigin::Omp,
                     _ => TitleOrigin::Session,
                 };
-                let (topic, clean) = crate::model::split_title_tag(title);
+                let (topic, clean) = crate::llm::split_title_tag(title);
                 (clean, origin, topic)
             }
             (None, Some(prompt)) => {
-                let (topic, clean) = crate::model::split_title_tag(&prompt);
+                let (topic, clean) = crate::llm::split_title_tag(&prompt);
                 (clean, TitleOrigin::Prompt, topic)
             }
             (None, None) => ("Untitled".to_owned(), TitleOrigin::None, None),

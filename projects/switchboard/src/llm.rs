@@ -41,11 +41,11 @@ const FINGERPRINT_LINE_CHARS: usize = 20;
 const SAME_THREAD_LINES: usize = 3;
 const SAME_THREAD_SHARE: f64 = 0.5;
 
-pub struct Runner {
+pub struct LlmRunner {
     pub omp: PathBuf,
     pub model: String,
     /// Directory the model process runs in. It holds no project files, only
-    /// the settings [`settle`] puts there.
+    /// the settings [`write_config`] puts there.
     pub cwd: PathBuf,
 }
 
@@ -59,11 +59,13 @@ const SETTINGS: &str = "advisor:\n  enabled: false\n";
 
 /// Puts the settings every question is asked under into `dir`, the directory
 /// the model process runs in.
-pub fn settle(dir: &Path) -> io::Result<()> {
+pub fn write_config(dir: &Path) -> io::Result<()> {
     let path = dir.join(SETTINGS_FILE);
+
     if fs::read(&path).is_ok_and(|held| held == SETTINGS.as_bytes()) {
         return Ok(());
     }
+
     let fresh = dir.join(format!("{SETTINGS_FILE}.{}", std::process::id()));
     let write = || {
         drop(fs::remove_file(&fresh));
@@ -77,6 +79,7 @@ pub fn settle(dir: &Path) -> io::Result<()> {
         // Renamed into place, so a model process never reads half of it.
         fs::rename(&fresh, &path)
     };
+
     write().map_err(|err| {
         io::Error::new(
             err.kind(),
@@ -89,8 +92,9 @@ pub fn settle(dir: &Path) -> io::Result<()> {
 /// absolute path: the process may run in another directory, and would look
 /// a relative one up from there. omp refuses to start when the file is
 /// gone, with nothing a reader could act on.
-fn settings(runner: &Runner) -> Result<PathBuf, String> {
+fn settings(runner: &LlmRunner) -> Result<PathBuf, String> {
     let settings = runner.cwd.join(SETTINGS_FILE);
+
     fs::canonicalize(&settings).map_err(|err| {
         format!(
             "cannot find the model's settings {}: {err}",
@@ -101,13 +105,14 @@ fn settings(runner: &Runner) -> Result<PathBuf, String> {
 
 /// Runs omp in `cwd` with `prompt` on its input and returns what it prints.
 async fn answer(
-    runner: &Runner,
+    runner: &LlmRunner,
     args: &[&OsStr],
     prompt: &str,
     cwd: &Path,
     limit: Duration,
 ) -> Result<String, String> {
     let output = run(&runner.omp, args, Some(prompt), Some(cwd), limit).await?;
+
     if !output.success {
         let raw = if output.stderr.trim().is_empty() {
             &output.stdout
@@ -122,16 +127,21 @@ async fn answer(
             .unwrap_or_default();
         return Err(format!("the model call failed: {}", clip(reason, 200)));
     }
+
     Ok(output.stdout)
 }
 
 /// Sends `prompt` and returns the reply text. `Err` means no reply came.
-pub async fn ask(runner: &Runner, prompt: &str) -> Result<String, String> {
+pub async fn ask(runner: &LlmRunner, prompt: &str) -> Result<String, String> {
     ask_within(runner, prompt, Duration::from_secs(120)).await
 }
 
 /// As [`ask`], for a question the model may take up to `limit` to answer.
-pub async fn ask_within(runner: &Runner, prompt: &str, limit: Duration) -> Result<String, String> {
+pub async fn ask_within(
+    runner: &LlmRunner,
+    prompt: &str,
+    limit: Duration,
+) -> Result<String, String> {
     let settings = settings(runner)?;
     let args: [&OsStr; 12] = [
         "-p".as_ref(),
@@ -168,7 +178,7 @@ const READ_GRACE: Duration = Duration::from_secs(30);
 /// answer would be and reports success, so the caller says what an answer
 /// is.
 pub async fn read(
-    runner: &Runner,
+    runner: &LlmRunner,
     prompt: &str,
     repository: &Path,
     limit: Duration,
@@ -190,23 +200,26 @@ pub async fn read(
         "--model".as_ref(),
         runner.model.as_ref(),
     ];
+
     answer(runner, &args, prompt, repository, limit + READ_GRACE).await
 }
 
 /// Names a question: the model, the task, and the inputs that decide it.
 pub fn digest(model: &str, task: &str, parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
+
     for part in [model, task].iter().chain(parts) {
         hasher.update(part.as_bytes());
         hasher.update([0]);
     }
+
     hex(&hasher.finalize())
 }
 
 /// Parses the JSON object in a reply, tolerating a code fence or prose
 /// containing braces around it without descending into nested fields of a
 /// valid top-level JSON object of the wrong shape.
-pub(crate) fn object<'a, T: Deserialize<'a>>(reply: &'a str) -> Option<T> {
+pub(crate) fn extract_json<'a, T: Deserialize<'a>>(reply: &'a str) -> Option<T> {
     let trimmed = reply.trim();
 
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
@@ -286,6 +299,7 @@ pub fn split_title_tag(raw: &str) -> (Option<String>, String) {
     let trimmed = raw
         .trim()
         .trim_start_matches(|ch: char| is_pua_glyph(ch) || ch.is_whitespace());
+
     if let Some((prefix, rest)) = trimmed.split_once(':') {
         let tag = prefix.trim();
         let body = rest.trim();
@@ -299,6 +313,7 @@ pub fn split_title_tag(raw: &str) -> (Option<String>, String) {
             lower.as_str(),
             "omp" | "pi" | "claude" | "agy" | "antigravity" | "gemini" | "codex"
         );
+
         if (is_allcaps_tag || is_harness_tag) && !body.is_empty() {
             let normalized = if lower == "antigravity" {
                 "agy".to_owned()
@@ -308,19 +323,23 @@ pub fn split_title_tag(raw: &str) -> (Option<String>, String) {
             return (Some(normalized), body.to_owned());
         }
     }
+
     (None, trimmed.to_owned())
 }
 
 fn first_sentence(text: &str) -> &str {
     let text = text.trim();
+
     for (idx, ch) in text.char_indices() {
         if matches!(ch, '.' | '!' | '?') {
             let after = idx + ch.len_utf8();
+
             if after == text.len() || text[after..].starts_with(char::is_whitespace) {
                 return text[..after].trim();
             }
         }
     }
+
     text
 }
 
@@ -363,25 +382,32 @@ impl SessionDigest<'_> {
              \"summary\": \"<at most two sentences: what the session accomplished and where \
              it stands>\"}\n\n",
         );
+
         if let Some(title) = self.title {
             text.push_str(&format!("Title: {title}\n"));
         }
+
         if let Some(prompt) = self.first_prompt {
             text.push_str(&format!("First prompt: {prompt}\n"));
         }
+
         if !self.recent_prompts.is_empty() {
             text.push_str("Latest prompts, oldest first:\n");
+
             for (index, prompt) in self.recent_prompts.iter().enumerate() {
                 text.push_str(&format!("{}. {prompt}\n", index + 1));
             }
         }
+
         if let Some(reply) = self.last_assistant {
             text.push_str(&format!("Latest assistant text: {reply}\n"));
         }
+
         if !self.objects.is_empty() {
             let labels: Vec<&str> = self.objects.iter().map(|(_, label)| *label).collect();
             text.push_str(&format!("Linked objects: {}\n", labels.join("; ")));
         }
+
         clip(&text, PROMPT_CHARS)
     }
 }
@@ -401,7 +427,7 @@ pub fn session_summary(reply: &str) -> Option<SessionSummary> {
         short_summary: Option<String>,
         summary: String,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
     let (_, clean_name) = split_title_tag(stated(&reply.name)?);
     let full_summary = clip(stated(&reply.summary)?, SUMMARY_CHARS);
     let raw_short = reply
@@ -410,6 +436,7 @@ pub fn session_summary(reply: &str) -> Option<SessionSummary> {
         .and_then(stated)
         .unwrap_or_else(|| first_sentence(&full_summary));
     let (_, clean_short) = split_title_tag(raw_short);
+
     Some(SessionSummary {
         name: ellipsize(stated(&clean_name)?, NAME_CHARS),
         short_summary: ellipsize(stated(&clean_short)?, SHORT_SUMMARY_CHARS),
@@ -445,10 +472,12 @@ impl SessionObjects<'_> {
     /// the question is put once per set of links rather than at each prompt.
     pub fn key(&self, model: &str) -> String {
         let mut parts = vec![self.first_prompt];
+
         for object in &self.offered {
             parts.push(object.key);
             parts.push(evidence(object.evidence));
         }
+
         digest(model, "session-objects-v2", &parts)
     }
 
@@ -469,6 +498,7 @@ impl SessionObjects<'_> {
              {\"main\": [\"<name>\"]}\n\n\
              Objects:\n",
         );
+
         // Named, not numbered: asked for numbers, the model answers with the
         // numbers of the pull requests.
         for (index, object) in self.offered.iter().enumerate() {
@@ -478,25 +508,34 @@ impl SessionObjects<'_> {
                 object.what,
                 object.title
             ));
+
             if let Some(state) = object.state {
                 text.push_str(&format!(" ({state})"));
             }
+
             text.push_str(&format!(" | {}", evidence(object.evidence)));
+
             if object.count > 1 {
                 text.push_str(&format!(", {} times", object.count));
             }
+
             text.push('\n');
         }
+
         if let Some(title) = self.title {
             text.push_str(&format!("Title: {title}\n"));
         }
+
         text.push_str(&format!("First prompt: {}\n", self.first_prompt));
+
         if !self.recent_prompts.is_empty() {
             text.push_str("Latest prompts, oldest first:\n");
+
             for (index, prompt) in self.recent_prompts.iter().enumerate() {
                 text.push_str(&format!("{}. {prompt}\n", index + 1));
             }
         }
+
         clip(&text, PROMPT_CHARS)
     }
 }
@@ -522,15 +561,18 @@ pub fn main_objects(reply: &str, offered: usize) -> Option<Vec<usize>> {
     struct Reply {
         main: Vec<String>,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
     let mut picked = Vec::new();
+
     for name in &reply.main {
         let number: usize = name.strip_prefix('o')?.parse().ok()?;
         let index = number.checked_sub(1).filter(|index| *index < offered)?;
+
         if !picked.contains(&index) {
             picked.push(index);
         }
     }
+
     picked.truncate(MAIN_OBJECTS);
     Some(picked)
 }
@@ -630,18 +672,22 @@ pub fn initiatives(reply: &str, count: usize) -> Option<Vec<Initiative>> {
     struct Reply {
         initiatives: Vec<Group>,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
     let mut seen = BTreeSet::new();
     let mut groups = Vec::new();
+
     for group in reply.initiatives {
         let mut members = Vec::new();
+
         for alias in &group.sessions {
             let number: usize = alias.strip_prefix('s')?.parse().ok()?;
             let member = number.checked_sub(1).filter(|member| *member < count)?;
+
             if seen.insert(member) {
                 members.push(member);
             }
         }
+
         // A group of one relates nothing.
         if members.len() >= 2 {
             members.sort_unstable();
@@ -656,6 +702,7 @@ pub fn initiatives(reply: &str, count: usize) -> Option<Vec<Initiative>> {
             });
         }
     }
+
     Some(groups)
 }
 
@@ -679,6 +726,7 @@ pub fn paste_prompt(message: &str) -> String {
          pasted line>}\n\n\
          Message, with line numbers:\n",
     );
+
     for (index, line) in numbered_lines(message).iter().enumerate() {
         text.push_str(&format!(
             "{}: {}\n",
@@ -686,6 +734,7 @@ pub fn paste_prompt(message: &str) -> String {
             clip(line, PASTE_LINE_CHARS)
         ));
     }
+
     text
 }
 
@@ -713,15 +762,19 @@ pub fn pasted_thread(reply: &str, line_count: usize) -> Option<Option<PastedThre
         first_line: Option<usize>,
         last_line: Option<usize>,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
+
     if !reply.slack_thread {
         return Some(None);
     }
+
     let first_line = reply.first_line?.checked_sub(1)?;
     let last_line = reply.last_line?.checked_sub(1)?;
+
     if first_line > last_line || last_line >= line_count {
         return None;
     }
+
     Some(Some(PastedThread {
         title: ellipsize(stated(reply.title.as_deref()?)?, LABEL_MAX),
         participants: reply
@@ -755,13 +808,15 @@ pub fn link_title_prompt(url: &str, message: &str) -> String {
     )
 }
 
-/// `Some(None)` is a clear "the message does not say"; `None` is no usable answer.
+/// `Some(None)` is a clear "the message does not say"; `None` is no usable
+/// answer.
 pub fn link_title(reply: &str) -> Option<Option<String>> {
     #[derive(Deserialize)]
     struct Reply {
         title: Option<String>,
     }
-    let reply: Reply = object(reply)?;
+    let reply: Reply = extract_json(reply)?;
+
     Some(
         reply
             .title
@@ -792,6 +847,7 @@ pub fn line_hashes(lines: &[&str]) -> BTreeSet<String> {
     } else {
         normalized.iter().collect()
     };
+
     chosen
         .into_iter()
         .map(|line| hex(&Sha256::digest(line.as_bytes())[..8]))
@@ -808,9 +864,11 @@ pub fn same_thread(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
 /// Names a set of line hashes.
 pub fn fingerprint(hashes: &BTreeSet<String>) -> String {
     let mut hasher = Sha256::new();
+
     for hash in hashes {
         hasher.update(hash.as_bytes());
     }
+
     hex(&hasher.finalize()[..8])
 }
 
