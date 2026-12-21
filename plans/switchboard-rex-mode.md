@@ -65,7 +65,7 @@ Harness hooks. Each passes JSON with the session ID on stdin [6][7][8]:
 | `sessionStarted` | `SessionStart`, except `source: compact` | `SessionStart` | `SessionStart`, for a new conversation only |
 | `turnStarted` | `UserPromptSubmit` (`prompt`) | `BeforeAgent` (`prompt`) | `PreInvocation` with `invocationNum` 0 (`lastUserInput`) |
 | `blocked` | `PermissionRequest`, `Elicitation` | `Notification` of type `ToolPermission` | none |
-| `progressed` | `PostToolUse`, `PostToolUseFailure` | `AfterTool` | none needed |
+| `progressed` | `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, `ElicitationResult` | `AfterTool` | none needed |
 | `turnEnded` | `Stop`, `StopFailure`, `Interrupt` | `AfterAgent` | `Stop` |
 | `sessionEnded` | `SessionEnd` | `SessionEnd`, best effort | none |
 
@@ -92,9 +92,11 @@ Decisions:
 
 1. **A new control mode, `TabAttached`**, ranked after `BridgeAttached` and
    before `ExternalLiveTui`. A session has it while a report links it to a Rex
-   tab and its liveness is not `notLive`. A link whose session is `notLive` is
-   dropped: the harness exited without saying so. `ControlMode::classify`
-   takes the attachment as one enum, not a fifth `bool`.
+   tab. A link ends in three ways only: a `sessionEnded` report, another
+   session reporting from its block, or the session's liveness turning
+   `notLive`, which means the harness exited without saying so. A refused or
+   failed send never ends a link. `ControlMode::classify` takes the
+   attachment as one enum, not a fifth `bool`.
 2. **Hooks report to Switchboard, not through Rex.** A report must name the
    harness's session, which Rex does not know, and a hook cannot write to the
    terminal. If harnesses come to emit OSC 7501 themselves, Rex's
@@ -110,24 +112,33 @@ Decisions:
    then exits.
 5. **Each report also replaces the session's file in `tab-reports/`**,
    atomically, before it goes to the socket. The daemon reads the directory
-   once, at start. Without it, an idle tab could not be answered after a
-   daemon restart until something happened in it. The reporter is the only
-   writer of a session's file. The daemon removes a file only when its session
-   has left the history window.
+   once, at start. The alternative is to treat every tab as unknown after a
+   restart and refuse to send until its next report. That needs no files, but
+   an idle tab reports nothing until someone uses it, and the daemon restarts
+   at each Home Manager switch that rebuilds it. A restored link still has to
+   pass the whole send gate. The reporter is the only writer of a session's
+   file. The daemon removes a file only when its session has left the history
+   window.
 6. **The daemon types only through the send gate below**, and only for a
    session the caller names. No request names a block.
 7. **Delivered means the harness said so.** The daemon never infers delivery
    from `rex send` returning, and never sends a message twice by itself.
-8. **Hooks are installed by merging**, as `rex skill setup` does [9].
-   `switchboard hook install` adds its entries to each harness's settings
-   file, leaves every other entry, replaces the file atomically, and changes
-   nothing when its entries are current. `services.switchboard.tabHooks` lists
-   the harnesses and Home Manager runs the command at activation. Entries name
-   `~/.nix-profile/bin/switchboard`, so they do not change with each build.
+8. **Hook entries come from the Nix store where the harness can load them
+   from there.** `services.switchboard.tabHooks` lists the harnesses.
+   - Claude Code takes a settings source on its command line, `--settings`
+     [6]. `pkgs/claude-code` already wraps `claude`; the wrapper adds the flag
+     with a hooks file from the store. Nothing under `~/.claude` changes.
+   - Gemini CLI loads hooks from installed extensions, and Antigravity CLI
+     from installed plugins [7][8]. Home Manager links one in for each.
+   - Where Stage 1 finds that a harness cannot do this, a merge command,
+     `switchboard hook install`, adds the entries to the harness's own file,
+     as `rex skill setup` does [9]. It leaves every other entry, replaces the
+     file atomically, and changes nothing when its entries are current.
 9. **Rex is reached through its CLI, in `src/rex.rs` alone**, run with a
    timeout by `src/run.rs` like `gh` and `git`. `--rex-bin` and
-   `services.switchboard.rexBin` name it. There is no trait: there is one
-   terminal.
+   `services.switchboard.rexBin` name it. Every call names its block with
+   `-b` and the full block ID: without `-b`, `rex` acts on the focused block
+   [1]. There is no trait: there is one terminal.
 
 ### Reports
 
@@ -150,7 +161,9 @@ One JSON line:
   harness's paste markers are removed and trailing whitespace is trimmed. No
   prompt text is reported or stored.
 - `at` is the reporter's clock in milliseconds. The daemon ignores a report
-  older than the last one it applied for that session.
+  older than the last one it applied for that session. Of two reports with
+  the same `at`, the one that closes the gate wins: working or blocked over
+  idle.
 - `blocked` adds `kind`: `permission` or `question`.
 
 How the daemon applies a report:
@@ -158,8 +171,10 @@ How the daemon applies a report:
 - `sessionStarted` and `turnEnded` make the session idle. `turnStarted` and
   `progressed` make it working. `blocked` makes it blocked. `sessionEnded`
   removes the link.
-- A payload the reporter cannot read is reported as `progressed`, so an
-  unreadable event closes the gate and never opens it.
+- A payload the reporter cannot read gives it no session ID. It sends
+  `unreadable` with only `block`, `server`, `pid` and `at`, and the daemon
+  makes the session linked to that block working. An unreadable event closes
+  the gate and never opens it.
 - A report from another block or `pid` replaces the session's link: it was
   resumed in another tab.
 - A block holds one session. A report for another session in the same block
@@ -196,13 +211,17 @@ message is in flight for a tab at a time.
 | Case | Typed? | Answer to the page |
 | --- | --- | --- |
 | No link, or one to another server | No | Handled as `ExternalLiveTui` is today |
-| Check 5 fails | No | The link is dropped, then as the row above |
 | Working or blocked, by report or transcript | No | 409, with which it is |
 | Starts with `/` or `!` | No | 409 `terminalOnly` |
+| Check 5 fails | No | 409, with the part that failed; the link is kept |
 | `rex send` fails | No | 502, with Rex's error |
 | `rex send` times out | Unknown | 504 |
 | Sent, and a matching report arrives | Yes | 204 |
 | Sent, and none arrives in 10 s | Unknown | 504 |
+
+A send to a session that has a link never forks or resumes it over ACP. A
+passing fault in check 5 would otherwise fork the session and mark the tab's
+copy superseded.
 
 A resend under the same message ID answers 204 without typing when the
 matching report arrived late. Otherwise it passes the gate like a new message.
@@ -228,33 +247,36 @@ makes possible, and a commit.
 ### 1. Install Rex and settle the unknowns
 
 No Switchboard code. Install Rex for Mac, record its version and where `rex`
-lives, and answer each question below in a Findings section of this file. A
-harness that fails one is marked unsupported; the gate is not loosened for it.
+lives, and record the result of each check in a Findings section of this
+file. A failed check has the consequence in its row; the gate is not loosened
+to pass it.
 
-1. Does a hook inherit `REX_BLOCK`, and is its parent the harness, in each of
-   the three harnesses?
-2. What do `process` and `modes` return for a shell prompt, each harness idle,
-   working and at a permission prompt, and `claude -p`? Is the foreground
-   `pid` the harness's, and does bracketed paste tell the interface from `-p`?
-3. Does `rex send -b <full block ID>` reach a block from outside Rex, or must
-   the daemon first resolve its Rex session with `target.resolve`?
-4. What does the turn-start hook receive for a one-line message, a multi-line
-   one, a 30 KB one, and ones that start with `/`, `!`, `#` or hold `@path`?
-   This fixes the digest's normalization and the refused first characters.
-5. Which hook fires when a turn is interrupted with Esc in Gemini CLI and
-   Antigravity CLI? Does Antigravity's `Stop` with `fullyIdle: false` leave
-   its composer ready, and is `invocationNum` 0 once in each turn?
-6. Does any installed harness emit OSC 7501?
-7. Does `rex block focus` bring Rex for Mac to that tab, or does it need a
-   client action and Remote Control?
-8. How long does `switchboard --help` take to start? It bounds the reporter.
+| Check | Passes when | If it fails |
+| --- | --- | --- |
+| Hook environment, in each harness | The hook sees `REX_BLOCK`, also under Claude Code's `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, and the reporter's parent is the harness | That harness is unsupported |
+| Hooks from the store | `claude --settings <file>` fires the file's hooks beside the user's own; a linked Gemini extension and a linked Antigravity plugin fire theirs | Build `switchboard hook install` for that harness |
+| Rex restore | After Rex restores a Claude Code tab, its hooks still report | Record the limit: a restored tab has no link until Claude Code is restarted by hand |
+| Foreground process and paste mode | For each harness idle, working and at a permission prompt, `process` gives the reporter's parent as the foreground `pid` and `modes` shows bracketed paste on. For `claude -p` and for a shell prompt, one of the two differs | That harness is unsupported |
+| Addressing a block | From outside Rex, `rex send -b <full ID>` types into that block. With a closed block's ID it exits non-zero and types nowhere | Resolve the block's Rex session with `target.resolve` first. If a closed ID still types somewhere, stop: the mode is not safe |
+| One paste, one prompt | A one-line, a multi-line and a 30 KB message each start one turn, and the digest of the hook's text equals the digest of the text sent | Fix the normalization or cap the size. A harness that splits lines into turns is unsupported |
+| Composer commands | Every first character that changes what Enter does is found, among `/`, `!`, `#` and `@path` | None: the result is the refused list of check 4 |
+| Picker and draft | With a picker open, and with a draft in the composer, a sent message produces no report with its digest | The acknowledgement is wrong. Fix it before Stage 3 |
+| Composer at turn end | A message sent while the turn-end hook still runs becomes the next turn | Stage 5 holds no follow-ups for that harness |
+| After a permission answer | Granting, denying, and denying with feedback are each followed by a `progressed` or `turnEnded` event | Map the event that does follow, or record the stale state as a limit |
+| Interrupts | Esc during a turn fires a `turnEnded` event in Gemini CLI and Antigravity CLI. Antigravity's `invocationNum` is 0 once in each turn, and its composer is ready after a `Stop` with `fullyIdle: false` | That harness is unsupported |
+| Focus | `rex block focus` brings Rex for Mac to the tab | Use a client action with Remote Control, or Stage 4 pastes without focusing |
+| Reporter cost | One report takes under 20 ms at the 95th percentile | Build the reporter as a small second binary |
+
+Also record whether any harness emits OSC 7501, which shows as a record from
+the terminal's `program_status` method. It changes nothing in these stages.
 
 ### 2. Report hook state
 
 - `switchboard hook report <harness>`, `hooks.sock`, `tab-reports/`, and the
   daemon's table of links and readiness (`src/hooks.rs`).
-- `switchboard hook install`, `status` and `remove`, and
-  `services.switchboard.tabHooks`.
+- `services.switchboard.tabHooks` and the hook sources of decision 8.
+  `switchboard hook install`, `status` and `remove` are built only for a
+  harness that Stage 1 found needs them.
 - `ControlMode::TabAttached` and activity from readiness. `deliver_prompt`
   still treats the session as `ExternalLiveTui`: nothing is typed yet.
 
@@ -317,11 +339,12 @@ With a real Rex and Claude Code (`scripts/tab-smoke.sh`):
 In `tests/cli.rs`, with a stand-in `rex` under `bin/` like the stand-in `omp`:
 
 - Each row of the outcomes table, driven through the HTTP API and the
-  reporter.
+  reporter. A refused send to a linked session starts no ACP fork.
 - A report file read at start gives the same link and readiness as the same
   report received on the socket.
-- Seeded property test: `hook install` twice equals once, keeps every entry
-  it did not write, and `hook remove` after it restores the file's content.
+- If `hook install` is built, a seeded property test: twice equals once, it
+  keeps every entry it did not write, and `hook remove` after it restores the
+  file's content.
 - Seeded property test: over any sequence of reports, a session passes
   check 2 only when its last report is `sessionStarted` or `turnEnded`.
 
@@ -352,8 +375,9 @@ Then the repository's full check for the project.
   the harness can exit.
 - **Another Stop hook that continues the turn** leaves a session idle in the
   table while it works, until its next tool call. None is configured today.
-- **A stale blocked state.** Nothing reports the moment a permission is
-  granted. A session shows as waiting until the approved tool finishes.
+- **A stale blocked state.** No documented event reports the moment a
+  permission is granted. A session shows as waiting until the approved tool
+  finishes. Stage 1 checks what follows each answer.
 - **Antigravity** reports no permission prompt and no session end, and no
   start when a conversation is resumed. Its sessions never show as waiting
   from hooks, and a resumed one is linked at its first turn.
@@ -367,7 +391,8 @@ Then the repository's full check for the project.
 
 - Retiring `acp.rs`. Decide after Stage 6, from use.
 - Answering a permission prompt from the page through a `PermissionRequest`
-  hook's decision.
+  hook's decision. It needs no ACP, but that hook runs when Claude Code is
+  about to ask [6], so the terminal's own prompt would wait on the page.
 - Reading the terminal's screen for state (`rex capture`).
 - Following `rex events` to drop links sooner than liveness does.
 - Rex servers on other machines, and other terminals.

@@ -703,6 +703,9 @@ therefore separates two planes:
      queued-message visibility, and approval/`ask` cards. Live external TUIs in
      other harnesses are readable live and offer 1-click `Fork via ACP` (or
      `Resume via ACP` once closed).
+   - **Rex tabs (planned)**: typing into a session's Rex tab, gated by the
+     harness's own hooks, is planned in
+     [`switchboard-rex-mode.md`](switchboard-rex-mode.md).
 
 Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
 `gemini:<id>`, `codex:<id>`, `pi:<id>`).
