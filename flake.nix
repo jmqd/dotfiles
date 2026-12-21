@@ -83,6 +83,7 @@
         "hex-cli"
         "orbstack"
         "raycast"
+        "rex"
         "spotify"
         "whatsapp-for-mac"
         "wispr-flow"
@@ -172,6 +173,8 @@
           gemini-cli = pkgs.callPackage ./pkgs/gemini-cli { };
 
           codex-desktop = unfreePkgs.callPackage ./pkgs/codex-desktop { };
+
+          rex = unfreePkgs.callPackage ./pkgs/rex { };
 
           wispr-flow = unfreePkgs.callPackage ./pkgs/wispr-flow { };
 
@@ -828,6 +831,7 @@
             codex-desktop = codexDesktopPkg;
             gemini = local.gemini;
             hex-cli = local.hex-cli;
+            rex = local.rex;
             spotify = local.spotify;
             whatsapp = local.whatsapp;
             wispr-flow = wisprFlowPkg;
@@ -869,6 +873,7 @@
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
             codex-desktop = codexDesktopPkg;
+            rex = local.rex;
             wispr-flow = wisprFlowPkg;
           };
 

@@ -193,6 +193,7 @@ in
     ./raycast.nix
     ./tailscale.nix
     ./retired-apps.nix
+    ./rex.nix
     ./wispr-flow.nix
     ./xcode.nix
   ];

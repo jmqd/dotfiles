@@ -194,6 +194,20 @@ pub const PINS: &[Pin] = &[
         }),
     },
     Pin {
+        name: "rex",
+        kind: Kind::Managed(Managed {
+            upstream: Upstream::Sparkle {
+                feeds: &[(
+                    "aarch64-darwin",
+                    "https://blob.superlogical.com/public/rex-app/stable/appcast.xml",
+                )],
+                version: SparkleVersion::ShortVersionString,
+            },
+            artifact: Artifact::File,
+            flake_attr: Some("rex"),
+        }),
+    },
+    Pin {
         name: "spotify",
         kind: Kind::Managed(Managed {
             upstream: Upstream::UnversionedDmg {

@@ -1,0 +1,9 @@
+{
+  "version": "1.0.1",
+  "sources": {
+    "aarch64-darwin": {
+      "url": "https://blob.superlogical.com/public/rex-app/stable/Rex-1.0.1-2429.dmg",
+      "hash": "sha256-5WWGNllGURn83C4hlQsKJSRF2Il62rI+CQrVJ9HIDKM="
+    }
+  }
+}

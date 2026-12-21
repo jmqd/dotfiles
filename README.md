@@ -774,8 +774,8 @@ flow pin bump
 ```
 
 Managed pins: Antigravity CLI, Claude Code, Codex desktop, Gemini, Gemini CLI,
-Hex CLI, OMP, Spotify, Tailscale, WhatsApp, Wispr Flow and xcodes. Gemini's and
-Spotify's URLs are unversioned, so checking them downloads the DMG and reads
+Hex CLI, OMP, Rex, Spotify, Tailscale, WhatsApp, Wispr Flow and xcodes. Gemini's
+and Spotify's URLs are unversioned, so checking them downloads the DMG and reads
 the version from its `Info.plist`. A release whose artifact changes without a
 new version fails instead of moving the pin. `notion-cli`, `oracle`, and
 `voxtype` are reported but need lock-file work, so `flow pin` prints the manual
@@ -972,6 +972,18 @@ independent of `flake.lock`; `nix flake update` alone does not advance it.
 Activation restores the exact pin, including replacing a newer installed version
 with an older pin. Disable automatic app updates in Tailscale's settings to avoid
 competing with Nix; otherwise the next switch restores the pinned version.
+
+## rex on macOS
+
+`pkgs/rex` pins Rex for Mac's signed DMG for Apple Silicon. The normal
+`hm-switch` copies the app to `~/Applications/Home Manager Apps/Rex.app` and
+puts `rex` on `PATH`. `rex` runs the CLI inside that copy, so it matches the
+installed app, which runs the Rex server.
+
+Rex also updates itself in place. A switch replaces the app only when the
+pinned package changes, and then installs the pin even over a newer version.
+
+For updates, run `flow pin bump rex` (see [Pinned binaries](#pinned-binaries)).
 
 ## wispr flow on macOS
 
