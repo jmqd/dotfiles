@@ -15,7 +15,7 @@ use crate::actions;
 use crate::artifact::{self, ArtifactView};
 use crate::bridge::Bridge;
 use crate::discover::{self, Head, Root, SessionFile};
-use crate::github::{self, CiState, Resolution, ReviewDecision, SourceKind, State};
+use crate::github::{self, CiState, RecordKind, Resolution, ReviewDecision, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
@@ -1671,7 +1671,7 @@ impl Engine {
                 if matches!(
                     res,
                     Resolution::Resolved(s)
-                        if s.kind == SourceKind::PullRequest
+                        if s.kind == RecordKind::PullRequest
                             && matches!(s.state, Some(State::Open | State::Draft))
                 ) {
                     *fetched_at = 0;
@@ -2346,7 +2346,7 @@ impl Engine {
             }
             match self.resolutions.get(key) {
                 Some((_, Resolution::Resolved(source))) => {
-                    source.kind == SourceKind::PullRequest
+                    source.kind == RecordKind::PullRequest
                         && matches!(source.state, Some(State::Open | State::Draft) | None)
                 }
                 _ => hints.get(key).copied().or(edge_hint) == Some(KindHint::PullRequest),
@@ -3684,7 +3684,7 @@ impl Engine {
                         || (has_untargeted_pr_watch
                             && matches!(
                                 resolution,
-                                Resolution::Resolved(s) if s.kind == SourceKind::PullRequest
+                                Resolution::Resolved(s) if s.kind == RecordKind::PullRequest
                             ));
                     let ttl = match resolution {
                         Resolution::Unresolved { .. } => UNRESOLVED_TTL,
@@ -3990,13 +3990,13 @@ impl Engine {
             _ => None,
         };
         let kind = match (key, source.map(|s| s.kind), hint) {
-            (_, Some(SourceKind::PullRequest), _)
+            (_, Some(RecordKind::PullRequest), _)
             | (ObjectKey::GitHub { .. }, None, Some(KindHint::PullRequest)) => {
                 ObjectKind::PullRequest
             }
-            (_, Some(SourceKind::Issue), _)
+            (_, Some(RecordKind::Issue), _)
             | (ObjectKey::GitHub { .. }, None, Some(KindHint::Issue)) => ObjectKind::Issue,
-            (ObjectKey::Commit { .. }, _, _) | (_, Some(SourceKind::Commit), _) => {
+            (ObjectKey::Commit { .. }, _, _) | (_, Some(RecordKind::Commit), _) => {
                 ObjectKind::Commit
             }
             (ObjectKey::GitHub { .. }, None, None) => ObjectKind::IssueOrPullRequest,

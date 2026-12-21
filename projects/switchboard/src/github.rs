@@ -15,7 +15,7 @@ use crate::run::run;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum SourceKind {
+pub enum RecordKind {
     PullRequest,
     Issue,
     Commit,
@@ -49,8 +49,8 @@ pub enum ReviewDecision {
 /// What GitHub says about an object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Source {
-    pub kind: SourceKind,
+pub struct Record {
+    pub kind: RecordKind,
     pub title: String,
     /// Absent for commits.
     pub state: Option<State>,
@@ -80,16 +80,16 @@ pub struct Source {
     pub record: Value,
 }
 
-/// Every build copies the resolutions of the objects it shows; a source,
+/// Every build copies the resolutions of the objects it shows; a record,
 /// with the GraphQL node it came from, is shared rather than copied.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Resolution {
-    Resolved(Arc<Source>),
+    Resolved(Arc<Record>),
     Unresolved { reason: String },
 }
 
-pub type BranchLookup = ((String, String), Option<(ObjectKey, Source)>);
+pub type BranchLookup = ((String, String), Option<(ObjectKey, Record)>);
 
 /// Combined outcome of one batched GraphQL request.
 pub struct BatchResult {
@@ -97,10 +97,10 @@ pub struct BatchResult {
     pub branches: Vec<BranchLookup>,
     /// Open PRs discovered via `author:@me` when `discover_prs` is enabled and
     /// the search succeeded; `None` when not requested or the search errored.
-    pub authored_prs: Option<Vec<(ObjectKey, Source)>>,
+    pub authored_prs: Option<Vec<(ObjectKey, Record)>>,
     /// Open PRs discovered via `review-requested:@me` when `discover_prs` is
     /// enabled and the search succeeded; `None` when not requested or errored.
-    pub review_requested_prs: Option<Vec<(ObjectKey, Source)>>,
+    pub review_requested_prs: Option<Vec<(ObjectKey, Record)>>,
 }
 
 /// Items (objects + branch queries) per GraphQL request.
@@ -402,8 +402,8 @@ pub async fn resolve_batch(
                                 reason: "repository not found or not accessible".into(),
                             },
                         ));
-                    } else if let Some(src) = source(&repository[alias]) {
-                        objects.push(((*key).clone(), Resolution::Resolved(Arc::new(src))));
+                    } else if let Some(rec) = parse_record(&repository[alias]) {
+                        objects.push(((*key).clone(), Resolution::Resolved(Arc::new(rec))));
                     } else if non_not_found_error(&errors, &[repo_alias.as_str(), alias.as_str()])
                         .is_none()
                     {
@@ -437,24 +437,24 @@ pub async fn resolve_batch(
                         .iter()
                         .enumerate()
                         .filter_map(|(idx, node)| {
-                            let src = source(node)?;
+                            let rec = parse_record(node)?;
                             let number = node["number"].as_u64()?;
-                            Some((idx, number, src))
+                            Some((idx, number, rec))
                         })
-                        .max_by_key(|(idx, _, src)| {
+                        .max_by_key(|(idx, _, rec)| {
                             (
-                                matches!(src.state, Some(State::Open | State::Draft)),
+                                matches!(rec.state, Some(State::Open | State::Draft)),
                                 std::cmp::Reverse(*idx),
                             )
                         })
-                        .map(|(_, number, src)| (number, src));
-                    let found = chosen.map(|(number, src)| {
+                        .map(|(_, number, rec)| (number, rec));
+                    let found = chosen.map(|(number, rec)| {
                         (
                             ObjectKey::GitHub {
                                 repo: (*repo).to_owned(),
                                 number,
                             },
-                            src,
+                            rec,
                         )
                     });
                     branch_out.push((((*repo).to_owned(), (*branch).to_owned()), found));
@@ -479,11 +479,11 @@ pub async fn resolve_batch(
     })
 }
 
-fn parse_search_prs(conn: &Value) -> Option<Vec<(ObjectKey, Source)>> {
+fn parse_search_prs(conn: &Value) -> Option<Vec<(ObjectKey, Record)>> {
     let nodes = conn["nodes"].as_array()?;
     let mut out = Vec::new();
     for node in nodes {
-        let Some(src) = source(node) else {
+        let Some(rec) = parse_record(node) else {
             continue;
         };
         let Some(number) = node["number"].as_u64() else {
@@ -492,11 +492,13 @@ fn parse_search_prs(conn: &Value) -> Option<Vec<(ObjectKey, Source)>> {
         let repo = node["repository"]["nameWithOwner"]
             .as_str()
             .map(str::to_ascii_lowercase)
-            .or_else(|| repo_from_github_url(&src.url));
+            .or_else(|| repo_from_github_url(&rec.url));
+
         let Some(repo) = repo else {
             continue;
         };
-        out.push((ObjectKey::GitHub { repo, number }, src));
+
+        out.push((ObjectKey::GitHub { repo, number }, rec));
     }
 
     Some(out)
@@ -515,7 +517,7 @@ fn repo_from_github_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}").to_ascii_lowercase())
 }
 
-fn source(node: &Value) -> Option<Source> {
+fn parse_record(node: &Value) -> Option<Record> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let login = text(&node["author"]["login"]);
     match node["__typename"].as_str()? {
@@ -541,8 +543,9 @@ fn source(node: &Value) -> Option<Source> {
             let ci_state = parse_ci(node, &url, &mut anchors);
             let unresolved_threads = parse_review_threads(node, &mut anchors);
             let closing_issues = parse_closing_issues(node);
-            Some(Source {
-                kind: SourceKind::PullRequest,
+
+            Some(Record {
+                kind: RecordKind::PullRequest,
                 title: text(&node["title"])?,
                 state: Some(state),
                 url,
@@ -565,8 +568,9 @@ fn source(node: &Value) -> Option<Source> {
                 "OPEN" => State::Open,
                 _ => State::Closed,
             };
-            Some(Source {
-                kind: SourceKind::Issue,
+
+            Some(Record {
+                kind: RecordKind::Issue,
                 title: text(&node["title"])?,
                 state: Some(state),
                 url: text(&node["url"])?,
@@ -584,8 +588,8 @@ fn source(node: &Value) -> Option<Source> {
                 record: node.clone(),
             })
         }
-        "Commit" => Some(Source {
-            kind: SourceKind::Commit,
+        "Commit" => Some(Record {
+            kind: RecordKind::Commit,
             title: text(&node["messageHeadline"])?,
             state: None,
             url: text(&node["url"])?,
@@ -828,7 +832,7 @@ mod tests {
                 }]
             }
         });
-        let parsed = source(&pr).unwrap();
+        let parsed = parse_record(&pr).unwrap();
         assert_eq!(parsed.ci_state, Some(CiState::Failure));
         assert_eq!(
             parsed.review_decision,
