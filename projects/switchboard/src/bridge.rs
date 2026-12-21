@@ -32,6 +32,7 @@ use crate::acp::DeliveryMode;
 use crate::control::{
     CommandInfo, Control, MAX_MAGIC_WORDS, MagicWord, ThinkingLevel, commands_from,
 };
+use crate::object::is_valid_id;
 
 const SOCKET: &str = "extension.sock";
 /// Longest frame a session may send.
@@ -508,7 +509,7 @@ impl Bridge {
                 thinking,
                 modes,
             } => {
-                if !valid_id(&session) {
+                if !is_valid_id(&session) {
                     return false;
                 }
 
@@ -629,14 +630,6 @@ impl Bridge {
     }
 }
 
-/// Session and message ids name files and travel in URLs and frames.
-pub fn valid_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
-}
-
 /// Forwards each frame read from a session; ends, closing `frames`, at the
 /// first line that is too long or is not a frame, and says which in the log.
 async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
@@ -669,21 +662,6 @@ async fn read_frames(read: OwnedReadHalf, frames: mpsc::Sender<Frame>) {
 
         if frames.send(frame).await.is_err() {
             return;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_session_id_is_a_short_name_without_path_or_markup_characters() {
-        assert!(valid_id("01a23f91-8379-7408-bf0d-68035ac89916"));
-        assert!(valid_id("claude:01a23f91-8379-7408-bf0d-68035ac89916"));
-
-        for bad in ["", "a/b", "..", "a b", "<x>", &"a".repeat(129)] {
-            assert!(!valid_id(bad), "{bad:?}");
         }
     }
 }

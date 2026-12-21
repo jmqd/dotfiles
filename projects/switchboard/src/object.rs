@@ -239,6 +239,15 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Session, entry, project, workstream, watch, and message ids name files and
+/// travel in URLs and frames.
+pub fn is_valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
+}
+
 /// `12 Mar 10:42` in UTC.
 pub(crate) fn utc_day_minute(unix_seconds: i64) -> String {
     const MONTHS: [&str; 12] = [
@@ -340,5 +349,15 @@ mod tests {
             key.url().as_deref(),
             Some("https://acme.slack.com/archives/C0123ABCD/p1773312120000200")
         );
+    }
+
+    #[test]
+    fn a_valid_id_is_a_short_name_without_path_or_markup_characters() {
+        assert!(is_valid_id("01a23f91-8379-7408-bf0d-68035ac89916"));
+        assert!(is_valid_id("claude:01a23f91-8379-7408-bf0d-68035ac89916"));
+
+        for bad in ["", "a/b", "..", "a b", "<x>", &"a".repeat(129)] {
+            assert!(!is_valid_id(bad), "{bad:?}");
+        }
     }
 }

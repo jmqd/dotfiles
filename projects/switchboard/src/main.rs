@@ -957,7 +957,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn require_valid_id(id: &str, label: &str) -> Result<(), String> {
-    if !bridge::valid_id(id) {
+    if !object::is_valid_id(id) {
         return Err(format!("malformed {label}"));
     }
     Ok(())

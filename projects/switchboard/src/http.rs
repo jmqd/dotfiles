@@ -33,7 +33,7 @@ use crate::acp::{AcpHub, AutoFork, DeliveryMode, PromptError, ResumeError, WorkD
 use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
-use crate::bridge::{self, Action, Bridge, CommandError};
+use crate::bridge::{Action, Bridge, CommandError};
 use crate::catalog::{CommandProbe, ProbeFailed};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
 use crate::engine::{SessionView, Snapshot};
@@ -42,7 +42,7 @@ use crate::intent::{self, IntentParse};
 use crate::keymap::KeymapConfig;
 use crate::leverage;
 use crate::llm;
-use crate::object::EdgeKind;
+use crate::object::{self, EdgeKind};
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
 };
@@ -765,7 +765,7 @@ async fn session_entry(
     Path((id, entry_id)): Path<(String, String)>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
-    if !bridge::valid_id(&entry_id) {
+    if !object::is_valid_id(&entry_id) {
         return failure(StatusCode::BAD_REQUEST, "malformed entry id");
     }
     let Some((harness, path)) = shared
@@ -919,7 +919,7 @@ async fn delete_watch_http(
     State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    if !bridge::valid_id(&id) {
+    if !object::is_valid_id(&id) {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
     run_mutation(&shared, Mutation::DeleteWatch { id }).await
@@ -934,12 +934,12 @@ async fn create_watch_action(
     evaluate_now: bool,
 ) -> Response {
     if let Some(ref wid) = id
-        && !bridge::valid_id(wid)
+        && !object::is_valid_id(wid)
     {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
 
-    if !bridge::valid_id(&session) {
+    if !object::is_valid_id(&session) {
         return failure(StatusCode::BAD_REQUEST, "malformed session id");
     }
     if text.trim().is_empty() {
@@ -992,7 +992,7 @@ async fn update_watch_action(
     text: Option<String>,
     evaluate_now: bool,
 ) -> Response {
-    if !bridge::valid_id(&id) {
+    if !object::is_valid_id(&id) {
         return failure(StatusCode::BAD_REQUEST, "malformed watch id");
     }
     let snap = shared.live();
@@ -1140,7 +1140,11 @@ async fn prompt(
         );
     }
 
-    if body.id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
+    if body
+        .id
+        .as_deref()
+        .is_some_and(|id| !object::is_valid_id(id))
+    {
         return failure(StatusCode::BAD_REQUEST, "malformed message id");
     }
     let live = shared.live();
@@ -1196,7 +1200,7 @@ async fn session_control(
 ) -> Response {
     let control_id = match body.get("id") {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(given)) if bridge::valid_id(given) => Some(given.clone()),
+        Some(serde_json::Value::String(given)) if object::is_valid_id(given) => Some(given.clone()),
         Some(_) => return failure(StatusCode::BAD_REQUEST, "malformed control id"),
     };
     match serde_json::from_value::<Control>(body) {
@@ -2544,7 +2548,7 @@ async fn run_transform_action(
 ) -> Response {
     if let Some(ref sid) = session
         && !sid.is_empty()
-        && !bridge::valid_id(sid)
+        && !object::is_valid_id(sid)
     {
         return failure(StatusCode::BAD_REQUEST, "malformed session id");
     }
@@ -2605,7 +2609,7 @@ async fn dispatch_action(
             target,
             note,
         } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             if let Err(why) = actions::parse_pin_target(&target) {
@@ -2622,25 +2626,26 @@ async fn dispatch_action(
             .await
         }
         DaemonAction::UnpinObject { session, object } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             run_mutation(&shared, Mutation::UnpinObject { session, object }).await
         }
         DaemonAction::MuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| bridge::valid_id(s)) || sessions[0] == sessions[1] {
+            if !sessions.iter().all(|s| object::is_valid_id(s)) || sessions[0] == sessions[1] {
                 return failure(StatusCode::BAD_REQUEST, "expected two distinct session ids");
             }
             run_mutation(&shared, Mutation::MuteOverlap { sessions }).await
         }
         DaemonAction::UnmuteOverlap { sessions } => {
-            if !sessions.iter().all(|s| bridge::valid_id(s)) {
+            if !sessions.iter().all(|s| object::is_valid_id(s)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             run_mutation(&shared, Mutation::UnmuteOverlap { sessions }).await
         }
         DaemonAction::MarkSuperseded { donor, survivor } => {
-            if !bridge::valid_id(&donor) || !bridge::valid_id(&survivor) || donor == survivor {
+            if !object::is_valid_id(&donor) || !object::is_valid_id(&survivor) || donor == survivor
+            {
                 return failure(
                     StatusCode::BAD_REQUEST,
                     "expected distinct donor and survivor ids",
@@ -2649,7 +2654,7 @@ async fn dispatch_action(
             run_mutation(&shared, Mutation::MarkSuperseded { donor, survivor }).await
         }
         DaemonAction::UnmarkSuperseded { donor } => {
-            if !bridge::valid_id(&donor) {
+            if !object::is_valid_id(&donor) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             shared.acp.clear_auto_fork(&donor);
@@ -2688,7 +2693,7 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             if text.trim().is_empty() || text.chars().count() > PROMPT_CHARS {
@@ -2698,7 +2703,7 @@ async fn dispatch_action(
                 );
             }
 
-            if id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
+            if id.as_deref().is_some_and(|id| !object::is_valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
             dispatch_session_prompt(&shared, session, text, id, deliver_as.unwrap_or_default())
@@ -2835,7 +2840,7 @@ async fn dispatch_action(
             }
         }
         DaemonAction::AcpResume { session, cwd } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             let (harness, known_cwd) = lookup_session_meta(&shared, &session)
@@ -2857,7 +2862,7 @@ async fn dispatch_action(
             cwd,
             prompt,
         } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             let (harness, known_cwd) = lookup_session_meta(&shared, &session)
@@ -2886,7 +2891,7 @@ async fn dispatch_action(
             request_id,
             option_id,
         } => {
-            if !bridge::valid_id(&session)
+            if !object::is_valid_id(&session)
                 || request_id.trim().is_empty()
                 || option_id.trim().is_empty()
             {
@@ -2908,11 +2913,11 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
 
-            if id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
+            if id.as_deref().is_some_and(|id| !object::is_valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
             // Without a plan the review is of the session's own commits.
@@ -2930,7 +2935,7 @@ async fn dispatch_action(
             plan,
             again,
         } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             let stated = plan.map(|plan| *plan).unwrap_or_default();
@@ -2947,11 +2952,11 @@ async fn dispatch_action(
             id,
             deliver_as,
         } => {
-            if !bridge::valid_id(&session) {
+            if !object::is_valid_id(&session) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
 
-            if id.as_deref().is_some_and(|id| !bridge::valid_id(id)) {
+            if id.as_deref().is_some_and(|id| !object::is_valid_id(id)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed message id");
             }
             // Without a plan the review is of the session's own commits.
@@ -2976,14 +2981,14 @@ async fn dispatch_action(
         }
         DaemonAction::UpsertProject { id, name, hue } => {
             if let Some(ref pid) = id
-                && !bridge::valid_id(pid)
+                && !object::is_valid_id(pid)
             {
                 return failure(StatusCode::BAD_REQUEST, "malformed project id");
             }
             run_mutation(&shared, Mutation::UpsertProject { id, name, hue }).await
         }
         DaemonAction::DeleteProject { id } => {
-            if !bridge::valid_id(&id) {
+            if !object::is_valid_id(&id) {
                 return failure(StatusCode::BAD_REQUEST, "malformed project id");
             }
             run_mutation(&shared, Mutation::DeleteProject { id }).await
@@ -2997,7 +3002,7 @@ async fn dispatch_action(
             decisions,
         } => {
             if let Some(ref wid) = id
-                && !bridge::valid_id(wid)
+                && !object::is_valid_id(wid)
             {
                 return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
             }
@@ -3015,7 +3020,7 @@ async fn dispatch_action(
             .await
         }
         DaemonAction::DeleteWorkstream { id } => {
-            if !bridge::valid_id(&id) {
+            if !object::is_valid_id(&id) {
                 return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
             }
             run_mutation(&shared, Mutation::DeleteWorkstream { id }).await
@@ -3029,12 +3034,12 @@ async fn dispatch_action(
                 sessions.push(s);
             }
 
-            if sessions.is_empty() || !sessions.iter().all(|s| bridge::valid_id(s)) {
+            if sessions.is_empty() || !sessions.iter().all(|s| object::is_valid_id(s)) {
                 return failure(StatusCode::BAD_REQUEST, "malformed session id");
             }
             if let Some(ref wid) = workstream_id
                 && !wid.is_empty()
-                && !bridge::valid_id(wid)
+                && !object::is_valid_id(wid)
             {
                 return failure(StatusCode::BAD_REQUEST, "malformed workstream id");
             }
@@ -3079,7 +3084,7 @@ async fn dispatch_action(
             evaluate_now,
         } => update_watch_action(&shared, id, status, repeat, text, evaluate_now).await,
         DaemonAction::DeleteWatch { id } => {
-            if !bridge::valid_id(&id) {
+            if !object::is_valid_id(&id) {
                 return failure(StatusCode::BAD_REQUEST, "malformed watch id");
             }
             run_mutation(&shared, Mutation::DeleteWatch { id }).await
@@ -3097,7 +3102,7 @@ async fn dispatch_action(
         } => {
             if sessions.is_empty()
                 || sessions.len() > 50
-                || !sessions.iter().all(|s| bridge::valid_id(s))
+                || !sessions.iter().all(|s| object::is_valid_id(s))
             {
                 return failure(
                     StatusCode::BAD_REQUEST,
@@ -3198,7 +3203,7 @@ async fn dispatch_action(
         DaemonAction::BatchCloseAcp { sessions } => {
             if sessions.is_empty()
                 || sessions.len() > 50
-                || !sessions.iter().all(|s| bridge::valid_id(s))
+                || !sessions.iter().all(|s| object::is_valid_id(s))
             {
                 return failure(
                     StatusCode::BAD_REQUEST,
