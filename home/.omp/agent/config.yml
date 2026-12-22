@@ -4,19 +4,19 @@ theme:
 # Match omp's CURRENT_SETUP_VERSION; a lower value makes omp write this
 # read-only file at startup to record the setup wizard as complete.
 setupVersion: 3
-# Claude Opus 5.5 is the default across every OMP role.
+# Claude Opus 5.6 is the default across every OMP role.
 modelRoles:
   # Startup uses medium reasoning.
-  default: anthropic/claude-opus-5-5:medium
+  default: anthropic/claude-opus-5-6:medium
 
   # Planning and full-agent work use high reasoning.
-  slow: anthropic/claude-opus-5-5:high
-  advisor: anthropic/claude-opus-5-5:high
-  plan: anthropic/claude-opus-5-5:high
-  task: anthropic/claude-opus-5-5:high
+  slow: anthropic/claude-opus-5-6:high
+  advisor: anthropic/claude-opus-5-6:high
+  plan: anthropic/claude-opus-5-6:high
+  task: anthropic/claude-opus-5-6:high
 
   # The lightweight role also uses medium reasoning.
-  smol: anthropic/claude-opus-5-5:medium
+  smol: anthropic/claude-opus-5-6:medium
 advisor:
   enabled: true
   syncBacklog: "1"

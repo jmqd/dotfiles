@@ -234,7 +234,7 @@ struct Common {
     #[arg(
         long,
         global = true,
-        default_value = "anthropic/claude-opus-5-5:low",
+        default_value = "anthropic/claude-opus-5-6:low",
         help_heading = "Model & Review",
         hide_short_help = true
     )]

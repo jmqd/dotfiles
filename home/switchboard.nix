@@ -12,7 +12,7 @@
     # for a reading. `review.auto = true` would also have a session's own
     # branch read once it goes quiet: each reading is a call to both.
     review.models = [
-      "anthropic/claude-opus-5-5:medium"
+      "anthropic/claude-opus-5-6:medium"
       "antigravity-cli/gemini-4-neon:medium"
     ];
   };

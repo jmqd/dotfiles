@@ -212,7 +212,7 @@ in
     };
     model = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = "anthropic/claude-opus-5-5:low";
+      default = "anthropic/claude-opus-5-6:low";
       description = ''
         Model that names and summarizes sessions, groups them, and infers Slack
         threads from pasted text. Null turns model use off.
@@ -243,7 +243,7 @@ in
         type = lib.types.listOf lib.types.str;
         default = [ ];
         example = [
-          "anthropic/claude-opus-5-5:medium"
+          "anthropic/claude-opus-5-6:medium"
           "antigravity-cli/gemini-4-neon:medium"
         ];
         description = ''

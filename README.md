@@ -450,7 +450,7 @@ with no link from chat text pasted into a prompt. A name, a group or a
 thread it produced is marked `inferred` on the page, and a reply of the
 wrong shape is dropped rather than guessed at. Replies are stored, so a
 question is asked again only when its inputs change. The default is Opus
-5.5 at low reasoning
+5.6 at low reasoning
 (`services.switchboard.model`; `null` or `--no-llm` turns model use off).
 The Slack rules are untested against real threads.
 

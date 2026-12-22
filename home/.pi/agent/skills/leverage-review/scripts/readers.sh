@@ -8,7 +8,7 @@
 # temporary directory, named on stderr.
 set -u
 
-DEFAULT_MODELS="anthropic/claude-opus-5-5:medium,antigravity-cli/gemini-4-neon:medium"
+DEFAULT_MODELS="anthropic/claude-opus-5-6:medium,antigravity-cli/gemini-4-neon:medium"
 DEFAULT_LIMIT="10m"
 # Past this many bytes a change is too large to judge whole.
 MAX_CHANGE_BYTES=600000
