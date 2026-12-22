@@ -180,7 +180,7 @@ pub struct Report {
 /// What a reader came to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub enum Said {
+pub enum ReaderReply {
     /// Its map and its queue, in its own words.
     Answered {
         reply: String,
@@ -197,7 +197,7 @@ pub struct Reader {
     /// How long it took.
     pub seconds: u64,
     #[serde(flatten)]
-    pub said: Said,
+    pub said: ReaderReply,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,7 +520,7 @@ fn reader_prompt(brief: &str, change: &Change) -> String {
 /// The brief asks for a queue section, so a reply without one is no answer:
 /// omp prints why its provider refused (which may itself mention a request
 /// queue), or that its time ran out, where the answer would be.
-fn answered(reply: &str) -> Said {
+fn answered(reply: &str) -> ReaderReply {
     let has_queue = reply.lines().any(|line| {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -531,12 +531,13 @@ fn answered(reply: &str) -> Said {
     });
 
     if has_queue {
-        return Said::Answered {
+        return ReaderReply::Answered {
             reply: reply.trim().to_owned(),
         };
     }
     let first = reply.lines().map(str::trim).find(|line| !line.is_empty());
-    Said::Failed {
+
+    ReaderReply::Failed {
         why: first.map_or_else(|| "it gave no answer".to_owned(), |line| clip(line, 200)),
     }
 }
@@ -596,7 +597,7 @@ fn editor_prompt(brief: &str, readers: &[Reader], earlier: &[Answered]) -> Strin
         brief.trim()
     ));
     for (at, reader) in readers.iter().enumerate() {
-        if let Said::Answered { reply } = &reader.said {
+        if let ReaderReply::Answered { reply } = &reader.said {
             prompt.push_str(&format!(
                 "\n# Reader {} ({})\n\n{}\n",
                 at + 1,
@@ -806,7 +807,7 @@ fn report(reply: &str, readers: &[Reader]) -> Option<Report> {
                     matches!(
                         readers.get(*at),
                         Some(Reader {
-                            said: Said::Answered { .. },
+                            said: ReaderReply::Answered { .. },
                             ..
                         })
                     )
@@ -883,14 +884,14 @@ impl Readers {
                 let started = Instant::now();
                 let said = match llm::read(&runner, &prompt, &repository, READER_LIMIT).await {
                     Ok(reply) => answered(&reply),
-                    Err(why) => Said::Failed { why },
+                    Err(why) => ReaderReply::Failed { why },
                 };
 
                 (idx, started.elapsed().as_secs(), said)
             });
         }
 
-        let mut slots: Vec<Option<(u64, Said)>> = vec![None; self.models.len()];
+        let mut slots: Vec<Option<(u64, ReaderReply)>> = vec![None; self.models.len()];
 
         while let Some(res) = set.join_next().await {
             if let Ok((idx, seconds, said)) = res
@@ -908,7 +909,7 @@ impl Readers {
                 let (seconds, said) = slot.unwrap_or_else(|| {
                     (
                         0,
-                        Said::Failed {
+                        ReaderReply::Failed {
                             why: "the reader stopped before it answered".to_owned(),
                         },
                     )
@@ -923,7 +924,7 @@ impl Readers {
             .collect();
         let editors: Vec<&Reader> = readers
             .iter()
-            .filter(|reader| matches!(reader.said, Said::Answered { .. }))
+            .filter(|reader| matches!(reader.said, ReaderReply::Answered { .. }))
             .collect();
 
         if editors.is_empty() {
@@ -974,13 +975,16 @@ mod tests {
     fn answered_requires_queue_structure_and_place_parses_ranges_and_null_strings() {
         assert!(matches!(
             answered("HTTP 429: request queue full, retry later"),
-            Said::Failed { .. }
+            ReaderReply::Failed { .. }
         ));
         assert!(matches!(
             answered("## Queue\n1. Foo"),
-            Said::Answered { .. }
+            ReaderReply::Answered { .. }
         ));
-        assert!(matches!(answered("Queue: none."), Said::Answered { .. }));
+        assert!(matches!(
+            answered("Queue: none."),
+            ReaderReply::Answered { .. }
+        ));
 
         assert_eq!(place(Some("none".into()), &json!(12)), None);
         assert_eq!(
@@ -999,7 +1003,7 @@ mod tests {
         let readers = vec![Reader {
             model: "m1".into(),
             seconds: 1,
-            said: Said::Answered {
+            said: ReaderReply::Answered {
                 reply: "## Queue\n".into(),
             },
         }];

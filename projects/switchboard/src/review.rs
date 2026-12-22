@@ -380,7 +380,7 @@ impl Unavailable {
 /// What was last said of a block, when it was not an approval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Said {
+pub struct BlockVerdict {
     pub verdict: Verdict,
     pub note: Option<String>,
     /// Seconds since 1970.
@@ -409,7 +409,7 @@ pub struct BlockView {
     pub text: String,
     /// `text` is only the start of the block.
     pub cut: bool,
-    pub said: Option<Said>,
+    pub said: Option<BlockVerdict>,
     /// Present in a focused pass.
     pub reading: Option<ReadEstimate>,
 }
@@ -1031,7 +1031,7 @@ struct WireRecord {
 struct Heard {
     path: String,
     change: Change,
-    said: Said,
+    said: BlockVerdict,
 }
 
 /// What was last said in review of each block, by the block's hash. `log`
@@ -1050,7 +1050,7 @@ fn last_said(log: &str) -> Result<HashMap<String, Vec<Heard>>, serde_json::Error
             Some(_) => Change::Deleted,
             None => Change::Content,
         };
-        let said = Said {
+        let said = BlockVerdict {
             verdict: record.verdict,
             note: record.note.filter(|note| !note.trim().is_empty()),
             at: record.timestamp,
@@ -1808,7 +1808,7 @@ mod tests {
         assert_eq!(queue.files.len(), 1);
         let blocks = &queue.files[0].blocks;
         assert_eq!(blocks.len(), 3);
-        let expected = Some(Said {
+        let expected = Some(BlockVerdict {
             verdict: Verdict::Rejected,
             note: Some("fix duplicated guard".into()),
             at: 1_700_000_000,

@@ -18,7 +18,8 @@ use serde::Serialize;
 
 use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
 use crate::leverage::{
-    self, Answer, Answered, Fruitless, LeverageRun, Outcome, Readers, Record, ReviewTarget, Said,
+    self, Answer, Answered, Fruitless, LeverageRun, Outcome, ReaderReply, Readers, Record,
+    ReviewTarget,
 };
 use crate::review::{self, BlockCount, CountOutcome, Reviewed, Tools};
 use crate::store::{self, Store};
@@ -628,8 +629,8 @@ impl ReviewQueue {
                     .readers
                     .iter()
                     .filter_map(|reader| match &reader.said {
-                        Said::Failed { why } => Some(format!("{}: {why}", reader.model)),
-                        Said::Answered { .. } => None,
+                        ReaderReply::Failed { why } => Some(format!("{}: {why}", reader.model)),
+                        ReaderReply::Answered { .. } => None,
                     })
                     .collect();
                 let why = match lost.as_slice() {
