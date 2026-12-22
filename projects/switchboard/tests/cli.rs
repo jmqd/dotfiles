@@ -3800,9 +3800,20 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
             server.post("/api/actions", json!({"type": "openUrl", "url": forbidden}));
         assert_eq!(status, 400, "{forbidden}: {err}");
     }
-    let opened = fs::read_to_string(&open_log).unwrap();
+    // The daemon answers once an opener has run for two seconds, without
+    // waiting for it to finish, so a slow one may still be writing, and two
+    // may finish out of order.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut opened = loop {
+        let log = fs::read_to_string(&open_log).unwrap_or_default();
+        if log.lines().count() >= 2 || std::time::Instant::now() >= deadline {
+            break log.lines().map(str::to_owned).collect::<Vec<_>>();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    opened.sort();
     assert_eq!(
-        opened.lines().collect::<Vec<_>>(),
+        opened,
         [
             "https://github.com/acme/widgets/pull/55",
             "slack://channel?team=T1&id=C1",
