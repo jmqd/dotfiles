@@ -151,7 +151,7 @@ pub enum Mutation {
         reading: String,
         read_at: i64,
         flag: usize,
-        answer: leverage::Answer,
+        answer: leverage::FlagVerdict,
     },
     /// A verdict was recorded in `worktree`: what is left to read there
     /// has changed.
@@ -2396,7 +2396,7 @@ struct FlagAnswer {
     reading: String,
     read_at: i64,
     flag: usize,
-    answer: leverage::Answer,
+    answer: leverage::FlagVerdict,
 }
 
 /// Keeps what the reviewer said of a flag of a leverage reading of
@@ -2967,7 +2967,7 @@ async fn dispatch_action(
                         reading,
                         read_at,
                         flag,
-                        answer: leverage::Answer {
+                        answer: leverage::FlagVerdict {
                             verdict,
                             note,
                             at: crate::engine::unix_seconds(),

@@ -18,8 +18,8 @@ use serde::Serialize;
 
 use crate::engine::{Activity, Liveness, SessionView, Snapshot, unix_seconds};
 use crate::leverage::{
-    self, Answer, Answered, Fruitless, LeverageRun, Outcome, ReaderReply, Readers, Record,
-    ReviewTarget,
+    self, FailedRetry, FlagVerdict, LeverageRecord, LeverageRun, Outcome, ReaderReply, Readers,
+    ReviewTarget, SettledFlag,
 };
 use crate::review::{self, BlockCount, CountOutcome, Reviewed, Tools};
 use crate::store::{self, Store};
@@ -199,7 +199,7 @@ pub struct Job {
 pub struct Started {
     pub job: Job,
     pub readers: Arc<Readers>,
-    pub earlier: Vec<Answered>,
+    pub earlier: Vec<SettledFlag>,
     pub at: i64,
 }
 
@@ -229,7 +229,7 @@ pub enum State<'a> {
         since: i64,
     },
     Read {
-        record: &'a Record,
+        record: &'a LeverageRecord,
     },
 }
 
@@ -237,7 +237,7 @@ pub enum State<'a> {
 /// way.
 #[derive(Debug, Default)]
 pub struct Published {
-    records: BTreeMap<String, Arc<Record>>,
+    records: BTreeMap<String, Arc<LeverageRecord>>,
     waiting: Vec<String>,
     reading: Option<(String, i64)>,
     /// The models that read. Empty when readings are off.
@@ -264,7 +264,7 @@ impl Published {
         }
     }
 
-    pub fn record(&self, id: &str) -> Option<&Arc<Record>> {
+    pub fn record(&self, id: &str) -> Option<&Arc<LeverageRecord>> {
         self.records.get(id)
     }
 
@@ -352,7 +352,7 @@ impl ReviewQueue {
     pub async fn load(&mut self, store: &Store) -> Result<(), store::Error> {
         let mut records = BTreeMap::new();
         for (id, text) in store.raw_readings().await? {
-            match serde_json::from_str::<Record>(&text) {
+            match serde_json::from_str::<LeverageRecord>(&text) {
                 Ok(record) => {
                     records.insert(id, Arc::new(record));
                 }
@@ -528,7 +528,7 @@ impl ReviewQueue {
     /// kept with the reading of `subject` itself, when it was read before,
     /// else with the latest reading of the same work at another head. A
     /// reading holds the answers of those before it, so one is enough.
-    fn earlier(&self, subject: &ReviewTarget) -> Vec<Answered> {
+    fn earlier(&self, subject: &ReviewTarget) -> Vec<SettledFlag> {
         if let Some(held) = self.published.records.get(&subject.id()) {
             return held.answered();
         }
@@ -637,12 +637,13 @@ impl ReviewQueue {
                     [] => why,
                     lost => format!("{why} ({})", lost.join("; ")),
                 };
-                Record {
-                    again: Some(Fruitless { at: now, why }),
-                    ..Record::clone(report)
+
+                LeverageRecord {
+                    again: Some(FailedRetry { at: now, why }),
+                    ..LeverageRecord::clone(report)
                 }
             }
-            (Some(_) | None, Some(_) | None) => Record {
+            (Some(_) | None, Some(_) | None) => LeverageRecord {
                 subject: job.subject,
                 session: job.session,
                 started_at,
@@ -675,7 +676,7 @@ impl ReviewQueue {
         id: &str,
         read_at: i64,
         flag: usize,
-        answer: Answer,
+        answer: FlagVerdict,
     ) -> Result<(), String> {
         let held = self
             .published
@@ -686,7 +687,8 @@ impl ReviewQueue {
         if flag >= held.flags().len() {
             return Err("the reading has no such flag".to_owned());
         }
-        let mut record = Record::clone(held);
+
+        let mut record = LeverageRecord::clone(held);
         let at = answer.at;
         record.answers.insert(flag, answer);
         let text = serde_json::to_string(&record).unwrap_or_default();

@@ -117,7 +117,7 @@ impl ReviewTarget {
 /// A line of a file, as a reader cites it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Place {
+pub struct CodeLocation {
     pub path: TreePath,
     /// Counted from one.
     pub line: Option<u32>,
@@ -137,7 +137,7 @@ pub struct Name {
     pub name: String,
     /// Its fields or parameters; empty when no reader gave them.
     pub shape: String,
-    pub place: Option<Place>,
+    pub place: Option<CodeLocation>,
     /// Why a reader doubts the name or the shape.
     pub doubt: Option<String>,
 }
@@ -149,7 +149,7 @@ pub struct Name {
 pub struct Flag {
     /// The decision in a few words.
     pub title: String,
-    pub place: Option<Place>,
+    pub place: Option<CodeLocation>,
     pub symbol: Option<String>,
     /// The heading of the brief it falls under.
     pub kind: Option<String>,
@@ -230,7 +230,7 @@ pub struct LeverageRun {
 /// What the human said of a flag.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Answer {
+pub struct FlagVerdict {
     /// Approved: the decision stands. Rejected: it is to change, as the
     /// note says.
     pub verdict: Verdict,
@@ -241,7 +241,7 @@ pub struct Answer {
 
 /// A flag of an earlier reading of the same work, with the human's answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Answered {
+pub struct SettledFlag {
     pub title: String,
     pub decided: String,
     pub verdict: Verdict,
@@ -251,7 +251,7 @@ pub struct Answered {
 /// A later reading of the same change that came to no report, so that the
 /// report before it stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Fruitless {
+pub struct FailedRetry {
     /// Seconds since 1970.
     pub at: i64,
     pub why: String,
@@ -261,7 +261,7 @@ pub struct Fruitless {
 /// what the human has said of its flags since.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Record {
+pub struct LeverageRecord {
     pub subject: ReviewTarget,
     /// The session whose review it was read for.
     pub session: String,
@@ -272,16 +272,16 @@ pub struct Record {
     pub outcome: Outcome,
     /// By each flag's place in the report.
     #[serde(default)]
-    pub answers: BTreeMap<usize, Answer>,
+    pub answers: BTreeMap<usize, FlagVerdict>,
     /// What the human said of the flags of earlier readings of the same
     /// work, the latest first. A reading takes the place of the one before
     /// it, and what was answered there is kept here: it is not asked again,
     /// and not forgotten.
     #[serde(default)]
-    pub settled: Vec<Answered>,
+    pub settled: Vec<SettledFlag>,
     /// The last time the change was read again and no report came of it.
     #[serde(default)]
-    pub again: Option<Fruitless>,
+    pub again: Option<FailedRetry>,
 }
 
 impl Outcome {
@@ -298,7 +298,7 @@ impl Outcome {
     }
 }
 
-impl Record {
+impl LeverageRecord {
     pub fn flags(&self) -> &[Flag] {
         match &self.outcome {
             Outcome::Ready { report } => &report.flags,
@@ -316,15 +316,15 @@ impl Record {
     /// What the human has said of this work: the answers to this reading's
     /// flags, the latest first, then those to the flags of the readings
     /// before it. Past [`ANSWERED_MAX`] the oldest are left out.
-    pub fn answered(&self) -> Vec<Answered> {
-        let mut own: Vec<(i64, Answered)> = self
+    pub fn answered(&self) -> Vec<SettledFlag> {
+        let mut own: Vec<(i64, SettledFlag)> = self
             .answers
             .iter()
             .filter_map(|(at, answer)| {
                 let flag = self.flags().get(*at)?;
                 Some((
                     answer.at,
-                    Answered {
+                    SettledFlag {
                         title: flag.title.clone(),
                         decided: flag.decided.clone(),
                         verdict: answer.verdict,
@@ -346,7 +346,7 @@ impl Flag {
     /// What a session is sent about the flag once the human has answered
     /// it at `head`. It does not say whose the decision is, since it may go
     /// to a session the human picked. An approval says nothing.
-    pub fn feedback(&self, answer: &Answer, head: &Oid) -> Option<String> {
+    pub fn feedback(&self, answer: &FlagVerdict, head: &Oid) -> Option<String> {
         let (verdict, note) = match answer.verdict {
             Verdict::Approved => return None,
             Verdict::Rejected => ("Verdict: change it", answer.note.as_deref()?),
@@ -583,7 +583,7 @@ fn word(verdict: Verdict) -> &'static str {
 
 /// What the editor is asked. Readers are numbered from one, by their place
 /// in `readers`; one that failed is left out.
-fn editor_prompt(brief: &str, readers: &[Reader], earlier: &[Answered]) -> String {
+fn editor_prompt(brief: &str, readers: &[Reader], earlier: &[SettledFlag]) -> String {
     let mut prompt = format!("Task: leverage-merge\n\n{EDITOR_RULES}\n");
     if !earlier.is_empty() {
         prompt.push_str(
@@ -732,7 +732,7 @@ fn number(value: &Value) -> Option<u64> {
 
 /// Where a model says something is. A path that leaves the working tree,
 /// or a line no file has, is no place.
-fn place(path: Option<String>, line: &Value) -> Option<Place> {
+fn place(path: Option<String>, line: &Value) -> Option<CodeLocation> {
     let path = stated(path, PATH_CHARS)?;
     // A model may cite `path:line` or `path:start-end` in one string.
     let (path, cited) = match path.rsplit_once(':') {
@@ -752,7 +752,7 @@ fn place(path: Option<String>, line: &Value) -> Option<Place> {
         .filter(|line| *line > 0)
         .or(cited);
 
-    Some(Place {
+    Some(CodeLocation {
         path: TreePath::parse(path.trim())?,
         line,
     })
@@ -851,7 +851,7 @@ impl Readers {
     /// the merge. `earlier` are the flags of earlier readings of the same
     /// work that the human has answered. Each reader is a model call that
     /// may take minutes; nothing is written anywhere.
-    pub async fn read(&self, subject: &ReviewTarget, earlier: &[Answered]) -> LeverageRun {
+    pub async fn read(&self, subject: &ReviewTarget, earlier: &[SettledFlag]) -> LeverageRun {
         let failed = |why: String| LeverageRun {
             readers: Vec::new(),
             outcome: Outcome::Failed { why },
@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(place(Some("none".into()), &json!(12)), None);
         assert_eq!(
             place(Some("src/lib.rs:42-55".into()), &json!(0)),
-            Some(Place {
+            Some(CodeLocation {
                 path: TreePath::parse("src/lib.rs").unwrap(),
                 line: Some(42),
             })
