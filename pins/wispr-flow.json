@@ -1,9 +1,9 @@
 {
-  "version": "1.6.1898",
+  "version": "1.6.1931",
   "sources": {
     "aarch64-darwin": {
-      "url": "https://dl.wisprflow.com/wispr-flow/darwin/arm64/dmgs/Flow-v1.6.1898.dmg",
-      "hash": "sha256-3OQKfiHj+klZjZQthDmpy2hWfW4VU6+WPtfPzDzdtfE="
+      "url": "https://dl.wisprflow.com/wispr-flow/darwin/arm64/dmgs/Flow-v1.6.1931.dmg",
+      "hash": "sha256-bfcCWcOlSrfqFfboXDILPnMaDcj1c3rLLBh6waWJ8P0="
     }
   }
 }
