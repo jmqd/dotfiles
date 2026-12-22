@@ -406,6 +406,7 @@
             "tests/omp-magic-words.sh"
             "tests/pre-push-secrets.sh"
             "tests/run.sh"
+            "tests/stylometry-skill.sh"
           ];
 
           checkSource =

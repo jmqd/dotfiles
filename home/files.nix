@@ -46,6 +46,7 @@ in
     ".claude/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".claude/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".claude/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
+    ".claude/skills/stylometry".source = ./.pi/agent/skills/stylometry;
     ".codex/AGENTS.md".source = agentInstructions;
     ".codex/config.toml".source = ./codex/config.toml;
     ".codex/prompts/commit.md".source = "${agentPrompts}/commit.md";
@@ -56,6 +57,7 @@ in
     ".codex/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".codex/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".codex/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
+    ".codex/skills/stylometry".source = ./.pi/agent/skills/stylometry;
     ".gemini/GEMINI.md".source = agentInstructions;
     ".omp/agent/AGENTS.md".source = agentInstructions;
     ".omp/agent/commands/suggest.md".source = "${agentPrompts}/suggest.md";
@@ -67,6 +69,7 @@ in
     ".omp/agent/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
     ".omp/agent/skills/shell-scripts".source = ./.pi/agent/skills/shell-scripts;
     ".omp/agent/skills/socratic-tutor".source = ./.pi/agent/skills/socratic-tutor;
+    ".omp/agent/skills/stylometry".source = ./.pi/agent/skills/stylometry;
     ".omp/agent/extensions".source = ./.pi/agent/extensions;
     ".omp/agent/extensions".recursive = true;
     ".pi/agent/AGENTS.md".source = agentInstructions;
