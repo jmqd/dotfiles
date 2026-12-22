@@ -513,7 +513,11 @@ def calibrate(corpus: Corpus, seed: int) -> Tuple[List[Trial], List[Trial]]:
 
 
 def strength_of(named: Optional[str], trials: Sequence[Trial], closed: bool) -> Tuple[str, str]:
-    """Strength follows from how often the method wrongly names this same author (CLAIM-3)."""
+    """Strength follows from the worse of two wrong-naming rates (CLAIM-3).
+
+    The rate for the named author alone looks too good, because the author is
+    picked after the fact: any of the candidates could have been the wrong name.
+    """
     if named is None:
         return "indeterminate", "no author reached the naming share in both marker families"
     others = [t for t in trials if t.truth != named]
@@ -521,12 +525,14 @@ def strength_of(named: Optional[str], trials: Sequence[Trial], closed: bool) -> 
         needed = "a second document by some other candidate" if closed else "at least three authors"
         return "indeterminate", f"the error rate cannot be measured; that needs {needed}"
     wrong = sum(t.named == named for t in others)
-    bound = upper_bound(wrong, len(others))
+    wrong_any = sum(t.named not in (None, t.truth) for t in trials)
+    bound = max(upper_bound(wrong, len(others)), upper_bound(wrong_any, len(trials)))
     word = "supported" if bound <= SUPPORTED_BOUND else "weakly supported" if bound <= WEAK_BOUND else "indeterminate"
     setting = "with their true author among the candidates" if closed else "with their true author removed"
     return word, (
-        f"of {len(others)} known documents by others, {setting}, {wrong} were wrongly named {named} "
-        f"(true rate up to {bound:.1%} at 95% confidence)"
+        f"{setting}, {wrong} of {len(others)} known documents by others were wrongly named {named}, and "
+        f"{wrong_any} of all {len(trials)} were given some wrong name "
+        f"(the worse true rate is up to {bound:.1%} at 95% confidence)"
     )
 
 

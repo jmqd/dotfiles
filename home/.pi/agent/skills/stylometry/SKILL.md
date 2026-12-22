@@ -117,9 +117,18 @@ What each task puts in the table and the error check:
 |---|---|---|
 | `profile` | range across blocks | "None: a profile makes no claim about authorship." |
 | `compare` | adjusted p | markers that differ, out of how many tested; the kind and number of units |
-| `attribute` | toward or against | own texts named, others' texts wrongly named, texts too short to use |
+| `attribute` | toward or against | own texts named; others' texts wrongly named, both with their true author among the candidates and with that author removed; texts too short to use |
 
 For `profile`, replace the columns A and B with one column, the mean.
+
+A `--closed` run answers a narrower question, so the report must show it
+(`ASK-3`, `TEST-9`):
+
+- Open the finding with the assumption: "Assuming Ann, Bob or Cat wrote it, …".
+- Under **Texts**, give the user's reason why nobody else could have.
+- In the error check, state the count with the true author removed, and what it
+  means: "With the true author removed, 49 of 54 texts were still named Ann, so
+  this result cannot rule out an outsider."
 
 ### Wording
 
@@ -132,9 +141,12 @@ Take the strength from the script. Do not raise it (`CLAIM-3`).
 | indeterminate | "The evidence does not settle who wrote this." Mention a leaning only as a lead. |
 | too few units to test | "The texts are too short to test. In these samples, …" |
 
-These words are this skill's own scale. The script gives "supported" when the
-rate of wrongly naming that author is at most 5%, and "weakly supported" when
-it is at most 20%, both at 95% confidence.
+These words are this skill's own scale. The script takes the worse of two
+rates, wrongly naming that author and wrongly naming anyone. It gives
+"supported" when that rate is at most 5%, and "weakly supported" when it is at
+most 20%, both at 95% confidence. The trials know only the authors you
+supplied, so an outsider who writes unlike all of them can still be misnamed
+more often than the figure says.
 
 - Never write "proves", "matches" or "fingerprint", or give a probability that
   someone is the author (`CLAIM-1`, `CLAIM-2`).
