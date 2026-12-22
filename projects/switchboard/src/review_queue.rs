@@ -76,7 +76,7 @@ pub struct DiffStat {
 /// What a session's commits come to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Work {
+pub struct SessionWork {
     /// The commits, as a reading of all of them names them.
     pub subject: ReviewTarget,
     pub branch: Option<String>,
@@ -92,7 +92,7 @@ pub struct Work {
 /// The reading of a session's work, at a glance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub enum Glance {
+pub enum ReviewBadge {
     /// The daemon was started without models that read.
     Off,
     Unread,
@@ -114,8 +114,8 @@ pub enum Glance {
 pub struct Entry {
     pub session: String,
     #[serde(flatten)]
-    pub work: Work,
-    pub reading: Glance,
+    pub work: SessionWork,
+    pub reading: ReviewBadge,
 }
 
 impl Entry {
@@ -129,7 +129,8 @@ impl Entry {
     pub fn summary(&self) -> String {
         let count = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
         let mut parts = Vec::new();
-        if let Glance::Ready { open, .. } = self.reading
+
+        if let ReviewBadge::Ready { open, .. } = self.reading
             && open > 0
         {
             parts.push(format!("{} to answer", count(open as u64, "decision")));
@@ -182,7 +183,7 @@ struct Scanned {
     stale: bool,
     /// None when the session has no commits that are its work, or nothing
     /// says which are.
-    work: Option<Work>,
+    work: Option<SessionWork>,
 }
 
 /// A reading to make.
@@ -196,7 +197,7 @@ pub struct Job {
 /// A reading that was taken as started: what to read, who reads it, the
 /// answers to earlier readings of the same work, and when it started, in
 /// seconds since 1970.
-pub struct Started {
+pub struct StartedJob {
     pub job: Job,
     pub readers: Arc<Readers>,
     pub earlier: Vec<SettledFlag>,
@@ -206,7 +207,7 @@ pub struct Started {
 /// What became of asking for a reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Asked {
+pub enum EnqueueOutcome {
     /// It will start once the reading under way is over.
     Waiting,
     /// It is under way.
@@ -220,7 +221,7 @@ pub enum Asked {
 /// The state of the reading of one change.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub enum State<'a> {
+pub enum ReviewState<'a> {
     Off,
     Unread,
     Waiting,
@@ -236,7 +237,7 @@ pub enum State<'a> {
 /// The readings as requests look them up: what is kept, and what is under
 /// way.
 #[derive(Debug, Default)]
-pub struct Published {
+pub struct ReviewSnapshot {
     records: BTreeMap<String, Arc<LeverageRecord>>,
     waiting: Vec<String>,
     reading: Option<(String, i64)>,
@@ -246,21 +247,21 @@ pub struct Published {
     pub seq: u64,
 }
 
-impl Published {
-    pub fn state(&self, subject: &ReviewTarget) -> State<'_> {
+impl ReviewSnapshot {
+    pub fn state(&self, subject: &ReviewTarget) -> ReviewState<'_> {
         let id = subject.id();
         if let Some((reading, since)) = &self.reading
             && *reading == id
         {
-            return State::Reading { since: *since };
+            return ReviewState::Reading { since: *since };
         }
         if self.waiting.contains(&id) {
-            return State::Waiting;
+            return ReviewState::Waiting;
         }
         match self.records.get(&id) {
-            Some(record) => State::Read { record },
-            None if self.models.is_empty() => State::Off,
-            None => State::Unread,
+            Some(record) => ReviewState::Read { record },
+            None if self.models.is_empty() => ReviewState::Off,
+            None => ReviewState::Unread,
         }
     }
 
@@ -268,20 +269,20 @@ impl Published {
         self.records.get(id)
     }
 
-    fn glance(&self, subject: &ReviewTarget) -> Glance {
+    fn glance(&self, subject: &ReviewTarget) -> ReviewBadge {
         match self.state(subject) {
-            State::Off => Glance::Off,
-            State::Unread => Glance::Unread,
-            State::Waiting => Glance::Waiting,
-            State::Reading { .. } => Glance::Reading,
-            State::Read { record } => match &record.outcome {
-                Outcome::Ready { report } => Glance::Ready {
+            ReviewState::Off => ReviewBadge::Off,
+            ReviewState::Unread => ReviewBadge::Unread,
+            ReviewState::Waiting => ReviewBadge::Waiting,
+            ReviewState::Reading { .. } => ReviewBadge::Reading,
+            ReviewState::Read { record } => match &record.outcome {
+                Outcome::Ready { report } => ReviewBadge::Ready {
                     flags: report.flags.len(),
                     open: record.open(),
                 },
-                Outcome::Empty => Glance::Empty,
-                Outcome::TooLarge { .. } => Glance::TooLarge,
-                Outcome::Failed { .. } => Glance::Failed,
+                Outcome::Empty => ReviewBadge::Empty,
+                Outcome::TooLarge { .. } => ReviewBadge::TooLarge,
+                Outcome::Failed { .. } => ReviewBadge::Failed,
             },
         }
     }
@@ -298,16 +299,19 @@ pub struct ReviewQueue {
     /// Readings asked for and not started, the oldest first.
     asked: VecDeque<Job>,
     reading: Option<Job>,
-    published: Arc<Published>,
+    published: Arc<ReviewSnapshot>,
 }
 
 /// Whether something of `work` waits on the human, given its reading.
-fn waits(work: &Work, reading: Glance) -> bool {
-    let answered = matches!(reading, Glance::Ready { open: 0, .. } | Glance::Empty);
+fn waits(work: &SessionWork, reading: ReviewBadge) -> bool {
+    let answered = matches!(
+        reading,
+        ReviewBadge::Ready { open: 0, .. } | ReviewBadge::Empty
+    );
 
     match work.blocks {
         Blocks::Counted { pending, .. } => {
-            pending > 0 || matches!(reading, Glance::Ready { open, .. } if open > 0)
+            pending > 0 || matches!(reading, ReviewBadge::Ready { open, .. } if open > 0)
         }
         // With no count of blocks, the reading's flags are all there is to
         // go by: answered or empty, the work is settled.
@@ -339,9 +343,9 @@ impl ReviewQueue {
             overtaken: HashSet::new(),
             asked: VecDeque::new(),
             reading: None,
-            published: Arc::new(Published {
+            published: Arc::new(ReviewSnapshot {
                 models,
-                ..Published::default()
+                ..ReviewSnapshot::default()
             }),
         }
     }
@@ -365,9 +369,9 @@ impl ReviewQueue {
 
     /// Changes what requests see. Every change moves `seq`, which is how
     /// the page learns that a reading it shows is not the latest.
-    fn publish(&mut self, change: impl FnOnce(&mut Published)) {
+    fn publish(&mut self, change: impl FnOnce(&mut ReviewSnapshot)) {
         let held = &*self.published;
-        let mut next = Published {
+        let mut next = ReviewSnapshot {
             records: held.records.clone(),
             waiting: self.asked.iter().map(|job| job.subject.id()).collect(),
             reading: held.reading.clone(),
@@ -378,7 +382,7 @@ impl ReviewQueue {
         self.published = Arc::new(next);
     }
 
-    pub fn published(&self) -> Arc<Published> {
+    pub fn published(&self) -> Arc<ReviewSnapshot> {
         Arc::clone(&self.published)
     }
 
@@ -439,7 +443,7 @@ impl ReviewQueue {
 
     /// Takes in what a scan of `session` found. Returns whether that
     /// changes what the queue shows.
-    pub fn scanned(&mut self, session: String, key: ScanKey, work: Option<Work>) -> bool {
+    pub fn scanned(&mut self, session: String, key: ScanKey, work: Option<SessionWork>) -> bool {
         self.scanning.remove(&session);
         let stale = self.overtaken.remove(&session);
         let changed = self
@@ -501,9 +505,9 @@ impl ReviewQueue {
 
     /// Asks for a reading of `subject` for the review of `session`. A
     /// change that was read is read `again` only when asked to.
-    pub fn ask(&mut self, subject: ReviewTarget, session: String, again: bool) -> Asked {
+    pub fn ask(&mut self, subject: ReviewTarget, session: String, again: bool) -> EnqueueOutcome {
         if self.settings.readers.is_none() {
-            return Asked::Off;
+            return EnqueueOutcome::Off;
         }
         let id = subject.id();
         if self
@@ -511,17 +515,17 @@ impl ReviewQueue {
             .as_ref()
             .is_some_and(|job| job.subject.id() == id)
         {
-            return Asked::Reading;
+            return EnqueueOutcome::Reading;
         }
         if self.asked.iter().any(|job| job.subject.id() == id) {
-            return Asked::Waiting;
+            return EnqueueOutcome::Waiting;
         }
         if !again && self.published.records.contains_key(&id) {
-            return Asked::Kept;
+            return EnqueueOutcome::Kept;
         }
         self.asked.push_back(Job { subject, session });
         self.publish(|_| {});
-        Asked::Waiting
+        EnqueueOutcome::Waiting
     }
 
     /// What the human has said of the same work as `subject`: the answers
@@ -561,7 +565,7 @@ impl ReviewQueue {
     /// head nor at any other lately, and whose session has been quiet
     /// since before `now`, in milliseconds since 1970. It is taken as
     /// started.
-    pub fn next_reading(&mut self, sessions: &[SessionView], now: u64) -> Option<Started> {
+    pub fn next_reading(&mut self, sessions: &[SessionView], now: u64) -> Option<StartedJob> {
         let readers = Arc::clone(self.settings.readers.as_ref()?);
         if self.reading.is_some() {
             return None;
@@ -576,7 +580,7 @@ impl ReviewQueue {
                 .collect();
             let seconds = i64::try_from(now / 1000).unwrap_or(i64::MAX);
             let entry = self.entries(sessions).into_iter().find(|entry| {
-                entry.reading == Glance::Unread
+                entry.reading == ReviewBadge::Unread
                     && by_id.get(entry.session.as_str()).is_some_and(|session| {
                         entry.due(session) && now.saturating_sub(session.modified) >= QUIET_MILLIS
                     })
@@ -592,7 +596,8 @@ impl ReviewQueue {
         self.reading = Some(job.clone());
         let started = (job.subject.id(), at);
         self.publish(|published| published.reading = Some(started));
-        Some(Started {
+
+        Some(StartedJob {
             job,
             readers,
             earlier,
@@ -767,7 +772,7 @@ async fn size(git: &Path, subject: &ReviewTarget) -> (Option<u64>, Option<DiffSt
 /// What the commits of the session `session` of `snapshot` come to. `None`
 /// when it has made none, or nothing says which are its own: it is not in
 /// a repository, or has no branch of its own and no recorded start.
-pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Option<Work> {
+pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Option<SessionWork> {
     let view = snapshot.graph.sessions.iter().find(|s| s.id == session)?;
     let worktree = view.worktree.as_ref()?;
     let reviewed = Reviewed {
@@ -791,7 +796,8 @@ pub async fn scan(tools: &Tools<'_>, snapshot: &Snapshot, session: &str) -> Opti
         paths: Vec::new(),
     };
     let (commits, changed) = size(tools.git, &subject).await;
-    Some(Work {
+
+    Some(SessionWork {
         mixed: scope.mixed(),
         branch: scope.branch,
         subject,
@@ -851,8 +857,13 @@ mod tests {
         }
     }
 
-    fn sample_work(worktree: &str, head_hex: &str, commits: Option<u64>, blocks: Blocks) -> Work {
-        Work {
+    fn sample_work(
+        worktree: &str,
+        head_hex: &str,
+        commits: Option<u64>,
+        blocks: Blocks,
+    ) -> SessionWork {
+        SessionWork {
             subject: ReviewTarget {
                 worktree: worktree.to_owned(),
                 base: None,
@@ -1014,6 +1025,6 @@ mod tests {
 
         // An empty leverage reading settles unknown-block work so it leaves the
         // queue.
-        assert!(!waits(&work, Glance::Empty));
+        assert!(!waits(&work, ReviewBadge::Empty));
     }
 }

@@ -2066,7 +2066,7 @@ enum ReviewDone {
     Scanned {
         session: String,
         key: review_queue::ScanKey,
-        work: Option<review_queue::Work>,
+        work: Option<review_queue::SessionWork>,
     },
     Read {
         job: review_queue::Job,
@@ -2116,7 +2116,7 @@ fn start_reviews(
     };
     let done = done.clone();
     tokio::spawn(async move {
-        let review_queue::Started {
+        let review_queue::StartedJob {
             job,
             readers,
             earlier,

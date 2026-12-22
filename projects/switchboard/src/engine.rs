@@ -587,7 +587,7 @@ pub struct Snapshot {
     /// absolute paths.
     pub written: BTreeMap<String, BTreeSet<String>>,
     /// The leverage readings kept and under way.
-    pub reviews: Arc<review_queue::Published>,
+    pub reviews: Arc<review_queue::ReviewSnapshot>,
     /// `graph` as JSON, encoded the first time it is served and shared by
     /// every request for this snapshot.
     pub graph_json: OnceLock<Arc<[u8]>>,
