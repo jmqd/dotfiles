@@ -6,6 +6,8 @@
   home.homeDirectory = "/Users/jmq";
 
   services.omp-phone = {
+    # Off while unused; drop this line to turn it back on.
+    enable = false;
     publicUrl = "https://jordans-macbook-pro-1.taild6d9b.ts.net/omp/";
     allowedTailnetUsers = [ "j@jm.dev" ];
     tailnetCapability = "jm.dev/cap/omp-phone";

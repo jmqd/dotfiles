@@ -31,7 +31,8 @@ services.omp-phone = {
 
 The `macos-aarch64` profile in [`home/hosts/jmq-macos.nix`](home/hosts/jmq-macos.nix)
 uses the private URL `https://jordans-macbook-pro-1.taild6d9b.ts.net/omp/`, login
-`j@jm.dev`, and capability `jm.dev/cap/omp-phone`. Its policy destination is
+`j@jm.dev`, and capability `jm.dev/cap/omp-phone`, but sets `enable = false` while
+the companion is unused; remove that line to turn it back on. Its policy destination is
 `100.125.227.125`. Confirm the current address with `tailscale status` before editing policy.
 Other machines need their own hostname and destination. The `publicUrl` option
 names the browser-facing URL, including `/omp/`; it does not make the service public.
