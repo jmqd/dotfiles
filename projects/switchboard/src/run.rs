@@ -23,16 +23,16 @@ pub struct Output {
 }
 
 /// What [`run_prefix`] gives back.
-pub struct Prefix {
+pub struct PrefixOutput {
     /// The first bytes the program printed; when it was cut, a character
     /// split at the cut is left out.
     pub stdout: String,
     pub stderr: String,
-    pub end: End,
+    pub end: PrefixStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End {
+pub enum PrefixStatus {
     /// The program exited having printed no more than `stdout` holds.
     Exited { success: bool },
     /// It printed more than was asked for and was killed then, so how it
@@ -41,7 +41,7 @@ pub enum End {
 }
 
 /// What [`run_measured`] gives back.
-pub struct Measured {
+pub struct MeasuredOutput {
     pub success: bool,
     /// The first bytes the program printed; when it printed more, a
     /// character split at the cut is left out.
@@ -53,7 +53,7 @@ pub struct Measured {
 
 /// What becomes of a run once stdout passes the bytes kept.
 #[derive(Clone, Copy)]
-enum Past {
+enum OverflowPolicy {
     /// The program is killed and the run fails.
     Fails,
     /// The program is killed; the run gives back what was kept.
@@ -62,12 +62,12 @@ enum Past {
     Counted,
 }
 
-struct Raw {
+struct RawOutput {
     status: ExitStatus,
     /// At most the bytes asked for.
     stdout: Vec<u8>,
     /// Bytes printed on stdout in all, as far as they were read: past the
-    /// bytes kept, exact only with [`Past::Counted`].
+    /// bytes kept, exact only with [`OverflowPolicy::Counted`].
     printed: usize,
     stderr: Vec<u8>,
 }
@@ -81,7 +81,17 @@ pub async fn run<S: AsRef<OsStr>>(
     cwd: Option<&Path>,
     limit: Duration,
 ) -> Result<Output, String> {
-    let raw = execute(program, args, stdin, cwd, limit, STDOUT_BYTES, Past::Fails).await?;
+    let raw = execute(
+        program,
+        args,
+        stdin,
+        cwd,
+        limit,
+        STDOUT_BYTES,
+        OverflowPolicy::Fails,
+    )
+    .await?;
+
     Ok(Output {
         success: raw.status.success(),
         stdout: text(raw.stdout),
@@ -98,15 +108,25 @@ pub async fn run_prefix<S: AsRef<OsStr>>(
     cwd: Option<&Path>,
     limit: Duration,
     keep: usize,
-) -> Result<Prefix, String> {
-    let raw = execute(program, args, stdin, cwd, limit, keep, Past::Killed).await?;
+) -> Result<PrefixOutput, String> {
+    let raw = execute(
+        program,
+        args,
+        stdin,
+        cwd,
+        limit,
+        keep,
+        OverflowPolicy::Killed,
+    )
+    .await?;
     let (stdout, end) = if raw.printed > keep {
-        (prefix_text(raw.stdout), End::Cut)
+        (prefix_text(raw.stdout), PrefixStatus::Cut)
     } else {
         let success = raw.status.success();
-        (text(raw.stdout), End::Exited { success })
+        (text(raw.stdout), PrefixStatus::Exited { success })
     };
-    Ok(Prefix {
+
+    Ok(PrefixOutput {
         stdout,
         stderr: text(raw.stderr),
         end,
@@ -122,14 +142,24 @@ pub async fn run_measured<S: AsRef<OsStr>>(
     cwd: Option<&Path>,
     limit: Duration,
     keep: usize,
-) -> Result<Measured, String> {
-    let raw = execute(program, args, stdin, cwd, limit, keep, Past::Counted).await?;
+) -> Result<MeasuredOutput, String> {
+    let raw = execute(
+        program,
+        args,
+        stdin,
+        cwd,
+        limit,
+        keep,
+        OverflowPolicy::Counted,
+    )
+    .await?;
     let stdout = if raw.printed > keep {
         prefix_text(raw.stdout)
     } else {
         text(raw.stdout)
     };
-    Ok(Measured {
+
+    Ok(MeasuredOutput {
         success: raw.status.success(),
         stdout,
         bytes: raw.printed,
@@ -170,8 +200,8 @@ async fn execute<S: AsRef<OsStr>>(
     cwd: Option<&Path>,
     limit: Duration,
     keep: usize,
-    past: Past,
-) -> Result<Raw, String> {
+    past: OverflowPolicy,
+) -> Result<RawOutput, String> {
     let name = program.display();
     let mut command = Command::new(program);
     command
@@ -227,11 +257,11 @@ async fn execute<S: AsRef<OsStr>>(
             if printed > keep {
                 stdout.truncate(keep);
                 match past {
-                    Past::Fails | Past::Killed => {
+                    OverflowPolicy::Fails | OverflowPolicy::Killed => {
                         guard.kill_now();
                         drop(child.start_kill());
                     }
-                    Past::Counted => {
+                    OverflowPolicy::Counted => {
                         let rest = tokio::io::copy(&mut pipe, &mut tokio::io::sink())
                             .await
                             .map_err(read_failed)?;
@@ -263,8 +293,10 @@ async fn execute<S: AsRef<OsStr>>(
         let stderr = stderr_res?;
         if printed > keep {
             match past {
-                Past::Fails => return Err(format!("{name} printed more than {keep} bytes")),
-                Past::Killed | Past::Counted => {}
+                OverflowPolicy::Fails => {
+                    return Err(format!("{name} printed more than {keep} bytes"));
+                }
+                OverflowPolicy::Killed | OverflowPolicy::Counted => {}
             }
         }
         write_res?;
@@ -273,11 +305,11 @@ async fn execute<S: AsRef<OsStr>>(
             .await
             .map_err(|err| format!("{name} failed: {err}"))?;
 
-        if !(printed > keep && matches!(past, Past::Killed)) {
+        if !(printed > keep && matches!(past, OverflowPolicy::Killed)) {
             guard.active = false;
         }
 
-        Ok::<_, String>(Raw {
+        Ok::<_, String>(RawOutput {
             status,
             stdout,
             printed,
@@ -322,7 +354,7 @@ mod tests {
     const SH: &str = "/bin/sh";
     const LIMIT: Duration = Duration::from_secs(10);
 
-    async fn prefix(script: &str, keep: usize) -> Prefix {
+    async fn prefix(script: &str, keep: usize) -> PrefixOutput {
         match run_prefix(Path::new(SH), &["-c", script], None, None, LIMIT, keep).await {
             Ok(prefix) => prefix,
             Err(why) => panic!("{why}"),
@@ -331,7 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_fails_rather_than_give_back_output_cut_short() {
-        async fn run(script: &str) -> Result<Raw, String> {
+        async fn run(script: &str) -> Result<RawOutput, String> {
             execute(
                 Path::new(SH),
                 &["-c", script],
@@ -339,7 +371,7 @@ mod tests {
                 None,
                 LIMIT,
                 4096,
-                Past::Fails,
+                OverflowPolicy::Fails,
             )
             .await
         }
@@ -356,20 +388,23 @@ mod tests {
     #[tokio::test]
     async fn a_prefix_says_whether_more_was_printed() {
         let cut = prefix("exec head -c 1000000 /dev/zero", 10).await;
-        assert_eq!((cut.stdout.len(), cut.end), (10, End::Cut));
+        assert_eq!((cut.stdout.len(), cut.end), (10, PrefixStatus::Cut));
         let whole = prefix("printf 0123456789", 10).await;
         assert_eq!(whole.stdout, "0123456789");
-        assert_eq!(whole.end, End::Exited { success: true });
+        assert_eq!(whole.end, PrefixStatus::Exited { success: true });
         let failed = prefix("printf 01; exit 3", 10).await;
-        assert_eq!(failed.end, End::Exited { success: false });
+        assert_eq!(failed.end, PrefixStatus::Exited { success: false });
     }
 
     #[tokio::test]
     async fn a_prefix_leaves_out_a_character_the_cut_split() {
         let cut = prefix(r"printf 'a\342\202\254b'", 3).await;
-        assert_eq!((cut.stdout.as_str(), cut.end), ("a", End::Cut));
+        assert_eq!((cut.stdout.as_str(), cut.end), ("a", PrefixStatus::Cut));
         let whole = prefix(r"printf 'a\342\202\254b'", 4).await;
-        assert_eq!((whole.stdout.as_str(), whole.end), ("a€", End::Cut));
+        assert_eq!(
+            (whole.stdout.as_str(), whole.end),
+            ("a€", PrefixStatus::Cut)
+        );
     }
 
     #[tokio::test]
@@ -395,7 +430,7 @@ mod tests {
     async fn cutting_a_run_kills_grandchildren_holding_stderr_open() {
         let started = std::time::Instant::now();
         let cut = prefix("sleep 30 & head -c 10000 /dev/zero", 10).await;
-        assert_eq!((cut.stdout.len(), cut.end), (10, End::Cut));
+        assert_eq!((cut.stdout.len(), cut.end), (10, PrefixStatus::Cut));
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "grandchild held stderr open: {:?}",

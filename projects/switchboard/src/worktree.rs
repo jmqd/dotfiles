@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::object::hex;
 use crate::refs;
-use crate::run::{End, run, run_prefix};
+use crate::run::{PrefixStatus, run, run_prefix};
 use crate::transcript::clip;
 
 /// How long a sampled worktree status is reused across builds.
@@ -396,9 +396,9 @@ async fn git_status(git: &Path, root: &str) -> Option<String> {
     .await
     .ok()?;
     match prefix.end {
-        End::Exited { success } => success.then_some(prefix.stdout),
+        PrefixStatus::Exited { success } => success.then_some(prefix.stdout),
         // The record the cut split is left out: its path would be wrong.
-        End::Cut => {
+        PrefixStatus::Cut => {
             let mut out = prefix.stdout;
             out.truncate(out.rfind('\0').map_or(0, |at| at + 1));
             Some(out)
@@ -528,9 +528,9 @@ pub async fn read_worktree_diff(
     // A diff cut at `keep` bytes is past `MAX_DIFF_CHARS`; it was printed, so
     // `HEAD` exists and the fallback is not needed.
     let (raw, cut) = match primary.end {
-        End::Exited { success: true } => (primary.stdout, false),
-        End::Cut => (primary.stdout, true),
-        End::Exited { success: false } => {
+        PrefixStatus::Exited { success: true } => (primary.stdout, false),
+        PrefixStatus::Cut => (primary.stdout, true),
+        PrefixStatus::Exited { success: false } => {
             let fallback = run_prefix(
                 git,
                 &[
@@ -553,9 +553,9 @@ pub async fn read_worktree_diff(
             )
             .await?;
             match fallback.end {
-                End::Exited { success: true } => (fallback.stdout, false),
-                End::Cut => (fallback.stdout, true),
-                End::Exited { success: false } => {
+                PrefixStatus::Exited { success: true } => (fallback.stdout, false),
+                PrefixStatus::Cut => (fallback.stdout, true),
+                PrefixStatus::Exited { success: false } => {
                     return Err(format!("git diff failed: {}", fallback.stderr.trim()));
                 }
             }
