@@ -49,13 +49,14 @@ def rgb_word_re(word: str) -> re.Pattern[str]:
     # Matches at least 4 characters of `word` colored with 24-bit RGB escapes
     # (exact consecutive letter sequence so words cannot false-match each other).
     sample = word[: min(len(word), 6)]
-    parts = [rf"(?:\x1b\[[0-9;]*38;2;[0-9;]+m){re.escape(ch)}" for ch in sample]
+    sgr = r"(?:\x1b\[[0-9;:]*m)*"
+    parts = [rf"{sgr}\x1b\[[0-9;]*38;2;[0-9;]+m{re.escape(ch)}" for ch in sample]
     return re.compile("".join(parts))
 
 
 WORD_RGB_RES = {w: rgb_word_re(w) for w in [*CUSTOM_WORDS, "workflowz"]}
 FLAKE_RGB_RE = WORD_RGB_RES["flakenosis"]
-SPELLCHECK_UNDERLINE = "4:3;58:2::255:95:95mflakenosis"
+SPELLCHECK_UNDERLINE_RE = re.compile(r"\x1b\[4:3m(?:\x1b\[[0-9;:]*m)*flakenosis")
 NOTICE_SENTINEL = "The user invoked the `flakenosis` keyword"
 PRVET_SENTINEL = "The user invoked the `prvet` keyword"
 
@@ -176,7 +177,7 @@ def test_interactive_tui_rainbow_shimmer(extension_src: Path) -> None:
                 raise AssertionError(
                     f"Expected >=3 animated RGB shimmer frames for every magic word (got {counts})"
                 )
-            if SPELLCHECK_UNDERLINE in prose_out:
+            if SPELLCHECK_UNDERLINE_RE.search(prose_out):
                 raise AssertionError("flakenosis received a spellcheck error underline")
 
             # Clear the line and verify inline code does NOT trigger rainbow shimmer.
