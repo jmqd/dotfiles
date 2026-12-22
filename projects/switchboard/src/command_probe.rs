@@ -28,15 +28,15 @@ const MAX_SLOTS: usize = 64;
 const REQUEST: &str = "{\"id\":\"switchboard-commands\",\"type\":\"get_available_commands\"}\n";
 
 /// What omp said in a directory: its commands, or that it could not say.
-pub type Probed = Result<Arc<[CommandInfo]>, ProbeFailed>;
+pub type ProbeResult = Result<Arc<[CommandInfo]>, ProbeError>;
 
 /// omp did not list its commands; why is in the daemon's log.
 #[derive(Clone, Copy, Debug)]
-pub struct ProbeFailed;
+pub struct ProbeError;
 
 struct Answer {
     at: Instant,
-    probed: Probed,
+    probed: ProbeResult,
 }
 
 impl Answer {
@@ -64,7 +64,7 @@ impl CommandProbe {
     }
 
     /// The commands omp offers in `cwd`.
-    pub async fn commands(&self, cwd: &str) -> Probed {
+    pub async fn commands(&self, cwd: &str) -> ProbeResult {
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -87,20 +87,23 @@ impl CommandProbe {
             Arc::clone(slots.entry(cwd.to_owned()).or_default())
         };
         let mut answer = slot.lock().await;
+
         if let Some(answer) = answer.as_ref().filter(|answer| answer.stands()) {
             return answer.probed.clone();
         }
+
         let probed = probe(&self.omp, Path::new(cwd))
             .await
             .map(Arc::from)
             .map_err(|why| {
                 eprintln!("cannot list omp commands in {cwd}: {why}");
-                ProbeFailed
+                ProbeError
             });
         *answer = Some(Answer {
             at: Instant::now(),
             probed: probed.clone(),
         });
+
         probed
     }
 }
@@ -109,6 +112,7 @@ async fn probe(omp: &Path, cwd: &Path) -> Result<Vec<CommandInfo>, String> {
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Err("not a directory".into());
     }
+
     let output = run(
         omp,
         &["--mode", "rpc", "--no-session", "--no-extensions"],
@@ -117,6 +121,7 @@ async fn probe(omp: &Path, cwd: &Path) -> Result<Vec<CommandInfo>, String> {
         PROBE_LIMIT,
     )
     .await?;
+
     commands_in(&output.stdout).unwrap_or_else(|| {
         let stderr = output.stderr.trim();
 
@@ -133,15 +138,18 @@ async fn probe(omp: &Path, cwd: &Path) -> Result<Vec<CommandInfo>, String> {
 fn commands_in(stdout: &str) -> Option<Result<Vec<CommandInfo>, String>> {
     stdout.lines().find_map(|line| {
         let frame: Value = serde_json::from_str(line).ok()?;
+
         if frame["type"] != "response" || frame["id"] != "switchboard-commands" {
             return None;
         }
+
         if frame["success"] != true {
             let why = frame["error"]
                 .as_str()
                 .unwrap_or("omp refused, giving no reason");
             return Some(Err(why.to_owned()));
         }
+
         Some(
             frame["data"]["commands"]
                 .as_array()

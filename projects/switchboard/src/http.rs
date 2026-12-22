@@ -34,7 +34,7 @@ use crate::actions::{self, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::bridge::{Action, Bridge, CommandError};
-use crate::catalog::{CommandProbe, ProbeFailed};
+use crate::command_probe::{CommandProbe, ProbeError};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
 use crate::engine::{SessionView, Snapshot};
 use crate::harness::{self, ControlMode, HarnessKind};
@@ -1259,7 +1259,7 @@ async fn terminal_commands(shared: &AppState, session: &str) -> TerminalCommands
         .map(|view| view.cwd.clone());
     let probed = match cwd {
         Some(cwd) => shared.command_probe.commands(&cwd).await,
-        None => Err(ProbeFailed),
+        None => Err(ProbeError),
     };
     let listed = shared.bridge.listed_commands(session);
     let from_omp = probed.as_deref().unwrap_or_default();

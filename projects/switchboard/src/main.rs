@@ -6,7 +6,7 @@ mod actions;
 mod artifact;
 mod auth;
 mod bridge;
-mod catalog;
+mod command_probe;
 mod control;
 mod conversation;
 mod discover;
@@ -1573,7 +1573,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         gemini: cfg.gemini.clone(),
         claude_acp: cfg.claude_acp.clone(),
     };
-    let command_probe = catalog::CommandProbe::new(cfg.omp.clone());
+    let command_probe = command_probe::CommandProbe::new(cfg.omp.clone());
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
     // After the engine: holding the database is what makes this the one
     // daemon of the state directory, and so the owner of its socket.
