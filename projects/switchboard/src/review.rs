@@ -100,7 +100,7 @@ impl Verdict {
 /// What of a block is under review: its text, or its removal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Change {
+pub enum BlockChange {
     #[default]
     Content,
     Deleted,
@@ -148,13 +148,14 @@ impl<'de> Deserialize<'de> for TreePath {
 /// Which words name a kind is trueflow's to say.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Kind(String);
+pub struct BlockKind(String);
 
-impl Kind {
-    pub fn parse(text: &str) -> Option<Kind> {
+impl BlockKind {
+    pub fn parse(text: &str) -> Option<BlockKind> {
         let word =
             (1..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric());
-        word.then(|| Kind(text.to_owned()))
+
+        word.then(|| BlockKind(text.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -211,8 +212,8 @@ pub struct Plan {
     /// Only what lies under these folders, when any are named.
     pub dirs: Vec<TreePath>,
     /// Only these kinds of block, when any are named.
-    pub only: Vec<Kind>,
-    pub exclude: Vec<Kind>,
+    pub only: Vec<BlockKind>,
+    pub exclude: Vec<BlockKind>,
     pub pass: Pass,
 }
 
@@ -405,7 +406,7 @@ pub struct BlockView {
     /// a deleted block these are lines of the file before the change.
     pub start_line: usize,
     pub end_line: usize,
-    pub change: Change,
+    pub change: BlockChange,
     pub text: String,
     /// `text` is only the start of the block.
     pub cut: bool,
@@ -463,7 +464,7 @@ pub struct Focus {
 /// trueflow reads them.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Queue {
+pub struct BlockReview {
     pub scope: Scope,
     pub plan: Plan,
     /// What `trueflow review` was told in order to list this, after the
@@ -483,7 +484,7 @@ pub struct Queue {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Review {
-    Ready(Box<Queue>),
+    Ready(Box<BlockReview>),
     /// The session has made no commit.
     NoChanges {
         scope: Scope,
@@ -771,15 +772,17 @@ async fn named_paths(
     Ok(named)
 }
 
-fn named_kinds(stated: Vec<String>) -> Result<Vec<Kind>, Unavailable> {
+fn named_kinds(stated: Vec<String>) -> Result<Vec<BlockKind>, Unavailable> {
     if stated.len() > PLAN_NAMES {
         return Err(unplanned(format!(
             "a plan names at most {PLAN_NAMES} kinds of block"
         )));
     }
-    let mut named: Vec<Kind> = Vec::with_capacity(stated.len());
+
+    let mut named: Vec<BlockKind> = Vec::with_capacity(stated.len());
+
     for text in stated {
-        let kind = Kind::parse(&text)
+        let kind = BlockKind::parse(&text)
             .ok_or_else(|| unplanned(format!("`{}` is not a kind of block", clip(&text, 60))))?;
         if !named.contains(&kind) {
             named.push(kind);
@@ -900,7 +903,7 @@ struct WireBlock {
     start_line: usize,
     end_line: usize,
     #[serde(default)]
-    change: Change,
+    change: BlockChange,
     /// Not printed with the block: a focused pass says it of its cards.
     #[serde(skip)]
     reading: Option<ReadEstimate>,
@@ -944,7 +947,8 @@ struct WireFocused {
 /// a card it cannot place is a fault.
 fn picked(full: Vec<WireFile>, pass: WireFocused) -> Result<(Vec<WireFile>, Focus), String> {
     let mut language: HashMap<String, String> = HashMap::new();
-    let mut changes: HashMap<(String, String, usize, usize), Vec<Change>> = HashMap::new();
+    let mut changes: HashMap<(String, String, usize, usize), Vec<BlockChange>> = HashMap::new();
+
     for file in full {
         for block in file.blocks {
             changes
@@ -1030,7 +1034,7 @@ struct WireRecord {
 /// What was last said of one block in one file, of its text or its removal.
 struct Heard {
     path: String,
-    change: Change,
+    change: BlockChange,
     said: BlockVerdict,
 }
 
@@ -1047,8 +1051,8 @@ fn last_said(log: &str) -> Result<HashMap<String, Vec<Heard>>, serde_json::Error
             continue;
         };
         let change = match record.block_deletion {
-            Some(_) => Change::Deleted,
-            None => Change::Content,
+            Some(_) => BlockChange::Deleted,
+            None => BlockChange::Content,
         };
         let said = BlockVerdict {
             verdict: record.verdict,
@@ -1145,7 +1149,7 @@ fn queue_of(
     reviewed: &str,
     printed: &Printed<'_>,
     wrote: &[(&str, BTreeSet<String>)],
-) -> Result<Queue, String> {
+) -> Result<BlockReview, String> {
     let unread = |err: serde_json::Error| format!("it printed what is not a review: {err}");
     let full: Vec<WireFile> = serde_json::from_str(printed.full).map_err(unread)?;
     let (listed, focus) = match printed.focused {
@@ -1217,7 +1221,8 @@ fn queue_of(
             });
         }
     }
-    Ok(Queue {
+
+    Ok(BlockReview {
         scope,
         plan,
         asked,
@@ -1254,7 +1259,7 @@ async fn queue(
     plan: Plan,
     reviewed: &str,
     wrote: &[(&str, BTreeSet<String>)],
-) -> Result<Queue, Unavailable> {
+) -> Result<BlockReview, Unavailable> {
     let told = listing(&scope, &plan);
     let pass = pass_flags(&plan);
     let full: Vec<&str> = ["review", "--json"]
@@ -1472,7 +1477,7 @@ pub async fn owner(
 
 /// A file the session's commits change.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Changed {
+pub struct ChangedFile {
     pub path: String,
     /// Lines added and removed, where git counts them: it does not for a
     /// file that is not text.
@@ -1487,7 +1492,7 @@ pub struct Brief {
     pub scope: Scope,
     /// The files the session's commits change, the most changed first, at
     /// most [`BRIEF_FILES`] of them.
-    pub changed: Vec<Changed>,
+    pub changed: Vec<ChangedFile>,
     /// Changed files left out of `changed`.
     pub more: usize,
     /// Tracked files with changes not yet committed.
@@ -1526,7 +1531,7 @@ pub async fn brief(
     };
     let wrote = written_here(Path::new(reviewed.worktree), writers);
     let mixed = mixed(&scope.basis, true);
-    let mut changed: Vec<Changed> = records
+    let mut changed: Vec<ChangedFile> = records
         .split('\0')
         .map(|record| record.trim_matches('\n'))
         .filter(|record| !record.is_empty())
@@ -1540,7 +1545,8 @@ pub async fn brief(
             } else {
                 (None, record)
             };
-            Some(Changed {
+
+            Some(ChangedFile {
                 owner: owner_of(mixed, reviewed.session, &wrote, path),
                 path: path.to_owned(),
                 lines,
@@ -1583,7 +1589,7 @@ pub struct MarkRequest {
     pub end_line: usize,
     pub kind: String,
     #[serde(default)]
-    pub change: Change,
+    pub change: BlockChange,
     /// The commit the review was made against.
     pub head: String,
     pub verdict: Verdict,
@@ -1619,7 +1625,7 @@ pub struct Mark {
     start_line: usize,
     end_line: usize,
     kind: String,
-    change: Change,
+    change: BlockChange,
     head: Oid,
     verdict: Verdict,
     note: Option<String>,
@@ -1635,7 +1641,8 @@ impl Mark {
         if request.end_line < request.start_line {
             return Err("a block ends at or after the line it starts on");
         }
-        let kind = Kind::parse(&request.kind).ok_or("a block's kind is one word")?;
+
+        let kind = BlockKind::parse(&request.kind).ok_or("a block's kind is one word")?;
         let head = Oid::parse(&request.head).ok_or("the reviewed commit is a full commit id")?;
         let note = stated_note(request.verdict, request.note)?;
         Ok(Mark {
@@ -1673,14 +1680,14 @@ impl Mark {
         };
         let commit = &self.head.as_str()[..12];
         let (place, verdict) = match self.change {
-            Change::Content => (
+            BlockChange::Content => (
                 format!(
                     "`{}`, {lines} ({}), as of commit {commit}",
                     self.path, self.kind
                 ),
                 format!("Verdict: {}", self.verdict.word()),
             ),
-            Change::Deleted => (
+            BlockChange::Deleted => (
                 format!(
                     "`{}`, {lines} ({}) before commit {commit}, which removes them",
                     self.path, self.kind
@@ -1710,7 +1717,8 @@ pub async fn mark(trueflow: &Path, worktree: &str, mark: &Mark) -> Result<(), St
     if let Some(note) = &mark.note {
         args.push(format!("--note={note}"));
     }
-    if mark.change == Change::Deleted {
+
+    if mark.change == BlockChange::Deleted {
         args.push(format!("--deleted-in={}", mark.head.as_str()));
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

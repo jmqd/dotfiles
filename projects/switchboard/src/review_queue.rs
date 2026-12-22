@@ -67,7 +67,7 @@ pub enum Blocks {
 /// The size of a change, as git counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Changed {
+pub struct DiffStat {
     pub files: u64,
     pub added: u64,
     pub removed: u64,
@@ -85,7 +85,7 @@ pub struct Work {
     pub mixed: bool,
     /// Absent when git did not say.
     pub commits: Option<u64>,
-    pub changed: Option<Changed>,
+    pub changed: Option<DiffStat>,
     pub blocks: Blocks,
 }
 
@@ -716,7 +716,7 @@ fn counted(count: &BlockCount) -> Blocks {
 
 /// How many commits `subject` holds and how much they change, each absent
 /// when git does not say.
-async fn size(git: &Path, subject: &ReviewTarget) -> (Option<u64>, Option<Changed>) {
+async fn size(git: &Path, subject: &ReviewTarget) -> (Option<u64>, Option<DiffStat>) {
     let worktree = subject.worktree.as_str();
     let head = subject.head.as_str();
     let Some(base) = &subject.base else {
@@ -742,7 +742,7 @@ async fn size(git: &Path, subject: &ReviewTarget) -> (Option<u64>, Option<Change
     // Each record is `added<TAB>removed<TAB>path` and ends in a NUL; a
     // count git does not make, for a file that is not text, is `-`.
     let changed = records.ok().map(|records| {
-        let mut changed = Changed {
+        let mut changed = DiffStat {
             files: 0,
             added: 0,
             removed: 0,
