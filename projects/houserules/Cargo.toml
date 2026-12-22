@@ -8,7 +8,7 @@ description = "Check and fix code against personal house rules"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 ignore = "0.4.35"
-ra_ap_syntax = "=0.0.372"
+ra_ap_syntax = "=0.0.373"
 tempfile = "3.27.0"
 
 [dev-dependencies]
