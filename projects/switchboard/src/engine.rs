@@ -23,8 +23,8 @@ use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, SessionInput};
 use crate::review::Writer;
 use crate::review_queue::{self, ReviewQueue};
 use crate::store::{
-    self, About, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, Store,
-    StoredResolution, TriageDisposition, TriageRecord, Used, WorkstreamStatus,
+    self, CacheKey, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, ReplyMeta, Store,
+    StoredResolution, TriageDisposition, TriageRecord, WorkstreamStatus,
 };
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
 use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
@@ -696,9 +696,9 @@ pub struct Engine {
     /// Model replies by question digest.
     pub(crate) replies: HashMap<String, String>,
     /// Questions the latest build of open sessions wants answered.
-    pub(crate) wanted: BTreeMap<String, (About, Ask)>,
+    pub(crate) wanted: BTreeMap<String, (ReplyMeta, Ask)>,
     /// Questions being asked, with what each is about.
-    pub(crate) in_flight: HashMap<String, About>,
+    pub(crate) in_flight: HashMap<String, ReplyMeta>,
     /// Questions whose transcript entry is gone.
     pub(crate) unanswerable: HashSet<String>,
     pub(crate) model_after: Option<Instant>,
@@ -1844,7 +1844,10 @@ impl Engine {
         }
 
         let now = unix_seconds();
-        let batch: Vec<Used<'_>> = digests.iter().map(|d| Used::Reply(d.as_str())).collect();
+        let batch: Vec<CacheKey<'_>> = digests
+            .iter()
+            .map(|d| CacheKey::Reply(d.as_str()))
+            .collect();
         self.store.mark_used_batch(&batch, now).await?;
 
         for digest in digests {
@@ -3470,7 +3473,7 @@ impl Engine {
             if let Some(stored_path) = stored_path
                 && mark_due(self.marked.transcripts.get(path), now)
             {
-                let used = Used::Transcript {
+                let used = CacheKey::Transcript {
                     path: stored_path,
                     session_id,
                 };
@@ -3546,7 +3549,7 @@ impl Engine {
             && let Some(stored_path) = stored_path
             && mark_due(self.marked.transcripts.get(path), now)
         {
-            let used = Used::Transcript {
+            let used = CacheKey::Transcript {
                 path: stored_path,
                 session_id,
             };
@@ -3582,7 +3585,7 @@ impl Engine {
             self.branches.insert(id.clone(), branch.to_owned());
             self.marked.branches.insert(id.clone(), now);
         } else if self.branches.contains_key(id) && mark_due(self.marked.branches.get(id), now) {
-            self.store.mark_used(Used::Branch(id), now).await?;
+            self.store.mark_used(CacheKey::Branch(id), now).await?;
             self.marked.branches.insert(id.clone(), now);
         }
         if session.liveness != Liveness::Live {
@@ -3644,7 +3647,7 @@ impl Engine {
         }
 
         if !to_mark.is_empty() {
-            let batch: Vec<Used<'_>> = to_mark.iter().map(Used::Object).collect();
+            let batch: Vec<CacheKey<'_>> = to_mark.iter().map(CacheKey::Object).collect();
             self.store.mark_used_batch(&batch, now).await?;
 
             for key in to_mark {

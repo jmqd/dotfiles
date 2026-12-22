@@ -333,7 +333,7 @@ pub struct TriageRecord {
 
 /// What a model reply answers.
 #[derive(Clone)]
-pub struct About {
+pub struct ReplyMeta {
     /// The kind of question, such as `session-summary`.
     pub task: &'static str,
     /// The session asked about; absent when the question spans sessions.
@@ -341,7 +341,7 @@ pub struct About {
 }
 
 /// A row that a build needed.
-pub enum Used<'a> {
+pub enum CacheKey<'a> {
     /// The transcript at `path`, read for the session `session_id`.
     Transcript {
         path: &'a str,
@@ -356,7 +356,7 @@ pub enum Used<'a> {
 
 /// Rows removed by [`Store::prune`], by table.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Pruned {
+pub struct PruneCounts {
     pub transcripts: u64,
     pub objects: u64,
     pub branches: u64,
@@ -366,7 +366,7 @@ pub struct Pruned {
     pub readings: u64,
 }
 
-impl Pruned {
+impl PruneCounts {
     pub fn total(&self) -> u64 {
         self.transcripts
             + self.objects
@@ -1219,7 +1219,7 @@ impl Store {
     pub async fn put_reply(
         &self,
         digest: &str,
-        about: &About,
+        about: &ReplyMeta,
         reply: &str,
         now: i64,
     ) -> Result<(), Error> {
@@ -1246,11 +1246,11 @@ impl Store {
     /// Records that a build needed `row` at `now`. A row that does not exist
     /// is left absent. Callers space these out: once a day per row is enough
     /// for [`Store::prune`].
-    pub async fn mark_used(&self, row: Used<'_>, now: i64) -> Result<(), Error> {
+    pub async fn mark_used(&self, row: CacheKey<'_>, now: i64) -> Result<(), Error> {
         match row {
             // The transcript's owner is set too, which fills it in on rows
             // written before the column existed.
-            Used::Transcript { path, session_id } => {
+            CacheKey::Transcript { path, session_id } => {
                 self.conn
                     .execute(
                         "UPDATE transcripts SET used_at = ?1, session_id = ?2 WHERE path = ?3",
@@ -1258,7 +1258,7 @@ impl Store {
                     )
                     .await?
             }
-            Used::Object(key) => {
+            CacheKey::Object(key) => {
                 self.conn
                     .execute(
                         "UPDATE objects SET used_at = ?1 WHERE key = ?2",
@@ -1266,7 +1266,7 @@ impl Store {
                     )
                     .await?
             }
-            Used::Branch(session_id) => {
+            CacheKey::Branch(session_id) => {
                 self.conn
                     .execute(
                         "UPDATE branches SET used_at = ?1 WHERE session_id = ?2",
@@ -1274,7 +1274,7 @@ impl Store {
                     )
                     .await?
             }
-            Used::Reply(digest) => {
+            CacheKey::Reply(digest) => {
                 self.conn
                     .execute(
                         "UPDATE model_replies SET used_at = ?1 WHERE digest = ?2",
@@ -1286,7 +1286,7 @@ impl Store {
         Ok(())
     }
 
-    pub async fn mark_used_batch(&mut self, rows: &[Used<'_>], now: i64) -> Result<(), Error> {
+    pub async fn mark_used_batch(&mut self, rows: &[CacheKey<'_>], now: i64) -> Result<(), Error> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -1298,28 +1298,28 @@ impl Store {
 
         for row in rows {
             match *row {
-                Used::Transcript { path, session_id } => {
+                CacheKey::Transcript { path, session_id } => {
                     tx.execute(
                         "UPDATE transcripts SET used_at = ?1, session_id = ?2 WHERE path = ?3",
                         (now, session_id, path),
                     )
                     .await?;
                 }
-                Used::Object(key) => {
+                CacheKey::Object(key) => {
                     tx.execute(
                         "UPDATE objects SET used_at = ?1 WHERE key = ?2",
                         (now, to_json(key)?),
                     )
                     .await?;
                 }
-                Used::Branch(session_id) => {
+                CacheKey::Branch(session_id) => {
                     tx.execute(
                         "UPDATE branches SET used_at = ?1 WHERE session_id = ?2",
                         (now, session_id),
                     )
                     .await?;
                 }
-                Used::Reply(digest) => {
+                CacheKey::Reply(digest) => {
                     tx.execute(
                         "UPDATE model_replies SET used_at = ?1 WHERE digest = ?2",
                         (now, digest),
@@ -1344,7 +1344,11 @@ impl Store {
     /// sessions that were listed. Not being listed is not enough, because a
     /// directory that cannot be read lists nothing; and a file that cannot be
     /// examined is not taken as gone.
-    pub async fn prune(&mut self, cutoff: i64, sessions: &HashSet<&str>) -> Result<Pruned, Error> {
+    pub async fn prune(
+        &mut self,
+        cutoff: i64,
+        sessions: &HashSet<&str>,
+    ) -> Result<PruneCounts, Error> {
         // Read transcript rows first and check filesystem existence off the
         // Tokio worker thread before opening the write transaction.
         let mut rows = self
@@ -1455,7 +1459,8 @@ impl Store {
             .execute("DELETE FROM objects WHERE used_at < ?1", (cutoff,))
             .await?;
         tx.commit().await?;
-        Ok(Pruned {
+
+        Ok(PruneCounts {
             transcripts,
             objects,
             branches,
@@ -1551,8 +1556,8 @@ mod tests {
         store.put_resolutions(&[stored]).await.unwrap();
     }
 
-    fn about(task: &'static str, session: Option<&str>) -> About {
-        About {
+    fn about(task: &'static str, session: Option<&str>) -> ReplyMeta {
+        ReplyMeta {
             task,
             session_id: session.map(str::to_owned),
         }
@@ -1572,18 +1577,18 @@ mod tests {
             .put_facts("/t/a.jsonl", "s1", &facts, 200)
             .await
             .unwrap();
-        let transcript = Used::Transcript {
+        let transcript = CacheKey::Transcript {
             path: "/t/a.jsonl",
             session_id: "s1",
         };
         store.mark_used(transcript, 300).await.unwrap();
         store.put_branch("s1", "main", 100).await.unwrap();
         store.put_branch("s1", "feature", 200).await.unwrap();
-        store.mark_used(Used::Branch("s1"), 300).await.unwrap();
+        store.mark_used(CacheKey::Branch("s1"), 300).await.unwrap();
         looked_up(&mut store, 7, 100).await;
         looked_up(&mut store, 7, 200).await;
         store
-            .mark_used(Used::Object(&object(7)), 300)
+            .mark_used(CacheKey::Object(&object(7)), 300)
             .await
             .unwrap();
         let summary = about("session-summary", Some("s1"));
@@ -1591,7 +1596,7 @@ mod tests {
             .put_reply("d1", &summary, "a reply", 100)
             .await
             .unwrap();
-        store.mark_used(Used::Reply("d1"), 300).await.unwrap();
+        store.mark_used(CacheKey::Reply("d1"), 300).await.unwrap();
         let grouping = about("initiatives", None);
         store
             .put_reply("d2", &grouping, "a reply", 100)
@@ -1700,7 +1705,7 @@ mod tests {
         let sessions = HashSet::from(["s1"]);
         assert_eq!(
             store.prune(4999, &sessions).await.unwrap(),
-            Pruned::default()
+            PruneCounts::default()
         );
     }
 
@@ -1733,8 +1738,9 @@ mod tests {
         ] {
             store.put_facts(path, session, &facts, at).await.unwrap();
         }
+
         // Marking a row as used keeps it, however long ago it was written.
-        let used = Used::Transcript {
+        let used = CacheKey::Transcript {
             path: &revived,
             session_id: "kept",
         };
@@ -1770,7 +1776,7 @@ mod tests {
         let sessions = HashSet::from(["kept", "idle", "moved"]);
         assert_eq!(
             store.prune(2000, &sessions).await.unwrap(),
-            Pruned {
+            PruneCounts {
                 transcripts: 3,
                 objects: 1,
                 branches: 2,
@@ -1800,7 +1806,7 @@ mod tests {
         // Nothing that was kept is stale on a second look.
         assert_eq!(
             store.prune(2000, &sessions).await.unwrap(),
-            Pruned::default()
+            PruneCounts::default()
         );
     }
 

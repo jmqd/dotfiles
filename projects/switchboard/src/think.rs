@@ -20,7 +20,7 @@ use crate::llm::{
     SessionObjects,
 };
 use crate::object::{EdgeKind, ObjectKey};
-use crate::store::{self, About};
+use crate::store::{self, ReplyMeta};
 use crate::transcript::{EvidenceError, Sighting, clip};
 
 /// Pause after a model call fails outright.
@@ -186,7 +186,7 @@ impl Engine {
         }
     }
 
-    fn want(&mut self, digest: String, about: About, ask: Ask, thinking: Thinking) {
+    fn want(&mut self, digest: String, about: ReplyMeta, ask: Ask, thinking: Thinking) {
         if thinking == Thinking::Ask {
             self.wanted.insert(digest, (about, ask));
         }
@@ -324,7 +324,7 @@ impl Engine {
         self.uses_reply(&key);
         let pending = prompt.is_some() && thinking == Thinking::Ask;
         if let Some(prompt) = prompt {
-            let about = About {
+            let about = ReplyMeta {
                 task: "session-summary",
                 session_id: Some(session.head.header.id.clone()),
             };
@@ -490,7 +490,7 @@ impl Engine {
         match (answer, prompt) {
             (Some(Some(picked)), _) => Pick::Made(picked),
             (None, Some(prompt)) => {
-                let about = About {
+                let about = ReplyMeta {
                     task: "session-objects",
                     session_id: Some(session.head.header.id.clone()),
                 };
@@ -604,7 +604,7 @@ impl Engine {
                     })
                     .collect();
                 let prompt = llm::initiatives_prompt(&members, &previous);
-                let about = About {
+                let about = ReplyMeta {
                     task: "initiatives",
                     session_id: None,
                 };
@@ -695,7 +695,7 @@ impl Engine {
 
                     if shown[index] {
                         let place = candidate.place.clone();
-                        let about = About {
+                        let about = ReplyMeta {
                             task: "slack-thread",
                             session_id: Some(session.head.header.id.clone()),
                         };
@@ -857,7 +857,7 @@ impl Engine {
                             place: seen.sighting.clone(),
                             url,
                         };
-                        let about = About {
+                        let about = ReplyMeta {
                             task: "slack-title",
                             session_id: Some(participants[index].head.header.id.clone()),
                         };
