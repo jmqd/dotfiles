@@ -24,13 +24,16 @@ hostname = "0.4"
 url = "2"
 ece = { version = "2.4", default-features = false, features = ["backend-openssl"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-webauthn-rs = { version = "=0.6.3", features = ["danger-credential-internals"] }
+# 0.6 serializes Passkey differently (credential IDs as byte arrays, not
+# base64url strings), so it cannot load enrolled 0.5 records. Bumping needs
+# a migration of the credential inventory and credential-state.json.
+webauthn-rs = { version = "=0.5.5", features = ["danger-credential-internals"] }
 
 [dev-dependencies]
 openssl = "0.10"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-webauthn-authenticator-rs = { version = "=0.6.3", default-features = false, features = ["softpasskey"] }
+webauthn-authenticator-rs = { version = "=0.5.5", default-features = false, features = ["softpasskey"] }
 
 [profile.dist]
 inherits = "release"
