@@ -24,8 +24,8 @@ use crate::conversation::{
 use crate::object::hex;
 use crate::run::run;
 use crate::transcript::{
-    Context, EntryText, EvidenceError, Facts, Header, LINE_BYTES, Last, Line, Place, Sighting,
-    cap_entry_text, clip, cursor_for_bytes, read_line, scan_jsonl,
+    Context, EntryMeta, EntryText, EvidenceError, Facts, Header, LINE_BYTES, LastEvent, ReadLine,
+    Sighting, cap_entry_text, clip, cursor_for_bytes, read_line, scan_jsonl,
 };
 
 const HEAD_LIMIT: u64 = 2 << 20;
@@ -908,7 +908,7 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
         .map(str::to_owned)
         .unwrap_or_else(|| format!("off-{offset}"));
     let at_ts = val.get("timestamp").and_then(Value::as_str);
-    let place = Place {
+    let place = EntryMeta {
         entry_id: &entry_id,
         offset,
         at: at_ts,
@@ -1022,7 +1022,7 @@ fn scan_claude_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'
                 facts.tail.approvals.clear();
             }
 
-            facts.tail.last = Last::Assistant {
+            facts.tail.last = LastEvent::Assistant {
                 stop_reason: effective_stop,
             };
             facts.tail.exit = None;
@@ -1059,7 +1059,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
     let step = val.get("step_index").and_then(Value::as_u64).unwrap_or(0);
     let entry_id = format!("{step}:{offset}");
     let at_ts = val.get("created_at").and_then(Value::as_str);
-    let place = Place {
+    let place = EntryMeta {
         entry_id: &entry_id,
         offset,
         at: at_ts,
@@ -1101,7 +1101,7 @@ fn scan_agy_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_>)
                 "toolUse"
             }
             .to_owned();
-            facts.tail.last = Last::Assistant { stop_reason };
+            facts.tail.last = LastEvent::Assistant { stop_reason };
             facts.tail.exit = None;
         }
         // Only treat GENERIC entries as tool responses when they carry an explicit
@@ -1229,7 +1229,7 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
             .map(str::to_owned)
             .unwrap_or_else(|| format!("msg-{idx}"));
         let at_ts = msg.get("timestamp").and_then(Value::as_str);
-        let place = Place {
+        let place = EntryMeta {
             entry_id: &entry_id,
             offset: idx as u64,
             at: at_ts,
@@ -1285,7 +1285,7 @@ fn scan_gemini(path: &Path, previous: Option<Facts>, ctx: &Context<'_>) -> io::R
                     "stop"
                 }
                 .to_owned();
-                facts.tail.last = Last::Assistant { stop_reason };
+                facts.tail.last = LastEvent::Assistant { stop_reason };
                 facts.tail.exit = None;
             }
             _ => {}
@@ -1313,7 +1313,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
     let kind = val.get("type").and_then(Value::as_str).unwrap_or_default();
     let entry_id = format!("off-{offset}");
     let at_ts = val.get("timestamp").and_then(Value::as_str);
-    let place = Place {
+    let place = EntryMeta {
         entry_id: &entry_id,
         offset,
         at: at_ts,
@@ -1336,7 +1336,8 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         if !texts.is_empty() {
                             facts.ingest_assistant_text(&texts.join("\n"), &place);
                         }
-                        facts.tail.last = Last::Assistant {
+
+                        facts.tail.last = LastEvent::Assistant {
                             stop_reason: "stop".to_owned(),
                         };
                     }
@@ -1357,7 +1358,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .pending_tools
                         .insert(call_id.to_owned(), name.to_owned());
                     facts.take_tool_call(call_id, name, &args, &place, ctx);
-                    facts.tail.last = Last::Assistant {
+                    facts.tail.last = LastEvent::Assistant {
                         stop_reason: "toolUse".to_owned(),
                     };
                 }
@@ -1380,7 +1381,7 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
                         .pending_tools
                         .insert(call_id.to_owned(), name.to_owned());
                     facts.take_tool_call(call_id, name, &args, &place, ctx);
-                    facts.tail.last = Last::Assistant {
+                    facts.tail.last = LastEvent::Assistant {
                         stop_reason: "toolUse".to_owned(),
                     };
                 }
@@ -1408,13 +1409,13 @@ fn scan_codex_line(facts: &mut Facts, line: &[u8], offset: u64, ctx: &Context<'_
             match ev {
                 "task_complete" => {
                     facts.tail.pending_tools.clear();
-                    facts.tail.last = Last::Assistant {
+                    facts.tail.last = LastEvent::Assistant {
                         stop_reason: "stop".to_owned(),
                     };
                 }
                 "turn_aborted" => {
                     facts.tail.pending_tools.clear();
-                    facts.tail.last = Last::Assistant {
+                    facts.tail.last = LastEvent::Assistant {
                         stop_reason: "aborted".to_owned(),
                     };
                 }
@@ -2278,7 +2279,7 @@ pub fn read_entry_by_id(
             // A line past the limit counts in the numbering but is not kept.
             while !matches!(
                 read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)?,
-                Line::End
+                ReadLine::End
             ) {
                 let current = idx;
                 idx += 1;
@@ -2362,8 +2363,8 @@ fn read_line_at(file: &File, offset: u64) -> Result<Option<Value>, EvidenceError
         .map_err(EvidenceError::Io)?;
     let mut line = Vec::new();
     match read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)? {
-        Line::Ended(_) | Line::Unended => Ok(serde_json::from_slice::<Value>(&line).ok()),
-        Line::TooLong { .. } | Line::End => Ok(None),
+        ReadLine::Ended(_) | ReadLine::Unended => Ok(serde_json::from_slice::<Value>(&line).ok()),
+        ReadLine::TooLong { .. } | ReadLine::End => Ok(None),
     }
 }
 
@@ -2492,9 +2493,9 @@ fn read_jsonl_entry(
 
     loop {
         match read_line(&mut reader, &mut line, LINE_BYTES).map_err(EvidenceError::Io)? {
-            Line::Ended(_) | Line::Unended => {}
-            Line::TooLong { .. } => continue,
-            Line::End => break,
+            ReadLine::Ended(_) | ReadLine::Unended => {}
+            ReadLine::TooLong { .. } => continue,
+            ReadLine::End => break,
         }
 
         if let Some(tok) = prefilter_token
@@ -2946,7 +2947,7 @@ mod tests {
             ]
         );
         assert!(facts.tail.pending_tools.is_empty());
-        assert_eq!(facts.tail.last, Last::User);
+        assert_eq!(facts.tail.last, LastEvent::User);
         assert_eq!(facts.skipped_lines, 1);
 
         let conversation = read_conversation(HarnessKind::Gemini, &path, 10, None).unwrap();
@@ -3188,7 +3189,7 @@ mod tests {
         assert_eq!(facts.recent_prompts, ["Fix the bug"]);
         assert_eq!(
             facts.tail.last,
-            Last::Assistant {
+            LastEvent::Assistant {
                 stop_reason: "stop".to_owned()
             }
         );

@@ -85,13 +85,13 @@ pub struct EdgeFacts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Stamped {
+pub struct StampedText {
     pub text: String,
     pub at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Last {
+pub enum LastEvent {
     #[default]
     Nothing,
     User,
@@ -108,7 +108,7 @@ pub struct Tail {
     pub pending_tools: BTreeMap<String, String>,
     /// Tool calls waiting for the user's approval.
     pub approvals: BTreeSet<String>,
-    pub last: Last,
+    pub last: LastEvent,
     /// Kind of the `session_exit` record, when nothing followed it.
     pub exit: Option<String>,
 }
@@ -136,7 +136,7 @@ pub struct Facts {
     /// The header names a session version newer than this reader supports.
     pub unsupported: bool,
     pub edges: Vec<EdgeFacts>,
-    pub recap: Option<Stamped>,
+    pub recap: Option<StampedText>,
     pub first_prompt: Option<String>,
     pub last_user_at: Option<String>,
     pub tail: Tail,
@@ -208,16 +208,16 @@ pub(crate) fn scan_jsonl(
     let mut line = Vec::new();
     loop {
         match read_line(&mut reader, &mut line, LINE_BYTES)? {
-            Line::Ended(read) => {
+            ReadLine::Ended(read) => {
                 on_line(&mut facts, &line, offset);
                 offset += read as u64;
             }
-            Line::TooLong { read, ended: true } => {
+            ReadLine::TooLong { read, ended: true } => {
                 facts.skipped_lines += 1;
                 offset += read as u64;
             }
             // A line without its newline is still being written.
-            Line::Unended | Line::TooLong { ended: false, .. } | Line::End => break,
+            ReadLine::Unended | ReadLine::TooLong { ended: false, .. } | ReadLine::End => break,
         }
     }
     facts.cursor.offset = offset;
@@ -282,7 +282,8 @@ impl Facts {
         if self.unsupported {
             return;
         }
-        let at = Place {
+
+        let at = EntryMeta {
             entry_id: entry.id.as_deref().unwrap_or_default(),
             offset,
             at: entry.timestamp.as_deref(),
@@ -297,7 +298,7 @@ impl Facts {
             "model_usage" if entry.purpose.as_deref() == Some("recap") => {
                 let reply = entry.completion.and_then(|c| c.reply).unwrap_or_default();
                 if !reply.trim().is_empty() {
-                    self.recap = Some(Stamped {
+                    self.recap = Some(StampedText {
                         text: reply.trim().to_owned(),
                         at: entry.timestamp,
                     });
@@ -307,7 +308,7 @@ impl Facts {
         }
     }
 
-    fn take_message(&mut self, message: &RawMessage, at: &Place<'_>, ctx: &Context<'_>) {
+    fn take_message(&mut self, message: &RawMessage, at: &EntryMeta<'_>, ctx: &Context<'_>) {
         match message.role.as_str() {
             "user" => {
                 let text = message.content.texts().collect::<Vec<_>>().join("\n");
@@ -349,7 +350,7 @@ impl Facts {
                     self.tail.approvals.clear();
                 }
 
-                self.tail.last = Last::Assistant { stop_reason };
+                self.tail.last = LastEvent::Assistant { stop_reason };
                 self.tail.exit = None;
             }
             "toolResult" => {
@@ -365,7 +366,7 @@ impl Facts {
         }
     }
 
-    pub(crate) fn ingest_user_text(&mut self, text: &str, at: &Place<'_>, ctx: &Context<'_>) {
+    pub(crate) fn ingest_user_text(&mut self, text: &str, at: &EntryMeta<'_>, ctx: &Context<'_>) {
         let kind = if ctx.human {
             EdgeKind::Pasted
         } else {
@@ -412,11 +413,11 @@ impl Facts {
             self.last_user_at = Some(ts.to_owned());
         }
 
-        self.tail.last = Last::User;
+        self.tail.last = LastEvent::User;
         self.tail.exit = None;
     }
 
-    pub(crate) fn ingest_assistant_text(&mut self, text: &str, at: &Place<'_>) {
+    pub(crate) fn ingest_assistant_text(&mut self, text: &str, at: &EntryMeta<'_>) {
         if !text.trim().is_empty() {
             self.last_assistant = Some(clip(text.trim(), ASSISTANT_CHARS));
         }
@@ -428,7 +429,7 @@ impl Facts {
         call_id: &str,
         texts: &[&str],
         is_error: bool,
-        at: &Place<'_>,
+        at: &EntryMeta<'_>,
     ) {
         self.tail.pending_tools.remove(call_id);
         self.tail.approvals.remove(call_id);
@@ -476,7 +477,8 @@ impl Facts {
                 );
             }
         }
-        self.tail.last = Last::ToolResult;
+
+        self.tail.last = LastEvent::ToolResult;
         self.tail.exit = None;
     }
 
@@ -485,7 +487,7 @@ impl Facts {
         call_id: &str,
         name: &str,
         arguments: &serde_json::Value,
-        at: &Place<'_>,
+        at: &EntryMeta<'_>,
         ctx: &Context<'_>,
     ) {
         match name {
@@ -574,7 +576,7 @@ impl Facts {
         }
     }
 
-    fn take_value_text(&mut self, value: &serde_json::Value, kind: EdgeKind, at: &Place<'_>) {
+    fn take_value_text(&mut self, value: &serde_json::Value, kind: EdgeKind, at: &EntryMeta<'_>) {
         match value {
             serde_json::Value::String(s) => self.take_text(s, kind, at),
             serde_json::Value::Array(items) => {
@@ -619,7 +621,7 @@ impl Facts {
         }
     }
 
-    pub(crate) fn take_text(&mut self, text: &str, kind: EdgeKind, at: &Place<'_>) {
+    pub(crate) fn take_text(&mut self, text: &str, kind: EdgeKind, at: &EntryMeta<'_>) {
         for found in refs::find(text) {
             self.add_edge(found.key, kind, found.hint, found.needle, found.anchor, at);
         }
@@ -632,7 +634,7 @@ impl Facts {
         hint: Option<KindHint>,
         needle: String,
         anchor: Option<ObjectAnchor>,
-        at: &Place<'_>,
+        at: &EntryMeta<'_>,
     ) {
         let index = match self
             .edges
@@ -674,7 +676,7 @@ impl Facts {
     }
 }
 
-pub(crate) struct Place<'a> {
+pub(crate) struct EntryMeta<'a> {
     pub(crate) entry_id: &'a str,
     pub(crate) offset: u64,
     pub(crate) at: Option<&'a str>,
@@ -815,9 +817,9 @@ pub fn read_entry(path: &Path, sighting: &Sighting) -> Result<EntryText, Evidenc
     let mut line = Vec::new();
     let parse_at = |reader: &mut BufReader<&File>, line: &mut Vec<u8>| {
         match read_line(reader, line, LINE_BYTES).map_err(EvidenceError::Io)? {
-            Line::Ended(_) | Line::Unended => {}
-            Line::TooLong { .. } => return Ok(Some(None)),
-            Line::End => return Ok(None),
+            ReadLine::Ended(_) | ReadLine::Unended => {}
+            ReadLine::TooLong { .. } => return Ok(Some(None)),
+            ReadLine::End => return Ok(None),
         }
 
         // Most lines are not the entry: prefilter raw bytes, then tell by the
@@ -866,7 +868,7 @@ struct EntryId<'a> {
 }
 
 /// What [`read_line`] read.
-pub(crate) enum Line {
+pub(crate) enum ReadLine {
     /// The buffer holds a line and its newline, this many bytes.
     Ended(usize),
     /// The buffer holds the last bytes of the input, which have no newline.
@@ -884,7 +886,7 @@ pub(crate) fn read_line(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
     max: usize,
-) -> io::Result<Line> {
+) -> io::Result<ReadLine> {
     line.clear();
     let mut read = 0;
     let mut too_long = false;
@@ -896,9 +898,9 @@ pub(crate) fn read_line(
         };
         if available.is_empty() {
             return Ok(match (read, too_long) {
-                (0, _) => Line::End,
-                (read, true) => Line::TooLong { read, ended: false },
-                (_, false) => Line::Unended,
+                (0, _) => ReadLine::End,
+                (read, true) => ReadLine::TooLong { read, ended: false },
+                (_, false) => ReadLine::Unended,
             });
         }
         let (used, ended) = match available.iter().position(|&byte| byte == b'\n') {
@@ -916,9 +918,9 @@ pub(crate) fn read_line(
         read += used;
         if ended {
             return Ok(if too_long {
-                Line::TooLong { read, ended: true }
+                ReadLine::TooLong { read, ended: true }
             } else {
-                Line::Ended(read)
+                ReadLine::Ended(read)
             });
         }
     }
@@ -1377,7 +1379,7 @@ mod tests {
         assert!(facts.tail.approvals.is_empty());
         assert_eq!(
             facts.tail.last,
-            Last::Assistant {
+            LastEvent::Assistant {
                 stop_reason: "aborted".to_owned()
             }
         );

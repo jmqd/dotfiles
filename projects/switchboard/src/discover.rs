@@ -202,7 +202,7 @@ pub fn subagent_transcripts(session: &Path) -> Vec<PathBuf> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Head {
+pub struct SessionHead {
     pub header: Header,
     /// Title from omp's title slot, without icon glyphs.
     pub title: Option<String>,
@@ -213,7 +213,7 @@ const HEAD_LIMIT: u64 = 1 << 20;
 
 /// Reads the title slot and session header. `None` means the file does not
 /// start with a session header.
-pub fn read_head(path: &Path) -> io::Result<Option<Head>> {
+pub fn read_head(path: &Path) -> io::Result<Option<SessionHead>> {
     let mut reader = BufReader::new(File::open(path)?.take(HEAD_LIMIT));
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line)?;
@@ -230,18 +230,18 @@ pub fn read_head(path: &Path) -> io::Result<Option<Head>> {
         }
     };
 
-    Ok(header.map(|header| Head { header, title }))
+    Ok(header.map(|header| SessionHead { header, title }))
 }
 
 pub fn read_head_for(
     harness: HarnessKind,
     path: &Path,
     index: &RootIndex,
-) -> io::Result<Option<Head>> {
+) -> io::Result<Option<SessionHead>> {
     match harness {
         HarnessKind::Omp | HarnessKind::Pi => read_head(path),
         other => Ok(
-            harness::read_head(other, path, index)?.map(|(header, title)| Head {
+            harness::read_head(other, path, index)?.map(|(header, title)| SessionHead {
                 header,
                 title: title.map(|t| plain_title(&t)).filter(|t| !t.is_empty()),
             }),

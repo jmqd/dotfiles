@@ -14,7 +14,7 @@ use crate::acp::{self, AcpHub};
 use crate::actions;
 use crate::artifact::{self, ArtifactView};
 use crate::bridge::Bridge;
-use crate::discover::{self, Head, Root, SessionFile};
+use crate::discover::{self, Root, SessionFile, SessionHead};
 use crate::github::{self, CiState, RecordKind, Resolution, ReviewDecision, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
@@ -27,7 +27,7 @@ use crate::store::{
     StoredResolution, TriageDisposition, TriageRecord, WorkstreamStatus,
 };
 use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
-use crate::transcript::{Context, Facts, Header, Last, Sighting, Tail, clip};
+use crate::transcript::{Context, Facts, Header, LastEvent, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
 use crate::watch::{
     self, DueWatchEval, EventTrigger, Watch, WatchEvalFinished, WatchEvalResult, WatchEvent,
@@ -111,8 +111,9 @@ pub enum Activity {
 }
 
 fn activity(liveness: Liveness, tail: &Tail) -> Activity {
-    let mid_turn =
-        !tail.pending_tools.is_empty() || matches!(tail.last, Last::User | Last::ToolResult);
+    let mid_turn = !tail.pending_tools.is_empty()
+        || matches!(tail.last, LastEvent::User | LastEvent::ToolResult);
+
     match liveness {
         Liveness::Live => {
             if !tail.approvals.is_empty() || tail.pending_tools.values().any(|tool| tool == "ask") {
@@ -122,7 +123,7 @@ fn activity(liveness: Liveness, tail: &Tail) -> Activity {
             } else {
                 match &tail.last {
                     // An aborted turn hands control back to the user.
-                    Last::Assistant { stop_reason }
+                    LastEvent::Assistant { stop_reason }
                         if stop_reason == "stop" || stop_reason == "aborted" =>
                     {
                         Activity::Idle
@@ -597,7 +598,7 @@ struct CachedHead {
     modified: SystemTime,
     size: u64,
     sidecar: Option<(SystemTime, u64)>,
-    head: Option<Head>,
+    head: Option<SessionHead>,
 }
 
 struct CachedFacts {
@@ -609,7 +610,7 @@ struct CachedFacts {
 #[derive(Clone)]
 pub(crate) struct DiscoveredSession {
     pub(crate) file: SessionFile,
-    pub(crate) head: Head,
+    pub(crate) head: SessionHead,
     pub(crate) liveness: Liveness,
 }
 
@@ -3004,7 +3005,7 @@ impl Engine {
                     modified,
                     size: 0,
                 },
-                head: Head {
+                head: SessionHead {
                     header: Header {
                         id,
                         version: 1,
@@ -3140,7 +3141,8 @@ impl Engine {
         }
 
         // One file per session id; a copied file keeps its id, so the newest wins.
-        let mut by_id: BTreeMap<String, (SessionFile, Head)> = BTreeMap::new();
+        let mut by_id: BTreeMap<String, (SessionFile, SessionHead)> = BTreeMap::new();
+
         for file in files {
             let Some(head) = self.heads.get(&file.path).and_then(|c| c.head.clone()) else {
                 continue;
@@ -3955,7 +3957,7 @@ impl Engine {
         let derived_activity = match acp_state {
             Some((_, true)) => Activity::WaitingOnUser,
             Some((true, false)) => Activity::Working,
-            Some((false, false)) if facts.tail.last == Last::Nothing => Activity::Idle,
+            Some((false, false)) if facts.tail.last == LastEvent::Nothing => Activity::Idle,
             _ => activity(session.liveness, &facts.tail),
         };
         SessionView {
