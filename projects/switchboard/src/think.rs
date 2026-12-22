@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::engine::{
-    Assembled, Discovered, Engine, InitiativeView, MergedEdge, ObjectDetail, ObjectKind,
-    SightingRef, StateView, Summary, SummaryOrigin, Thinking, TitleOrigin,
+    DiscoveredSession, Engine, InitiativeView, LlmPolicy, MergedEdge, MergedSession, ObjectDetail,
+    ObjectKind, SightingRef, StateView, Summary, SummaryOrigin, TitleOrigin,
 };
 use crate::harness::{self, HarnessKind};
 use crate::llm::{
@@ -77,7 +77,7 @@ const OFFERED_TITLE_CHARS: usize = 120;
 /// about them, the most mentioned first. They are pull requests and issues
 /// of the repository the session works in: what it names from elsewhere is
 /// reading matter, such as the addresses in a test it wrote.
-pub(crate) fn often_named(parts: &Assembled) -> Vec<ObjectKey> {
+pub(crate) fn often_named(parts: &MergedSession) -> Vec<ObjectKey> {
     let Some(repository) = parts.repository.as_deref() else {
         return Vec::new();
     };
@@ -186,8 +186,8 @@ impl Engine {
         }
     }
 
-    fn want(&mut self, digest: String, about: ReplyMeta, ask: Ask, thinking: Thinking) {
-        if thinking == Thinking::Ask {
+    fn want(&mut self, digest: String, about: ReplyMeta, ask: Ask, thinking: LlmPolicy) {
+        if thinking == LlmPolicy::Ask {
             self.wanted.insert(digest, (about, ask));
         }
     }
@@ -278,9 +278,9 @@ impl Engine {
     /// whether a summary question is still waiting for its model reply.
     pub(crate) fn narrate(
         &mut self,
-        session: &Discovered,
+        session: &DiscoveredSession,
         strong_objects: &[(String, String)],
-        thinking: Thinking,
+        thinking: LlmPolicy,
     ) -> Narration {
         let (base_title, origin, topic) = self.base_title(session);
         let recap = self.facts(session).and_then(|facts| {
@@ -322,7 +322,8 @@ impl Engine {
             };
         };
         self.uses_reply(&key);
-        let pending = prompt.is_some() && thinking == Thinking::Ask;
+        let pending = prompt.is_some() && thinking == LlmPolicy::Ask;
+
         if let Some(prompt) = prompt {
             let about = ReplyMeta {
                 task: "session-summary",
@@ -381,9 +382,9 @@ impl Engine {
     /// are; a mention is never evidence enough.
     pub(crate) fn main_objects(
         &mut self,
-        session: &Discovered,
+        session: &DiscoveredSession,
         mut linked: Vec<Linked>,
-        thinking: Thinking,
+        thinking: LlmPolicy,
     ) -> BTreeSet<ObjectKey> {
         // Strongest evidence first, then most touched.
         linked.sort_by(|a, b| {
@@ -419,7 +420,8 @@ impl Engine {
                     .map(|index| offered[index].key.clone())
                     .collect();
                 main.extend(keys.iter().cloned());
-                if thinking == Thinking::Ask {
+
+                if thinking == LlmPolicy::Ask {
                     self.last_main.insert(id.clone(), keys);
                 }
             }
@@ -436,7 +438,7 @@ impl Engine {
                 None => main.extend(by_evidence),
             },
             Pick::None => {
-                if thinking == Thinking::Ask {
+                if thinking == LlmPolicy::Ask {
                     self.last_main.remove(id);
                 }
                 main.extend(by_evidence);
@@ -446,7 +448,12 @@ impl Engine {
     }
 
     /// What the model says about which of `offered` the session is about.
-    fn picked(&mut self, session: &Discovered, offered: &[&Linked], thinking: Thinking) -> Pick {
+    fn picked(
+        &mut self,
+        session: &DiscoveredSession,
+        offered: &[&Linked],
+        thinking: LlmPolicy,
+    ) -> Pick {
         // One strongly-linked object leaves nothing to choose, whereas a
         // single frequently-mentioned PR still needs the model to confirm it.
         if offered.is_empty() || (offered.len() == 1 && offered[0].evidence >= EdgeKind::Viewed) {
@@ -485,7 +492,7 @@ impl Engine {
             .get(&key)
             .map(|reply| llm::main_objects(reply, offered.len()));
         // Written only for a question that is going to be put.
-        let prompt = (answer.is_none() && thinking == Thinking::Ask).then(|| question.prompt());
+        let prompt = (answer.is_none() && thinking == LlmPolicy::Ask).then(|| question.prompt());
         self.uses_reply(&key);
         match (answer, prompt) {
             (Some(Some(picked)), _) => Pick::Made(picked),
@@ -507,8 +514,8 @@ impl Engine {
     /// the previous grouping stands for the sessions still present.
     pub(crate) fn group(
         &mut self,
-        participants: &[&Discovered],
-        assembled: &[Assembled],
+        participants: &[&DiscoveredSession],
+        assembled: &[MergedSession],
         narrations: &[Narration],
         inferences: &BTreeMap<ObjectKey, Inference>,
     ) -> Vec<Initiative> {
@@ -608,7 +615,7 @@ impl Engine {
                     task: "initiatives",
                     session_id: None,
                 };
-                self.want(key, about, Ask::Ready(prompt), Thinking::Ask);
+                self.want(key, about, Ask::Ready(prompt), LlmPolicy::Ask);
                 previous
             }
         }
@@ -656,10 +663,10 @@ impl Engine {
     /// returns what was inferred per object.
     pub(crate) fn infer_slack(
         &mut self,
-        participants: &[&Discovered],
+        participants: &[&DiscoveredSession],
         shown: &[bool],
-        assembled: &mut [Assembled],
-        thinking: Thinking,
+        assembled: &mut [MergedSession],
+        thinking: LlmPolicy,
     ) -> BTreeMap<ObjectKey, Inference> {
         let mut inferences = BTreeMap::new();
         let Some(model) = self.cfg.model.clone() else {

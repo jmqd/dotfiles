@@ -600,14 +600,14 @@ struct CachedHead {
     head: Option<Head>,
 }
 
-struct Loaded {
+struct CachedFacts {
     modified: SystemTime,
     size: u64,
     facts: Facts,
 }
 
 #[derive(Clone)]
-pub(crate) struct Discovered {
+pub(crate) struct DiscoveredSession {
     pub(crate) file: SessionFile,
     pub(crate) head: Head,
     pub(crate) liveness: Liveness,
@@ -656,7 +656,7 @@ impl MergedEdge {
 }
 
 /// One session's scanned facts, merged across its transcripts.
-pub(crate) struct Assembled {
+pub(crate) struct MergedSession {
     pub(crate) repository: Option<String>,
     pub(crate) branch: Option<String>,
     pub(crate) worktree: Option<Worktree>,
@@ -667,7 +667,7 @@ pub(crate) struct Assembled {
 
 /// Which model-backed work a build may ask for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Thinking {
+pub(crate) enum LlmPolicy {
     /// Queue questions whose answers are missing, and group the sessions.
     Ask,
     /// Use the answers already stored; ask nothing.
@@ -678,7 +678,7 @@ pub struct Engine {
     pub(crate) cfg: Config,
     pub(crate) store: Store,
     heads: HashMap<PathBuf, CachedHead>,
-    transcripts: HashMap<PathBuf, Loaded>,
+    transcripts: HashMap<PathBuf, CachedFacts>,
     resolutions: HashMap<ObjectKey, (i64, Resolution)>,
     /// Opaque `ObjectKey::id()` -> `ObjectKey` index for O(1) resolution
     /// lookups.
@@ -737,7 +737,7 @@ pub struct Engine {
     hosted: Arc<acp::AcpStateView>,
     version: u64,
     fingerprint: String,
-    marked: Marked,
+    marked: UsageMarks,
     /// Replies the build under way needed and has yet to mark as used.
     replies_used: HashSet<String>,
     pub(crate) reviews: ReviewQueue,
@@ -745,7 +745,7 @@ pub struct Engine {
     /// Cached raw OS discovery of the last full refresh (before overlaying
     /// ACP-hosted sessions) so `refresh_cached` can re-apply current hosted
     /// state without turning closed ACP sessions into phantom live sessions.
-    last_discovered: Option<(Vec<Discovered>, Option<String>)>,
+    last_discovered: Option<(Vec<DiscoveredSession>, Option<String>)>,
     last_terminals: Vec<HashMap<PathBuf, String>>,
     last_assembled_meta: HashMap<String, CachedSessionMeta>,
     last_extra_worktrees: Vec<Worktree>,
@@ -756,7 +756,7 @@ pub struct Engine {
 
 /// When each stored row was last marked as used, in Unix seconds.
 #[derive(Default)]
-struct Marked {
+struct UsageMarks {
     transcripts: HashMap<PathBuf, i64>,
     objects: HashMap<ObjectKey, i64>,
     branches: HashMap<String, i64>,
@@ -843,7 +843,7 @@ impl Engine {
             hosted: Arc::default(),
             version: 0,
             fingerprint: String::new(),
-            marked: Marked::default(),
+            marked: UsageMarks::default(),
             replies_used: HashSet::new(),
             reviews,
             pruned: None,
@@ -1858,7 +1858,7 @@ impl Engine {
 
     /// Once a day, removes stored rows that nothing needs any more: rows no
     /// build has used for the retention, and rows of sessions that are gone.
-    async fn prune(&mut self, sessions: &[Discovered]) -> Result<(), store::Error> {
+    async fn prune(&mut self, sessions: &[DiscoveredSession]) -> Result<(), store::Error> {
         if self.pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
             return Ok(());
         }
@@ -2002,14 +2002,14 @@ impl Engine {
         let mut sessions = raw_sessions;
         self.apply_hosted_sessions(&mut sessions);
         let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
-        let live: Vec<&Discovered> = sessions
+        let live: Vec<&DiscoveredSession> = sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Live)
             .collect();
         let shown = vec![true; live.len()];
         self.wanted.clear();
         let snapshot = self
-            .build(&live, &shown, Thinking::Ask, RefreshMode::Full)
+            .build(&live, &shown, LlmPolicy::Ask, RefreshMode::Full)
             .await?;
         self.mark_replies().await?;
         self.prune(&sessions).await?;
@@ -2031,14 +2031,14 @@ impl Engine {
             .unwrap_or_default();
         self.apply_hosted_sessions(&mut sessions);
         let history_count = sessions.iter().filter(|s| self.in_history(s)).count();
-        let live: Vec<&Discovered> = sessions
+        let live: Vec<&DiscoveredSession> = sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Live)
             .collect();
         let shown = vec![true; live.len()];
         self.wanted.clear();
         let snapshot = self
-            .build(&live, &shown, Thinking::Ask, RefreshMode::Cached)
+            .build(&live, &shown, LlmPolicy::Ask, RefreshMode::Cached)
             .await?;
         self.replies_used.clear();
         Ok(self.finalize_live_snapshot(snapshot, history_count, lease_error))
@@ -2049,7 +2049,7 @@ impl Engine {
     pub async fn history(&mut self) -> Result<Arc<Snapshot>, store::Error> {
         let (mut sessions, lease_error) = self.discover_raw().await;
         self.apply_hosted_sessions(&mut sessions);
-        let participants: Vec<&Discovered> = sessions
+        let participants: Vec<&DiscoveredSession> = sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Live || self.in_history(s))
             .collect();
@@ -2061,7 +2061,7 @@ impl Engine {
             .build(
                 &participants,
                 &shown,
-                Thinking::StoredOnly,
+                LlmPolicy::StoredOnly,
                 RefreshMode::Full,
             )
             .await?;
@@ -2077,7 +2077,7 @@ impl Engine {
         Ok(Arc::new(snapshot))
     }
 
-    fn in_history(&self, session: &Discovered) -> bool {
+    fn in_history(&self, session: &DiscoveredSession) -> bool {
         session.liveness != Liveness::Live
             && SystemTime::now()
                 .duration_since(session.file.modified)
@@ -2099,7 +2099,7 @@ impl Engine {
             .iter()
             .map(|s| s.session.as_str())
             .collect();
-        let open: Vec<&Discovered> = sessions
+        let open: Vec<&DiscoveredSession> = sessions
             .iter()
             .filter(|s| {
                 s.liveness == Liveness::Live || hosted_ids.contains(s.head.header.id.as_str())
@@ -2120,9 +2120,9 @@ impl Engine {
     /// Scans `participants`, relates them, and renders those marked in `shown`.
     async fn build(
         &mut self,
-        participants: &[&Discovered],
+        participants: &[&DiscoveredSession],
         shown: &[bool],
-        thinking: Thinking,
+        thinking: LlmPolicy,
         mode: RefreshMode,
     ) -> Result<Snapshot, store::Error> {
         let terminals: Vec<HashMap<PathBuf, String>> = match mode {
@@ -2133,7 +2133,8 @@ impl Engine {
                 })
                 .await
                 .unwrap_or_default();
-                if thinking == Thinking::Ask {
+
+                if thinking == LlmPolicy::Ask {
                     self.last_terminals.clone_from(&loaded);
                 }
                 loaded
@@ -2201,7 +2202,8 @@ impl Engine {
                 }
             }
         }
-        let discover_prs = thinking == Thinking::Ask;
+
+        let discover_prs = thinking == LlmPolicy::Ask;
 
         if discover_prs {
             // Ensure active watches targeting discovered or manually linked PRs
@@ -2326,7 +2328,7 @@ impl Engine {
             let asking = if shown[index] {
                 thinking
             } else {
-                Thinking::StoredOnly
+                LlmPolicy::StoredOnly
             };
             narrations.push(self.narrate(session, &strong, asking));
             let main = self.main_objects(session, linked, asking);
@@ -2334,7 +2336,8 @@ impl Engine {
                 edge.main = main.contains(key);
             }
         }
-        if thinking == Thinking::Ask {
+
+        if thinking == LlmPolicy::Ask {
             // Kept for the sessions that are still here.
             self.last_main.retain(|id, _| {
                 participants
@@ -2391,8 +2394,8 @@ impl Engine {
         drop(subjects);
 
         let initiatives = match thinking {
-            Thinking::Ask => self.group(participants, &assembled, &narrations, &inferences),
-            Thinking::StoredOnly => Vec::new(),
+            LlmPolicy::Ask => self.group(participants, &assembled, &narrations, &inferences),
+            LlmPolicy::StoredOnly => Vec::new(),
         };
         let mut initiative_of: Vec<Option<&str>> = vec![None; participants.len()];
         for initiative in &initiatives {
@@ -2501,9 +2504,10 @@ impl Engine {
             written.insert(view.id.clone(), parts.files);
             views.push(view);
         }
+
         // Materialize open PRs discovered via GitHub (`author:@me` & `review-requested:@me`)
         // plus objects referenced by manual `node_edges`, even if 0 live sessions touch them.
-        if thinking == Thinking::Ask {
+        if thinking == LlmPolicy::Ask {
             for key in self
                 .authored_prs
                 .iter()
@@ -2540,7 +2544,8 @@ impl Engine {
                     .collect(),
             })
             .collect();
-        if thinking == Thinking::Ask {
+
+        if thinking == LlmPolicy::Ask {
             self.last_initiatives.clone_from(&initiative_views);
         }
 
@@ -2693,7 +2698,8 @@ impl Engine {
         };
         workstreams
             .sort_by(|a, b| (ws_rank(a), a.name.as_str()).cmp(&(ws_rank(b), b.name.as_str())));
-        if thinking == Thinking::Ask {
+
+        if thinking == LlmPolicy::Ask {
             self.last_workstreams.clone_from(&workstreams);
         }
 
@@ -2702,7 +2708,8 @@ impl Engine {
         // Also discover idle sibling worktrees of active repos so discovered PRs
         // immediately link to their checked-out local worktrees via `CheckedOutIn`.
         let mut extra_worktrees = Vec::new();
-        if thinking == Thinking::Ask {
+
+        if thinking == LlmPolicy::Ask {
             match mode {
                 RefreshMode::Full => {
                     let mut seen_roots: HashSet<String> = HashSet::new();
@@ -2740,7 +2747,7 @@ impl Engine {
                 let transcripts_cloned = transcripts.clone();
                 let written_cloned = written.clone();
                 let home_cloned = self.cfg.home.clone();
-                let mut title_cache = if thinking == Thinking::Ask {
+                let mut title_cache = if thinking == LlmPolicy::Ask {
                     std::mem::take(&mut self.artifact_titles)
                 } else {
                     self.artifact_titles.clone()
@@ -2758,7 +2765,8 @@ impl Engine {
                 })
                 .await
                 .unwrap_or_default();
-                if thinking == Thinking::Ask {
+
+                if thinking == LlmPolicy::Ask {
                     self.artifact_titles = updated_titles;
                     self.last_artifacts.clone_from(&collected);
                 }
@@ -2843,7 +2851,7 @@ impl Engine {
                     }
                 }
 
-                if thinking == Thinking::Ask {
+                if thinking == LlmPolicy::Ask {
                     self.last_canon.clone_from(&map);
                 }
 
@@ -2869,17 +2877,17 @@ impl Engine {
                 &b.id,
             ))
         });
-        let pending_permissions = if thinking == Thinking::Ask {
+        let pending_permissions = if thinking == LlmPolicy::Ask {
             self.hosted.permissions.clone()
         } else {
             Vec::new()
         };
-        let projects: Vec<ProjectRecord> = if thinking == Thinking::Ask {
+        let projects: Vec<ProjectRecord> = if thinking == LlmPolicy::Ask {
             self.projects.values().cloned().collect()
         } else {
             Vec::new()
         };
-        let (watches, watch_events) = if thinking == Thinking::Ask {
+        let (watches, watch_events) = if thinking == LlmPolicy::Ask {
             let mut ws: Vec<Watch> = self.watches.values().cloned().collect();
             ws.sort_by(|a, b| {
                 (std::cmp::Reverse(a.created_at), &a.id)
@@ -2890,12 +2898,12 @@ impl Engine {
             (Vec::new(), Vec::new())
         };
         let reviews = self.reviews.published();
-        let review_queue = if thinking == Thinking::Ask {
+        let review_queue = if thinking == LlmPolicy::Ask {
             self.reviews.entries(&views)
         } else {
             Vec::new()
         };
-        let inbox = if thinking == Thinking::Ask {
+        let inbox = if thinking == LlmPolicy::Ask {
             build_inbox(
                 &views,
                 &details,
@@ -2955,7 +2963,7 @@ impl Engine {
 
     /// Marks ACP-hosted sessions live and adds newly spawned ACP sessions whose
     /// transcript files have not yet been flushed to disk.
-    fn apply_hosted_sessions(&self, sessions: &mut Vec<Discovered>) {
+    fn apply_hosted_sessions(&self, sessions: &mut Vec<DiscoveredSession>) {
         let acp_hosted: BTreeMap<String, acp::AcpSessionView> = self
             .hosted
             .sessions
@@ -2986,7 +2994,7 @@ impl Engine {
             } else {
                 UNIX_EPOCH
             };
-            sessions.push(Discovered {
+            sessions.push(DiscoveredSession {
                 file: SessionFile {
                     root: root_idx,
                     path: self
@@ -3016,7 +3024,7 @@ impl Engine {
     /// open sessions, without overlaying ACP-hosted sessions. A failed omp
     /// lease query leaves leased sessions with unknown liveness and returns the
     /// reason.
-    async fn discover_raw(&mut self) -> (Vec<Discovered>, Option<String>) {
+    async fn discover_raw(&mut self) -> (Vec<DiscoveredSession>, Option<String>) {
         self.hosted = self
             .acp
             .as_ref()
@@ -3248,7 +3256,7 @@ impl Engine {
             tokio::join!(omp_fut, claude_fut, agy_fut, transcript_lsof_fut);
         let lease_error = held.as_ref().err().cloned();
 
-        let sessions: Vec<Discovered> = by_id
+        let sessions: Vec<DiscoveredSession> = by_id
             .into_iter()
             .map(|(id, (file, head))| {
                 let root = &self.cfg.roots[file.root];
@@ -3276,7 +3284,8 @@ impl Engine {
                         }
                     }
                 };
-                Discovered {
+
+                DiscoveredSession {
                     file,
                     head,
                     liveness,
@@ -3290,9 +3299,9 @@ impl Engine {
     /// Scans a session's transcripts and merges their facts.
     async fn assemble(
         &mut self,
-        session: &Discovered,
+        session: &DiscoveredSession,
         mode: RefreshMode,
-    ) -> Result<Assembled, store::Error> {
+    ) -> Result<MergedSession, store::Error> {
         let harness = self.cfg.roots[session.file.root].harness;
         let header = &session.head.header;
         let id = &header.id;
@@ -3408,7 +3417,8 @@ impl Engine {
                 .and_then(|wt| wt.sample.branch.clone())
                 .or_else(|| self.branches.get(id).cloned()),
         };
-        Ok(Assembled {
+
+        Ok(MergedSession {
             repository,
             branch,
             worktree,
@@ -3490,7 +3500,7 @@ impl Engine {
             None => match stored_path {
                 Some(stored_path) => match self.store.facts(stored_path).await? {
                     Some(facts) => (
-                        Some(Loaded {
+                        Some(CachedFacts {
                             modified,
                             size,
                             facts,
@@ -3558,7 +3568,7 @@ impl Engine {
         }
         self.transcripts.insert(
             path.to_owned(),
-            Loaded {
+            CachedFacts {
                 modified,
                 size,
                 facts,
@@ -3571,7 +3581,7 @@ impl Engine {
     /// open, remembered afterwards.
     async fn record_branch(
         &mut self,
-        session: &Discovered,
+        session: &DiscoveredSession,
         sampled: Option<&str>,
     ) -> Result<Option<String>, store::Error> {
         let id = &session.head.header.id;
@@ -3837,7 +3847,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn facts(&self, session: &Discovered) -> Option<&Facts> {
+    pub(crate) fn facts(&self, session: &DiscoveredSession) -> Option<&Facts> {
         self.transcripts
             .get(&session.file.path)
             .map(|loaded| &loaded.facts)
@@ -3845,7 +3855,10 @@ impl Engine {
 
     /// Native session title (with any leading `TAG:` prefix split out), or else
     /// the first line of the first prompt.
-    pub(crate) fn base_title(&self, session: &Discovered) -> (String, TitleOrigin, Option<String>) {
+    pub(crate) fn base_title(
+        &self,
+        session: &DiscoveredSession,
+    ) -> (String, TitleOrigin, Option<String>) {
         let harness = self.cfg.roots[session.file.root].harness;
         let prompt_title = self
             .facts(session)
@@ -3872,8 +3885,8 @@ impl Engine {
 
     fn session_view(
         &self,
-        session: &Discovered,
-        parts: &Assembled,
+        session: &DiscoveredSession,
+        parts: &MergedSession,
         narration: Narration,
         initiative: Option<String>,
         tty: Option<String>,
