@@ -63,10 +63,10 @@ Rate each factor High, Medium or Low, and give one line of evidence for each rat
 Take the first line that matches:
 
 1. **High**: severity is High, or risk is High, or visibility and impact are both High.
-2. **Medium**: one factor is High, or two or more factors are Medium.
+2. **Medium**: impact is High, or two or more factors are Medium or higher.
 3. **Low**: all other changes.
 
-Severity and risk each decide alone, because one bad result is enough. Visibility and impact must agree. A change that many people see but that matters little is Medium, and so is a change that matters but that few people meet.
+Severity and risk each decide alone, because one bad result is enough. Visibility never decides alone: a change that many people see but that matters little is Low. High impact that few people meet is Medium.
 
 When you cannot choose between two levels, take the higher one and mark it with `?`. When a factor needs facts that you do not have, such as usage numbers, write `unknown`, count it as Medium, and say what would settle it.
 
@@ -84,6 +84,7 @@ When you cannot choose between two levels, take the higher one and mark it with 
 | Refuse oversized uploads with a clear error | `hardening` | High | Medium | Medium | Low | Medium |
 | Rename a module and move its files | `refactor` | Low | Low | Low | Medium | Low |
 | Fix a typo in a code comment | `wording` | Low | Low | Low | Low | Low |
+| Fix a typo in a public README | `wording` | High | Low | Low | Low | Low |
 | Bump a library by a patch version | `deps/routine` | Low | Low | Low | Low | Low |
 
 ## Report
