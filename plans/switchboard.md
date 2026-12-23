@@ -1097,13 +1097,25 @@ offers three unforced choices:
      opens a dedicated Project Dashboard showing clickable associated PR cards,
      associated session cards, overlaps, related issues/threads/artifacts, and
      Switchboard's interactive focus SVG graph centered on `project:<id>`.
-   - **Lazy Stage 2 dashboard brief & ASCII diagrams (`Task: project-dashboard`)**:
+   - **Lazy Stage 2 dashboard brief & complexity-aware interactive SVG diagram
+     workflow (`Task: project-dashboard`, `project-diagram-plan`,
+     `project-diagram-{architecture,flow,sequence,state}`,
+     `project-diagram-repair`)**:
      opening a project dashboard lazily fetches `GET /api/projects/{id}/dashboard`
      (single-flight deduplicated and cached in memory + Turso `model_replies`
-     under a content digest, with `POST /api/projects/{id}/dashboard/refresh`
-     to regenerate), rendering a concise developer overview, `nextAction`,
-     status bullets, `risksOrMissed` callouts, and compact copyable
-     ASCII/Unicode diagrams alongside the clickable links.
+     under a `project-dashboard-v3` content digest, with
+     `POST /api/projects/{id}/dashboard/refresh` to regenerate). Rust scores
+     project complexity deterministically (`Low` / `Medium` / `High`, capping
+     diagrams at `0..=3`), runs the prose brief and diagram director in
+     parallel, synthesizes up to 3 complementary typed diagrams
+     (`architecture`, `flow`, `sequence`, `state`) concurrently with trusted
+     entity-alias grounding (`s1`/`p1`/`m1`/`o1` -> `session:...`/`object:...`)
+     and at most one bounded repair pass on invalid specs. `web/diagram.js`
+     lays out each archetype deterministically with overlap-free Sugiyama /
+     interval-packed swimlanes, UML sequence timelines, and state machines,
+     rendered natively as strict-CSP interactive SVG with hover/focus subgraph
+     highlighting, clickable entity jumps, viewBox pan/zoom, fullscreen
+     lightbox, and Mermaid/D2/SVG copy exports.
    - **Operational status buckets, Catch-Up panel & Dashboard health/CTA**:
      - Every project carries a deterministic operational `ProjectPhase`
        (`needsYou`, `readyToShip`, `stalled`, `likelyDone`, `inFlight`),

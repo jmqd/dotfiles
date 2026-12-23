@@ -87,7 +87,8 @@ run_switchboard() {
         --lsof-bin "$_world/bin/fail" \
         --open-bin "$_world/bin/fail" \
         --editor-bin "$_world/bin/fail" \
-        --no-llm \
+        --model mock \
+        --project-model mock \
         --no-review-queue \
         "$@"
 }

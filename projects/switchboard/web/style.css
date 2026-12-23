@@ -1430,6 +1430,10 @@ button.grey-pill:hover {
   overflow: hidden;
 }
 #sheet-modal { padding: 16px 18px; overflow-y: auto; gap: 10px; }
+#sheet-modal.is-wide {
+  width: min(1240px, calc(100vw - 32px));
+  max-height: 88vh;
+}
 /* Every sheet ends in its row of buttons; it stays in view when the sheet
    is taller than the window and scrolls. The margins carry its background
    to the sheet's edges, so nothing scrolled under it shows around it. */
@@ -2544,9 +2548,22 @@ button.grey-pill:focus-visible,
   font-size: 11.5px;
   color: var(--muted);
 }
-.project-diagrams-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+.project-diagrams-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.project-diagrams-head h3 {
+  margin: 0;
+}
+.project-diagrams-rationale {
+  font-size: 12px;
+  line-height: 1.4;
+}
+.project-diagrams-stack {
+  display: flex;
+  flex-direction: column;
   gap: 14px;
 }
 .project-diagram-card {
@@ -2556,37 +2573,346 @@ button.grey-pill:focus-visible,
   padding: 13px 15px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
 }
 .project-diagram-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
-.project-diagram-head h3 {
+.project-diagram-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.project-diagram-head h3,
+.detail-section .project-diagram-head h3 {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 650;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--fg);
+}
+.dg-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--fg-soft);
+}
+.dg-kind-pill.tone-accent { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.dg-kind-pill.tone-branch { border-color: var(--branch); color: var(--branch-text); }
+.dg-kind-pill.tone-pasted { border-color: var(--pasted); color: var(--pasted); }
+.dg-kind-pill.tone-ok { border-color: var(--ok); color: var(--ok-text); }
+.project-diagram-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dg-tool-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  min-height: 24px;
 }
 .project-diagram-caption {
   margin: 0;
-  font-size: 12px;
+  font-size: 12.2px;
+  line-height: 1.45;
   color: var(--muted);
 }
-.project-diagram-pre {
-  margin: 0;
-  padding: 12px 14px;
+.project-diagram-stage {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  background-image: radial-gradient(circle, var(--border) 1px, transparent 1px);
+  background-size: 18px 18px;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 180px;
+  max-height: 480px;
+}
+.project-diagram-stage.is-lightbox {
+  min-height: 360px;
+  max-height: 66vh;
+  flex: 1 1 auto;
+}
+.project-diagram-stage.is-panning {
+  cursor: grabbing;
+}
+.dg-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 478px;
+}
+.project-diagram-stage.is-lightbox .dg-svg {
+  max-height: 65vh;
+}
+.dg-group-bg {
+  fill: var(--surface-alt);
+  fill-opacity: 0.65;
+  stroke: var(--border-strong);
+  stroke-width: 1.25;
+  stroke-dasharray: 5 4;
+}
+.dg-group.tone-changed .dg-group-bg,
+.dg-group.tone-active .dg-group-bg { stroke: var(--accent); }
+.dg-group.tone-ok .dg-group-bg { stroke: var(--ok); }
+.dg-group.tone-warn .dg-group-bg { stroke: var(--warn); }
+.dg-group.tone-bad .dg-group-bg { stroke: var(--bad); }
+.dg-group-tab {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.dg-group-label {
+  fill: var(--fg-soft);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.dg-node {
+  cursor: pointer;
+  transition: opacity 0.14s ease;
+}
+.dg-node:focus-visible {
+  outline: none;
+}
+.dg-node-bg {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.4;
+  transition: stroke 0.14s ease, fill 0.14s ease;
+}
+.dg-node.status-changed .dg-node-bg,
+.dg-node.status-active .dg-node-bg { stroke: var(--accent); }
+.dg-node.status-ok .dg-node-bg { stroke: var(--ok); }
+.dg-node.status-warn .dg-node-bg { stroke: var(--warn); }
+.dg-node.status-bad .dg-node-bg { stroke: var(--bad); }
+.dg-node.status-done .dg-node-bg { stroke: var(--done); }
+.dg-node.kind-decision .dg-node-bg { fill: var(--surface-alt); }
+.dg-node:hover .dg-node-bg,
+.dg-node:focus-visible .dg-node-bg,
+.dg-node.is-hot .dg-node-bg {
+  stroke: var(--accent);
+  stroke-width: 2;
+  fill: var(--active-bg);
+}
+.dg-state-inner {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.2;
+}
+.dg-node.status-ok .dg-state-inner { stroke: var(--ok); }
+.dg-node.status-done .dg-state-inner { stroke: var(--done); }
+.dg-node-accent,
+.dg-node-top-bar { fill: var(--border-strong); }
+.dg-node-accent.status-changed,
+.dg-node-accent.status-active,
+.dg-node-top-bar.status-changed,
+.dg-node-top-bar.status-active { fill: var(--accent); }
+.dg-node-accent.status-ok,
+.dg-node-top-bar.status-ok { fill: var(--ok); }
+.dg-node-accent.status-warn,
+.dg-node-top-bar.status-warn { fill: var(--warn); }
+.dg-node-accent.status-bad,
+.dg-node-top-bar.status-bad { fill: var(--bad); }
+.dg-node-accent.status-done,
+.dg-node-top-bar.status-done { fill: var(--done); }
+.dg-status-dot { fill: var(--muted); }
+.dg-status-dot.status-changed,
+.dg-status-dot.status-active { fill: var(--accent); }
+.dg-status-dot.status-ok { fill: var(--ok); }
+.dg-status-dot.status-warn { fill: var(--warn); }
+.dg-status-dot.status-bad { fill: var(--bad); }
+.dg-status-dot.status-done { fill: var(--done); }
+.dg-node-badge {
+  fill: var(--muted);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+.dg-link-cue {
+  fill: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+.dg-node-title {
+  fill: var(--fg);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.dg-node-sub {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+.dg-edge,
+.dg-edge-label-group,
+.dg-seq-step,
+.dg-lifeline {
+  transition: opacity 0.14s ease;
+}
+.dg-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+}
+.dg-edge-path {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+}
+.dg-edge.style-dashed .dg-edge-path,
+.dg-seq-step.kind-reply .dg-edge-path { stroke-dasharray: 5 4; }
+.dg-edge.style-emphasis .dg-edge-path { stroke-width: 2.35; }
+.dg-edge.tone-accent .dg-edge-path,
+.dg-seq-step.tone-accent .dg-edge-path { stroke: var(--accent); }
+.dg-edge.tone-ok .dg-edge-path,
+.dg-seq-step.tone-ok .dg-edge-path { stroke: var(--ok); }
+.dg-edge.tone-warn .dg-edge-path,
+.dg-seq-step.tone-warn .dg-edge-path { stroke: var(--warn); }
+.dg-edge.tone-bad .dg-edge-path,
+.dg-seq-step.tone-bad .dg-edge-path { stroke: var(--bad); }
+.dg-edge.tone-muted .dg-edge-path,
+.dg-seq-step.tone-muted .dg-edge-path { stroke: var(--border-strong); }
+.dg-edge.is-hot .dg-edge-path,
+.dg-seq-step.is-hot .dg-edge-path { stroke-width: 2.4; }
+.dg-marker-fill { fill: var(--muted); }
+.dg-marker-fill.tone-accent { fill: var(--accent); }
+.dg-marker-fill.tone-ok { fill: var(--ok); }
+.dg-marker-fill.tone-warn { fill: var(--warn); }
+.dg-marker-fill.tone-bad { fill: var(--bad); }
+.dg-marker-fill.tone-muted { fill: var(--border-strong); }
+.dg-marker-open {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.dg-marker-open.tone-accent { stroke: var(--accent); }
+.dg-marker-open.tone-ok { stroke: var(--ok); }
+.dg-marker-open.tone-warn { stroke: var(--warn); }
+.dg-marker-open.tone-bad { stroke: var(--bad); }
+.dg-marker-open.tone-muted { stroke: var(--border-strong); }
+.dg-edge-pill {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.dg-edge-label-group.tone-accent .dg-edge-pill,
+.dg-seq-step.tone-accent .dg-edge-pill { stroke: var(--accent); }
+.dg-edge-label-group.tone-bad .dg-edge-pill,
+.dg-seq-step.tone-bad .dg-edge-pill { stroke: var(--bad); }
+.dg-edge-label-group.tone-ok .dg-edge-pill,
+.dg-seq-step.tone-ok .dg-edge-pill { stroke: var(--ok); }
+.dg-edge-label-group.tone-warn .dg-edge-pill,
+.dg-seq-step.tone-warn .dg-edge-pill { stroke: var(--warn); }
+.dg-edge-label {
+  fill: var(--fg);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.dg-lifeline {
+  stroke: var(--border-strong);
+  stroke-width: 1.3;
+  stroke-dasharray: 4 4;
+}
+.dg-lifeline.is-hot {
+  stroke: var(--accent);
+  stroke-width: 1.9;
+}
+.dg-phase-bg {
+  fill: var(--surface-alt);
+  fill-opacity: 0.52;
+  stroke: var(--border-strong);
+  stroke-width: 1.15;
+}
+.dg-seq-phase.kind-critical .dg-phase-bg { stroke: var(--bad); fill-opacity: 0.35; }
+.dg-seq-phase.kind-alt .dg-phase-bg { stroke: var(--accent); }
+.dg-seq-phase.kind-loop .dg-phase-bg { stroke: var(--branch); }
+.dg-phase-tag-bg {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.dg-phase-tag {
+  fill: var(--fg-soft);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+.dg-step-num-bg {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.3;
+}
+.dg-step-num-bg.tone-accent { stroke: var(--accent); }
+.dg-step-num-bg.tone-ok { stroke: var(--ok); }
+.dg-step-num-bg.tone-warn { stroke: var(--warn); }
+.dg-step-num-bg.tone-bad { stroke: var(--bad); }
+.dg-step-num {
+  fill: var(--fg-soft);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+.dg-note-bg {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.25;
+}
+.dg-seq-note.tone-warn .dg-note-bg { stroke: var(--warn); }
+.dg-seq-note.tone-bad .dg-note-bg { stroke: var(--bad); }
+.dg-seq-note.tone-info .dg-note-bg { stroke: var(--accent); }
+.dg-note-text {
+  fill: var(--fg-soft);
+  font-size: 11px;
+  font-weight: 500;
+}
+.dg-state-entry-dot { fill: var(--fg-soft); }
+/* Dim non-highlighted elements while hovering/focusing a node, edge, or step. */
+.dg-svg.has-focus .dg-node:not(.is-hot),
+.dg-svg.has-focus .dg-edge:not(.is-hot),
+.dg-svg.has-focus .dg-edge-label-group:not(.is-hot),
+.dg-svg.has-focus .dg-seq-step:not(.is-hot),
+.dg-svg.has-focus .dg-lifeline:not(.is-hot) {
+  opacity: 0.28;
+}
+.project-diagram-inspector {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-height: 26px;
+  padding: 6px 10px;
   border-radius: 8px;
   background: var(--surface-alt);
   border: 1px solid var(--border);
   font-size: 12px;
-  line-height: 1.32;
-  overflow-x: auto;
-  white-space: pre;
-  color: var(--fg);
+  color: var(--fg-soft);
 }
+.dg-insp-title { color: var(--fg); }
+.dg-insp-sub { font-size: 11.5px; }
+.dg-insp-note { color: var(--fg-soft); }
+.dg-insp-jump { margin-left: auto; font-weight: 600; }
 .project-dash-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2720,54 +3046,6 @@ button.grey-pill:focus-visible,
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 2px;
-}
-
-/* Structured project diagram preview */
-.diagram-structured {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-size: 12px;
-}
-.diagram-question {
-  margin: 0;
-  color: var(--muted);
-  font-style: italic;
-}
-.diagram-node-list,
-.diagram-edge-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.diagram-node-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
-  color: var(--fg);
-  font-size: 12px;
-}
-button.diagram-node-pill {
-  cursor: pointer;
-}
-button.diagram-node-pill:hover {
-  border-color: var(--accent);
-}
-.diagram-edge-list {
-  flex-direction: column;
-  gap: 4px;
-}
-.diagram-edge-row {
-  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--fg-soft);
 }
 
 /* Switchboard Orchestrator: floating command bar -> expandable docked drawer */

@@ -194,15 +194,81 @@ async function projects(page, size) {
   await page.locator("#projects-dash-view .project-dash-columns").waitFor();
   await page.locator("#projects-dash-view .project-primary-cta").waitFor();
   await page.locator("#projects-dash-view .project-health-bar").waitFor();
+  await page.locator("#projects-dash-view .project-diagram-card svg.dg-svg").first().waitFor();
   await checkNoPageScroll(page, dashWhere);
+
+  const diagMetrics = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll("#projects-dash-view .project-diagram-card")];
+    return cards.map((card) => {
+      const svg = card.querySelector("svg.dg-svg");
+      const cr = card.getBoundingClientRect();
+      const sr = svg ? svg.getBoundingClientRect() : null;
+      return {
+        kind: card.dataset.diagramKind,
+        cardW: Math.round(cr.width),
+        svgW: sr ? Math.round(sr.width) : 0,
+        svgH: sr ? Math.round(sr.height) : 0,
+        fits: Boolean(sr && sr.width > 100 && sr.height > 80 && sr.right <= cr.right + 2),
+      };
+    });
+  });
+  check(
+    dashWhere,
+    "renders all 3 planned interactive SVG diagrams within card bounds",
+    diagMetrics.length === 3 && diagMetrics.every((m) => m.fits),
+    diagMetrics.map((m) => `${m.kind}:${m.svgW}x${m.svgH}/${m.cardW}`).join(", "),
+  );
+
+  // Hovering a diagram node activates subgraph focus and updates the inspector.
+  const firstCard = page.locator("#projects-dash-view .project-diagram-card").first();
+  await firstCard.locator(".dg-node").first().hover();
+  const hasFocus = await firstCard.locator("svg.dg-svg.has-focus").count();
+  check(dashWhere, "hovering a diagram node activates focus highlighting", hasFocus === 1, `has-focus=${hasFocus}`);
+  await page.mouse.move(1, 1);
+
+  // Zoom + updates the viewBox and Fit restores it cleanly.
+  const vbBefore = await firstCard.locator("svg.dg-svg").getAttribute("viewBox");
+  await firstCard.locator('[data-dg-action="zoom-in"]').click();
+  const vbZoomed = await firstCard.locator("svg.dg-svg").getAttribute("viewBox");
+  await firstCard.locator('[data-dg-action="zoom-reset"]').click();
+  const vbReset = await firstCard.locator("svg.dg-svg").getAttribute("viewBox");
+  check(dashWhere, "diagram zoom and fit update SVG viewBox", vbBefore !== vbZoomed && vbReset === vbBefore, `${vbBefore} -> ${vbZoomed}`);
+
   await shoot(page, "project-dashboard", size);
+
+  // Scroll the diagrams section into view so screenshots show all 3 diagrams clearly,
+  // and capture dark mode + fullscreen lightbox at desktop size.
+  await page.locator("#projects-dash-view .project-diagrams-section").scrollIntoViewIfNeeded();
+  await shoot(page, "project-diagrams-light", size);
+  if (size.width === 1365) {
+    await page.locator('#projects-dash-view .project-diagram-card[data-diagram-kind="sequence"]').scrollIntoViewIfNeeded();
+    await shoot(page, "project-diagrams-seq-light", size);
+    await page.locator('#projects-dash-view .project-diagram-card[data-diagram-kind="state"]').scrollIntoViewIfNeeded();
+    await shoot(page, "project-diagrams-state-light", size);
+
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.waitForTimeout(220);
+    await page.locator("#projects-dash-view .project-diagrams-section").scrollIntoViewIfNeeded();
+    await shoot(page, "project-diagrams-dark", size);
+    await page.locator('#projects-dash-view .project-diagram-card[data-diagram-kind="state"]').scrollIntoViewIfNeeded();
+    await shoot(page, "project-diagrams-state-dark", size);
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.waitForTimeout(220);
+
+    // Open fullscreen lightbox modal and verify wide layout + Esc dismissal.
+    await firstCard.locator('[data-dg-action="expand"]').click();
+    await page.locator("#sheet-modal.is-wide svg.dg-svg").waitFor();
+    await shoot(page, "project-diagram-lightbox", size);
+    await page.keyboard.press("Escape");
+    await page.locator("#sheet-backdrop").waitFor({ state: "hidden" });
+  }
   checkErrors(dashWhere);
 
-  // Jump from the dashboard into an associated session and verify Workspace opens cleanly.
-  await page.locator("#projects-dash-view .project-dash-col .entity-card.is-clickable").first().click();
+  // Jump from a linked SVG diagram node directly into its associated session in Workspace.
+  await firstCard.locator('.dg-node[data-entity^="session:"]').first().click();
   await page.locator("#layout").waitFor();
   await page.locator("#slot-0 .breadcrumbs").waitFor();
-  checkErrors(`${dashWhere} -> session jump`);
+  checkErrors(`${dashWhere} -> diagram node entity jump`);
 }
 
 async function sessionChat(page, size) {
