@@ -144,6 +144,13 @@ pub struct Facts {
     pending_gh: BTreeMap<String, PendingGh>,
     /// Files the `edit` and `write` tools changed, as absolute paths.
     pub files_written: BTreeSet<String>,
+    /// Write tool calls awaiting their tool result so failed/denied writes are
+    /// retracted from `files_written`.
+    #[serde(default)]
+    pending_writes: BTreeMap<String, Vec<String>>,
+    /// Paths confirmed by at least one successful write tool result.
+    #[serde(default)]
+    confirmed_writes: BTreeSet<String>,
     /// The latest user prompts, newest last.
     pub recent_prompts: Vec<String>,
     /// The latest assistant text.
@@ -433,6 +440,24 @@ impl Facts {
     ) {
         self.tail.pending_tools.remove(call_id);
         self.tail.approvals.remove(call_id);
+
+        if let Some(paths) = self.pending_writes.remove(call_id) {
+            if is_error {
+                for path in paths {
+                    let still_pending = self
+                        .pending_writes
+                        .values()
+                        .any(|others| others.iter().any(|p| p == &path));
+
+                    if !still_pending && !self.confirmed_writes.contains(&path) {
+                        self.files_written.remove(&path);
+                    }
+                }
+            } else {
+                self.confirmed_writes.extend(paths);
+            }
+        }
+
         let mut awaited = self.pending_gh.remove(call_id);
         // A loop can open several pull requests in one call, so every
         // thread a successful create call prints for the first time
@@ -567,7 +592,14 @@ impl Facts {
             | "replace"
             | "apply_patch" => {
                 for path in written_paths(arguments) {
-                    self.record_written_path(path, ctx.cwd);
+                    if let Some(resolved) = self.record_written_path(path, ctx.cwd)
+                        && !call_id.is_empty()
+                    {
+                        self.pending_writes
+                            .entry(call_id.to_owned())
+                            .or_default()
+                            .push(resolved);
+                    }
                 }
 
                 self.take_value_text(arguments, EdgeKind::Mentioned, at);
@@ -593,12 +625,15 @@ impl Facts {
         }
     }
 
-    pub(crate) fn record_written_path(&mut self, raw: &str, cwd: &str) {
+    pub(crate) fn record_written_path(&mut self, raw: &str, cwd: &str) -> Option<String> {
         if self.files_written.len() < MAX_FILES
             && let Some(path) = absolute(raw, cwd)
         {
-            self.files_written.insert(path);
+            self.files_written.insert(path.clone());
+            return Some(path);
         }
+
+        None
     }
 
     fn take_custom(&mut self, custom_type: Option<&str>, data: Option<&serde_json::Value>) {
@@ -1383,5 +1418,66 @@ mod tests {
                 stop_reason: "aborted".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn failed_write_tool_result_retracts_unconfirmed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let lines = [
+            json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w"}),
+            json!({
+                "type": "message",
+                "id": "a1",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "c1",
+                            "name": "write",
+                            "arguments": {"path": "/w/denied.md"}
+                        },
+                        {
+                            "type": "toolCall",
+                            "id": "c2",
+                            "name": "write",
+                            "arguments": {"path": "/w/ok.md"}
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "r1",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "c1",
+                    "isError": true,
+                    "content": [{"type": "text", "text": "permission denied"}]
+                }
+            }),
+            json!({
+                "type": "message",
+                "id": "r2",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "c2",
+                    "isError": false,
+                    "content": [{"type": "text", "text": "written"}]
+                }
+            }),
+        ];
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let ctx = Context {
+            default_repo: None,
+            human: true,
+            cwd: "/w",
+        };
+        let facts = scan(&path, None, &ctx).unwrap();
+        assert!(!facts.files_written.contains("/w/denied.md"));
+        assert!(facts.files_written.contains("/w/ok.md"));
     }
 }

@@ -2,11 +2,13 @@
 //! written by sessions or stored in Antigravity brain directories.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -118,6 +120,54 @@ fn display_path(path: &Path, home: &Path) -> String {
     }
 }
 
+/// Opens `path` without following a final symlink or blocking on FIFOs, then
+/// confirms the opened descriptor refers to a regular file.
+fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+
+    Ok(file)
+}
+
+/// Returns symlink-free metadata for `candidate` only when it is a non-symlink
+/// regular file whose canonical path stays inside at least one canonical root.
+fn contained_regular_metadata(candidate: &Path, allowed_roots: &[PathBuf]) -> Option<Metadata> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    let meta = fs::symlink_metadata(candidate).ok()?;
+
+    if !meta.file_type().is_file() {
+        return None;
+    }
+
+    let canonical = fs::canonicalize(candidate).ok()?;
+
+    allowed_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+        .then_some(meta)
+}
+
 fn extract_title(path: &Path, kind: ArtifactKind) -> String {
     let fallback = path
         .file_name()
@@ -127,7 +177,8 @@ fn extract_title(path: &Path, kind: ArtifactKind) -> String {
     if !matches!(kind, ArtifactKind::Plan | ArtifactKind::Doc) {
         return fallback;
     }
-    let Ok(mut file) = File::open(path) else {
+
+    let Ok(mut file) = open_regular_nofollow(path) else {
         return fallback;
     };
     let mut buf = [0u8; HEADING_PROBE_BYTES];
@@ -188,10 +239,25 @@ pub fn collect_artifacts(
     home: &Path,
     title_cache: &mut TitleCache,
 ) -> BTreeMap<String, ArtifactView> {
-    let mut by_path: BTreeMap<String, (ArtifactKind, BTreeSet<String>, Option<String>)> =
+    let mut by_path: BTreeMap<String, (ArtifactKind, Metadata, BTreeSet<String>, Option<String>)> =
         BTreeMap::new();
+    let claude_plans_root = fs::canonicalize(home.join(".claude/plans")).ok();
 
     for view in views {
+        let mut allowed_roots = Vec::new();
+
+        if !view.cwd.is_empty()
+            && let Ok(canon_cwd) = fs::canonicalize(&view.cwd)
+        {
+            allowed_roots.push(canon_cwd);
+        }
+
+        if view.harness == HarnessKind::Claude
+            && let Some(plans_root) = &claude_plans_root
+        {
+            allowed_roots.push(plans_root.clone());
+        }
+
         let mut candidates: Vec<PathBuf> = written
             .get(&view.id)
             .into_iter()
@@ -214,13 +280,18 @@ pub fn collect_artifacts(
                 .parent()
                 .and_then(Path::parent)
                 .and_then(Path::parent)
-            && let Ok(entries) = fs::read_dir(brain_dir)
         {
-            for entry in entries.flatten() {
-                let path = entry.path();
+            if let Ok(canon_brain) = fs::canonicalize(brain_dir) {
+                allowed_roots.push(canon_brain);
+            }
 
-                if classify_artifact(&path).is_some() {
-                    candidates.push(path);
+            if let Ok(entries) = fs::read_dir(brain_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+
+                    if classify_artifact(&path).is_some() {
+                        candidates.push(path);
+                    }
                 }
             }
         }
@@ -232,12 +303,18 @@ pub fn collect_artifacts(
             let Some(path_str) = candidate.to_str() else {
                 continue;
             };
+
+            let Some(meta) = contained_regular_metadata(&candidate, &allowed_roots) else {
+                continue;
+            };
+
             let entry = by_path
                 .entry(path_str.to_owned())
-                .or_insert_with(|| (kind, BTreeSet::new(), view.workstream_id.clone()));
-            entry.1.insert(view.id.clone());
-            if entry.2.is_none() && view.workstream_id.is_some() {
-                entry.2.clone_from(&view.workstream_id);
+                .or_insert_with(|| (kind, meta, BTreeSet::new(), view.workstream_id.clone()));
+            entry.2.insert(view.id.clone());
+
+            if entry.3.is_none() && view.workstream_id.is_some() {
+                entry.3.clone_from(&view.workstream_id);
             }
         }
     }
@@ -245,14 +322,8 @@ pub fn collect_artifacts(
     let mut out = BTreeMap::new();
     let mut seen_paths = BTreeSet::new();
 
-    for (path_str, (kind, sessions, workstream_id)) in by_path {
+    for (path_str, (kind, meta, sessions, workstream_id)) in by_path {
         let path = Path::new(&path_str);
-        let Ok(meta) = fs::metadata(path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
         let modified = meta
             .modified()
             .ok()
@@ -309,7 +380,7 @@ fn utf8_boundary_len(bytes: &[u8]) -> usize {
 }
 
 pub fn read_artifact_detail(artifact: &ArtifactView) -> Result<ArtifactDetailView, String> {
-    let mut file = File::open(&artifact.path)
+    let mut file = open_regular_nofollow(Path::new(&artifact.path))
         .map_err(|err| format!("cannot read {}: {err}", artifact.display_path))?;
     let mut buf = Vec::with_capacity(4096);
     (&mut file)
@@ -431,5 +502,90 @@ mod tests {
                 assert_eq!(detail.content.len(), prefix_len);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_and_read_reject_symlinks_and_out_of_cwd_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(repo.join("plans")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let good = repo.join("plans/ok.md");
+        fs::write(&good, "# Valid Plan\n\nBody.\n").unwrap();
+
+        let secret = outside.join("secret.md");
+        fs::write(&secret, "# Top Secret\n\nDo not leak.\n").unwrap();
+
+        let file_link = repo.join("plans/link.md");
+        symlink(&secret, &file_link).unwrap();
+
+        let dir_link = repo.join("linked-plans");
+        symlink(&outside, &dir_link).unwrap();
+        let via_dir_link = dir_link.join("secret.md");
+
+        let view = SessionView {
+            id: "s1".into(),
+            harness: HarnessKind::Omp,
+            root: "omp".into(),
+            control_mode: crate::harness::ControlMode::ExternalLiveTui,
+            resume_command: None,
+            cwd: repo.to_str().unwrap().into(),
+            folder: "repo".into(),
+            repository: None,
+            branch: None,
+            worktree: None,
+            title: "t".into(),
+            title_origin: crate::engine::TitleOrigin::Prompt,
+            topic: None,
+            short_summary: None,
+            summary: None,
+            project_id: None,
+            project: None,
+            workstream_id: None,
+            unread: false,
+            liveness: crate::engine::Liveness::Live,
+            activity: crate::engine::Activity::Idle,
+            last_stop_reason: None,
+            tty: None,
+            subagents: 0,
+            created: None,
+            modified: 0,
+            unsupported: false,
+            superseded_by: None,
+            objects: Vec::new(),
+            related: Vec::new(),
+        };
+
+        let written = BTreeMap::from([(
+            "s1".to_owned(),
+            BTreeSet::from([
+                good.to_str().unwrap().to_owned(),
+                secret.to_str().unwrap().to_owned(),
+                file_link.to_str().unwrap().to_owned(),
+                via_dir_link.to_str().unwrap().to_owned(),
+            ]),
+        )]);
+        let mut cache = TitleCache::new();
+        let collected =
+            collect_artifacts(&[view], &BTreeMap::new(), &written, dir.path(), &mut cache);
+        assert_eq!(collected.len(), 1, "{collected:?}");
+        assert_eq!(collected.values().next().unwrap().title, "Valid Plan");
+
+        let link_view = ArtifactView {
+            id: artifact_id(file_link.to_str().unwrap()),
+            path: file_link.to_str().unwrap().to_owned(),
+            display_path: "~/repo/plans/link.md".into(),
+            title: "link.md".into(),
+            kind: ArtifactKind::Plan,
+            sessions: vec!["s1".into()],
+            workstream_id: None,
+            modified: 1,
+        };
+        assert!(read_artifact_detail(&link_view).is_err());
     }
 }
