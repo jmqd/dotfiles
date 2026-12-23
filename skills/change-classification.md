@@ -13,7 +13,7 @@ A class belongs to one of five groups. The groups are in order: a change takes i
 
 1. **Function**: what the system does. A user or operator gets a different result from valid use.
 2. **Quality**: how well the system does it. Valid use gives the same results, at a different cost or with a different answer to bad input and failures.
-3. **Structure**: how the code is arranged. Nobody can observe a difference.
+3. **Structure**: how the code is arranged. The product's code changes, and nobody can observe a difference.
 4. **Text**: what people read. Only comments, documents or strings change.
 5. **Support**: what surrounds the code. Only tests, the build or dependencies change.
 
@@ -47,7 +47,7 @@ Two classes have kinds:
 - Take the first group that applies. Tests and documents that come with a feature or a fix do not change its class. Name them as secondary classes.
 - When two classes of Function or Quality apply, such as a fix and a feature, the change is two changes. Say so. If it stays one change, its primary class is the part with the higher rank.
 - A revert takes the class of its effect. A revert of a broken change is a `bugfix`. A revert of a feature is a `removal`.
-- A string that users read, such as an error message, is `wording`. Its visibility can still be High.
+- Two kinds of change keep their class whatever their effect. A diff that touches only versions, pins or lock files is `deps`. A diff that changes only the words of a string that users read, such as an error message, is `wording`, and its visibility can still be High.
 
 ## Rank
 
@@ -95,7 +95,7 @@ For one change, report this block. Each factor has its level and its evidence on
 Class:  bugfix/data (Function, verb Fix)
 Also:   test, docs
 Rank:   High (severity is High)
-  Visibility  Low     only callers of the library API see the new error
+  Visibility  Medium  embedders that call the library API get a new error
   Impact      Medium  each database that has free pages
   Severity    High    the reported size could wrap to terabytes
   Risk        Medium  the fields of a public struct become private
