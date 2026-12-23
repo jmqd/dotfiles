@@ -93,8 +93,8 @@ pub enum Reason {
         shared: usize,
         files: Vec<String>,
     },
-    /// A model put both sessions in the group with this name.
-    Initiative {
+    /// A model put both sessions in the same project with this name.
+    Project {
         name: String,
     },
 }

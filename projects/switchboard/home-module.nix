@@ -56,6 +56,10 @@ let
         "--model"
         cfg.model
       ]
+      ++ [
+        "--project-model"
+        (if cfg.projectModel != null then cfg.projectModel else cfg.model)
+      ]
       ++ lib.optionals (cfg.suggestModel != null) [
         "--suggest-model"
         cfg.suggestModel
@@ -214,8 +218,17 @@ in
       type = lib.types.nullOr lib.types.str;
       default = "anthropic/claude-opus-5-6:low";
       description = ''
-        Model that names and summarizes sessions, groups them, and infers Slack
-        threads from pasted text. Null turns model use off.
+        Model that names and summarizes sessions, picks main objects, and infers
+        Slack threads from pasted text. Null turns all model use off.
+      '';
+    };
+    projectModel = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "anthropic/claude-sonnet-5-6:low";
+      description = ''
+        Model that compiles open sessions and pull requests into projects and
+        writes project dashboards. Null falls back to `model`. Not asked when
+        `model` is null.
       '';
     };
     suggestModel = lib.mkOption {

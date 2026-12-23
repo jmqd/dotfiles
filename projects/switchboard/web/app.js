@@ -93,6 +93,7 @@ const COMMAND_TITLES = {
   "picker.objects": "Jump to PR / issue / Slack",
   "slot.alternate": "Previous viewed item",
   "view.home": "Home: find anything",
+  "view.projects": "Projects: compiled project tiles & dashboards",
   "view.workspace": "Main workspace pane",
   "view.topology": "Interactive object graph",
   "group.consolidate": "Consolidate overlapping sessions",
@@ -126,7 +127,7 @@ const LEADER_GROUPS = {
   g: { title: "Graph & Streams", hint: "Link nodes, consolidate, streams" },
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
-  v: { title: "Views", hint: "Home, Workspace, Graph" },
+  v: { title: "Views", hint: "Home, Projects, Workspace, Graph" },
   s: { title: "Sessions", hint: "List, new session, review, work to read" },
 };
 
@@ -188,6 +189,7 @@ const DEFAULT_KEYMAP = {
     "m w": "batch.moveWorkstream",
     "m x": "batch.closeAcp",
     "v h": "view.home",
+    "v p": "view.projects",
     "v m": "view.workspace",
     "v g": "view.topology",
     "?": "help.toggle",
@@ -215,11 +217,16 @@ const state = {
   // The harnesses a session can be started on, as the daemon reports them:
   // each with the command that starts it, and why that cannot run if so.
   harnesses: ["omp", "claude", "gemini", "agy"].map((harness) => ({ harness, program: null, missing: null })),
-  view: "home", // "home" | "workspace" | "topology"
+  view: "home", // "home" | "projects" | "workspace" | "topology"
   // The home finder: what is typed, the scopes it is narrowed to (a
   // category or the neighborhood of a node, innermost last), the hits
   // ranked for them, and which hit is selected.
   home: { query: "", scopes: [], hits: [], index: 0 },
+  projectModel: null,
+  activeProjectId: null,
+  projectsFilter: "",
+  projectPointId: null,
+  projectsRefreshing: false,
   graphMode: "focus", // "focus" | "global"
   graphDepth: 2,
   graphIncludeMentioned: false,
@@ -910,6 +917,9 @@ function rebuildEntityIndex() {
   for (const ws of graph.workstreams ?? []) {
     state.entities.set(`workstream:${ws.id}`, { kind: "workstream", scope: "live", data: ws });
   }
+  for (const p of graph.projects ?? []) {
+    state.entities.set(`project:${p.id}`, { kind: "project", scope: "live", data: p });
+  }
   for (const ov of graph.overlaps ?? []) {
     const key = `overlap:${overlapId(ov)}`;
     state.entities.set(key, { kind: "overlap", scope: "live", data: ov });
@@ -981,6 +991,9 @@ function targetLabel(target) {
   if (target.type === "workstream") {
     return data?.workstreams?.find((w) => w.id === target.id)?.name ?? target.id;
   }
+  if (target.type === "project") {
+    return data?.projects?.find((p) => p.id === target.id)?.name ?? target.id;
+  }
   if (target.type === "overlap") {
     const ov = data?.overlaps?.find((o) => overlapId(o) === target.id);
     if (!ov) return "Overlap";
@@ -1004,6 +1017,14 @@ function openTarget(target, opts = {}) {
     }
   }
   state.slot.target = normalized;
+  if (normalized.type === "project") {
+    state.activeProjectId = normalized.id;
+    const hash = `#project=${encodeURIComponent(normalized.id)}`;
+    if (location.hash !== hash) history.replaceState(null, "", hash);
+    if (!opts.keepView) state.view = "projects";
+    render();
+    return;
+  }
   const hash = `#${normalized.type}=${encodeURIComponent(normalized.id)}${normalized.scope === "history" ? "&history" : ""}`;
   if (location.hash !== hash) history.replaceState(null, "", hash);
   if (!opts.keepView && state.view !== "workspace") state.view = "workspace";
@@ -1178,6 +1199,7 @@ function updateModeBar() {
   const markPill = $("mark-pill");
   markPill.hidden = state.marked.size === 0;
   markPill.textContent = `${state.marked.size} marked`;
+  $("btn-view-projects")?.setAttribute("aria-pressed", String(state.view === "projects"));
   $("btn-view-workspace").setAttribute("aria-pressed", String(state.view === "workspace"));
   $("btn-view-topology").setAttribute("aria-pressed", String(state.view === "topology"));
   $("rail")?.classList.toggle("is-pane-focused", state.focusPane === "rail");
@@ -5155,6 +5177,10 @@ function svgTextFit(px, fontPx) {
 }
 
 function stageFitWidth() {
+  if (state.view === "projects") {
+    const pw = $("projects-view")?.clientWidth || window.innerWidth || 0;
+    return pw > 0 ? Math.min(pw, 1180) - 96 : 0;
+  }
   const stageWidth = $("stage")?.clientWidth || state.stageWidth || 0;
   return stageWidth > 0 ? stageWidth - 96 : 0;
 }
@@ -7624,6 +7650,22 @@ function fillHoverCard(card, entity) {
     return true;
   }
 
+  if (entity.kind === "project") {
+    const p = entity.data;
+    const stats = [
+      (p.sessions?.length ?? 0) > 0 && plural(p.sessions.length, "session"),
+      (p.prs?.length ?? 0) > 0 && plural(p.prs.length, "open PR"),
+      ...(p.repositories ?? []).slice(0, 2),
+    ].filter(Boolean);
+    fill(
+      card,
+      el("div", { class: "rail-row" }, el("h3", { class: "grow m0" }, p.name), closeBtn),
+      p.summary && el("p", { class: "mt6 m0" }, p.summary),
+      stats.length > 0 && el("div", { class: "slot-meta mt6" }, stats.join(" · ")),
+    );
+    return true;
+  }
+
   if (entity.kind === "overlap") {
     const ov = entity.data;
     fill(
@@ -7803,6 +7845,21 @@ function openPicker(kind = "all") {
     }
   }
   if (kind === "all") {
+    for (const p of graph.projects ?? []) {
+      const counts = [
+        (p.sessions?.length ?? 0) > 0 && plural(p.sessions.length, "session"),
+        (p.prs?.length ?? 0) > 0 && plural(p.prs.length, "PR"),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      items.push({
+        badge: "project",
+        label: p.name,
+        sub: p.summary ?? counts,
+        hay: `project ${p.name} ${p.summary ?? ""} ${(p.repositories ?? []).join(" ")}`.toLowerCase(),
+        run: () => openTarget({ type: "project", id: p.id, scope: "live" }),
+      });
+    }
     for (const ws of graph.workstreams ?? []) {
       items.push({
         badge: "stream",
@@ -8049,6 +8106,7 @@ function openEntityUri(uri) {
   else if (kind === "history") openTarget({ type: "session", id, scope: "history" });
   else if (kind === "object") openTarget({ type: "object", id, scope: "live" });
   else if (kind === "workstream") openTarget({ type: "workstream", id, scope: "live" });
+  else if (kind === "project") openTarget({ type: "project", id, scope: "live" });
   else if (kind === "overlap") openTarget({ type: "overlap", id, scope: "live" });
   else if (kind === "worktree") openTarget({ type: "worktree", id, scope: "live" });
   else if (kind === "artifact") openTarget({ type: "artifact", id, scope: "live" });
@@ -8282,6 +8340,30 @@ function openActOnUri(uri) {
     );
     add("e", "Open Artifact in Editor", art.displayPath, () => openEditorPath(art.path, null));
     showPickerItems("ACT", `Act on artifact “${art.title}”…`, actions);
+    return;
+  }
+
+  if (entity.kind === "project") {
+    const p = entity.data;
+    add("Enter", "Open Project Dashboard", p.name, () =>
+      openTarget({ type: "project", id: p.id, scope: "live" }),
+    );
+    add("r", "Refresh Dashboard Summary & Diagrams", "Re-run project model for this project", () => {
+      openTarget({ type: "project", id: p.id, scope: "live" });
+      void loadProjectDashboard(p, projectDashboardStamp(p, state.graph), true);
+    });
+    add("l", "Link to Session / PR / URL…", "Bidirectional graph edge (SPC g l)", () =>
+      openLinkNodesSheet(`project:${p.id}`),
+    );
+    const primaryCwd = projectPrimaryCwd(p, state.graph);
+    add("n", "Start New Session in Project…", primaryCwd ?? p.name, () =>
+      newSession({
+        cwd: primaryCwd ?? "",
+        prompt: `Project: ${p.name}${p.summary ? `\n${p.summary}` : ""}\n\n`,
+        autoLinkUri: `project:${p.id}`,
+      }),
+    );
+    showPickerItems("ACT", `Act on project “${p.name}”…`, actions);
     return;
   }
 
@@ -9658,6 +9740,7 @@ function activateRailItem(item) {
 }
 
 function stageScroller() {
+  if (state.view === "projects") return $("projects-view");
   if (state.view === "topology") return $("topology-view");
   return $("slot-0")?.querySelector(":scope > .slot-body") ?? null;
 }
@@ -9669,6 +9752,96 @@ function executeCommand(cmd) {
     render();
   }
   const item = pointItem();
+  if (state.view === "projects") {
+    if (cmd === "nav.down" || cmd === "nav.right") {
+      if (state.activeProjectId) {
+        $("projects-view")?.scrollBy({ top: 96, behavior: "smooth" });
+      } else {
+        moveProjectPoint(1);
+      }
+      return;
+    }
+    if (cmd === "nav.up" || cmd === "nav.left") {
+      if (state.activeProjectId) {
+        if (cmd === "nav.left") {
+          showProjectsView();
+        } else {
+          $("projects-view")?.scrollBy({ top: -96, behavior: "smooth" });
+        }
+      } else {
+        moveProjectPoint(-1);
+      }
+      return;
+    }
+    if (cmd === "nav.top") {
+      if (state.activeProjectId) {
+        $("projects-view")?.scrollTo({ top: 0, behavior: "smooth" });
+      } else {
+        moveProjectPointTo(0);
+      }
+      return;
+    }
+    if (cmd === "nav.bottom") {
+      if (state.activeProjectId) {
+        const pv = $("projects-view");
+        if (pv) pv.scrollTo({ top: pv.scrollHeight, behavior: "smooth" });
+      } else {
+        const list = filteredProjects(state.graph);
+        if (list.length > 0) moveProjectPointTo(list.length - 1);
+      }
+      return;
+    }
+    if (cmd === "entity.open") {
+      if (!state.activeProjectId) {
+        const p = pointedProject(state.graph);
+        if (p) openTarget({ type: "project", id: p.id, scope: "live" });
+      }
+      return;
+    }
+    if (cmd === "sidebar.filter") {
+      if (!state.activeProjectId && projectsFilterBox) {
+        projectsFilterBox.focus();
+        projectsFilterBox.input.select?.();
+      }
+      return;
+    }
+    if (cmd === "entity.act") {
+      const pid = state.activeProjectId ?? pointedProject(state.graph)?.id;
+      if (pid) openActOnUri(`project:${pid}`);
+      return;
+    }
+    if (cmd === "entity.link") {
+      const pid = state.activeProjectId ?? pointedProject(state.graph)?.id;
+      if (pid) openLinkNodesSheet(`project:${pid}`);
+      return;
+    }
+    if (cmd === "hover.toggle") {
+      if (state.hoverPinned) {
+        hideHoverCard(true);
+      } else {
+        const pid = state.activeProjectId ?? pointedProject(state.graph)?.id;
+        if (pid) {
+          const anchor = document.querySelector(`.project-tile[data-project-id="${CSS.escape(pid)}"]`);
+          showHoverCard(`project:${pid}`, true, anchor);
+        }
+      }
+      return;
+    }
+    if (cmd === "entity.openExternal") {
+      const pid = state.activeProjectId ?? pointedProject(state.graph)?.id;
+      const proj = (state.graph?.projects ?? []).find((p) => p.id === pid);
+      const firstPrUrl = (proj?.prs ?? [])
+        .map((oid) => (state.graph?.objects ?? []).find((o) => o.id === oid)?.url)
+        .find(Boolean);
+      if (firstPrUrl) {
+        openExternalUrl(firstPrUrl);
+        return;
+      }
+      const cwd = proj ? projectPrimaryCwd(proj, state.graph) : null;
+      if (cwd) openEditorPath(cwd, null);
+      return;
+    }
+  }
   switch (cmd) {
     case "nav.down":
       if (state.focusPane === "stage") {
@@ -9906,6 +10079,9 @@ function executeCommand(cmd) {
     case "view.home":
       showHome();
       break;
+    case "view.projects":
+      showProjectsView();
+      break;
     case "slot.alternate":
       goBackTarget();
       break;
@@ -10129,6 +10305,12 @@ document.addEventListener("keydown", (e) => {
       document.activeElement !== $("rail-list")
     ) {
       document.activeElement.blur();
+    } else if (state.view === "projects" && state.activeProjectId) {
+      showProjectsView();
+    } else if (state.view === "projects" && state.projectsFilter) {
+      state.projectsFilter = "";
+      projectsFilterBox?.set("");
+      renderProjectsView();
     } else if (
       state.view === "workspace" &&
       state.slot.tab === "review" &&
@@ -10450,6 +10632,7 @@ const HOME_COMMANDS = new Set([
   "watch.add",
   "workstream.new",
   "view.home",
+  "view.projects",
 ]);
 
 /** How recent `millis` is at `now`, in [0, 1]: 1 at once, half after three days. */
@@ -10519,7 +10702,7 @@ function buildHomeNodes(graph, history) {
         [s.topic, 0.8],
         [s.repository ?? s.folder, 0.7],
         [s.branch, 0.7],
-        [s.initiative, 0.6],
+        [s.project, 0.6],
         [s.harness, 0.6],
         [live ? "session" : "session closed", 0.5],
       ],
@@ -10592,17 +10775,25 @@ function buildHomeNodes(graph, history) {
     if (ws.projectId) edges.push({ from: `project:${ws.projectId}`, to: uri, weight: 6 });
   }
   for (const p of graph.projects ?? []) {
+    const uri = `project:${p.id}`;
     add({
-      uri: `project:${p.id}`,
+      uri,
       type: "project",
       data: p,
       categories: ["projects"],
       label: p.name,
       kind: "project",
-      sub: null,
-      also: [["project", 0.5]],
-      prior: 0.5,
-      target: null,
+      sub: p.summary ?? null,
+      also: [
+        ["project", 0.5],
+        ...(p.repositories ?? []).map((repo) => [repo, 0.6]),
+      ],
+      prose: [[p.summary, 0.7]],
+      prior:
+        0.35 +
+        (p.attention > 0 ? 0.25 : 0) +
+        Math.min(0.3, 0.08 * ((p.sessions?.length ?? 0) + (p.prs?.length ?? 0))),
+      target: { type: "project", id: p.id, scope: "live" },
     });
   }
   for (const wt of graph.worktrees ?? []) {
@@ -10688,7 +10879,7 @@ function buildHomeNodes(graph, history) {
       uri: `repo:${name}`,
       type: "repo",
       data: { name, ...repo },
-      categories: ["projects"],
+      categories: ["repos"],
       label: name,
       kind: "repository",
       sub: null,
@@ -10825,7 +11016,10 @@ function homeMeta(node) {
       push(`${d.severity} overlap`, d.severity === "high" ? "bad" : null);
       break;
     case "project":
-      push(plural((state.graph?.workstreams ?? []).filter((w) => w.projectId === d.id).length, "stream"));
+      if ((d.sessions?.length ?? 0) > 0) push(plural(d.sessions.length, "session"));
+      if ((d.prs?.length ?? 0) > 0) push(plural(d.prs.length, "open PR"));
+      if ((d.attention ?? 0) > 0) push(`${d.attention} need you`, "warn");
+      if ((d.repositories?.length ?? 0) > 0) push(d.repositories[0]);
       break;
     case "repo":
       if (d.sessions > 0) push(plural(d.sessions, "live session"));
@@ -11027,13 +11221,27 @@ function renderHomeCategories() {
   const prs = graph.objects.filter((o) => OBJECT_CATEGORY[o.kind] === "prs" && (o.state === "open" || o.state === "draft"));
   const failing = prs.filter((o) => o.ciState === "failure").length;
   const toReview = prs.filter((o) => o.reviewRequested).length;
+  const projects = graph.projects ?? [];
+  const projAttention = projects.reduce((sum, p) => sum + (p.attention ?? 0), 0);
   const hints = {
     needs: (counts.get("needs") ?? 0) === 0 ? "all clear" : plural((graph.inbox ?? []).length, "inbox item"),
     sessions: waiting > 0 ? `${waiting} waiting on you` : working > 0 ? `${working} working` : graph.historyCount > 0 ? `${graph.historyCount} closed` : null,
     prs: failing > 0 ? `${failing} failing CI` : toReview > 0 ? `${toReview} to review` : prs.length > 0 ? `${prs.length} open` : null,
-    projects: null,
+    projects: graph.projectsPending
+      ? "summarizing…"
+      : projAttention > 0
+        ? `${projAttention} need attention`
+        : projects.length > 0
+          ? `${plural(live.length, "session")} · ${plural(prs.length, "PR")}`
+          : null,
   };
-  const scopeTo = (category) => () => pushHomeScope({ category });
+  const scopeTo = (category) => () => {
+    if (category === "projects") {
+      showProjectsView();
+      return;
+    }
+    pushHomeScope({ category });
+  };
   fill(
     nav,
     el(
@@ -11132,12 +11340,788 @@ function leaveHome() {
   render();
 }
 
-/** Which of the page's views is on show: home alone, or the workspace with its bar. */
+// --- Projects Tile View & Per-Project Dashboard ---
+
+/** Lazy Stage 2 project dashboard state, keyed by project id. */
+const projectDashboards = new Map();
+
+function shortModelName(model) {
+  if (!model) return null;
+  const tail = model.slice(model.lastIndexOf("/") + 1);
+  return tail.split(":")[0] || tail;
+}
+
+function projectPrimaryCwd(project, graph) {
+  if (!project || !graph) return null;
+  const sessionsById = new Map((graph.sessions ?? []).map((s) => [s.id, s]));
+  for (const sid of project.sessions ?? []) {
+    const cwd = sessionsById.get(sid)?.cwd;
+    if (cwd?.startsWith("/")) return cwd;
+  }
+  const objectsById = new Map((graph.objects ?? []).map((o) => [o.id, o]));
+  for (const pid of project.prs ?? []) {
+    const pr = objectsById.get(pid);
+    if (!pr) continue;
+    const wt = (graph.worktrees ?? []).find(
+      (w) => w.repository && w.repository === pr.repository && (!pr.headBranch || w.branch === pr.headBranch),
+    );
+    if (wt?.path) return wt.path;
+  }
+  const repoSet = new Set(project.repositories ?? []);
+  const fallbackWt = (graph.worktrees ?? []).find((w) => w.repository && repoSet.has(w.repository));
+  return fallbackWt?.path ?? null;
+}
+
+function projectDashboardStamp(project, graph) {
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
+  return JSON.stringify([
+    project.id,
+    project.name,
+    project.summary ?? null,
+    (project.sessions ?? []).map((sid) => {
+      const s = sessionsById.get(sid);
+      return s ? [s.id, s.title, s.activity, s.branch, s.shortSummary, s.summary?.text] : [sid];
+    }),
+    (project.prs ?? []).map((pid) => {
+      const o = objectsById.get(pid);
+      return o ? [o.id, o.label, o.state, o.ciState, o.reviewDecision, o.unresolvedThreads] : [pid];
+    }),
+  ]);
+}
+
+async function loadProjectDashboard(project, stamp, forceRefresh = false) {
+  if (!project) return;
+  const prev = projectDashboards.get(project.id);
+  if (prev?.loading && !forceRefresh && prev.stamp === stamp) return;
+  prev?.abort?.abort();
+  const abort = new AbortController();
+  const entry = {
+    stamp,
+    loading: true,
+    state: prev?.state === "ready" ? "ready" : "loading",
+    model: prev?.model ?? null,
+    cached: false,
+    dashboard: prev?.dashboard ?? null,
+    error: null,
+    abort,
+  };
+  projectDashboards.set(project.id, entry);
+  if (state.view === "projects" && state.activeProjectId === project.id) renderProjectsView();
+
+  const url = forceRefresh
+    ? `/api/projects/${encodeURIComponent(project.id)}/dashboard/refresh`
+    : `/api/projects/${encodeURIComponent(project.id)}/dashboard`;
+  try {
+    const resp = await fetch(url, {
+      method: forceRefresh ? "POST" : "GET",
+      signal: abort.signal,
+    });
+    if (projectDashboards.get(project.id) !== entry) return;
+    if (!resp.ok) {
+      entry.loading = false;
+      entry.state = "failed";
+      entry.error = `Could not load project dashboard (${resp.status}).`;
+      renderProjectsView();
+      return;
+    }
+    const payload = await resp.json();
+    if (projectDashboards.get(project.id) !== entry) return;
+    entry.loading = false;
+    if (payload.state === "ready" && payload.dashboard) {
+      entry.state = "ready";
+      entry.model = payload.model ?? null;
+      entry.cached = Boolean(payload.cached);
+      entry.dashboard = payload.dashboard;
+      entry.error = null;
+    } else if (payload.state === "off") {
+      entry.state = "off";
+      entry.dashboard = null;
+      entry.error = null;
+    } else {
+      entry.state = "failed";
+      entry.error = payload.why ?? "Project dashboard generation failed.";
+    }
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    if (projectDashboards.get(project.id) !== entry) return;
+    entry.loading = false;
+    entry.state = "failed";
+    entry.error = "Could not reach the Switchboard daemon.";
+  }
+  if (state.view === "projects" && state.activeProjectId === project.id) renderProjectsView();
+}
+
+async function recompileProjects() {
+  if (state.projectsRefreshing) return;
+  state.projectsRefreshing = true;
+  renderProjectsView();
+  try {
+    const resp = await fetch("/api/projects/refresh", { method: "POST" });
+    if (!resp.ok) {
+      notifyError(`Could not recompile projects (${resp.status}).`);
+    } else {
+      notifyInfo("Recompiling projects…");
+      await loadGraph();
+    }
+  } catch {
+    notifyError("Could not reach the Switchboard daemon.");
+  } finally {
+    state.projectsRefreshing = false;
+    renderProjectsView();
+  }
+}
+
+function filteredProjects(graph) {
+  const projects = graph?.projects ?? [];
+  const q = state.projectsFilter.trim().toLowerCase();
+  if (!q) return projects;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
+  return projects.filter((p) => {
+    const parts = [
+      p.name,
+      p.summary ?? "",
+      ...(p.repositories ?? []),
+      ...(p.sessions ?? []).map((sid) => {
+        const s = sessionsById.get(sid);
+        return s ? `${s.title} ${s.branch ?? ""} ${s.shortSummary ?? ""}` : sid;
+      }),
+      ...(p.prs ?? []).map((pid) => {
+        const o = objectsById.get(pid);
+        return o ? `${o.label} ${o.headBranch ?? ""}` : pid;
+      }),
+    ];
+    const hay = parts.join(" ").toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  });
+}
+
+function pointedProject(graph) {
+  const list = filteredProjects(graph);
+  if (list.length === 0) return null;
+  return list.find((p) => p.id === state.projectPointId) ?? list[0];
+}
+
+function moveProjectPointTo(index) {
+  const list = filteredProjects(state.graph);
+  if (list.length === 0) return;
+  const clamped = Math.max(0, Math.min(list.length - 1, index));
+  state.projectPointId = list[clamped].id;
+  renderProjectsView();
+  const node = document.querySelector(`.project-tile[data-project-id="${CSS.escape(state.projectPointId)}"]`);
+  node?.scrollIntoView?.({ block: "nearest" });
+}
+
+function moveProjectPoint(delta) {
+  const list = filteredProjects(state.graph);
+  if (list.length === 0) return;
+  const cur = Math.max(0, list.findIndex((p) => p.id === state.projectPointId));
+  moveProjectPointTo(cur + delta);
+}
+
+/** Shows the Projects tile grid, leaving any open dashboard or Home. */
+function showProjectsView() {
+  cancelHoverCard();
+  if (state.view === "home") homeBox.input.blur();
+  state.view = "projects";
+  state.activeProjectId = null;
+  if (location.hash !== "#projects") history.replaceState(null, "", "#projects");
+  render();
+}
+
+function renderProjectTile(project, sessionsById, objectsById, isPoint) {
+  const memberSessions = (project.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
+  const memberPrs = (project.prs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
+  const waiting = memberSessions.filter((s) => s.activity === "waitingOnUser").length;
+  const working = memberSessions.filter((s) => s.activity === "working").length;
+  const failingCi = memberPrs.filter((o) => o.ciState === "failure").length;
+  const changesReq = memberPrs.filter((o) => o.reviewDecision === "changesRequested").length;
+
+  const fallbackCounts = [
+    memberSessions.length > 0 && plural(memberSessions.length, "live session"),
+    memberPrs.length > 0 && plural(memberPrs.length, "open PR"),
+  ].filter(Boolean);
+  const summaryText =
+    project.summary ??
+    (fallbackCounts.length > 0
+      ? `${fallbackCounts.join(" and ")}.`
+      : "No active sessions or pull requests yet.");
+
+  return el(
+    "article",
+    clickableCardProps(
+      {
+        class: `project-tile${isPoint ? " is-point" : ""}`,
+        "data-project-id": project.id,
+      },
+      () => {
+        state.projectPointId = project.id;
+        openTarget({ type: "project", id: project.id, scope: "live" });
+      },
+    ),
+    el(
+      "div",
+      { class: "project-tile-top" },
+      el("h3", { class: "project-tile-title" }, project.name),
+      el(
+        "div",
+        { class: "project-tile-badges" },
+        project.attention > 0 &&
+          el("span", { class: `badge ${failingCi > 0 || changesReq > 0 ? "bad" : "warn"}` }, `${project.attention} need you`),
+        project.durable && el("span", { class: "grey-pill" }, "pinned"),
+      ),
+    ),
+    el("p", { class: "project-tile-summary" }, summaryText),
+    memberPrs.length > 0 &&
+      el(
+        "div",
+        { class: "project-tile-chips" },
+        memberPrs.slice(0, 4).map((pr) => {
+          const shortMatch = /^#(\d+)\b/.exec(pr.label ?? "");
+          const label = shortMatch ? `#${shortMatch[1]}` : pr.label;
+          return el(
+            "span",
+            { class: "chip", title: pr.label },
+            el("span", { class: `dot sm ${objectDotClass(pr)}` }),
+            el("span", { class: "label mono" }, label),
+          );
+        }),
+        memberPrs.length > 4 && el("span", { class: "grey-pill" }, `+${memberPrs.length - 4}`),
+      ),
+    el(
+      "div",
+      { class: "project-tile-foot" },
+      el(
+        "span",
+        { class: "project-tile-counts" },
+        memberSessions.length > 0 &&
+          el(
+            "span",
+            {},
+            el("span", {
+              class: `dot sm is-${waiting > 0 ? "waitingOnUser" : working > 0 ? "working" : "idle"}`,
+            }),
+            " ",
+            plural(memberSessions.length, "session"),
+            waiting > 0 ? ` (${waiting} waiting)` : working > 0 ? ` (${working} working)` : "",
+          ),
+        memberPrs.length > 0 &&
+          el(
+            "span",
+            {},
+            plural(memberPrs.length, "PR"),
+            failingCi > 0 ? ` · ${failingCi} CI fail` : changesReq > 0 ? " · changes req" : "",
+          ),
+        memberSessions.length === 0 && memberPrs.length === 0 && el("span", {}, "Empty"),
+      ),
+      (project.repositories?.length ?? 0) > 0 &&
+        el("span", { class: "project-tile-repos mono", title: project.repositories.join(", ") }, project.repositories.join(" · ")),
+    ),
+  );
+}
+
+function renderProjectPrCard(pr, project, graph, sessionsById) {
+  const ci = formatCi(pr.ciState);
+  const review = formatReviewDecision(pr.reviewDecision);
+  const touchingLive = (project.sessions ?? []).some((sid) =>
+    sessionsById.get(sid)?.objects?.some((e) => e.object === pr.id),
+  );
+  const branchText = pr.headBranch
+    ? pr.baseBranch
+      ? `${pr.headBranch} → ${pr.baseBranch}`
+      : pr.headBranch
+    : null;
+
+  return el(
+    "div",
+    clickableCardProps(
+      { class: "project-pr-card", "data-entity": `object:${pr.id}` },
+      () => openTarget({ type: "object", id: pr.id, scope: "live" }),
+    ),
+    el(
+      "div",
+      { class: "project-pr-top" },
+      el("span", { class: `dot ${objectDotClass(pr)}` }),
+      el("span", { class: "project-pr-title" }, pr.label),
+      pr.state && pr.state !== "unknown" && el("span", { class: "grey-pill" }, pr.state),
+    ),
+    el(
+      "div",
+      { class: "project-pr-meta" },
+      pr.repository && el("span", { class: "mono" }, pr.repository),
+      branchText && el("span", { class: "mono" }, branchText),
+      ci && el("span", { class: `badge ${ci.tone}` }, ci.text),
+      review && el("span", { class: `badge${review.tone ? ` ${review.tone}` : ""}` }, review.text),
+      pr.unresolvedThreads > 0 &&
+        el("span", { class: "badge warn" }, plural(pr.unresolvedThreads, "unresolved thread")),
+    ),
+    el(
+      "div",
+      { class: "project-pr-actions" },
+      pr.url &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            onclick: (e) => {
+              e.stopPropagation();
+              openExternalUrl(pr.url);
+            },
+          },
+          "GitHub ↗",
+        ),
+      !touchingLive &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: "Start a local session linked to this PR",
+            onclick: (e) => {
+              e.stopPropagation();
+              drivePrInSession(pr, graph);
+            },
+          },
+          "+ Drive in Session",
+        ),
+    ),
+  );
+}
+
+function renderProjectDiagramCard(diagram) {
+  const copyBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn",
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(diagram.content);
+          copyBtn.textContent = "Copied";
+          setTimeout(() => {
+            if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+          }, 1400);
+        } catch {
+          notifyError("Could not copy diagram to clipboard.");
+        }
+      },
+    },
+    "Copy",
+  );
+  return el(
+    "div",
+    { class: "project-diagram-card" },
+    el(
+      "div",
+      { class: "project-diagram-head" },
+      el("h3", {}, diagram.title),
+      copyBtn,
+    ),
+    diagram.caption && el("p", { class: "project-diagram-caption" }, diagram.caption),
+    el("pre", { class: "project-diagram-pre mono" }, diagram.content),
+  );
+}
+
+function renderProjectDashboard(container, project, graph) {
+  const sessionsById = new Map((graph.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph.objects ?? []).map((o) => [o.id, o]));
+  const memberSessions = (project.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
+  const memberPrs = (project.prs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
+  const relatedObjects = (project.objects ?? []).map((id) => objectsById.get(id)).filter(Boolean);
+  const sessionSet = new Set(memberSessions.map((s) => s.id));
+  const projectOverlaps = (graph.overlaps ?? []).filter(
+    (ov) => sessionSet.has(ov.sessions[0]) && sessionSet.has(ov.sessions[1]),
+  );
+  const projectArtifacts = (graph.artifacts ?? []).filter((art) =>
+    (art.sessions ?? []).some((sid) => sessionSet.has(sid)),
+  );
+
+  const stamp = projectDashboardStamp(project, graph);
+  const modelOff = state.configLoaded && !state.projectModel;
+  let dash = projectDashboards.get(project.id);
+  if (!modelOff && (!dash || (dash.stamp !== stamp && !dash.loading))) {
+    void loadProjectDashboard(project, stamp, false);
+    dash = projectDashboards.get(project.id);
+  }
+
+  const focusUri = `project:${project.id}`;
+  const preLayout = focusLayoutFor(graph, focusUri);
+  const sig = JSON.stringify([
+    "project-dash",
+    stamp,
+    dash?.loading ?? false,
+    dash?.state ?? null,
+    dash?.cached ?? false,
+    dash?.model ?? null,
+    dash?.error ?? null,
+    dash?.dashboard ?? null,
+    projectOverlaps.map(overlapId),
+    projectArtifacts.map((a) => a.id),
+    focusGraphSignature(graph, focusUri, preLayout),
+    state.graphDepth,
+    state.graphIncludeMentioned,
+    navStackSig(),
+  ]);
+  if (container.dataset.sig === sig) return;
+  const sameProject = container.dataset.projectId === project.id;
+  const pv = $("projects-view");
+  const prevScroll = sameProject && pv ? pv.scrollTop : 0;
+  container.dataset.sig = sig;
+  container.dataset.projectId = project.id;
+
+  const primaryCwd = projectPrimaryCwd(project, graph);
+  const modelLabel = shortModelName(dash?.model ?? state.projectModel);
+
+  const heroNodes = [];
+  if (dash?.state === "ready" && dash.dashboard) {
+    heroNodes.push(el("div", { class: "project-dash-overview" }, renderMarkdown(dash.dashboard.overview)));
+    if ((dash.dashboard.statusPoints?.length ?? 0) > 0) {
+      heroNodes.push(
+        el(
+          "ul",
+          { class: "project-status-list" },
+          dash.dashboard.statusPoints.map((point) => el("li", {}, mdInlineNodes(parseInline(point)))),
+        ),
+      );
+    }
+    heroNodes.push(
+      el(
+        "div",
+        { class: "project-dash-foot" },
+        el(
+          "span",
+          {},
+          dash.loading
+            ? `Refreshing summary${modelLabel ? ` with ${modelLabel}` : ""}…`
+            : `${modelLabel ? `Summary by ${modelLabel}` : "Project summary"}${dash.cached ? " · cached" : ""}`,
+        ),
+      ),
+    );
+  } else {
+    if (project.summary) {
+      heroNodes.push(el("div", { class: "project-dash-overview" }, el("p", {}, project.summary)));
+    }
+    if (dash?.loading) {
+      heroNodes.push(
+        el(
+          "div",
+          { class: "project-dash-foot", role: "status" },
+          el("span", {}, `Writing project overview & diagrams${modelLabel ? ` with ${modelLabel}` : ""}…`),
+        ),
+      );
+    } else if (dash?.state === "failed") {
+      heroNodes.push(
+        el(
+          "div",
+          { class: "project-dash-foot" },
+          el("span", { class: "muted" }, dash.error ?? "Could not generate project overview."),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () => void loadProjectDashboard(project, stamp, true),
+            },
+            "Retry",
+          ),
+        ),
+      );
+    }
+  }
+
+  const diagrams = dash?.state === "ready" ? (dash.dashboard?.diagrams ?? []) : [];
+
+  fill(
+    container,
+    el(
+      "div",
+      { class: "project-dash-head" },
+      el(
+        "div",
+        { class: "project-dash-top" },
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: "All projects (Esc)",
+            onclick: () => showProjectsView(),
+          },
+          "← All Projects",
+        ),
+        el(
+          "div",
+          { class: "project-dash-actions" },
+          !modelOff &&
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn",
+                disabled: Boolean(dash?.loading),
+                title: "Regenerate overview and diagrams for this project",
+                onclick: () => void loadProjectDashboard(project, stamp, true),
+              },
+              dash?.loading ? "Refreshing…" : "Refresh summary",
+            ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn primary",
+              title: "Start a new session linked to this project",
+              onclick: () =>
+                newSession({
+                  cwd: primaryCwd ?? "",
+                  prompt: `Project: ${project.name}${project.summary ? `\n${project.summary}` : ""}\n\n`,
+                  autoLinkUri: focusUri,
+                }),
+            },
+            "+ New Session",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "Link to any session, PR, Slack thread, issue, or URL (SPC g l)",
+              onclick: () => openLinkNodesSheet(focusUri),
+            },
+            "+ Link…",
+          ),
+        ),
+      ),
+      el(
+        "div",
+        { class: "project-dash-title-row" },
+        el("h2", { "data-entity": focusUri }, project.name),
+        project.attention > 0 && el("span", { class: "badge warn" }, `${project.attention} need attention`),
+        project.durable && el("span", { class: "grey-pill" }, "pinned"),
+        project.inferred && el("span", { class: "grey-pill" }, "model compiled"),
+        el("span", { class: "grey-pill" }, plural(memberPrs.length, "open PR")),
+        el("span", { class: "grey-pill" }, plural(memberSessions.length, "live session")),
+        ...(project.repositories ?? []).map((repo) => el("span", { class: "grey-pill mono" }, repo)),
+      ),
+    ),
+    heroNodes.length > 0 && el("section", { class: "project-dash-hero", "aria-label": "Project summary" }, heroNodes),
+    diagrams.length > 0 &&
+      el(
+        "section",
+        { class: "detail-section", "aria-label": "Project diagrams" },
+        el("h3", {}, diagrams.length === 1 ? "Diagram" : `Diagrams (${diagrams.length})`),
+        el("div", { class: "project-diagrams-grid" }, diagrams.map(renderProjectDiagramCard)),
+      ),
+    el(
+      "section",
+      { class: "project-dash-columns", "aria-label": "Associated pull requests and sessions" },
+      el(
+        "div",
+        { class: "project-dash-col" },
+        el("h3", {}, `Associated Pull Requests (${memberPrs.length})`),
+        memberPrs.length === 0
+          ? el("p", { class: "muted" }, "No open pull requests linked to this project.")
+          : memberPrs.map((pr) => renderProjectPrCard(pr, project, graph, sessionsById)),
+      ),
+      el(
+        "div",
+        { class: "project-dash-col" },
+        el("h3", {}, `Associated Sessions (${memberSessions.length})`),
+        memberSessions.length === 0
+          ? el("p", { class: "muted" }, "No live sessions currently working on this project.")
+          : memberSessions.map((s) => renderSessionSummaryCard(s, objectsById, "live")),
+      ),
+    ),
+    renderFocusGraphSection(focusUri, "live", graph, {
+      title: "Project Graph",
+      layout: preLayout,
+    }),
+    projectOverlaps.length > 0 &&
+      el(
+        "section",
+        { class: "detail-section" },
+        el("h3", {}, `Overlaps (${projectOverlaps.length})`),
+        el(
+          "div",
+          { class: "entity-grid" },
+          projectOverlaps.map((ov) =>
+            el(
+              "div",
+              clickableCardProps({}, () =>
+                openTarget({ type: "overlap", id: overlapId(ov), scope: "live" }),
+              ),
+              el(
+                "div",
+                { class: "rail-row" },
+                el("span", { class: `badge ${ov.severity === "high" ? "bad" : "warn"}` }, ov.severity),
+                el(
+                  "strong",
+                  {},
+                  `${sessionsById.get(ov.sessions[0])?.title ?? ov.sessions[0]} ↔ ${sessionsById.get(ov.sessions[1])?.title ?? ov.sessions[1]}`,
+                ),
+              ),
+              el("div", { class: "muted" }, ov.details.map(overlapLabel).join(" · ")),
+            ),
+          ),
+        ),
+      ),
+    relatedObjects.length > 0 &&
+      el(
+        "section",
+        { class: "detail-section" },
+        el("h3", {}, `Related Issues & Threads (${relatedObjects.length})`),
+        el(
+          "div",
+          { class: "chips" },
+          relatedObjects.map((o) => objectChip(o, null, "live")),
+        ),
+      ),
+    projectArtifacts.length > 0 &&
+      el(
+        "section",
+        { class: "detail-section" },
+        el("h3", {}, `Docs & Plans (${projectArtifacts.length})`),
+        el(
+          "div",
+          { class: "chips" },
+          projectArtifacts.map((art) =>
+            el(
+              "button",
+              {
+                type: "button",
+                class: "chip",
+                "data-entity": `artifact:${art.id}`,
+                onclick: () => openTarget({ type: "artifact", id: art.id, scope: "live" }),
+              },
+              el("span", { class: "grey-pill" }, art.kind),
+              el("span", { class: "label" }, art.title),
+            ),
+          ),
+        ),
+      ),
+  );
+  if (sameProject && pv && prevScroll > 0) pv.scrollTop = prevScroll;
+}
+
+function renderProjectsView() {
+  const graph = state.graph;
+  const gridView = $("projects-grid-view");
+  const dashView = $("projects-dash-view");
+  if (!gridView || !dashView || !graph) return;
+
+  const projects = graph.projects ?? [];
+  const active = state.activeProjectId
+    ? projects.find((p) => p.id === state.activeProjectId) ?? null
+    : null;
+
+  if (state.activeProjectId && active) {
+    gridView.hidden = true;
+    dashView.hidden = false;
+    renderProjectDashboard(dashView, active, graph);
+    return;
+  }
+
+  if (state.activeProjectId && !active) {
+    gridView.hidden = true;
+    dashView.hidden = false;
+    delete dashView.dataset.sig;
+    delete dashView.dataset.projectId;
+    fill(
+      dashView,
+      el(
+        "div",
+        { class: "project-dash-head" },
+        el(
+          "div",
+          { class: "project-dash-top" },
+          el(
+            "button",
+            { type: "button", class: "btn", onclick: () => showProjectsView() },
+            "← All Projects",
+          ),
+        ),
+      ),
+      el("p", { class: "muted" }, "This project is no longer listed in the current snapshot."),
+    );
+    return;
+  }
+
+  gridView.hidden = false;
+  dashView.hidden = true;
+
+  const liveCount = (graph.sessions ?? []).filter((s) => !s.supersededBy).length;
+  const prCount = new Set(projects.flatMap((p) => p.prs ?? [])).size;
+  const meta = $("projects-meta");
+  if (meta) {
+    meta.textContent = `${plural(projects.length, "project")} · ${plural(liveCount, "open session")} · ${plural(prCount, "open PR")}`;
+  }
+  const pendingPill = $("projects-pending-pill");
+  if (pendingPill) {
+    const busy = Boolean(graph.projectsPending || state.projectsRefreshing);
+    pendingPill.hidden = !busy;
+    if (busy) {
+      const m = shortModelName(state.projectModel);
+      pendingPill.textContent = m ? `Compiling with ${m}…` : "Compiling…";
+    }
+  }
+  const refreshBtn = $("btn-projects-refresh");
+  if (refreshBtn) {
+    refreshBtn.disabled = Boolean(state.projectsRefreshing || !state.projectModel);
+    refreshBtn.hidden = state.configLoaded && !state.projectModel;
+  }
+
+  const visible = filteredProjects(graph);
+  if (visible.length > 0 && !visible.some((p) => p.id === state.projectPointId)) {
+    state.projectPointId = visible[0].id;
+  }
+  const body = $("projects-grid-body");
+  if (!body) return;
+
+  const sig = JSON.stringify([
+    graph.version,
+    state.projectsFilter,
+    state.projectPointId,
+    visible.map((p) => [p.id, p.name, p.summary, p.attention, p.sessions, p.prs, p.repositories]),
+  ]);
+  if (body.dataset.sig === sig) return;
+  body.dataset.sig = sig;
+
+  if (visible.length === 0) {
+    fill(
+      body,
+      el(
+        "p",
+        { class: "muted" },
+        state.projectsFilter.trim()
+          ? `No projects match “${state.projectsFilter.trim()}”.`
+          : "No open sessions or pull requests to group into projects right now.",
+      ),
+    );
+    return;
+  }
+
+  const sessionsById = new Map((graph.sessions ?? []).map((s) => [s.id, s]));
+  const objectsById = new Map((graph.objects ?? []).map((o) => [o.id, o]));
+  fill(
+    body,
+    el(
+      "div",
+      { class: "projects-grid", role: "list", "aria-label": "Compiled projects" },
+      visible.map((p) => renderProjectTile(p, sessionsById, objectsById, p.id === state.projectPointId)),
+    ),
+  );
+}
+
+/** Which of the page's views is on show: home alone, projects, or workspace with its bar. */
 function applyView() {
   const home = state.view === "home";
+  const projects = state.view === "projects";
   $("home").hidden = !home;
   $("topbar").hidden = home;
-  $("layout").hidden = home;
+  if ($("projects-view")) $("projects-view").hidden = !projects;
+  $("layout").hidden = home || projects;
 }
 
 // --- Data Loading & SSE ---
@@ -11195,6 +12179,10 @@ function render() {
     renderHome();
     return;
   }
+  if (state.view === "projects") {
+    renderProjectsView();
+    return;
+  }
   const clearBtn = $("rail-filter-clear");
   if (clearBtn) clearBtn.hidden = !state.filterText;
   renderRail();
@@ -11212,6 +12200,7 @@ async function loadConfig() {
     if (Array.isArray(cfg.transforms)) state.transforms = cfg.transforms;
     if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
     if (Array.isArray(cfg.harnesses)) state.harnesses = cfg.harnesses;
+    state.projectModel = typeof cfg.projectModel === "string" ? cfg.projectModel : null;
     state.configLoaded = true;
     if (state.graph) render();
     else updateModeBar();
@@ -11342,7 +12331,13 @@ async function signInFromHash() {
 }
 
 function adoptLocationHash() {
-  const match = /^#(session|object|workstream|overlap|worktree|artifact|watch)=([^&]+)(&history)?$/.exec(
+  if (location.hash === "#projects") {
+    state.view = "projects";
+    state.activeProjectId = null;
+    render();
+    return;
+  }
+  const match = /^#(session|object|workstream|project|overlap|worktree|artifact|watch)=([^&]+)(&history)?$/.exec(
     location.hash,
   );
   if (!match) return;
@@ -11362,13 +12357,20 @@ function adoptLocationHash() {
     id,
     scope,
   };
-  state.view = "workspace";
+  if (match[1] === "project") {
+    state.activeProjectId = id;
+    state.view = "projects";
+  } else {
+    state.view = "workspace";
+  }
   render();
 }
 
 // Toolbar, modal sidebar tabs & static event wiring
+if ($("btn-view-projects")) $("btn-view-projects").onclick = () => executeCommand("view.projects");
 $("btn-view-workspace").onclick = () => executeCommand("view.workspace");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
+if ($("btn-projects-refresh")) $("btn-projects-refresh").onclick = () => void recompileProjects();
 $("btn-picker").onclick = () => openPicker("all");
 $("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();
@@ -11423,6 +12425,28 @@ const railFilterClear = el(
   "×",
 );
 $("rail-filter-bar").append(railFilterBox.node, railFilterClear);
+const projectsFilterBox = $("projects-filter-bar")
+  ? textBox({
+      id: "projects-filter",
+      label: "Filter projects",
+      placeholder: "Filter projects, PRs, sessions… (/)",
+      submit: "open",
+      onInput: (text) => {
+        state.projectsFilter = text;
+        if (state.view === "projects") renderProjectsView();
+      },
+      onSubmit: () => {
+        const p = pointedProject(state.graph);
+        if (p) {
+          projectsFilterBox.input.blur();
+          openTarget({ type: "project", id: p.id, scope: "live" });
+        }
+      },
+    })
+  : null;
+if (projectsFilterBox && $("projects-filter-bar")) {
+  $("projects-filter-bar").append(projectsFilterBox.node);
+}
 // The one list to choose from: places to jump to, things to do with what is
 // at point, harnesses to start a session on.
 const pickerBox = textBox({

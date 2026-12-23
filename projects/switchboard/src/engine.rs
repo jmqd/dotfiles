@@ -26,7 +26,9 @@ use crate::store::{
     self, CacheKey, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, ReplyMeta, Store,
     StoredResolution, TriageDisposition, TriageRecord, WorkstreamStatus,
 };
-use crate::think::{Ask, Inference, Linked, Narration, PasteFacts, often_named};
+use crate::think::{
+    Ask, Inference, Linked, ModelSlot, Narration, PasteFacts, build_project_view, often_named,
+};
 use crate::transcript::{Context, Facts, Header, LastEvent, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
 use crate::watch::{
@@ -55,8 +57,12 @@ pub struct Config {
     pub network: bool,
     /// How far back the history list reaches.
     pub history: Duration,
-    /// Model asked for summaries, groupings and Slack inference; none disables them.
+    /// Model asked for summaries, object selection and Slack inference; none
+    /// disables all models.
     pub model: Option<String>,
+    /// Model asked to compile sessions and PRs into projects and write project
+    /// dashboards; none asks `model`. Not asked when `model` is none.
+    pub project_model: Option<String>,
     /// Model asked what might be typed into a box, where someone waits on
     /// the answer; none asks `model`. Not asked when `model` is none.
     pub suggest_model: Option<String>,
@@ -228,8 +234,12 @@ pub struct SessionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_summary: Option<String>,
     pub summary: Option<Summary>,
-    /// Name of the model-assigned group the session belongs to.
-    pub initiative: Option<String>,
+    /// Compiled or durable project id this session belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Compiled or durable project name this session belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Workstream id this session belongs to, when grouped or explicitly assigned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workstream_id: Option<String>,
@@ -446,14 +456,29 @@ pub struct SightingRef {
     pub sighting: Sighting,
 }
 
+/// A compiled or durable project unifying related live sessions and open PRs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InitiativeView {
+pub struct ProjectView {
+    pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Session ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hue: Option<String>,
+    pub durable: bool,
+    pub inferred: bool,
     pub sessions: Vec<String>,
+    pub prs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+    pub attention: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -535,12 +560,15 @@ pub struct Graph {
     pub history_count: usize,
     /// Days the history window reaches back.
     pub history_days: u64,
-    /// Durable top-level projects grouping workstreams.
+    /// Durable and LLM-compiled projects uniting open sessions and open PRs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub projects: Vec<ProjectRecord>,
-    /// Model-assigned groups of sessions.
-    pub initiatives: Vec<InitiativeView>,
-    /// Groups of related sessions (durable workstreams merged with model & PR/branch clusters).
+    pub projects: Vec<ProjectView>,
+    /// True while the project model is still compiling projects for this
+    /// snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub projects_pending: bool,
+    /// Groups of related sessions (durable workstreams merged with project &
+    /// overlap clusters).
     pub workstreams: Vec<WorkstreamView>,
     /// Live session pairs working on overlapping pull requests, branches, worktrees or files.
     pub overlaps: Vec<OverlapView>,
@@ -584,6 +612,9 @@ pub struct Snapshot {
     pub artifacts: BTreeMap<String, ArtifactView>,
     /// Each session's own harness and transcript, by session id.
     pub transcripts: BTreeMap<String, (HarnessKind, PathBuf)>,
+    /// Latest user prompts per session, used when generating a project
+    /// dashboard.
+    pub session_prompts: BTreeMap<String, Vec<String>>,
     /// The files each session's edit tools wrote, by session id, as
     /// absolute paths.
     pub written: BTreeMap<String, BTreeSet<String>>,
@@ -697,7 +728,7 @@ pub struct Engine {
     /// Model replies by question digest.
     pub(crate) replies: HashMap<String, String>,
     /// Questions the latest build of open sessions wants answered.
-    pub(crate) wanted: BTreeMap<String, (ReplyMeta, Ask)>,
+    pub(crate) wanted: BTreeMap<String, (ReplyMeta, ModelSlot, Ask)>,
     /// Questions being asked, with what each is about.
     pub(crate) in_flight: HashMap<String, ReplyMeta>,
     /// Questions whose transcript entry is gone.
@@ -705,9 +736,12 @@ pub struct Engine {
     pub(crate) model_after: Option<Instant>,
     /// Pasted threads by question digest; `None` when the reply found none.
     pub(crate) pastes: HashMap<String, Option<PasteFacts>>,
-    /// The latest grouping, as (name, session ids), shown to the model so
-    /// names stay stable.
-    pub(crate) last_initiatives: Vec<InitiativeView>,
+    /// Latest model-compiled projects, kept so titles and IDs stay stable
+    /// across refreshes and while a fresh compile is in flight.
+    pub(crate) last_compiled_projects: Vec<ProjectView>,
+    /// Incremented on manual project recompile so the next prompt bypasses
+    /// the prior cache digest.
+    pub(crate) project_refresh_epoch: u64,
     /// The objects the model last said each session is about, by session id.
     /// They stand while it is asked again.
     pub(crate) last_main: HashMap<String, Vec<ObjectKey>>,
@@ -822,7 +856,8 @@ impl Engine {
             unanswerable: HashSet::new(),
             model_after: None,
             pastes: HashMap::new(),
-            last_initiatives: Vec::new(),
+            last_compiled_projects: Vec::new(),
+            project_refresh_epoch: 0,
             last_main: HashMap::new(),
             pinned: Vec::new(),
             node_edges: Vec::new(),
@@ -1165,6 +1200,7 @@ impl Engine {
             || trimmed.starts_with("worktree:")
             || trimmed.starts_with("artifact:")
             || trimmed.starts_with("workstream:")
+            || trimmed.starts_with("project:")
         {
             return Ok((trimmed.to_owned(), None));
         }
@@ -1322,6 +1358,37 @@ impl Engine {
             }
         }
         Ok(removed)
+    }
+
+    /// Bumps the project compilation refresh epoch so the next build re-runs
+    /// the project model instead of reusing the prior cached digest.
+    pub fn bump_project_refresh(&mut self) {
+        self.project_refresh_epoch = self.project_refresh_epoch.saturating_add(1);
+    }
+
+    /// Reads a cached model reply by digest, marking it used when present.
+    pub fn cached_reply(&mut self, digest: &str) -> Option<String> {
+        let reply = self.replies.get(digest).cloned()?;
+        self.uses_reply(digest);
+        Some(reply)
+    }
+
+    /// Stores a model reply produced outside the background ask loop (such as
+    /// a lazy per-project dashboard) in both memory and Turso.
+    pub async fn store_model_reply(
+        &mut self,
+        digest: String,
+        task: &'static str,
+        reply: String,
+    ) -> Result<(), store::Error> {
+        let about = ReplyMeta {
+            task,
+            session_id: None,
+        };
+        let now = unix_seconds();
+        self.store.put_reply(&digest, &about, &reply, now).await?;
+        self.replies.insert(digest, reply);
+        Ok(())
     }
 
     /// Creates or updates a durable workstream. Passing the `id` of an inferred
@@ -2393,29 +2460,8 @@ impl Engine {
         let mut relations = relate::relate(&subjects);
         let raw_overlaps = relate::overlaps(&subjects);
         drop(subjects);
+        let narrations_pending = narrations.iter().any(|n| n.pending);
 
-        let initiatives = match thinking {
-            LlmPolicy::Ask => self.group(participants, &assembled, &narrations, &inferences),
-            LlmPolicy::StoredOnly => Vec::new(),
-        };
-        let mut initiative_of: Vec<Option<&str>> = vec![None; participants.len()];
-        for initiative in &initiatives {
-            for &member in &initiative.members {
-                initiative_of[member] = Some(&initiative.name);
-                for &other in initiative.members.iter().filter(|other| **other != member) {
-                    let reason = Reason::Initiative {
-                        name: initiative.name.clone(),
-                    };
-                    match relations[member]
-                        .iter_mut()
-                        .find(|(index, _)| *index == other)
-                    {
-                        Some((_, reasons)) => reasons.push(reason),
-                        None => relations[member].push((other, vec![reason])),
-                    }
-                }
-            }
-        }
         for related in &mut relations {
             related.sort_by_key(|(index, _)| *index);
         }
@@ -2424,6 +2470,7 @@ impl Engine {
         let mut details: BTreeMap<String, ObjectDetail> = BTreeMap::new();
         let mut sightings: BTreeMap<String, Vec<SightingRef>> = BTreeMap::new();
         let mut transcripts = BTreeMap::new();
+        let mut session_prompts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut written = BTreeMap::new();
         for (index, (session, parts)) in participants.iter().zip(assembled).enumerate() {
             if !shown[index] {
@@ -2447,14 +2494,14 @@ impl Engine {
                         .cloned()
                 })
                 .flatten();
-            let view = self.session_view(
-                session,
-                &parts,
-                narrations[index].clone(),
-                initiative_of[index].map(str::to_owned),
-                tty,
-                related,
-            );
+            let view = self.session_view(session, &parts, narrations[index].clone(), tty, related);
+
+            if let Some(facts) = self.facts(session)
+                && !facts.recent_prompts.is_empty()
+            {
+                session_prompts.insert(view.id.clone(), facts.recent_prompts.clone());
+            }
+
             for (key, edge) in parts.edges {
                 let id = key.id();
                 let hint = hints.get(&key).copied().or(edge.hint);
@@ -2533,22 +2580,6 @@ impl Engine {
                 }
             }
         }
-        let initiative_views: Vec<InitiativeView> = initiatives
-            .iter()
-            .map(|initiative| InitiativeView {
-                name: initiative.name.clone(),
-                summary: initiative.summary.clone(),
-                sessions: initiative
-                    .members
-                    .iter()
-                    .map(|member| participants[*member].head.header.id.clone())
-                    .collect(),
-            })
-            .collect();
-
-        if thinking == LlmPolicy::Ask {
-            self.last_initiatives.clone_from(&initiative_views);
-        }
 
         let all_shown_overlaps: Vec<OverlapView> = raw_overlaps
             .iter()
@@ -2583,13 +2614,202 @@ impl Engine {
             })
             .cloned()
             .collect();
+        let pending_permissions = if thinking == LlmPolicy::Ask {
+            self.hosted.permissions.clone()
+        } else {
+            Vec::new()
+        };
+
+        // Build durable projects first, then compile all remaining live
+        // sessions and eligible open PRs into a smaller set of projects.
+        let (mut projects, projects_pending) = if thinking == LlmPolicy::Ask {
+            let mut claimed_sessions: HashSet<String> = HashSet::new();
+            let mut claimed_prs: HashSet<String> = HashSet::new();
+            let mut out: Vec<ProjectView> = Vec::new();
+            let view_by_id: HashMap<&str, &SessionView> =
+                views.iter().map(|v| (v.id.as_str(), v)).collect();
+
+            for record in self.projects.values() {
+                let mut member_sessions: Vec<&SessionView> = Vec::new();
+                let mut member_prs: Vec<&ObjectDetail> = Vec::new();
+                let mut ws_summaries: Vec<&str> = Vec::new();
+
+                for (wid, dws) in &self.durable_workstreams {
+                    if dws.project_id.as_deref() != Some(record.id.as_str()) {
+                        continue;
+                    }
+
+                    if let Some(ref s) = dws.summary {
+                        ws_summaries.push(s.as_str());
+                    }
+
+                    for (sid, assigned_wid) in &self.workstream_sessions {
+                        if assigned_wid == wid
+                            && let Some(&sv) = view_by_id.get(sid.as_str())
+                            && sv.liveness == Liveness::Live
+                            && sv.superseded_by.is_none()
+                            && claimed_sessions.insert(sv.id.clone())
+                        {
+                            member_sessions.push(sv);
+
+                            for edge in &sv.objects {
+                                if edge.kind >= EdgeKind::Viewed
+                                    && let Some(detail) = details.get(&edge.object)
+                                    && detail.view.kind == ObjectKind::PullRequest
+                                    && matches!(
+                                        detail.view.state,
+                                        StateView::Open | StateView::Draft | StateView::Unknown
+                                    )
+                                    && claimed_prs.insert(detail.view.id.clone())
+                                {
+                                    member_prs.push(detail);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let summary = (!ws_summaries.is_empty()).then(|| ws_summaries.join(" "));
+                out.push(build_project_view(
+                    record.id.clone(),
+                    record.name.clone(),
+                    summary,
+                    record.hue.clone(),
+                    true,
+                    false,
+                    &member_sessions,
+                    &member_prs,
+                    &details,
+                    &pending_permissions,
+                    Some(record.created_at),
+                    Some(record.updated_at),
+                ));
+            }
+
+            let mut eligible_sessions: Vec<&SessionView> = views
+                .iter()
+                .filter(|v| {
+                    v.liveness == Liveness::Live
+                        && v.superseded_by.is_none()
+                        && !claimed_sessions.contains(&v.id)
+                })
+                .collect();
+            eligible_sessions.sort_by(|a, b| a.id.cmp(&b.id));
+            let eligible_session_ids: HashSet<&str> =
+                eligible_sessions.iter().map(|s| s.id.as_str()).collect();
+
+            let mut eligible_prs: Vec<&ObjectDetail> = details
+                .values()
+                .filter(|d| {
+                    if d.view.kind != ObjectKind::PullRequest
+                        || !matches!(
+                            d.view.state,
+                            StateView::Open | StateView::Draft | StateView::Unknown
+                        )
+                        || claimed_prs.contains(&d.view.id)
+                    {
+                        return false;
+                    }
+
+                    let linked_by_live = d.sessions.iter().any(|os| {
+                        os.kind >= EdgeKind::Viewed
+                            && eligible_session_ids.contains(os.session.as_str())
+                    });
+
+                    d.view.authored || linked_by_live
+                })
+                .collect();
+            eligible_prs.sort_by(|a, b| a.key.cmp(&b.key));
+
+            let (compiled, pending) = self.compile_projects(
+                &eligible_sessions,
+                &eligible_prs,
+                &details,
+                &all_shown_overlaps,
+                narrations_pending,
+                &pending_permissions,
+            );
+
+            if eligible_sessions.is_empty() && eligible_prs.is_empty() {
+                self.last_compiled_projects.clear();
+            } else if !pending {
+                self.last_compiled_projects =
+                    compiled.iter().filter(|p| p.inferred).cloned().collect();
+            }
+
+            out.extend(compiled);
+            (out, pending)
+        } else {
+            (Vec::new(), false)
+        };
+
+        // Add model-inferred project membership to session relations &
+        // metadata.
+        let view_idx: HashMap<String, usize> = views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.id.clone(), i))
+            .collect();
+
+        for proj in &projects {
+            for sid in &proj.sessions {
+                if let Some(&i) = view_idx.get(sid) {
+                    views[i].project_id = Some(proj.id.clone());
+                    views[i].project = Some(proj.name.clone());
+                }
+            }
+
+            if proj.inferred && proj.sessions.len() >= 2 {
+                for sid in &proj.sessions {
+                    let Some(&i) = view_idx.get(sid) else {
+                        continue;
+                    };
+
+                    for other_id in &proj.sessions {
+                        if other_id == sid {
+                            continue;
+                        }
+
+                        let Some(&j) = view_idx.get(other_id) else {
+                            continue;
+                        };
+
+                        let other_title = views[j].title.clone();
+                        let other_live = views[j].liveness == Liveness::Live;
+                        let reason = Reason::Project {
+                            name: proj.name.clone(),
+                        };
+
+                        match views[i]
+                            .related
+                            .iter_mut()
+                            .find(|rel| rel.session == *other_id)
+                        {
+                            Some(rel) => {
+                                if !rel.reasons.contains(&reason) {
+                                    rel.reasons.push(reason);
+                                }
+                            }
+                            None => views[i].related.push(Related {
+                                session: other_id.clone(),
+                                title: other_title,
+                                live: other_live,
+                                reasons: vec![reason],
+                            }),
+                        }
+                    }
+
+                    views[i].related.sort_by(|a, b| a.session.cmp(&b.session));
+                }
+            }
+        }
 
         // Keep muted overlaps when clustering deterministic workstreams so muting a
         // noisy warning between intentionally paired sessions does not split them apart.
         let workstreams = build_workstreams(
             &views,
             &details,
-            &initiative_views,
+            &projects,
             &all_shown_overlaps,
             &self.durable_workstreams,
             &self.workstream_sessions,
@@ -2673,17 +2893,60 @@ impl Engine {
                     b.id.as_str(),
                 ))
         });
-        // Keep each workstream's session list in the same display order.
+        // Keep each workstream's and project's session list in the same display
+        // order.
         let order: HashMap<&str, usize> = views
             .iter()
             .enumerate()
             .map(|(i, v)| (v.id.as_str(), i))
             .collect();
+        let modified_of: HashMap<&str, u64> =
+            views.iter().map(|v| (v.id.as_str(), v.modified)).collect();
         let mut workstreams = workstreams;
         for ws in &mut workstreams {
             ws.sessions
                 .sort_by_key(|sid| order.get(sid.as_str()).copied().unwrap_or(usize::MAX));
         }
+
+        for proj in &mut projects {
+            proj.sessions
+                .sort_by_key(|sid| order.get(sid.as_str()).copied().unwrap_or(usize::MAX));
+        }
+
+        projects.sort_by(|a, b| {
+            let proj_recency = |p: &ProjectView| -> u64 {
+                p.sessions
+                    .iter()
+                    .filter_map(|sid| modified_of.get(sid.as_str()).copied())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let rank = |p: &ProjectView| {
+                (
+                    !p.durable,
+                    if p.durable {
+                        0usize
+                    } else {
+                        usize::from(p.attention == 0)
+                    },
+                    if p.durable {
+                        0usize
+                    } else {
+                        usize::MAX - p.attention
+                    },
+                    if p.durable {
+                        0u64
+                    } else {
+                        u64::MAX - proj_recency(p)
+                    },
+                )
+            };
+
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let ws_rank = |ws: &WorkstreamView| -> (usize, usize) {
             let status_rank = match ws.status {
                 WorkstreamStatus::Active => 0usize,
@@ -2878,16 +3141,6 @@ impl Engine {
                 &b.id,
             ))
         });
-        let pending_permissions = if thinking == LlmPolicy::Ask {
-            self.hosted.permissions.clone()
-        } else {
-            Vec::new()
-        };
-        let projects: Vec<ProjectRecord> = if thinking == LlmPolicy::Ask {
-            self.projects.values().cloned().collect()
-        } else {
-            Vec::new()
-        };
         let (watches, watch_events) = if thinking == LlmPolicy::Ask {
             let mut ws: Vec<Watch> = self.watches.values().cloned().collect();
             ws.sort_by(|a, b| {
@@ -2923,6 +3176,7 @@ impl Engine {
             &worktree_list,
             &artifact_list,
             &workstreams,
+            &projects,
             &overlaps,
             &self.node_edges,
             &canon,
@@ -2935,7 +3189,7 @@ impl Engine {
                 history_count: 0,
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
                 projects,
-                initiatives: initiative_views,
+                projects_pending,
                 workstreams,
                 overlaps,
                 muted_overlaps,
@@ -2956,6 +3210,7 @@ impl Engine {
             worktrees: worktree_nodes,
             artifacts: artifact_nodes,
             transcripts,
+            session_prompts,
             written,
             reviews,
             graph_json: OnceLock::new(),
@@ -3890,7 +4145,6 @@ impl Engine {
         session: &DiscoveredSession,
         parts: &MergedSession,
         narration: Narration,
-        initiative: Option<String>,
         tty: Option<String>,
         related: Vec<Related>,
     ) -> SessionView {
@@ -3980,7 +4234,8 @@ impl Engine {
             topic: narration.topic,
             short_summary: narration.short_summary,
             summary: narration.summary,
-            initiative,
+            project_id: None,
+            project: None,
             workstream_id: None,
             unread: false,
             liveness: session.liveness,
@@ -4148,11 +4403,12 @@ impl Snapshot {
 }
 
 /// Combines durable stored workstreams, explicit session assignments,
-/// model-assigned initiatives, and deterministic overlap/lineage clusters.
+/// model-compiled multi-session projects, and deterministic overlap/lineage
+/// clusters.
 fn build_workstreams(
     views: &[SessionView],
     details: &BTreeMap<String, ObjectDetail>,
-    initiatives: &[InitiativeView],
+    projects: &[ProjectView],
     overlaps: &[OverlapView],
     durable: &BTreeMap<String, DurableWorkstream>,
     explicit_sessions: &BTreeMap<String, String>,
@@ -4190,7 +4446,7 @@ fn build_workstreams(
 
     let mut assigned: HashSet<String> = HashSet::new();
     let mut workstreams = Vec::new();
-    let mut claimed_initiatives: HashSet<usize> = HashSet::new();
+    let mut claimed_projects: HashSet<usize> = HashSet::new();
     let mut explicit_by_ws: HashMap<&str, Vec<&str>> = HashMap::new();
 
     for (sid, target_wid) in explicit_sessions {
@@ -4222,12 +4478,17 @@ fn build_workstreams(
             }
         }
         let mut inferred_summary = None;
-        for (idx, init) in initiatives.iter().enumerate() {
-            let init_id = hex(&Sha256::digest(format!("init:{}", init.name).as_bytes())[..6]);
-            if init_id == *wid || init.name.eq_ignore_ascii_case(&dws.name) {
-                claimed_initiatives.insert(idx);
-                inferred_summary = init.summary.clone();
-                for sid in &init.sessions {
+
+        for (idx, proj) in projects.iter().enumerate() {
+            if !proj.inferred {
+                continue;
+            }
+
+            if proj.id == *wid || proj.name.eq_ignore_ascii_case(&dws.name) {
+                claimed_projects.insert(idx);
+                inferred_summary = proj.summary.clone();
+
+                for sid in &proj.sessions {
                     if !explicit_sessions.contains_key(sid) && assigned.insert(sid.clone()) {
                         live_members.push(sid.clone());
                     }
@@ -4255,12 +4516,13 @@ fn build_workstreams(
         assigned.insert(sid.clone());
     }
 
-    // 2. Remaining model-assigned initiatives.
-    for (idx, init) in initiatives.iter().enumerate() {
-        if claimed_initiatives.contains(&idx) {
+    // 2. Remaining model-compiled projects with at least two sessions.
+    for (idx, proj) in projects.iter().enumerate() {
+        if !proj.inferred || claimed_projects.contains(&idx) {
             continue;
         }
-        let members: Vec<String> = init
+
+        let members: Vec<String> = proj
             .sessions
             .iter()
             .filter(|sid| assigned.insert((*sid).clone()))
@@ -4272,14 +4534,15 @@ fn build_workstreams(
             }
             continue;
         }
-        let id = hex(&Sha256::digest(format!("init:{}", init.name).as_bytes())[..6]);
+
+        let id = hex(&Sha256::digest(format!("proj-ws:{}", proj.id).as_bytes())[..6]);
         workstreams.push(WorkstreamView {
             id,
-            project_id: None,
-            name: init.name.clone(),
+            project_id: Some(proj.id.clone()),
+            name: proj.name.clone(),
             status: WorkstreamStatus::Active,
             durable: false,
-            summary: init.summary.clone(),
+            summary: proj.summary.clone(),
             decisions: None,
             inferred: true,
             objects: collect_objects(&members),
@@ -4781,6 +5044,7 @@ fn build_graph_edges(
     worktrees: &[WorktreeNodeView],
     artifacts: &[ArtifactView],
     workstreams: &[WorkstreamView],
+    projects: &[ProjectView],
     overlaps: &[OverlapView],
     manual_edges: &[NodeEdgeRecord],
     canon: &HashMap<String, PathBuf>,
@@ -5059,6 +5323,47 @@ fn build_graph_edges(
         }
     }
 
+    // 6b. Project -> Session, PRs & Related Objects (`BelongsTo`)
+    for proj in projects {
+        let proj_uri = format!("project:{}", proj.id);
+
+        for sid in &proj.sessions {
+            push(GraphEdge {
+                from: format!("session:{sid}"),
+                to: proj_uri.clone(),
+                kind: RelationKind::BelongsTo,
+                main: false,
+                weight: 4,
+                label: Some("in project".into()),
+                manual: false,
+            });
+        }
+
+        for pr_id in &proj.prs {
+            push(GraphEdge {
+                from: format!("object:{pr_id}"),
+                to: proj_uri.clone(),
+                kind: RelationKind::BelongsTo,
+                main: false,
+                weight: 4,
+                label: Some("in project".into()),
+                manual: false,
+            });
+        }
+
+        for oid in &proj.objects {
+            push(GraphEdge {
+                from: format!("object:{oid}"),
+                to: proj_uri.clone(),
+                kind: RelationKind::BelongsTo,
+                main: false,
+                weight: 3,
+                label: Some("in project".into()),
+                manual: false,
+            });
+        }
+    }
+
     // 7. Persisted manual bidirectional links (`node_edges`)
     let mut known_uris: HashSet<String> = HashSet::new();
     for s in sessions {
@@ -5076,6 +5381,11 @@ fn build_graph_edges(
     for ws in workstreams {
         known_uris.insert(format!("workstream:{}", ws.id));
     }
+
+    for proj in projects {
+        known_uris.insert(format!("project:{}", proj.id));
+    }
+
     for me in manual_edges {
         if known_uris.contains(&me.a_uri) && known_uris.contains(&me.b_uri) {
             push(GraphEdge {
@@ -5119,6 +5429,7 @@ mod tests {
             network: false,
             history: Duration::from_secs(7 * 86_400),
             model: None,
+            project_model: None,
             suggest_model: None,
             reviews: review_queue::Settings {
                 scan: false,
@@ -5140,7 +5451,7 @@ mod tests {
                 history_count: 0,
                 history_days: 7,
                 projects: Vec::new(),
-                initiatives: Vec::new(),
+                projects_pending: false,
                 workstreams: Vec::new(),
                 overlaps: Vec::new(),
                 muted_overlaps: Vec::new(),
@@ -5161,6 +5472,7 @@ mod tests {
             worktrees: BTreeMap::new(),
             artifacts: BTreeMap::new(),
             transcripts: BTreeMap::new(),
+            session_prompts: BTreeMap::new(),
             written: BTreeMap::new(),
             reviews: Arc::default(),
             graph_json: OnceLock::new(),
@@ -5454,7 +5766,8 @@ mod tests {
             topic: None,
             short_summary: None,
             summary: None,
-            initiative: None,
+            project_id: None,
+            project: None,
             workstream_id: None,
             unread: false,
             liveness: Liveness::Live,

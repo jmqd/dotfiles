@@ -651,6 +651,7 @@ function buildIndexDom(doc: FakeDocument): void {
     mk(
       "div",
       { class: "toolbar", role: "toolbar" },
+      mk("button", { type: "button", id: "btn-view-projects", class: "tool-btn", "aria-pressed": "false" }, "Projects"),
       mk("button", { type: "button", id: "btn-view-workspace", class: "tool-btn", "aria-pressed": "true" }, "Workspace"),
       mk("button", { type: "button", id: "btn-view-topology", class: "tool-btn", "aria-pressed": "false" }, "Graph"),
       mk("button", { type: "button", id: "btn-picker", class: "tool-btn" }, "Jump"),
@@ -741,6 +742,33 @@ function buildIndexDom(doc: FakeDocument): void {
         mk("div", { id: "home-foot" }),
       ),
     ),
+    mk(
+      "main",
+      { id: "projects-view", hidden: true },
+      mk(
+        "div",
+        { id: "projects-grid-view", class: "projects-shell" },
+        mk(
+          "div",
+          { class: "projects-head" },
+          mk(
+            "div",
+            { class: "projects-head-title" },
+            mk("h2", {}, "Projects"),
+            mk("span", { id: "projects-meta", class: "projects-meta" }),
+            mk("span", { id: "projects-pending-pill", class: "badge", hidden: true }),
+          ),
+          mk(
+            "div",
+            { class: "projects-head-controls" },
+            mk("div", { id: "projects-filter-bar", class: "projects-filter-bar" }),
+            mk("button", { type: "button", id: "btn-projects-refresh", class: "btn" }, "Recompile"),
+          ),
+        ),
+        mk("div", { id: "projects-grid-body" }),
+      ),
+      mk("div", { id: "projects-dash-view", class: "projects-shell", hidden: true }),
+    ),
     mk("main", { id: "layout" }, rail, stage),
     mk("aside", { id: "hover-card", role: "dialog", hidden: true }),
     mk("aside", { id: "which-key", role: "dialog", hidden: true }),
@@ -806,7 +834,7 @@ export function sampleGraph(overrides: Record<string, unknown> = {}) {
     historyDays: 7,
     reviewSeq: 1,
     projects: [],
-    initiatives: [],
+    projectsPending: false,
     workstreams: [
       {
         id: "ws-1",
@@ -2924,4 +2952,188 @@ test("rail navigation updates point in place, inbox/history/link/lease/cards han
   }
   app.fireKey(card, "Enter");
   assert.equal(app.getState().slot.target.type, "session");
+});
+
+test("Projects tile page opens from Home, filters tiles, loads lazy Project Dashboard with diagrams, and navigates with breadcrumbs", async () => {
+  const dashCalls: Array<{ method: string; url: string }> = [];
+  const graph = sampleGraph({
+    projects: [
+      {
+        id: "p-wal",
+        name: "WAL Lock Recovery",
+        summary: "Fixes worktree lease recovery and WAL locking. PR #1 is open and session s1 is finishing tests.",
+        durable: false,
+        inferred: true,
+        sessions: ["s1"],
+        prs: ["pr-1"],
+        objects: [],
+        repositories: ["acme/turso"],
+        attention: 1,
+      },
+      {
+        id: "p-docs",
+        name: "Install Docs Polish",
+        summary: "Tightens macOS install steps. Standalone PR with no active terminal.",
+        durable: false,
+        inferred: true,
+        sessions: [],
+        prs: [],
+        objects: [],
+        repositories: ["acme/docs"],
+        attention: 0,
+      },
+    ],
+    edges: [
+      { from: "session:s1", to: "project:p-wal", kind: "belongsTo", weight: 4, main: false, manual: false },
+      { from: "object:pr-1", to: "project:p-wal", kind: "belongsTo", weight: 4, main: false, manual: false },
+    ],
+  });
+  let refreshed = false;
+  const app = await bootApp({
+    hash: "",
+    graph,
+    fetchImpl: async (url, init) => {
+      const method = String(init?.method ?? "GET").toUpperCase();
+      if (url === "/api/config") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            harnesses: [{ harness: "omp", program: "omp acp", missing: null }],
+            projectModel: "anthropic/claude-sonnet-5-6:low",
+          }),
+        };
+      }
+      if (url === "/api/graph") {
+        return { ok: true, status: 200, json: async () => graph };
+      }
+      if (url === "/api/projects/p-wal/dashboard") {
+        dashCalls.push({ method, url });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            digest: "d1",
+            model: "anthropic/claude-sonnet-5-6:low",
+            cached: false,
+            dashboard: {
+              overview: "Rebuilds lease recovery so moved worktrees stay held.",
+              statusPoints: ["PR #1 open on feat/wal", "Session s1 ready for review"],
+              diagrams: [
+                {
+                  title: "Lease Flow",
+                  caption: "Worktree -> lock check",
+                  content: "+----------+     +------+\n| Worktree | --> | Lock |\n+----------+     +------+",
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (url === "/api/projects/p-wal/dashboard/refresh") {
+        dashCalls.push({ method, url });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            digest: "d1",
+            model: "anthropic/claude-sonnet-5-6:low",
+            cached: false,
+            dashboard: {
+              overview: "Updated overview after manual refresh.",
+              statusPoints: ["Checks passing"],
+              diagrams: [],
+            },
+          }),
+        };
+      }
+      if (url === "/api/projects/refresh") {
+        refreshed = true;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url.startsWith("/api/objects/")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "pr-1",
+            key: "acme/turso#1",
+            kind: "pullRequest",
+            label: "#1 Fix WAL race",
+            title: "Fix WAL race",
+            state: "open",
+            repository: "acme/turso",
+            sessions: [],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // Clicking the Home Projects tile opens the Projects tile grid directly.
+  const projectsTile = app.doc
+    .querySelectorAll("#home-categories .home-tile")
+    .find((t) => t.textContent.includes("Projects"))!;
+  assert.equal(projectsTile.querySelector(".home-tile-count")!.textContent, "2");
+  projectsTile.click();
+  assert.equal(app.getState().view, "projects");
+  assert.equal(app.doc.getElementById("projects-view")!.hidden, false);
+  assert.equal(app.doc.getElementById("projects-grid-view")!.hidden, false);
+  assert.equal(app.doc.querySelectorAll(".project-tile").length, 2);
+
+  // Filter narrows tiles live.
+  const filterInput = app.doc.getElementById("projects-filter")!;
+  filterInput.value = "wal";
+  filterInput.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(app.doc.querySelectorAll(".project-tile").length, 1);
+
+  // Recompile button posts /api/projects/refresh.
+  app.doc.getElementById("btn-projects-refresh")!.click();
+  await app.flushMicrotasks();
+  assert.equal(refreshed, true);
+
+  // Clicking the tile opens its Project Dashboard and lazily fetches overview & ASCII diagram.
+  app.doc.querySelector(".project-tile")!.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().activeProjectId, "p-wal");
+  assert.equal(app.doc.getElementById("projects-dash-view")!.hidden, false);
+  assert.equal(dashCalls.length, 1);
+  assert.equal(dashCalls[0].url, "/api/projects/p-wal/dashboard");
+  const dashText = app.doc.getElementById("projects-dash-view")!.textContent;
+  assert.match(dashText, /Rebuilds lease recovery/);
+  assert.match(dashText, /Lease Flow/);
+  assert.match(dashText, /\+----------\+/);
+  assert.match(dashText, /#42 Fix WAL race/);
+  assert.match(dashText, /Primary session/);
+
+  // Refresh summary button POSTs /dashboard/refresh and updates the rendered overview.
+  const refreshSummaryBtn = app.doc
+    .querySelectorAll("#projects-dash-view button")
+    .find((b) => b.textContent === "Refresh summary")!;
+  refreshSummaryBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(dashCalls[1].method, "POST");
+  assert.equal(dashCalls[1].url, "/api/projects/p-wal/dashboard/refresh");
+  assert.match(app.doc.getElementById("projects-dash-view")!.textContent, /Updated overview after manual refresh/);
+
+  // Clicking an associated PR jumps into Workspace with a Back breadcrumb to the project dashboard.
+  const prCard = app.doc.querySelector("#projects-dash-view .project-pr-card")!;
+  prCard.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().view, "workspace");
+  assert.equal(app.getState().slot.target.type, "object");
+  vm.runInContext("goBackTarget()", app.page);
+  assert.equal(app.getState().view, "projects");
+  assert.equal(app.getState().activeProjectId, "p-wal");
+
+  // Pressing Esc in Project Dashboard returns to the Projects tile grid.
+  app.fireKey(app.doc.body, "Escape");
+  assert.equal(app.getState().view, "projects");
+  assert.equal(app.getState().activeProjectId, null);
+  assert.equal(app.doc.getElementById("projects-grid-view")!.hidden, false);
 });

@@ -1,6 +1,6 @@
 # Switchboard Design
 
-Status: **v0.1–v0.3 built through Phase 9; see [v0.2 & v0.3 Design](#v02-design) below.**
+Status: **v0.1–v0.3 built through Phase 11; see [v0.2 & v0.3 Design](#v02-design) below.**
 
 The code is in [`projects/switchboard`](../projects/switchboard). The first
 half of this document records the v0.1 build; the second half
@@ -1078,6 +1078,31 @@ offers three unforced choices:
      the model as text. Closing that gap needs omp to let an extension
      submit text as the composer does; see
      [Upstream: submitting input from an extension](#upstream-submitting-input-from-an-extension).
+11. **Phase 11 — LLM-compiled Projects view & per-project dashboards (2026-12-23)**:
+   - **Unified project compilation (`Task: project-compile`)**: replaces the
+     earlier 2+-session-only `initiatives` grouping with a single pass over all
+     live sessions plus eligible open PRs (authored PRs and open PRs strongly
+     linked by live sessions, leaving unlinked `review-requested:@me` PRs in
+     Reviews). Runs on `--project-model` / `services.switchboard.projectModel`
+     (default `anthropic/claude-sonnet-5-6:low`), enriched with clipped GitHub
+     PR `bodyText`, producing plain titles and 2–3 line "grug-brained"
+     developer explanations with stable IDs preserved via `sameAs`. Falls back
+     deterministically when `--no-llm` is set, while waiting, or for any
+     omitted items. Multi-session compiled projects continue to feed session
+     relations (`Reason::Project`) and inferred workstreams.
+   - **Top-level Projects view & Project Dashboard (`SPC v p`, `#projects`,
+     `#project=<id>`)**: clicking the Home `Projects` tile or `Projects` in the
+     topbar opens a responsive filterable tile grid with keyboard navigation
+     and on-demand `Recompile` (`POST /api/projects/refresh`). Clicking a tile
+     opens a dedicated Project Dashboard showing clickable associated PR cards,
+     associated session cards, overlaps, related issues/threads/artifacts, and
+     Switchboard's interactive focus SVG graph centered on `project:<id>`.
+   - **Lazy Stage 2 dashboard brief & ASCII diagrams (`Task: project-dashboard`)**:
+     opening a project dashboard lazily fetches `GET /api/projects/{id}/dashboard`
+     (single-flight deduplicated and cached in memory + Turso `model_replies`
+     under a content digest, with `POST /api/projects/{id}/dashboard/refresh`
+     to regenerate), rendering a concise developer overview, status bullets,
+     and compact copyable ASCII/Unicode diagrams alongside the clickable links.
 
 ### Upstream: submitting input from an extension
 

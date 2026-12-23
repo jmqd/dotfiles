@@ -136,7 +136,7 @@ fn reasons_text(session: &SessionView, other: &str, labels: &BTreeMap<&str, &str
             }
             Reason::SameBranch { branch } => format!("same branch {branch}"),
             Reason::FileOverlap { shared, .. } => format!("{shared} files in common"),
-            Reason::Initiative { name } => format!("same initiative, {name} (inferred)"),
+            Reason::Project { name } => format!("same project, {name} (inferred)"),
         });
     }
     parts.join("; ")

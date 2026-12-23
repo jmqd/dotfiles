@@ -180,6 +180,28 @@ async function home(page, size) {
   checkErrors(where);
 }
 
+async function projects(page, size) {
+  const gridWhere = `${size.width}x${size.height} projects grid`;
+  await page.locator("#home-categories .home-tile", { hasText: "Projects" }).click();
+  await page.locator("#projects-grid-view .project-tile").first().waitFor();
+  await checkNoPageScroll(page, gridWhere);
+  await shoot(page, "projects-grid", size);
+  checkErrors(gridWhere);
+
+  const dashWhere = `${size.width}x${size.height} project dashboard`;
+  await page.locator("#projects-grid-view .project-tile").first().click();
+  await page.locator("#projects-dash-view .project-dash-columns").waitFor();
+  await checkNoPageScroll(page, dashWhere);
+  await shoot(page, "project-dashboard", size);
+  checkErrors(dashWhere);
+
+  // Jump from the dashboard into an associated session and verify Workspace opens cleanly.
+  await page.locator("#projects-dash-view .project-dash-col .entity-card.is-clickable").first().click();
+  await page.locator("#layout").waitFor();
+  await page.locator("#slot-0 .breadcrumbs").waitFor();
+  checkErrors(`${dashWhere} -> session jump`);
+}
+
 async function sessionChat(page, size) {
   const where = `${size.width}x${size.height} session chat`;
   await toWorkspace(page);
@@ -266,7 +288,7 @@ async function main() {
       await page.setViewportSize(size);
       await page.goto(`${origin}/`);
       await ready(page);
-      for (const view of [home, sessionChat, sessionDetails, pullRequest, topology]) {
+      for (const view of [home, projects, sessionChat, sessionDetails, pullRequest, topology]) {
         try {
           await view(page, size);
         } catch (error) {

@@ -4,7 +4,7 @@
 //! to the loopback origin, made by the page itself, and signed in with the
 //! token from the state directory.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,18 +36,23 @@ use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::bridge::{Action, Bridge, CommandError};
 use crate::command_probe::{CommandProbe, ProbeError};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
-use crate::engine::{SessionView, Snapshot};
+use crate::engine::{SessionView, Snapshot, StateView};
+use crate::github::Resolution;
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, IntentParse};
 use crate::keymap::KeymapConfig;
 use crate::leverage;
-use crate::llm;
+use crate::llm::{
+    self, ProjectDashboardBrief, ProjectDashboardInput, ProjectDashboardPr, ProjectDashboardSession,
+};
 use crate::object::{self, EdgeKind};
+use crate::relate::OverlapDetail;
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
 };
 use crate::store::{TriageDisposition, WorkstreamStatus};
 use crate::svg;
+use crate::think::{activity_words, ci_words, review_words};
 use crate::transcript::EvidenceError;
 use crate::transform::{self, TransformConfig};
 use crate::watch::{self as watch_mod, EventTrigger, Watch, WatchRepeat, WatchStatus};
@@ -171,6 +176,22 @@ pub enum EngineRequest {
         mutation: Box<Mutation>,
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
+    /// Force a fresh project compilation run on the next build.
+    RefreshProjects {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Read a cached model reply by digest from the engine's store.
+    GetModelReply {
+        digest: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
+    /// Store a model reply by digest in the engine's store.
+    PutModelReply {
+        digest: String,
+        task: &'static str,
+        body: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Cached history snapshot paired with the monotonic history epoch at which it
@@ -213,12 +234,15 @@ pub struct AppState {
     pub git_bin: std::path::PathBuf,
     pub trueflow_bin: std::path::PathBuf,
     pub runner: Option<Arc<crate::llm::LlmRunner>>,
+    /// The model that compiles projects and writes per-project dashboards.
+    pub project_runner: Option<Arc<crate::llm::LlmRunner>>,
     /// The model asked what might be typed into a box: a quicker one, since
     /// the answer is waited on with the box already open.
     pub suggester: Option<Arc<crate::llm::LlmRunner>>,
     pub keymap: KeymapConfig,
     pub transforms: TransformConfig,
     pub suggested: SuggestionCache,
+    pub dashboards: ProjectDashboardCache,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
     pub state_dir: std::path::PathBuf,
@@ -287,6 +311,56 @@ impl SuggestionCache {
             kept.pop_front();
         }
         kept.push_back((question, suggestions));
+    }
+}
+
+/// Cached project dashboards kept in memory, bounded LRU.
+const DASHBOARDS_MAX: usize = 48;
+
+/// In-memory cache and per-project single-flight locks for lazy Stage 2
+/// project dashboard generation.
+#[derive(Default)]
+pub struct ProjectDashboardCache {
+    entries: Mutex<VecDeque<(String, ProjectDashboardBrief)>>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl ProjectDashboardCache {
+    fn get(&self, digest: &str) -> Option<ProjectDashboardBrief> {
+        let kept = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+
+        kept.iter()
+            .find(|(key, _)| key == digest)
+            .map(|(_, brief)| brief.clone())
+    }
+
+    fn keep(&self, digest: String, brief: ProjectDashboardBrief) {
+        let mut kept = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(pos) = kept.iter().position(|(key, _)| key == &digest) {
+            kept.remove(pos);
+        } else if kept.len() == DASHBOARDS_MAX {
+            kept.pop_front();
+        }
+
+        kept.push_back((digest, brief));
+    }
+
+    fn lock_for(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(existing) = map.get(project_id) {
+            return Arc::clone(existing);
+        }
+
+        // Keep the lock table bounded by dropping entries no request holds.
+        if map.len() >= DASHBOARDS_MAX * 2 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(project_id.to_owned(), Arc::clone(&lock));
+        lock
     }
 }
 
@@ -472,6 +546,12 @@ pub fn router(shared: Arc<AppState>) -> Router {
         .route("/api/magic-words", get(magic_words))
         .route("/api/objects/{id}", get(object))
         .route("/api/objects/{id}/sightings/{index}", get(sighting))
+        .route("/api/projects/refresh", post(refresh_projects))
+        .route("/api/projects/{id}/dashboard", get(project_dashboard_get))
+        .route(
+            "/api/projects/{id}/dashboard/refresh",
+            post(project_dashboard_refresh),
+        )
         .route("/api/worktrees/{id}/diff", get(worktree_diff))
         .route("/api/artifacts/{id}", get(artifact_detail))
         .route("/api/watches", get(list_watches).post(post_watch))
@@ -2007,13 +2087,355 @@ async fn session_leverage(
 const MODEL_WAIT: Duration = Duration::from_secs(45);
 
 async fn ask_model(runner: &llm::LlmRunner, prompt: &str) -> Result<String, String> {
-    match tokio::time::timeout(MODEL_WAIT, llm::ask(runner, prompt)).await {
+    ask_model_within(runner, prompt, MODEL_WAIT).await
+}
+
+async fn ask_model_within(
+    runner: &llm::LlmRunner,
+    prompt: &str,
+    wait: Duration,
+) -> Result<String, String> {
+    match tokio::time::timeout(wait, llm::ask_within(runner, prompt, wait)).await {
         Ok(reply) => reply,
         Err(_) => Err(format!(
             "the model did not answer within {}s",
-            MODEL_WAIT.as_secs()
+            wait.as_secs()
         )),
     }
+}
+
+/// How long a project dashboard generation may take before returning failure.
+const DASHBOARD_WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum ProjectDashboardResponse {
+    Ready {
+        digest: String,
+        model: String,
+        cached: bool,
+        dashboard: ProjectDashboardBrief,
+    },
+    Off,
+    Failed {
+        why: String,
+    },
+}
+
+fn pr_state_words(state: StateView) -> &'static str {
+    match state {
+        StateView::Open => "open",
+        StateView::Draft => "draft",
+        StateView::Merged => "merged",
+        StateView::Closed => "closed",
+        StateView::Unknown => "open",
+    }
+}
+
+fn overlap_summary(detail: &OverlapDetail) -> String {
+    match detail {
+        OverlapDetail::SameWorktree { both_edited, .. } => {
+            if both_edited.is_empty() {
+                "same worktree".into()
+            } else {
+                format!("both edited {}", both_edited.join(", "))
+            }
+        }
+        OverlapDetail::SharedPullRequest { .. } => "same open PR".into(),
+        OverlapDetail::SameBranch { branch } => format!("same branch {branch}"),
+        OverlapDetail::CrossBranchFiles { shared, .. } => {
+            format!("{shared} overlapping files across branches")
+        }
+    }
+}
+
+async fn refresh_projects(State(shared): State<Arc<AppState>>) -> Response {
+    let (tx, rx) = oneshot::channel();
+
+    if shared
+        .jobs
+        .send(EngineRequest::RefreshProjects { reply: tx })
+        .await
+        .is_err()
+    {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down");
+    }
+
+    match rx.await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(err)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err),
+        Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down"),
+    }
+}
+
+async fn project_dashboard_get(
+    State(shared): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    project_dashboard_load(&shared, &id, false).await
+}
+
+async fn project_dashboard_refresh(
+    State(shared): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    project_dashboard_load(&shared, &id, true).await
+}
+
+async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool) -> Response {
+    if !object::is_valid_id(id) {
+        return failure(StatusCode::BAD_REQUEST, "malformed project id");
+    }
+
+    let snapshot = shared.live();
+
+    let Some(project) = snapshot.graph.projects.iter().find(|p| p.id == id) else {
+        return failure(StatusCode::NOT_FOUND, "unknown project");
+    };
+
+    let Some(runner) = shared.project_runner.as_deref() else {
+        return Json(ProjectDashboardResponse::Off).into_response();
+    };
+
+    let sessions_by_id: HashMap<&str, &SessionView> = snapshot
+        .graph
+        .sessions
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let member_sessions: Vec<&SessionView> = project
+        .sessions
+        .iter()
+        .filter_map(|sid| sessions_by_id.get(sid.as_str()).copied())
+        .collect();
+    let member_prs: Vec<&crate::engine::ObjectDetail> = project
+        .prs
+        .iter()
+        .filter_map(|pid| snapshot.details.get(pid))
+        .collect();
+
+    let mut digest_parts: Vec<String> = vec![
+        project.name.clone(),
+        project.summary.clone().unwrap_or_default(),
+    ];
+
+    for s in &member_sessions {
+        digest_parts.push(s.id.clone());
+        digest_parts.push(s.title.clone());
+        digest_parts.push(activity_words(s.activity).to_owned());
+        digest_parts.push(s.branch.clone().unwrap_or_default());
+        digest_parts.push(
+            s.summary
+                .as_ref()
+                .map(|sum| sum.text.clone())
+                .or_else(|| s.short_summary.clone())
+                .unwrap_or_default(),
+        );
+
+        if let Some(prompts) = snapshot.session_prompts.get(&s.id) {
+            for p in prompts.iter().rev().take(3) {
+                digest_parts.push(p.clone());
+            }
+        }
+    }
+
+    for pr in &member_prs {
+        digest_parts.push(pr.key.clone());
+        digest_parts.push(pr.title.clone());
+        digest_parts.push(pr_state_words(pr.view.state).to_owned());
+        digest_parts.push(pr.view.head_branch.clone().unwrap_or_default());
+        digest_parts.push(pr.view.base_branch.clone().unwrap_or_default());
+        digest_parts.push(ci_words(pr.view.ci_state).unwrap_or_default().to_owned());
+        digest_parts.push(
+            review_words(pr.view.review_decision)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        digest_parts.push(pr.view.unresolved_threads.to_string());
+
+        if let Some(Resolution::Resolved(rec)) = &pr.resolution
+            && let Some(body) = &rec.body
+        {
+            digest_parts.push(body.clone());
+        }
+    }
+
+    let part_refs: Vec<&str> = digest_parts.iter().map(String::as_str).collect();
+    let digest = llm::digest(&runner.model, "project-dashboard-v1", &part_refs);
+
+    let lock = shared.dashboards.lock_for(id);
+    let _guard = lock.lock().await;
+
+    if !force_refresh {
+        if let Some(dashboard) = shared.dashboards.get(&digest) {
+            return Json(ProjectDashboardResponse::Ready {
+                digest,
+                model: runner.model.clone(),
+                cached: true,
+                dashboard,
+            })
+            .into_response();
+        }
+
+        let (tx, rx) = oneshot::channel();
+
+        if shared
+            .jobs
+            .send(EngineRequest::GetModelReply {
+                digest: digest.clone(),
+                reply: tx,
+            })
+            .await
+            .is_ok()
+            && let Ok(Some(stored)) = rx.await
+            && let Some(dashboard) = llm::project_dashboard(&stored)
+        {
+            shared.dashboards.keep(digest.clone(), dashboard.clone());
+            return Json(ProjectDashboardResponse::Ready {
+                digest,
+                model: runner.model.clone(),
+                cached: true,
+                dashboard,
+            })
+            .into_response();
+        }
+    }
+
+    let empty_prompts: Vec<String> = Vec::new();
+    let session_set: HashSet<&str> = member_sessions.iter().map(|s| s.id.as_str()).collect();
+    let session_inputs: Vec<ProjectDashboardSession<'_>> = member_sessions
+        .iter()
+        .map(|s| {
+            let objects: Vec<&str> = s
+                .objects
+                .iter()
+                .filter(|e| e.kind >= EdgeKind::Viewed)
+                .filter_map(|e| {
+                    snapshot
+                        .details
+                        .get(&e.object)
+                        .map(|d| d.view.label.as_str())
+                })
+                .collect();
+
+            ProjectDashboardSession {
+                title: &s.title,
+                repository: s.repository.as_deref(),
+                branch: s.branch.as_deref(),
+                activity: activity_words(s.activity),
+                summary: s
+                    .summary
+                    .as_ref()
+                    .map(|sum| sum.text.as_str())
+                    .or(s.short_summary.as_deref()),
+                recent_prompts: snapshot
+                    .session_prompts
+                    .get(&s.id)
+                    .unwrap_or(&empty_prompts),
+                objects,
+            }
+        })
+        .collect();
+    let pr_inputs: Vec<ProjectDashboardPr<'_>> = member_prs
+        .iter()
+        .map(|pr| {
+            let body = match &pr.resolution {
+                Some(Resolution::Resolved(rec)) => rec.body.as_deref(),
+                _ => None,
+            };
+            let anchors: Vec<&str> = pr
+                .view
+                .anchors
+                .iter()
+                .filter_map(|a| a.label.as_deref())
+                .take(6)
+                .collect();
+
+            ProjectDashboardPr {
+                label: &pr.view.label,
+                repository: pr.view.repository.as_deref(),
+                state: pr_state_words(pr.view.state),
+                head_branch: pr.view.head_branch.as_deref(),
+                base_branch: pr.view.base_branch.as_deref(),
+                ci_state: ci_words(pr.view.ci_state),
+                review_decision: review_words(pr.view.review_decision),
+                unresolved_threads: pr.view.unresolved_threads,
+                anchors,
+                body,
+            }
+        })
+        .collect();
+    let other_objects: Vec<&str> = project
+        .objects
+        .iter()
+        .filter_map(|oid| snapshot.details.get(oid).map(|d| d.view.label.as_str()))
+        .collect();
+    let overlaps: Vec<String> = snapshot
+        .graph
+        .overlaps
+        .iter()
+        .filter(|ov| {
+            session_set.contains(ov.sessions[0].as_str())
+                && session_set.contains(ov.sessions[1].as_str())
+        })
+        .map(|ov| {
+            let a = sessions_by_id
+                .get(ov.sessions[0].as_str())
+                .map_or(ov.sessions[0].as_str(), |s| s.title.as_str());
+            let b = sessions_by_id
+                .get(ov.sessions[1].as_str())
+                .map_or(ov.sessions[1].as_str(), |s| s.title.as_str());
+            let reasons: Vec<String> = ov.details.iter().map(overlap_summary).collect();
+            format!("{a} <-> {b} ({})", reasons.join(", "))
+        })
+        .collect();
+    let prompt = llm::project_dashboard_prompt(&ProjectDashboardInput {
+        name: &project.name,
+        summary: project.summary.as_deref(),
+        repositories: &project.repositories,
+        sessions: session_inputs,
+        prs: pr_inputs,
+        other_objects,
+        overlaps,
+    });
+
+    let raw_reply = match ask_model_within(runner, &prompt, DASHBOARD_WAIT).await {
+        Ok(reply) => reply,
+        Err(why) => return Json(ProjectDashboardResponse::Failed { why }).into_response(),
+    };
+
+    let Some(dashboard) = llm::project_dashboard(&raw_reply) else {
+        return Json(ProjectDashboardResponse::Failed {
+            why: "the model's reply was not a project dashboard".to_owned(),
+        })
+        .into_response();
+    };
+
+    shared.dashboards.keep(digest.clone(), dashboard.clone());
+    let (tx, rx) = oneshot::channel();
+
+    if shared
+        .jobs
+        .send(EngineRequest::PutModelReply {
+            digest: digest.clone(),
+            task: "project-dashboard",
+            body: raw_reply,
+            reply: tx,
+        })
+        .await
+        .is_ok()
+        && let Ok(Err(err)) = rx.await
+    {
+        eprintln!("cannot store project dashboard reply: {err}");
+    }
+
+    Json(ProjectDashboardResponse::Ready {
+        digest,
+        model: runner.model.clone(),
+        cached: false,
+        dashboard,
+    })
+    .into_response()
 }
 
 /// What a model is told of the work of the session `id`, and the session's
@@ -2516,6 +2938,7 @@ async fn ui_config(State(shared): State<Arc<AppState>>) -> Response {
         "pipelines": &shared.transforms.pipelines,
         "allowedUrlSchemes": ["https", "slack"],
         "harnesses": shared.acp.startable(),
+        "projectModel": shared.project_runner.as_ref().map(|r| r.model.as_str()),
     }))
     .into_response()
 }

@@ -45,7 +45,7 @@
 
 
 ## Switchboard
-- [ ] I would like for the Switchboard project view to be a bit more of an LLM-enhanced experience. It actually goes through my open PRs and my open sessions and then tries to compile all of that information into a smaller set of projects. It then summarizes that as a title and a 2- to 3-line simple grug-brained developer explanation description of the project. It will tile those on the project page in Switchboard.
+- [x] I would like for the Switchboard project view to be a bit more of an LLM-enhanced experience. It actually goes through my open PRs and my open sessions and then tries to compile all of that information into a smaller set of projects. It then summarizes that as a title and a 2- to 3-line simple grug-brained developer explanation description of the project. It will tile those on the project page in Switchboard.
 
 Let's say I have 10 PRs open and 20 sessions open. Maybe there are only 8 projects. It'll tile the 8 projects with a nice LM-summarized title and an LM-summarized description and we can use a small model like Sonnet 5.6 for this.
 

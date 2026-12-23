@@ -64,7 +64,8 @@ function nodeUriOf(target) {
     target.type === "object" ||
     target.type === "worktree" ||
     target.type === "artifact" ||
-    target.type === "workstream"
+    target.type === "workstream" ||
+    target.type === "project"
   ) {
     return `${target.type}:${target.id}`;
   }
@@ -83,7 +84,8 @@ function parseNodeUri(uri) {
     type === "object" ||
     type === "worktree" ||
     type === "artifact" ||
-    type === "workstream"
+    type === "workstream" ||
+    type === "project"
   ) {
     return { type, id };
   }
@@ -231,6 +233,31 @@ function indexGraphNodes(graph) {
       superseded: false,
       url: null,
       data: ws,
+    });
+  }
+
+  for (const p of graph.projects ?? []) {
+    const uri = `project:${p.id}`;
+    const sCount = p.sessions?.length ?? 0;
+    const pCount = p.prs?.length ?? 0;
+    const subParts = [
+      sCount > 0 && `${sCount} session${sCount === 1 ? "" : "s"}`,
+      pCount > 0 && `${pCount} PR${pCount === 1 ? "" : "s"}`,
+      ...(p.repositories ?? []).slice(0, 2),
+    ];
+    nodes.set(uri, {
+      uri,
+      type: "project",
+      id: p.id,
+      kind: "project",
+      label: p.name,
+      sub: subParts.filter(Boolean).join(" · "),
+      badge: "Project",
+      dotClass: (p.attention ?? 0) > 0 ? "ci-pending" : "open",
+      live: sCount > 0 || pCount > 0,
+      superseded: false,
+      url: null,
+      data: p,
     });
   }
 
@@ -391,8 +418,18 @@ function classifySide(focusNode, neighborNode, edge) {
     if (edge.label === "child") return "right";
     return edge.direction === "in" ? "left" : "right";
   }
-  // Workstream is always context grouping on Left (unless focused ON the workstream itself).
-  if (neighborNode.type === "workstream" && focusNode.type !== "workstream") {
+  // Workstream and Project are always context grouping on Left (unless focused on them).
+  if (
+    (neighborNode.type === "workstream" && focusNode.type !== "workstream") ||
+    (neighborNode.type === "project" && focusNode.type !== "project")
+  ) {
+    return "left";
+  }
+  // When focused on a Project: PRs, Issues, Slack & Artifacts go Left; Sessions & Worktrees go Right.
+  if (focusNode.type === "project") {
+    if (neighborNode.type === "session" || neighborNode.type === "worktree") {
+      return "right";
+    }
     return "left";
   }
   // When focused on a PR / Issue / Commit:
@@ -525,8 +562,8 @@ function retopologizeAround(graph, focusUri, opts = {}) {
   if (maxDepth >= 2) {
     const visRightIdx = new Map(visRight.map((e, idx) => [e.node.uri, idx]));
     for (const parent of visRight) {
-      // Avoid fanning out through broad workstream container nodes in 2-hop view.
-      if (parent.node.type === "workstream") continue;
+      // Avoid fanning out through broad container nodes in 2-hop view.
+      if (parent.node.type === "workstream" || parent.node.type === "project") continue;
       // Keep only the strongest edge per (parent, neighbor) pair so parallel edges never stack.
       const bestFromParent = new Map();
       for (const e2 of adj.get(parent.node.uri) ?? []) {

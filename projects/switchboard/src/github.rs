@@ -12,6 +12,10 @@ use serde_json::Value;
 
 use crate::object::{AnchorKind, ObjectAnchor, ObjectKey, ellipsize};
 use crate::run::run;
+use crate::transcript::clip;
+
+/// Maximum length of a pull request or issue body kept for summarization.
+const PR_BODY_CHARS: usize = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +80,9 @@ pub struct Record {
     /// Issues this pull request closes (`owner/repo`, number).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closing_issues: Vec<(String, u64)>,
+    /// Clipped plain-text description from GitHub (`bodyText`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The GraphQL node as returned.
     pub record: Value,
 }
@@ -109,7 +116,7 @@ pub const BATCH: usize = 40;
 // `last`, not `first`: threads come oldest first, and the ones still open are
 // mostly the newest, so the first 20 of a long review are all resolved.
 const PULL_REQUEST_FIELDS: &str = "__typename number title prState: state isDraft url \
-    createdAt updatedAt headRefName baseRefName reviewDecision mergeStateStatus \
+    bodyText createdAt updatedAt headRefName baseRefName reviewDecision mergeStateStatus \
     repository { nameWithOwner } \
     author { login } \
     closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } } \
@@ -121,7 +128,7 @@ const PULL_REQUEST_FIELDS: &str = "__typename number title prState: state isDraf
             ... on StatusContext { context state targetUrl } } } } } } }";
 
 const THREAD_FIELDS: &str = "__typename ... on PullRequest { ...PrFields } \
-    ... on Issue { number title issueState: state url createdAt updatedAt author { login } }";
+    ... on Issue { number title bodyText issueState: state url createdAt updatedAt author { login } }";
 
 const COMMIT_FIELDS: &str = "__typename \
     ... on Commit { oid messageHeadline url committedDate author { name user { login } } }";
@@ -544,6 +551,12 @@ fn parse_record(node: &Value) -> Option<Record> {
             let unresolved_threads = parse_review_threads(node, &mut anchors);
             let closing_issues = parse_closing_issues(node);
 
+            let body = node["bodyText"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip(s, PR_BODY_CHARS));
+
             Some(Record {
                 kind: RecordKind::PullRequest,
                 title: text(&node["title"])?,
@@ -560,6 +573,7 @@ fn parse_record(node: &Value) -> Option<Record> {
                 unresolved_threads,
                 anchors,
                 closing_issues,
+                body,
                 record: node.clone(),
             })
         }
@@ -568,6 +582,11 @@ fn parse_record(node: &Value) -> Option<Record> {
                 "OPEN" => State::Open,
                 _ => State::Closed,
             };
+            let body = node["bodyText"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip(s, PR_BODY_CHARS));
 
             Some(Record {
                 kind: RecordKind::Issue,
@@ -585,6 +604,7 @@ fn parse_record(node: &Value) -> Option<Record> {
                 unresolved_threads: 0,
                 anchors: Vec::new(),
                 closing_issues: Vec::new(),
+                body,
                 record: node.clone(),
             })
         }
@@ -605,6 +625,7 @@ fn parse_record(node: &Value) -> Option<Record> {
             unresolved_threads: 0,
             anchors: Vec::new(),
             closing_issues: Vec::new(),
+            body: None,
             record: node.clone(),
         }),
         _ => None,

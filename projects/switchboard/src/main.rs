@@ -49,6 +49,7 @@ use crate::discover::Root;
 use crate::engine::{Config, Engine, unix_seconds};
 use crate::harness::HarnessKind;
 use crate::keymap::{BindingOverride, KeymapConfig, KeymapPreset};
+use crate::think::{ModelSlot, PendingAsk};
 use crate::transform::{PipelineOverride, TransformConfig, TransformOverride};
 
 /// Name the page is served under; browsers resolve `*.localhost` to loopback.
@@ -230,7 +231,7 @@ struct Common {
     /// Days the history list reaches back, at most 36500
     #[arg(long, global = true, default_value_t = 7, value_parser = clap::value_parser!(u64).range(..=36_500), help_heading = "Discovery", hide_short_help = true)]
     history_days: u64,
-    /// Model that writes summaries, groups sessions and infers Slack threads
+    /// Model that writes summaries, picks main objects and infers Slack threads
     #[arg(
         long,
         global = true,
@@ -239,6 +240,16 @@ struct Common {
         hide_short_help = true
     )]
     model: String,
+    /// Model that compiles sessions and PRs into projects and writes project
+    /// dashboards
+    #[arg(
+        long,
+        global = true,
+        default_value = "anthropic/claude-sonnet-5-6:low",
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
+    project_model: String,
     /// Model that suggests what to type into a box; the one --model names when left out
     #[arg(
         long,
@@ -623,6 +634,7 @@ fn config(common: Common) -> Result<Config, String> {
         network: !common.no_network,
         history: Duration::from_secs(common.history_days.saturating_mul(24 * 60 * 60)),
         model: (!common.no_llm).then_some(common.model),
+        project_model: (!common.no_llm).then_some(common.project_model),
         suggest_model: common.suggest_model,
         reviews: review_queue::Settings {
             scan: !common.no_review_queue,
@@ -755,13 +767,25 @@ async fn dump(cfg: Config, session: Option<&str>, history: bool) -> Result<(), S
     // The daemon asks the model in the background; one run asks here and
     // rebuilds until nothing is left to ask. History never asks.
     if let (false, Some(runner)) = (history, engine.runner()) {
+        let project_runner = engine.project_runner();
+
         for _ in 0..DUMP_ROUNDS {
             let asks = engine.next_asks(usize::MAX);
             if asks.is_empty() {
                 break;
             }
-            for (digest, prompt) in asks {
-                let reply = llm::ask(&runner, &prompt).await;
+
+            for PendingAsk {
+                digest,
+                slot,
+                prompt,
+            } in asks
+            {
+                let chosen = match slot {
+                    ModelSlot::Main => &runner,
+                    ModelSlot::Project => project_runner.as_ref().unwrap_or(&runner),
+                };
+                let reply = llm::ask(chosen, &prompt).await;
                 engine
                     .answered(digest, reply)
                     .await
@@ -1585,6 +1609,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     engine.attach_runtime(Arc::clone(&bridge), Arc::clone(&acp));
     engine.set_watched_open_ttl((poll.as_secs() as i64).clamp(1, 30));
     let runner = engine.runner().map(Arc::new);
+    let project_runner = engine.project_runner().map(Arc::new);
     let suggester = engine.suggester().map(Arc::new);
     let first = engine.refresh().await.map_err(|e| e.to_string())?;
 
@@ -1630,10 +1655,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         git_bin,
         trueflow_bin,
         runner: runner.clone(),
+        project_runner: project_runner.clone(),
         suggester,
         keymap,
         transforms,
         suggested: http::SuggestionCache::default(),
+        dashboards: http::ProjectDashboardCache::default(),
         state_dir: state_dir.clone(),
         stopped: stopped.clone(),
         reads: http::ReadPool::default(),
@@ -1655,7 +1682,13 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let (watch_tx, mut watch_rx) = mpsc::channel(16);
     let (review_tx, mut review_rx) = mpsc::channel(8);
     let mut calls = 0;
-    start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+    start_asks(
+        &mut engine,
+        runner.as_ref(),
+        project_runner.as_ref(),
+        &answers,
+        &mut calls,
+    );
     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
     start_reviews(&mut engine, &shared, &review_tx);
 
@@ -1680,7 +1713,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
-                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             () = async {
@@ -1692,7 +1725,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 refresh_at = None;
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish(&mut engine, &shared).await;
-                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             // A session finished a message or changed state: coalesce rapid
@@ -1726,7 +1759,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 }
                 start_reviews(&mut engine, &shared, &review_tx);
                 publish_cached(&mut engine, &shared).await;
-                start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
                 start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
             }
             Some(done) = watch_rx.recv() => {
@@ -1735,7 +1768,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         refresh_at = None;
                         start_reviews(&mut engine, &shared, &review_tx);
                         publish(&mut engine, &shared).await;
-                        start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                        start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
                         start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                     }
                     Ok(false) => {
@@ -1770,7 +1803,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                 let started = start_reviews(&mut engine, &shared, &review_tx);
                 if changed || started {
                     publish_cached(&mut engine, &shared).await;
-                    start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                    start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
                     start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                 }
             }
@@ -1790,11 +1823,32 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
                         if needs_full_refresh {
                             schedule_refresh(&mut refresh_at, MUTATION_REFRESH_COALESCE);
                         } else {
-                            start_asks(&mut engine, runner.as_ref(), &answers, &mut calls);
+                            start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
                             start_watch_evals(&mut engine, runner.as_ref(), &shared, &watch_tx);
                         }
                     }
                     drop(reply.send(outcome));
+                }
+                http::EngineRequest::RefreshProjects { reply } => {
+                    engine.bump_project_refresh();
+                    publish_cached(&mut engine, &shared).await;
+                    start_asks(&mut engine, runner.as_ref(), project_runner.as_ref(), &answers, &mut calls);
+                    drop(reply.send(Ok(())));
+                }
+                http::EngineRequest::GetModelReply { digest, reply } => {
+                    drop(reply.send(engine.cached_reply(&digest)));
+                }
+                http::EngineRequest::PutModelReply {
+                    digest,
+                    task,
+                    body,
+                    reply,
+                } => {
+                    let stored = engine
+                        .store_model_reply(digest, task, body)
+                        .await
+                        .map_err(|e| e.to_string());
+                    drop(reply.send(stored));
                 }
             },
             () = &mut shutdown => break,
@@ -2046,15 +2100,26 @@ async fn publish_cached(engine: &mut Engine, shared: &http::AppState) {
 fn start_asks(
     engine: &mut Engine,
     runner: Option<&Arc<llm::LlmRunner>>,
+    project_runner: Option<&Arc<llm::LlmRunner>>,
     answers: &mpsc::Sender<(String, Result<String, String>)>,
     calls: &mut usize,
 ) {
     let Some(runner) = runner else { return };
-    for (digest, prompt) in engine.next_asks(MODEL_CALLS - *calls) {
+
+    for PendingAsk {
+        digest,
+        slot,
+        prompt,
+    } in engine.next_asks(MODEL_CALLS - *calls)
+    {
         *calls += 1;
-        let (runner, answers) = (Arc::clone(runner), answers.clone());
+        let chosen = match slot {
+            ModelSlot::Main => Arc::clone(runner),
+            ModelSlot::Project => Arc::clone(project_runner.unwrap_or(runner)),
+        };
+        let answers = answers.clone();
         tokio::spawn(async move {
-            let reply = llm::ask(&runner, &prompt).await;
+            let reply = llm::ask(&chosen, &prompt).await;
             // The daemon may be shutting down; the reply is then not needed.
             drop(answers.send((digest, reply)).await);
         });

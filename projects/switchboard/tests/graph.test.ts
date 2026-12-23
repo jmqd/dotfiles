@@ -366,3 +366,54 @@ test("prefers manual edges over heavier automatic edges independent of input ord
   assert.equal(sameA.links[0].label, "manual-note");
   assert.equal(sameB.links[0].label, "manual-note");
 });
+
+test("re-topologizes around a project with PRs on left, live sessions on right, and no container fan-out", () => {
+  const graph = {
+    sessions: [
+      { id: "s1", harness: "omp", title: "Drive PR", folder: "~/r", activity: "working", liveness: "live", objects: [] },
+      { id: "s2", harness: "omp", title: "Other session", folder: "~/r", activity: "idle", liveness: "live", objects: [] },
+    ],
+    objects: [
+      { id: "pr1", kind: "pullRequest", label: "#10 WAL fix", state: "open" },
+    ],
+    worktrees: [
+      { id: "wt1", folder: "~/r", branch: "fix/wal", dirtyCount: 0, sessions: ["s1"] },
+    ],
+    artifacts: [],
+    workstreams: [],
+    projects: [
+      {
+        id: "p-wal",
+        name: "WAL Recovery",
+        summary: "Fixes WAL locking.",
+        durable: false,
+        inferred: true,
+        sessions: ["s1"],
+        prs: ["pr1"],
+        repositories: ["acme/widgets"],
+        attention: 0,
+      },
+    ],
+    edges: [
+      { from: "session:s1", to: "project:p-wal", kind: "belongsTo", weight: 4 },
+      { from: "object:pr1", to: "project:p-wal", kind: "belongsTo", weight: 4 },
+      { from: "session:s1", to: "worktree:wt1", kind: "runsIn", weight: 5 },
+      { from: "session:s2", to: "project:p-wal", kind: "belongsTo", weight: 4 },
+    ],
+  };
+
+  const onProject = retopologizeAround(graph, "project:p-wal", { maxDepth: 2 });
+  assert.ok(onProject);
+  const byCol = (col: string) =>
+    onProject.placed.filter((p: { col: string }) => p.col === col).map((p: { uri: string }) => p.uri);
+  assert.ok(byCol("left").includes("object:pr1"), `expected PR on left, got ${byCol("left")}`);
+  assert.ok(byCol("right").includes("session:s1"), `expected session on right, got ${byCol("right")}`);
+  assert.ok(byCol("outer").includes("worktree:wt1"), `expected 2-hop worktree outer, got ${byCol("outer")}`);
+
+  // When focused on s1, the project appears on the left as context and does not fan out to unrelated s2.
+  const onSession = retopologizeAround(graph, "session:s1", { maxDepth: 2 });
+  const sessCols = (col: string) =>
+    onSession.placed.filter((p: { col: string }) => p.col === col).map((p: { uri: string }) => p.uri);
+  assert.ok(sessCols("left").includes("project:p-wal"));
+  assert.ok(!sessCols("outer").includes("session:s2"));
+});

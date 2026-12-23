@@ -16,6 +16,7 @@
   </div>
   <p id="status" role="status">Loading…</p>
   <div class="toolbar" role="toolbar" aria-label="Workspace controls">
+    <button type="button" id="btn-view-projects" class="tool-btn" aria-pressed="false" title="Projects overview (SPC v p)">Projects</button>
     <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Main workspace (SPC v m)">Workspace</button>
     <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Interactive object graph (SPC v g)">Graph</button>
     <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
@@ -44,6 +45,23 @@
     <nav id="home-categories" class="home-categories" aria-label="Categories"></nav>
     <div id="home-foot" class="home-foot"></div>
   </div>
+</main>
+<main id="projects-view" aria-label="Projects" hidden>
+  <div id="projects-grid-view" class="projects-shell">
+    <div class="projects-head">
+      <div class="projects-head-title">
+        <h2>Projects</h2>
+        <span id="projects-meta" class="projects-meta"></span>
+        <span id="projects-pending-pill" class="badge" hidden></span>
+      </div>
+      <div class="projects-head-controls">
+        <div id="projects-filter-bar" class="projects-filter-bar"></div>
+        <button type="button" id="btn-projects-refresh" class="btn" title="Recompile open sessions and PRs into projects">Recompile</button>
+      </div>
+    </div>
+    <div id="projects-grid-body"></div>
+  </div>
+  <div id="projects-dash-view" class="projects-shell" hidden></div>
 </main>
 <main id="layout">
   <nav id="rail" aria-label="Modal workspace sidebar">

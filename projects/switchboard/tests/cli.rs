@@ -28,10 +28,11 @@ struct World {
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 12] = [
+const MODEL_TASKS: [&str; 13] = [
     "session-summary",
     "session-objects",
-    "initiatives",
+    "project-compile",
+    "project-dashboard",
     "slack-thread",
     "slack-title",
     "watch-compile",
@@ -104,7 +105,8 @@ impl World {
         // Replies that decide nothing, so a test states only the one it is about.
         world.model("session-summary", "{}");
         world.model("session-objects", "{}");
-        world.model("initiatives", r#"{"initiatives": []}"#);
+        world.model("project-compile", r#"{"projects": []}"#);
+        world.model("project-dashboard", "{}");
         world.model("slack-thread", r#"{"slackThread": false}"#);
         world.model("slack-title", r#"{"title": null}"#);
         world.model("watch-compile", "{}");
@@ -2308,7 +2310,7 @@ fn a_model_that_cannot_be_reached_does_not_stop_the_graph() {
 }
 
 #[test]
-fn the_model_groups_sessions_into_named_initiatives() {
+fn the_model_compiles_sessions_into_named_projects_and_relations() {
     let world = World::new();
     for id in ["a1", "b1", "c1"] {
         world.session(
@@ -2319,33 +2321,66 @@ fn the_model_groups_sessions_into_named_initiatives() {
     }
     world.hold(&["a1", "b1", "c1"]);
     world.model(
-        "initiatives",
-        r#"{"initiatives": [{"name": "Lease work", "sessions": ["s1", "s3"]}, {"name": "Alone", "sessions": ["s2"]}]}"#,
+        "project-compile",
+        r#"{"projects": [
+            {"title": "Lease work", "summary": "Fixes worktree leases. Two sessions running.", "sessions": ["s1", "s3"], "prs": []},
+            {"title": "Alone", "summary": "Standalone session on b1.", "sessions": ["s2"], "prs": []}
+        ]}"#,
     );
 
     let graph = world.dump();
+    let projects = graph["projects"].as_array().unwrap();
+    let lease = projects
+        .iter()
+        .find(|p| p["name"] == "Lease work")
+        .expect("compiled Lease work project");
+    let mut lease_sessions: Vec<&str> = lease["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    lease_sessions.sort_unstable();
+    assert_eq!(lease_sessions, ["a1", "c1"]);
     assert_eq!(
-        graph["initiatives"],
-        json!([{"name": "Lease work", "sessions": ["a1", "c1"]}])
+        lease["summary"],
+        "Fixes worktree leases. Two sessions running."
     );
-    assert_eq!(session(&graph, "a1")["initiative"], "Lease work");
-    assert_eq!(session(&graph, "b1")["initiative"], Value::Null);
+    assert_eq!(lease["inferred"], true);
+    let alone = projects
+        .iter()
+        .find(|p| p["name"] == "Alone")
+        .expect("single-session project is kept");
+    assert_eq!(alone["sessions"], json!(["b1"]));
+
+    assert_eq!(session(&graph, "a1")["project"], "Lease work");
+    assert_eq!(session(&graph, "b1")["project"], "Alone");
     assert_eq!(
         related(&graph, "a1"),
-        [("c1".to_owned(), vec!["initiative".to_owned()])]
+        [("c1".to_owned(), vec!["project".to_owned()])]
     );
     assert_eq!(related(&graph, "b1"), []);
-    // The question names the sessions and is asked once.
+    // The question names the sessions, uses the default project model, and is
+    // asked once.
     let log = fs::read_to_string(world.path("model.log")).unwrap();
-    assert!(log.contains("s1 | Session a1 | repository acme/widgets"));
+    assert!(log.contains("s1 | Session a1 | idle | repo acme/widgets"));
+    let runs = world.asked_with("project-compile");
+    assert_eq!(runs.len(), 1);
+    assert!(
+        runs[0]
+            .windows(2)
+            .any(|w| w == ["--model", "anthropic/claude-sonnet-5-6:low"]),
+        "expected default Sonnet 5.6 project model, got {:?}",
+        runs[0]
+    );
     world.dump();
-    assert_eq!(world.asked("initiatives"), 1);
+    assert_eq!(world.asked("project-compile"), 1);
 
     // The drawing joins the members with an arc that says why.
     let server = world.serve();
     let (_, drawing) = server.request("GET", "/graph.svg", &[]);
     assert_eq!(drawing.matches(r#"class="rel""#).count(), 1);
-    assert!(drawing.contains("Related: same initiative, Lease work (inferred)"));
+    assert!(drawing.contains("Related: same project, Lease work (inferred)"));
     assert!(!drawing.contains(r#"data-other="b1""#));
 }
 
@@ -2356,27 +2391,36 @@ fn a_grouping_that_names_an_unknown_session_is_discarded_while_duplicates_keep_f
     world.session("b1", "B", &[user("u1", "hi")]);
     world.hold(&["a1", "b1"]);
     world.model(
-        "initiatives",
-        r#"{"initiatives": [{"name": "X", "sessions": ["s1", "s7"]}]}"#,
+        "project-compile",
+        r#"{"projects": [{"title": "X", "summary": "Bad alias.", "sessions": ["s1", "s7"]}]}"#,
     );
     let graph = world.dump();
-    assert_eq!(graph["initiatives"], json!([]));
-    assert_eq!(session(&graph, "a1")["initiative"], Value::Null);
+    // Unusable reply falls back cleanly to non-inferred deterministic projects
+    // and relates nothing.
+    assert!(
+        graph["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["inferred"] == false)
+    );
+    assert_eq!(related(&graph, "a1"), []);
 
     let world = World::new();
     world.session("a1", "A", &[user("u1", "hi")]);
     world.session("b1", "B", &[user("u1", "hi")]);
     world.hold(&["a1", "b1"]);
     world.model(
-        "initiatives",
-        r#"{"initiatives": [{"name": "X", "summary": "Shared goal.", "sessions": ["s1", "s2"]}, {"name": "Y", "sessions": ["s2", "s1"]}]}"#,
+        "project-compile",
+        r#"{"projects": [{"title": "X", "summary": "Shared goal.", "sessions": ["s1", "s2"]}, {"title": "Y", "summary": "Dup.", "sessions": ["s2", "s1"]}]}"#,
     );
     let graph = world.dump();
-    assert_eq!(
-        graph["initiatives"],
-        json!([{"name": "X", "summary": "Shared goal.", "sessions": ["a1", "b1"]}])
-    );
-    assert_eq!(session(&graph, "a1")["initiative"], "X");
+    let projects = graph["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["name"], "X");
+    assert_eq!(projects[0]["summary"], "Shared goal.");
+    assert_eq!(projects[0]["sessions"], json!(["a1", "b1"]));
+    assert_eq!(session(&graph, "a1")["project"], "X");
 }
 
 /// The labels of the objects a session is about, in the order it lists them.
@@ -2547,8 +2591,8 @@ fn a_workstream_lists_the_objects_its_sessions_are_about() {
     );
     world.hold(&["s1", "s2"]);
     world.model(
-        "initiatives",
-        r#"{"initiatives": [{"name": "Cache", "sessions": ["s1", "s2"]}]}"#,
+        "project-compile",
+        r#"{"projects": [{"title": "Cache", "summary": "Two sessions updating cache behavior.", "sessions": ["s1", "s2"], "prs": []}]}"#,
     );
 
     let graph = world.dump();
@@ -2674,7 +2718,7 @@ fn what_a_session_is_about_stands_while_the_model_is_asked_again() {
              while [ ! -e '{gate}' ]; do sleep 0.05; done\n\
              echo '{{\"main\": [\"o1\"]}}' ;;\n\
              *'Task: session-objects'*) echo '{{\"main\": [\"o2\"]}}' ;;\n\
-             *'Task: initiatives'*) echo '{{\"initiatives\": []}}' ;;\n\
+             *'Task: project-compile'*) echo '{{\"projects\": []}}' ;;\n\
              *) echo '{{}}' ;;\nesac\n",
             lease = world.path("lease.json").display(),
             gate = world.path("gate").display(),
@@ -3172,14 +3216,15 @@ fn overlaps_flag_shared_active_prs_without_flagging_read_only_views_and_wait_for
     assert_eq!(ws_members, ["s1", "s2"]);
     assert_eq!(graph["workstreams"][0]["overlaps"], 1);
 
-    // When model summaries are enabled, `initiatives` receives the newly written summaries.
+    // When model summaries are enabled, `project-compile` receives the newly
+    // written summaries.
     world.model(
         "session-summary",
         r#"{"name": "Fix PR 42", "summary": "Editing the WAL path on PR 42."}"#,
     );
     world.model(
-        "initiatives",
-        r#"{"initiatives": [{"name": "WAL PR 42", "summary": "Two sessions editing PR 42.", "sessions": ["s1", "s2"]}]}"#,
+        "project-compile",
+        r#"{"projects": [{"title": "WAL PR 42", "summary": "Two sessions editing PR 42.", "sessions": ["s1", "s2"], "prs": []}]}"#,
     );
     let graph = world.dump_with(&["--no-network"]);
     let log = fs::read_to_string(world.path("model.log")).unwrap();
@@ -8923,4 +8968,237 @@ fn cli_validates_pipelines_offline_ids_watch_check_and_resolves_relative_paths()
         "expected canonical path {} in {logged_editor:?}",
         canon_target.display()
     );
+}
+
+#[test]
+fn project_compile_unifies_live_sessions_and_open_authored_prs_excluding_unlinked_review_requests()
+{
+    let world = World::new();
+    world.session(
+        "s1",
+        "Fix WAL checkpointing",
+        &[
+            user(
+                "u1",
+                "Fix WAL checkpoint race on https://github.com/acme/widgets/pull/10",
+            ),
+            says("a1", "Updated checkpoint lock."),
+        ],
+    );
+    world.session(
+        "s2",
+        "Add WAL fuzz test",
+        &[
+            user("u1", "Add fuzzing for the WAL checkpoint fix"),
+            says("a1", "Fuzz test added."),
+        ],
+    );
+    world.hold(&["s1", "s2"]);
+    world.github(json!({
+        "data": {
+            "r0": {
+                "t10": {
+                    "__typename": "PullRequest",
+                    "number": 10,
+                    "title": "Fix WAL checkpoint race",
+                    "bodyText": "Stops readers from seeing half-flushed WAL frames.",
+                    "prState": "OPEN",
+                    "isDraft": false,
+                    "url": "https://github.com/acme/widgets/pull/10",
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "updatedAt": "2026-12-02T00:00:00Z",
+                    "headRefName": "fix/wal-checkpoint",
+                    "baseRefName": "main",
+                    "repository": { "nameWithOwner": "acme/widgets" },
+                    "author": { "login": "jmq" }
+                }
+            },
+            "authored": {
+                "nodes": [
+                    {
+                        "__typename": "PullRequest",
+                        "number": 10,
+                        "title": "Fix WAL checkpoint race",
+                        "bodyText": "Stops readers from seeing half-flushed WAL frames.",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/widgets/pull/10",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-02T00:00:00Z",
+                        "headRefName": "fix/wal-checkpoint",
+                        "baseRefName": "main",
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                        "author": { "login": "jmq" }
+                    },
+                    {
+                        "__typename": "PullRequest",
+                        "number": 25,
+                        "title": "Standalone docs cleanup",
+                        "bodyText": "Rewrites installation steps for macOS.",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/docs/pull/25",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-02T00:00:00Z",
+                        "headRefName": "docs/install",
+                        "baseRefName": "main",
+                        "repository": { "nameWithOwner": "acme/docs" },
+                        "author": { "login": "jmq" }
+                    }
+                ]
+            },
+            "reviewRequested": {
+                "nodes": [
+                    {
+                        "__typename": "PullRequest",
+                        "number": 99,
+                        "title": "Someone else's unrelated PR",
+                        "bodyText": "Should stay in Reviews, not Projects.",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/other/pull/99",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-02T00:00:00Z",
+                        "headRefName": "feat/other",
+                        "baseRefName": "main",
+                        "repository": { "nameWithOwner": "acme/other" },
+                        "author": { "login": "alice" }
+                    }
+                ]
+            }
+        }
+    }));
+    world.model(
+        "project-compile",
+        r#"{"projects": [
+            {"title": "WAL Checkpoint Fix", "summary": "Fixes a WAL race where readers saw partial frames. PR #10 is open and two sessions are finishing tests.", "sessions": ["s1", "s2"], "prs": ["p2"]},
+            {"title": "Install Docs Cleanup", "summary": "Cleans up macOS install docs in PR #25. Ready for review.", "sessions": [], "prs": ["p1"]}
+        ]}"#,
+    );
+
+    let graph = world.dump();
+    let prompt = world.prompt("project-compile", "anthropic_claude-sonnet-5-6_low");
+    assert!(
+        prompt.contains("Rewrites installation steps for macOS."),
+        "PR bodyText should feed into project-compile: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Someone else's unrelated PR"),
+        "pure review-requested PR must not be compiled into projects: {prompt}"
+    );
+
+    let projects = graph["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2);
+    let wal = projects
+        .iter()
+        .find(|p| p["name"] == "WAL Checkpoint Fix")
+        .unwrap();
+    assert_eq!(wal["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(wal["prs"].as_array().unwrap().len(), 1);
+    let docs = projects
+        .iter()
+        .find(|p| p["name"] == "Install Docs Cleanup")
+        .unwrap();
+    assert_eq!(docs["sessions"], json!([]));
+    assert_eq!(docs["prs"].as_array().unwrap().len(), 1);
+    // Graph edges connect sessions and PRs to their project node.
+    let proj_uri = format!("project:{}", wal["id"].as_str().unwrap());
+    assert!(
+        graph["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == proj_uri && e["from"] == "session:s1"),
+        "expected session -> project edge"
+    );
+}
+
+#[test]
+fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Build project dashboard",
+        &[
+            user("u1", "Wire project summaries and ASCII diagrams"),
+            says("a1", "Implementing dashboard API."),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.model(
+        "project-compile",
+        r#"{"projects": [{"title": "Project Dashboards", "summary": "Adds tiled project summaries and clickable dashboards. Session s1 is wiring it up.", "sessions": ["s1"], "prs": []}]}"#,
+    );
+    world.model(
+        "project-dashboard",
+        r#"{"overview": "Turns open PRs and sessions into simple project tiles.\n\nClick a tile to see links and diagrams.", "statusPoints": ["Session s1 wiring the dashboard endpoint"], "diagrams": [{"title": "Pipeline", "caption": "Two-stage project flow", "content": "+----------+     +-----------+\n| Sessions | --> | Dashboard |\n+----------+     +-----------+"}]}"#,
+    );
+
+    let server = world.serve();
+    let graph = server.wait_for(|g| {
+        g["projects"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "Project Dashboards"))
+    });
+    let proj_id = graph["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Project Dashboards")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Stage 2 is lazy: opening the server alone has not called
+    // project-dashboard yet.
+    assert_eq!(world.asked("project-dashboard"), 0);
+
+    // First GET generates & caches the dashboard using the project model.
+    let (st1, raw1) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
+    assert_eq!(st1, 200, "{raw1}");
+    let body1: Value = serde_json::from_str(&raw1).unwrap();
+    assert_eq!(body1["state"], "ready");
+    assert_eq!(body1["cached"], false);
+    assert_eq!(body1["model"], "anthropic/claude-sonnet-5-6:low");
+    assert_eq!(body1["dashboard"]["diagrams"][0]["title"], "Pipeline");
+    assert_eq!(world.asked("project-dashboard"), 1);
+
+    // Second GET returns the cached dashboard without calling the model again.
+    let (st2, raw2) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
+    assert_eq!(st2, 200, "{raw2}");
+    let body2: Value = serde_json::from_str(&raw2).unwrap();
+    assert_eq!(body2["state"], "ready");
+    assert_eq!(body2["cached"], true);
+    assert_eq!(world.asked("project-dashboard"), 1);
+
+    // POST /dashboard/refresh forces a fresh generation and replaces the cache.
+    world.model(
+        "project-dashboard",
+        r#"{"overview": "Refreshed overview.", "statusPoints": ["All checks green"], "diagrams": []}"#,
+    );
+    let (st3, body3) = post(
+        &server,
+        &format!("/api/projects/{proj_id}/dashboard/refresh"),
+        &json!({}),
+    );
+    assert_eq!(st3, 200, "{body3}");
+    assert_eq!(body3["state"], "ready");
+    assert_eq!(body3["cached"], false);
+    assert_eq!(body3["dashboard"]["overview"], "Refreshed overview.");
+    assert_eq!(world.asked("project-dashboard"), 2);
+
+    // Subsequent GET sees the refreshed cached dashboard.
+    let (_, raw4) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
+    let body4: Value = serde_json::from_str(&raw4).unwrap();
+    assert_eq!(body4["cached"], true);
+    assert_eq!(body4["dashboard"]["overview"], "Refreshed overview.");
+    assert_eq!(world.asked("project-dashboard"), 2);
+
+    // POST /api/projects/refresh triggers a fresh project-compile run.
+    let before_compile = world.asked("project-compile");
+    let (st5, _) = server.post("/api/projects/refresh", json!({}));
+    assert_eq!(st5, 200);
+    let _ = server.wait_for(|_| world.asked("project-compile") > before_compile);
+    assert_eq!(world.asked("project-compile"), before_compile + 1);
 }

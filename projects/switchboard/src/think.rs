@@ -6,22 +6,42 @@
 //! and the next build picks the replies up. Everything the model contributes
 //! to an object is marked as inferred.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
+use crate::acp;
 use crate::engine::{
-    DiscoveredSession, Engine, InitiativeView, LlmPolicy, MergedEdge, MergedSession, ObjectDetail,
-    ObjectKind, SightingRef, StateView, Summary, SummaryOrigin, TitleOrigin,
+    Activity, DiscoveredSession, Engine, LlmPolicy, MergedEdge, MergedSession, ObjectDetail,
+    ObjectKind, OverlapView, ProjectView, SessionView, SightingRef, StateView, Summary,
+    SummaryOrigin, TitleOrigin,
 };
+use crate::github::{CiState, Resolution, ReviewDecision};
 use crate::harness::{self, HarnessKind};
 use crate::llm::{
-    self, CandidateObject, Initiative, LlmRunner, Member, PastedThread, SessionDigest,
-    SessionObjects,
+    self, CandidateObject, LlmRunner, PastedThread, PreviousProject, ProjectPrInput,
+    ProjectSessionInput, SessionDigest, SessionObjects,
 };
-use crate::object::{EdgeKind, ObjectKey};
+use crate::object::{EdgeKind, ObjectKey, hex};
+use crate::relate::{self, Reason};
 use crate::store::{self, ReplyMeta};
 use crate::transcript::{EvidenceError, Sighting, clip};
+
+/// Which configured model answers a queued question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSlot {
+    Main,
+    Project,
+}
+
+/// A queued model prompt ready to run on the slot named by [`Self::slot`].
+pub struct PendingAsk {
+    pub digest: String,
+    pub slot: ModelSlot,
+    pub prompt: String,
+}
 
 /// Pause after a model call fails outright.
 const MODEL_BACKOFF: Duration = Duration::from_secs(300);
@@ -178,6 +198,14 @@ impl Engine {
         Some(self.reach(model.clone()))
     }
 
+    /// How to reach the model that compiles projects and writes project
+    /// dashboards; `None` when model use is off.
+    pub fn project_runner(&self) -> Option<LlmRunner> {
+        let model = self.cfg.model.as_ref()?;
+        let model = self.cfg.project_model.as_ref().unwrap_or(model);
+        Some(self.reach(model.clone()))
+    }
+
     fn reach(&self, model: String) -> LlmRunner {
         LlmRunner {
             omp: self.cfg.omp.clone(),
@@ -186,14 +214,21 @@ impl Engine {
         }
     }
 
-    fn want(&mut self, digest: String, about: ReplyMeta, ask: Ask, thinking: LlmPolicy) {
+    fn want(
+        &mut self,
+        digest: String,
+        about: ReplyMeta,
+        slot: ModelSlot,
+        ask: Ask,
+        thinking: LlmPolicy,
+    ) {
         if thinking == LlmPolicy::Ask {
-            self.wanted.insert(digest, (about, ask));
+            self.wanted.insert(digest, (about, slot, ask));
         }
     }
 
-    /// Up to `room` unanswered questions as (digest, prompt), marked in flight.
-    pub fn next_asks(&mut self, room: usize) -> Vec<(String, String)> {
+    /// Up to `room` unanswered questions, marked in flight.
+    pub fn next_asks(&mut self, room: usize) -> Vec<PendingAsk> {
         if self.cfg.model.is_none() || self.model_after.is_some_and(|until| Instant::now() < until)
         {
             return Vec::new();
@@ -214,7 +249,8 @@ impl Engine {
                 break;
             }
 
-            let (about, ask) = &self.wanted[&digest];
+            let (about, slot, ask) = &self.wanted[&digest];
+            let slot = *slot;
             let prompt = match ask {
                 Ask::Ready(prompt) => Ok(prompt.clone()),
                 Ask::SlackThread {
@@ -234,7 +270,11 @@ impl Engine {
             match prompt {
                 Ok(prompt) => {
                     self.in_flight.insert(digest.clone(), about.clone());
-                    asks.push((digest, prompt));
+                    asks.push(PendingAsk {
+                        digest,
+                        slot,
+                        prompt,
+                    });
                 }
                 // The entry was rewritten away; the question cannot be put.
                 Err(EvidenceError::Unavailable) => {
@@ -329,7 +369,13 @@ impl Engine {
                 task: "session-summary",
                 session_id: Some(session.head.header.id.clone()),
             };
-            self.want(key.clone(), about, Ask::Ready(prompt), thinking);
+            self.want(
+                key.clone(),
+                about,
+                ModelSlot::Main,
+                Ask::Ready(prompt),
+                thinking,
+            );
         }
         match self
             .replies
@@ -501,7 +547,7 @@ impl Engine {
                     task: "session-objects",
                     session_id: Some(session.head.header.id.clone()),
                 };
-                self.want(key, about, Ask::Ready(prompt), thinking);
+                self.want(key, about, ModelSlot::Main, Ask::Ready(prompt), thinking);
                 Pick::Awaited
             }
             // The answer is unusable, or the question may not be put.
@@ -509,114 +555,351 @@ impl Engine {
         }
     }
 
-    /// Groups of sessions that serve one goal, by position in `participants`.
-    /// While a new grouping or a session's initial summary is being asked for,
-    /// the previous grouping stands for the sessions still present.
-    pub(crate) fn group(
+    /// Compiles live sessions and eligible open PRs into a smaller set of
+    /// summarized projects using the configured project model, falling back to
+    /// deterministic grouping when model use is off, waiting, or unusable.
+    /// Returns `(projects, pending)`.
+    pub(crate) fn compile_projects(
         &mut self,
-        participants: &[&DiscoveredSession],
-        assembled: &[MergedSession],
-        narrations: &[Narration],
-        inferences: &BTreeMap<ObjectKey, Inference>,
-    ) -> Vec<Initiative> {
-        let Some(model) = self.cfg.model.clone() else {
-            return Vec::new();
+        sessions: &[&SessionView],
+        prs: &[&ObjectDetail],
+        details: &BTreeMap<String, ObjectDetail>,
+        overlaps: &[OverlapView],
+        narrations_pending: bool,
+        pending_permissions: &[acp::PermissionView],
+    ) -> (Vec<ProjectView>, bool) {
+        if sessions.is_empty() && prs.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let Some(model) = self
+            .cfg
+            .model
+            .as_ref()
+            .map(|m| self.cfg.project_model.as_deref().unwrap_or(m).to_owned())
+        else {
+            return (
+                fallback_projects(sessions, prs, details, overlaps, pending_permissions),
+                false,
+            );
         };
-        if participants.len() < 2 {
-            return Vec::new();
-        }
-        let position = |id: &str| participants.iter().position(|s| s.head.header.id == id);
-        let previous: Vec<Initiative> = self
-            .last_initiatives
-            .iter()
-            .map(
-                |InitiativeView {
-                     name,
-                     summary,
-                     sessions,
-                 }| Initiative {
-                    name: name.clone(),
-                    summary: summary.clone(),
-                    members: sessions.iter().filter_map(|id| position(id)).collect(),
-                },
-            )
-            .filter(|initiative| initiative.members.len() >= 2)
-            .collect();
+
         // Wait for initial per-session summaries before asking the model to
-        // group sessions, so the grouping is not cached without them.
-        if narrations.iter().any(|n| n.pending) {
-            return previous;
+        // compile projects, so the first grouping has real session context.
+        if narrations_pending {
+            let carried = carry_or_fallback(
+                &self.last_compiled_projects,
+                sessions,
+                prs,
+                details,
+                overlaps,
+                pending_permissions,
+            );
+            return (carried, true);
         }
 
-        // The grouping is asked for again when a session comes or goes, is
-        // renamed, gains its summary, or links a new object.
         let mut parts: Vec<String> = Vec::new();
+        parts.push("sessions".to_owned());
 
-        for ((session, narration), parts_of) in participants.iter().zip(narrations).zip(assembled) {
-            parts.push(session.head.header.id.clone());
-            parts.push(narration.title.clone());
+        for s in sessions {
+            parts.push(s.id.clone());
+            parts.push(s.title.clone());
             parts.push(
-                if narration.summary.is_some() || narration.short_summary.is_some() {
+                if s.summary.is_some() || s.short_summary.is_some() {
                     "1"
                 } else {
                     "0"
                 }
                 .to_owned(),
             );
-            parts.push(parts_of.repository.clone().unwrap_or_default());
+            parts.push(s.repository.clone().unwrap_or_default());
+            parts.push(s.branch.clone().unwrap_or_default());
             parts.extend(
-                parts_of
-                    .edges
+                s.objects
                     .iter()
-                    .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-                    .map(|(key, _)| key.canonical()),
+                    .filter(|e| e.kind >= EdgeKind::Viewed)
+                    .map(|e| e.object.clone()),
             );
             parts.push(String::new());
         }
-        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let key = llm::digest(&model, "initiatives", &parts);
+
+        parts.push("prs".to_owned());
+
+        for pr in prs {
+            parts.push(pr.key.clone());
+            parts.push(pr.title.clone());
+            parts.push(state_words(pr.view.state).unwrap_or("unknown").to_owned());
+            parts.push(pr.view.head_branch.clone().unwrap_or_default());
+            parts.push(pr.view.base_branch.clone().unwrap_or_default());
+            parts.push(ci_words(pr.view.ci_state).unwrap_or_default().to_owned());
+            parts.push(
+                review_words(pr.view.review_decision)
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            parts.push(pr.view.unresolved_threads.to_string());
+            parts.push(String::new());
+        }
+
+        if self.project_refresh_epoch > 0 {
+            parts.push(format!("refresh:{}", self.project_refresh_epoch));
+        }
+
+        let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let key = llm::digest(&model, "project-compile-v1", &part_refs);
         self.uses_reply(&key);
 
-        match self.replies.get(&key) {
-            // An unusable reply groups nothing.
-            Some(reply) => llm::initiatives(reply, participants.len()).unwrap_or_default(),
-            None => {
-                let labels: Vec<Vec<String>> = assembled
+        let session_pos: HashMap<&str, usize> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.as_str(), i))
+            .collect();
+        let pr_pos: HashMap<&str, usize> = prs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.view.id.as_str(), i))
+            .collect();
+
+        // Previous compiled projects that still overlap at least one current
+        // session or PR, in stable order for `sameAs` ID preservation.
+        let prev_entries: Vec<(&ProjectView, Vec<usize>, Vec<usize>)> = self
+            .last_compiled_projects
+            .iter()
+            .filter_map(|p| {
+                let ps: Vec<usize> = p
+                    .sessions
                     .iter()
-                    .map(|parts| {
-                        parts
-                            .edges
-                            .iter()
-                            .filter(|(_, edge)| edge.kind >= EdgeKind::Viewed)
-                            .map(|(key, edge)| {
-                                self.object_detail(key, edge.hint, inferences.get(key))
-                                    .view
-                                    .label
-                            })
-                            .collect()
-                    })
+                    .filter_map(|id| session_pos.get(id.as_str()).copied())
                     .collect();
-                let members: Vec<Member<'_>> = participants
+                let pp: Vec<usize> = p
+                    .prs
+                    .iter()
+                    .filter_map(|id| pr_pos.get(id.as_str()).copied())
+                    .collect();
+
+                (!ps.is_empty() || !pp.is_empty()).then_some((p, ps, pp))
+            })
+            .collect();
+
+        match self.replies.get(&key) {
+            Some(reply) => {
+                let Some(compiled) =
+                    llm::compiled_projects(reply, sessions.len(), prs.len(), prev_entries.len())
+                else {
+                    return (
+                        fallback_projects(sessions, prs, details, overlaps, pending_permissions),
+                        false,
+                    );
+                };
+
+                if compiled.is_empty() {
+                    return (
+                        fallback_projects(sessions, prs, details, overlaps, pending_permissions),
+                        false,
+                    );
+                }
+
+                let mut used_ids: HashSet<String> = HashSet::new();
+                let mut claimed_prev: HashSet<usize> = HashSet::new();
+                let mut covered_sessions: HashSet<usize> = HashSet::new();
+                let mut covered_prs: HashSet<usize> = HashSet::new();
+                let mut out: Vec<ProjectView> = Vec::new();
+
+                for group in compiled {
+                    for &si in &group.sessions {
+                        covered_sessions.insert(si);
+                    }
+
+                    for &pi in &group.prs {
+                        covered_prs.insert(pi);
+                    }
+
+                    let matched_prev = group
+                        .same_as
+                        .filter(|idx| claimed_prev.insert(*idx))
+                        .or_else(|| {
+                            prev_entries
+                                .iter()
+                                .position(|(prev, _, _)| {
+                                    prev.name.eq_ignore_ascii_case(&group.name)
+                                })
+                                .filter(|idx| claimed_prev.insert(*idx))
+                        });
+                    let mut id = matched_prev
+                        .map(|idx| prev_entries[idx].0.id.clone())
+                        .unwrap_or_else(|| {
+                            let digest = Sha256::digest(
+                                format!("proj:{}", group.name.to_lowercase()).as_bytes(),
+                            );
+
+                            format!("p-{}", hex(&digest[..6]))
+                        });
+
+                    if !used_ids.insert(id.clone()) {
+                        let mut suffix = 2usize;
+
+                        loop {
+                            let candidate = format!("{id}-{suffix}");
+
+                            if used_ids.insert(candidate.clone()) {
+                                id = candidate;
+                                break;
+                            }
+
+                            suffix += 1;
+                        }
+                    }
+
+                    let member_sessions: Vec<&SessionView> =
+                        group.sessions.iter().map(|&i| sessions[i]).collect();
+                    let member_prs: Vec<&ObjectDetail> =
+                        group.prs.iter().map(|&i| prs[i]).collect();
+                    out.push(build_project_view(
+                        id,
+                        group.name,
+                        Some(group.summary),
+                        None,
+                        false,
+                        true,
+                        &member_sessions,
+                        &member_prs,
+                        details,
+                        pending_permissions,
+                        None,
+                        None,
+                    ));
+                }
+
+                // Never silently drop an open session or PR omitted by the
+                // model.
+                let leftover_sessions: Vec<&SessionView> = sessions
                     .iter()
                     .enumerate()
-                    .map(|(index, _)| Member {
-                        title: &narrations[index].title,
-                        summary: narrations[index]
-                            .summary
-                            .as_ref()
-                            .map(|summary| summary.text.as_str())
-                            .or(narrations[index].short_summary.as_deref()),
-                        repository: assembled[index].repository.as_deref(),
-                        objects: labels[index].iter().map(String::as_str).collect(),
+                    .filter(|(i, _)| !covered_sessions.contains(i))
+                    .map(|(_, s)| *s)
+                    .collect();
+                let leftover_prs: Vec<&ObjectDetail> = prs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !covered_prs.contains(i))
+                    .map(|(_, p)| *p)
+                    .collect();
+
+                if !leftover_sessions.is_empty() || !leftover_prs.is_empty() {
+                    out.extend(fallback_projects(
+                        &leftover_sessions,
+                        &leftover_prs,
+                        details,
+                        overlaps,
+                        pending_permissions,
+                    ));
+                }
+
+                (out, false)
+            }
+            None => {
+                let mut pr_sessions: Vec<Vec<String>> = vec![Vec::new(); prs.len()];
+                let session_inputs: Vec<ProjectSessionInput<'_>> = sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(s_idx, s)| {
+                        let mut pr_aliases = Vec::new();
+                        let mut other_objects = Vec::new();
+
+                        for edge in &s.objects {
+                            if edge.kind < EdgeKind::Viewed {
+                                continue;
+                            }
+
+                            if let Some(&p_idx) = pr_pos.get(edge.object.as_str()) {
+                                let p_alias = format!("p{}", p_idx + 1);
+
+                                if !pr_aliases.contains(&p_alias) {
+                                    pr_aliases.push(p_alias);
+                                }
+
+                                let s_alias = format!("s{}", s_idx + 1);
+
+                                if !pr_sessions[p_idx].contains(&s_alias) {
+                                    pr_sessions[p_idx].push(s_alias);
+                                }
+                            } else if let Some(detail) = details.get(&edge.object) {
+                                other_objects.push(detail.view.label.as_str());
+                            }
+                        }
+
+                        ProjectSessionInput {
+                            title: &s.title,
+                            summary: s
+                                .summary
+                                .as_ref()
+                                .map(|sum| sum.text.as_str())
+                                .or(s.short_summary.as_deref()),
+                            repository: s.repository.as_deref(),
+                            branch: s.branch.as_deref(),
+                            activity: activity_words(s.activity),
+                            pr_aliases,
+                            other_objects,
+                        }
                     })
                     .collect();
-                let prompt = llm::initiatives_prompt(&members, &previous);
+
+                let pr_inputs: Vec<ProjectPrInput<'_>> = prs
+                    .iter()
+                    .enumerate()
+                    .map(|(p_idx, pr)| {
+                        let body = match &pr.resolution {
+                            Some(Resolution::Resolved(rec)) => rec.body.as_deref(),
+                            _ => None,
+                        };
+
+                        ProjectPrInput {
+                            label: &pr.view.label,
+                            repository: pr.view.repository.as_deref(),
+                            state: state_words(pr.view.state).unwrap_or("open"),
+                            head_branch: pr.view.head_branch.as_deref(),
+                            base_branch: pr.view.base_branch.as_deref(),
+                            ci_state: ci_words(pr.view.ci_state),
+                            review_decision: review_words(pr.view.review_decision),
+                            unresolved_threads: pr.view.unresolved_threads,
+                            body,
+                            session_aliases: std::mem::take(&mut pr_sessions[p_idx]),
+                        }
+                    })
+                    .collect();
+
+                let previous: Vec<PreviousProject<'_>> = prev_entries
+                    .iter()
+                    .map(|(prev, ps, pp)| PreviousProject {
+                        name: &prev.name,
+                        sessions: ps.clone(),
+                        prs: pp.clone(),
+                    })
+                    .collect();
+
+                let prompt = llm::project_compile_prompt(&session_inputs, &pr_inputs, &previous);
                 let about = ReplyMeta {
-                    task: "initiatives",
+                    task: "project-compile",
                     session_id: None,
                 };
-                self.want(key, about, Ask::Ready(prompt), LlmPolicy::Ask);
-                previous
+                let pending = !self.unanswerable.contains(&key);
+                self.want(
+                    key,
+                    about,
+                    ModelSlot::Project,
+                    Ask::Ready(prompt),
+                    LlmPolicy::Ask,
+                );
+                let carried = carry_or_fallback(
+                    &self.last_compiled_projects,
+                    sessions,
+                    prs,
+                    details,
+                    overlaps,
+                    pending_permissions,
+                );
+
+                (carried, pending)
             }
         }
     }
@@ -709,6 +992,7 @@ impl Engine {
                         self.want(
                             digest,
                             about,
+                            ModelSlot::Main,
                             Ask::SlackThread {
                                 harness,
                                 path: path.clone(),
@@ -868,7 +1152,7 @@ impl Engine {
                             task: "slack-title",
                             session_id: Some(participants[index].head.header.id.clone()),
                         };
-                        self.want(digest, about, ask, thinking);
+                        self.want(digest, about, ModelSlot::Main, ask, thinking);
                     }
                     None => {}
                 }
@@ -876,4 +1160,405 @@ impl Engine {
         }
         inferences
     }
+}
+
+pub(crate) fn activity_words(activity: Activity) -> &'static str {
+    match activity {
+        Activity::WaitingOnUser => "waiting on user",
+        Activity::Working => "working",
+        Activity::Idle => "idle",
+        Activity::Unknown => "unknown",
+        Activity::Interrupted => "interrupted",
+        Activity::Closed => "closed",
+    }
+}
+
+pub(crate) fn ci_words(ci: Option<CiState>) -> Option<&'static str> {
+    match ci? {
+        CiState::Success => Some("passing"),
+        CiState::Pending => Some("pending"),
+        CiState::Failure => Some("failing"),
+    }
+}
+
+pub(crate) fn review_words(decision: Option<ReviewDecision>) -> Option<&'static str> {
+    match decision? {
+        ReviewDecision::Approved => Some("approved"),
+        ReviewDecision::ChangesRequested => Some("changes requested"),
+        ReviewDecision::ReviewRequired => Some("review required"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_project_view(
+    id: String,
+    name: String,
+    summary: Option<String>,
+    hue: Option<String>,
+    durable: bool,
+    inferred: bool,
+    sessions: &[&SessionView],
+    prs: &[&ObjectDetail],
+    details: &BTreeMap<String, ObjectDetail>,
+    pending_permissions: &[acp::PermissionView],
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+) -> ProjectView {
+    let pr_set: HashSet<&str> = prs.iter().map(|p| p.view.id.as_str()).collect();
+    let perm_sessions: HashSet<&str> = pending_permissions
+        .iter()
+        .map(|p| p.session.as_str())
+        .collect();
+    let mut repos: BTreeSet<String> = BTreeSet::new();
+    let mut extra_objects: BTreeSet<String> = BTreeSet::new();
+    let mut attention = 0usize;
+
+    for s in sessions {
+        if let Some(ref repo) = s.repository {
+            repos.insert(repo.clone());
+        }
+
+        if s.activity == Activity::WaitingOnUser || perm_sessions.contains(s.id.as_str()) {
+            attention += 1;
+        }
+
+        for edge in &s.objects {
+            if edge.kind >= EdgeKind::Viewed && !pr_set.contains(edge.object.as_str()) {
+                extra_objects.insert(edge.object.clone());
+            }
+        }
+    }
+
+    let mut by_canonical: HashMap<&str, &str> = HashMap::new();
+
+    for (oid, detail) in details {
+        by_canonical.insert(detail.key.as_str(), oid.as_str());
+    }
+
+    for pr in prs {
+        if let Some(ref repo) = pr.view.repository {
+            repos.insert(repo.clone());
+        }
+
+        if pr.view.ci_state == Some(CiState::Failure)
+            || pr.view.review_decision == Some(ReviewDecision::ChangesRequested)
+            || pr.view.unresolved_threads > 0
+        {
+            attention += 1;
+        }
+
+        if let Some(Resolution::Resolved(source)) = &pr.resolution {
+            for (issue_repo, issue_num) in &source.closing_issues {
+                let key = format!("{issue_repo}#{issue_num}");
+
+                if let Some(oid) = by_canonical.get(key.as_str())
+                    && !pr_set.contains(*oid)
+                {
+                    extra_objects.insert((*oid).to_owned());
+                }
+            }
+        }
+    }
+
+    ProjectView {
+        id,
+        name,
+        summary,
+        hue,
+        durable,
+        inferred,
+        sessions: sessions.iter().map(|s| s.id.clone()).collect(),
+        prs: prs.iter().map(|p| p.view.id.clone()).collect(),
+        objects: extra_objects.into_iter().collect(),
+        repositories: repos.into_iter().collect(),
+        attention,
+        created_at,
+        updated_at,
+    }
+}
+
+/// Projects previous compiled groups onto the current eligible items so tiles
+/// stay steady while a fresh compilation call is in flight, adding fallback
+/// tiles for any newly arrived sessions or PRs.
+fn carry_or_fallback(
+    previous: &[ProjectView],
+    sessions: &[&SessionView],
+    prs: &[&ObjectDetail],
+    details: &BTreeMap<String, ObjectDetail>,
+    overlaps: &[OverlapView],
+    pending_permissions: &[acp::PermissionView],
+) -> Vec<ProjectView> {
+    if previous.is_empty() {
+        return fallback_projects(sessions, prs, details, overlaps, pending_permissions);
+    }
+
+    let session_by_id: HashMap<&str, &SessionView> =
+        sessions.iter().map(|s| (s.id.as_str(), *s)).collect();
+    let pr_by_id: HashMap<&str, &ObjectDetail> =
+        prs.iter().map(|p| (p.view.id.as_str(), *p)).collect();
+    let mut covered_sessions: HashSet<&str> = HashSet::new();
+    let mut covered_prs: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+
+    for prev in previous {
+        let member_sessions: Vec<&SessionView> = prev
+            .sessions
+            .iter()
+            .filter_map(|id| session_by_id.get(id.as_str()).copied())
+            .filter(|s| covered_sessions.insert(s.id.as_str()))
+            .collect();
+        let member_prs: Vec<&ObjectDetail> = prev
+            .prs
+            .iter()
+            .filter_map(|id| pr_by_id.get(id.as_str()).copied())
+            .filter(|p| covered_prs.insert(p.view.id.as_str()))
+            .collect();
+
+        if member_sessions.is_empty() && member_prs.is_empty() {
+            continue;
+        }
+
+        out.push(build_project_view(
+            prev.id.clone(),
+            prev.name.clone(),
+            prev.summary.clone(),
+            prev.hue.clone(),
+            false,
+            prev.inferred,
+            &member_sessions,
+            &member_prs,
+            details,
+            pending_permissions,
+            None,
+            None,
+        ));
+    }
+
+    let remaining_sessions: Vec<&SessionView> = sessions
+        .iter()
+        .copied()
+        .filter(|s| !covered_sessions.contains(s.id.as_str()))
+        .collect();
+    let remaining_prs: Vec<&ObjectDetail> = prs
+        .iter()
+        .copied()
+        .filter(|p| !covered_prs.contains(p.view.id.as_str()))
+        .collect();
+
+    if !remaining_sessions.is_empty() || !remaining_prs.is_empty() {
+        out.extend(fallback_projects(
+            &remaining_sessions,
+            &remaining_prs,
+            details,
+            overlaps,
+            pending_permissions,
+        ));
+    }
+
+    out
+}
+
+/// Deterministic project grouping used under `--no-llm`, before the first
+/// model reply arrives, or for items omitted by an LLM reply. Connects live
+/// sessions and open PRs by shared PR links, stacked PRs, overlaps, lineage,
+/// and shared non-trunk branches.
+fn fallback_projects(
+    sessions: &[&SessionView],
+    prs: &[&ObjectDetail],
+    details: &BTreeMap<String, ObjectDetail>,
+    overlaps: &[OverlapView],
+    pending_permissions: &[acp::PermissionView],
+) -> Vec<ProjectView> {
+    let n = sessions.len();
+    let m = prs.len();
+
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+
+    let mut parent: Vec<usize> = (0..n + m).collect();
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+
+        x
+    }
+    let mut union = |a: usize, b: usize| {
+        let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+        parent[ra.max(rb)] = ra.min(rb);
+    };
+
+    let session_idx: HashMap<&str, usize> = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let pr_idx: HashMap<&str, usize> = prs
+        .iter()
+        .enumerate()
+        .map(|(j, p)| (p.view.id.as_str(), n + j))
+        .collect();
+
+    // Session <-> PR links (>= Viewed) and checked-out branch match.
+    for (i, s) in sessions.iter().enumerate() {
+        for edge in &s.objects {
+            if edge.kind >= EdgeKind::Viewed
+                && let Some(&p_node) = pr_idx.get(edge.object.as_str())
+            {
+                union(i, p_node);
+            }
+        }
+
+        if let (Some(repo), Some(branch)) = (s.repository.as_deref(), s.branch.as_deref())
+            && !relate::TRUNKS.contains(&branch)
+        {
+            for (j, pr) in prs.iter().enumerate() {
+                if pr.view.repository.as_deref() == Some(repo)
+                    && pr.view.head_branch.as_deref() == Some(branch)
+                {
+                    union(i, n + j);
+                }
+            }
+        }
+    }
+
+    // PR <-> PR stacked branches in the same repo.
+    for (j1, p1) in prs.iter().enumerate() {
+        let (Some(repo1), Some(base1)) = (
+            p1.view.repository.as_deref(),
+            p1.view.base_branch.as_deref(),
+        ) else {
+            continue;
+        };
+
+        for (j2, p2) in prs.iter().enumerate() {
+            if j1 != j2
+                && p2.view.repository.as_deref() == Some(repo1)
+                && p2.view.head_branch.as_deref() == Some(base1)
+            {
+                union(n + j1, n + j2);
+            }
+        }
+    }
+
+    // Session <-> Session overlaps, lineage, or shared non-trunk branch.
+    for ov in overlaps {
+        if let (Some(&a), Some(&b)) = (
+            session_idx.get(ov.sessions[0].as_str()),
+            session_idx.get(ov.sessions[1].as_str()),
+        ) {
+            union(a, b);
+        }
+    }
+
+    for (i, s) in sessions.iter().enumerate() {
+        for rel in &s.related {
+            let linked = rel
+                .reasons
+                .iter()
+                .any(|r| matches!(r, Reason::Lineage { .. } | Reason::SameBranch { .. }));
+
+            if linked && let Some(&j) = session_idx.get(rel.session.as_str()) {
+                union(i, j);
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<usize, (Vec<&SessionView>, Vec<&ObjectDetail>)> = BTreeMap::new();
+
+    for (i, s) in sessions.iter().enumerate() {
+        groups.entry(find(&mut parent, i)).or_default().0.push(*s);
+    }
+
+    for (j, p) in prs.iter().enumerate() {
+        groups
+            .entry(find(&mut parent, n + j))
+            .or_default()
+            .1
+            .push(*p);
+    }
+
+    let mut out = Vec::new();
+
+    for (member_sessions, member_prs) in groups.into_values() {
+        let mut key_parts: Vec<&str> = Vec::new();
+
+        for s in &member_sessions {
+            key_parts.push(&s.id);
+        }
+
+        for p in &member_prs {
+            key_parts.push(&p.key);
+        }
+
+        key_parts.sort_unstable();
+        let id = format!(
+            "d-{}",
+            hex(&Sha256::digest(format!("det:{}", key_parts.join(",")).as_bytes())[..6])
+        );
+        let name = if member_sessions.len() == 1 && member_prs.is_empty() {
+            member_sessions[0].title.clone()
+        } else if let Some(pr) = member_prs.first() {
+            pr.title.clone()
+        } else {
+            member_sessions[0].title.clone()
+        };
+        let summary = if member_sessions.len() == 1 && member_prs.is_empty() {
+            member_sessions[0]
+                .summary
+                .as_ref()
+                .map(|s| s.text.clone())
+                .or_else(|| member_sessions[0].short_summary.clone())
+        } else if member_sessions.is_empty() && member_prs.len() == 1 {
+            match &member_prs[0].resolution {
+                Some(Resolution::Resolved(rec)) if rec.body.is_some() => {
+                    rec.body.as_deref().map(|b| clip(b, 260))
+                }
+                _ => member_prs[0]
+                    .view
+                    .head_branch
+                    .as_ref()
+                    .map(|b| format!("Open pull request on branch {b}.")),
+            }
+        } else {
+            let s_label = if member_sessions.len() == 1 {
+                "1 live session".to_owned()
+            } else {
+                format!("{} live sessions", member_sessions.len())
+            };
+            let p_label = if member_prs.len() == 1 {
+                "1 open PR".to_owned()
+            } else {
+                format!("{} open PRs", member_prs.len())
+            };
+            let parts: Vec<String> = [
+                (!member_sessions.is_empty()).then_some(s_label),
+                (!member_prs.is_empty()).then_some(p_label),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+
+            Some(format!("{}.", parts.join(" and ")))
+        };
+        out.push(build_project_view(
+            id,
+            name,
+            summary,
+            None,
+            false,
+            false,
+            &member_sessions,
+            &member_prs,
+            details,
+            pending_permissions,
+            None,
+            None,
+        ));
+    }
+
+    out
 }
