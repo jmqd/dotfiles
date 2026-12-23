@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import html
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import criteria
 import text
@@ -143,6 +144,33 @@ def _e(value: Any) -> str:
     return html.escape("" if value is None else str(value))
 
 
+def _safe_http_url(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value or any(ch.isspace() or ord(ch) < 0x20 for ch in value):
+        return None
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return value
+
+
+def _html_link(url: Any, label: str) -> str:
+    safe = _safe_http_url(url)
+    return '<a href="%s">%s</a>' % (_e(safe), _e(label)) if safe else _e(label)
+
+
+def _md_link(url: Any, label: str) -> str:
+    safe_label = label.replace("|", "/").replace("[", "\\[").replace("]", "\\]")
+    safe = _safe_http_url(url)
+    if not safe:
+        return safe_label
+    safe_dest = safe.replace("(", "%28").replace(")", "%29").replace("|", "%7C")
+    return "[%s](%s)" % (safe_label, safe_dest)
+
+
 def _card(prop: Dict[str, Any], run_year: int) -> str:
     chips = []
     if prop.get("mark"):
@@ -158,7 +186,7 @@ def _card(prop: Dict[str, Any], run_year: int) -> str:
     price = yen(prop.get("price_jpy"))
     if prop.get("price_max_jpy"):
         price += " to " + yen(prop["price_max_jpy"])
-    image = prop.get("image")
+    image = _safe_http_url(prop.get("image"))
     picture = (
         '<img src="%s" alt="" loading="lazy" referrerpolicy="no-referrer">' % _e(image)
         if image
@@ -187,8 +215,8 @@ def _card(prop: Dict[str, Any], run_year: int) -> str:
     fact_html = "".join("<div><dt>%s</dt><dd>%s</dd></div>" % (_e(k), _e(v)) for k, v in facts)
     why = "; ".join(prop.get("open_points") or [])
     links = " · ".join(
-        '<a href="%s">%s</a>%s'
-        % (_e(l["url"]), _e(l["source"]), " (%s)" % _e(l["agent"]) if l.get("agent") else "")
+        "%s%s"
+        % (_html_link(l.get("url"), l["source"]), " (%s)" % _e(l["agent"]) if l.get("agent") else "")
         for l in prop.get("listings") or []
     )
     return (
@@ -260,8 +288,8 @@ def _coverage_table(rows: List[Dict[str, Any]]) -> str:
     for row in rows:
         css = {"searched": "ok", "browsed by hand": "ok", "partial": "partial", "failed": "failed", "incomplete": "failed"}.get(row["outcome"], "")
         body.append(
-            "<tr><td><a href=\"%s\">%s</a></td><td>%s</td><td class=\"%s\">%s</td><td>%d</td><td>%d</td><td>%d</td><td>%s</td></tr>"
-            % (_e(row["home"]), _e(row["name"]), _e(row["kind"]), css, _e(row["outcome"]), row["pages"], row["cards"], row["details"], _e(coverage_note(row)))
+            "<tr><td>%s</td><td>%s</td><td class=\"%s\">%s</td><td>%d</td><td>%d</td><td>%d</td><td>%s</td></tr>"
+            % (_html_link(row["home"], row["name"]), _e(row["kind"]), css, _e(row["outcome"]), row["pages"], row["cards"], row["details"], _e(coverage_note(row)))
         )
     return (
         "<table><thead><tr><th>Source</th><th>Kind</th><th>Outcome</th><th>Pages</th><th>Cards</th>"
@@ -272,8 +300,8 @@ def _coverage_table(rows: List[Dict[str, Any]]) -> str:
 def _manual_table(rows: List[Dict[str, Any]]) -> str:
     """Sources nobody has browsed in this run, most productive first."""
     body = [
-        "<tr><td><a href=\"%s\">%s</a></td><td class=\"id\">%s</td><td>%s</td><td>%s</td></tr>"
-        % (_e(row["home"]), _e(row["name"]), _e(row["id"]), _e(row["kind"]), _e(row["access"]))
+        "<tr><td>%s</td><td class=\"id\">%s</td><td>%s</td><td>%s</td></tr>"
+        % (_html_link(row["home"], row["name"]), _e(row["id"]), _e(row["kind"]), _e(row["access"]))
         for row in sorted(rows, key=lambda r: (r["rank"], r["kind"], r["id"]))
     ]
     return "<table><thead><tr><th>Source</th><th>Id</th><th>Kind</th><th>Access</th></tr></thead><tbody>%s</tbody></table>" % "".join(body)
@@ -386,8 +414,9 @@ def markdown_report(
             continue
         lines += ["| Id | Price | Land m² | Building m² | Built | Structure | Location | Change | Open point | Link |", "|---|---|---|---|---|---|---|---|---|---|"]
         for p in group:
+            label = (p.get("sources") or ["source"])[0] + (" +%d" % (len(p["listings"]) - 1) if len(p.get("listings") or []) > 1 else "")
             lines.append(
-                "| %s | %s | %s | %s | %s | %s | %s | %s | %s | [%s](%s) |"
+                "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |"
                 % (
                     p["id"],
                     oku_man(p.get("price_jpy")) or "on request",
@@ -398,8 +427,7 @@ def markdown_report(
                     (p.get("address") or "?").replace("|", "/"),
                     CHANGE_LABELS.get(p.get("change") or "", ""),
                     "; ".join(p.get("open_points") or []).replace("|", "/"),
-                    (p.get("sources") or ["source"])[0] + (" +%d" % (len(p["listings"]) - 1) if len(p.get("listings") or []) > 1 else ""),
-                    (p.get("urls") or [""])[0],
+                    _md_link((p.get("urls") or [""])[0], label),
                 )
             )
         lines.append("")

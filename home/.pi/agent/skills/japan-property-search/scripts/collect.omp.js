@@ -37,6 +37,16 @@ globalThis.jpCollect = async function jpCollect(options = {}) {
   const jpsearch = (command) => sh(`python3 ${quote(skill + "/scripts/jpsearch")} ${command}${scope}`);
   const jpx = await Bun.file(`${skill}/scripts/jpx.js`).text();
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const parseHttpUrl = (raw) => {
+    if (typeof raw !== "string" || /[\r\n\0]/.test(raw)) return null;
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  };
 
   const inPage = {
     robots: () =>
@@ -82,8 +92,10 @@ globalThis.jpCollect = async function jpCollect(options = {}) {
     try {
       const fn = task.extract.fn;
       if (!inPage[fn]) throw new Error(`plan asks for unknown extraction '${fn}'`);
+      const parsed = parseHttpUrl(task.url);
+      if (!parsed) throw new Error(`refusing non-HTTP URL: ${task.url}`);
       const tab = await tabFor(host);
-      await withTimeout(tab.goto(task.url, { waitUntil: "domcontentloaded" }), 90000, "page load");
+      await withTimeout(tab.goto(parsed.href, { waitUntil: "domcontentloaded" }), 90000, "page load");
       if ((await tab.evaluate("document.readyState")) === "loading") throw new Error("page was still loading after navigation returned");
       envelope.final_url = await tab.url();
       envelope.http_status = (await tab.evaluate("(performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0")) || null;

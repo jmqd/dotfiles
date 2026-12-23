@@ -37,6 +37,7 @@
   };
 
   const noHash = (u) => u.split("#")[0];
+  const isHttp = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
 
   // Labels that mark a label/value pair when a site uses plain divs or spans
   // instead of <th>/<td> or <dt>/<dd>. English ones are stored folded, as
@@ -379,7 +380,7 @@
     const byPhoto = new Map();
     const add = (raw, el, how, extra) => {
       const url = absUrl(raw);
-      if (!url || !/^https?:/.test(url) || /^data:/.test(raw)) return;
+      if (!url || !isHttp(url) || /^data:/.test(raw)) return;
       const key = noHash(url);
       if (key === noHash(location.href)) return;
       const candidates = bestCandidates(key);
@@ -607,7 +608,7 @@
   // A link to the site itself is preferred: a card's first link is often a
   // map on another site, and its detail page never is.
   const linkOf = (el, linkSelector) => {
-    const usable = (a) => (a && a.href && /^https?:/.test(a.href) ? noHash(a.href) : null);
+    const usable = (a) => (a && isHttp(a.href) ? noHash(a.href) : null);
     if (linkSelector && usable(el.querySelector(linkSelector))) return usable(el.querySelector(linkSelector));
     if (el.tagName === "A" && usable(el)) return usable(el);
     const site = location.hostname.replace(/^www\./, "");
@@ -618,7 +619,9 @@
     if (usable(el.closest("a[href]"))) return usable(el.closest("a[href]"));
     const clickable = el.hasAttribute("onclick") ? el : el.querySelector("[onclick]");
     const m = ((clickable && clickable.getAttribute("onclick")) || "").match(/['"]((?:https?:\/)?\/[^'"\s]+|[^'"\s]+\.(?:html?|php)[^'"\s]*)['"]/);
-    return m ? absUrl(m[1]) : null;
+    if (!m) return null;
+    const u = absUrl(m[1]);
+    return u && isHttp(u) && !NOT_DETAIL.test(u) ? noHash(u) : null;
   };
 
   // Listing cards on a search-results page.
@@ -648,15 +651,15 @@
     opts = opts || {};
     let next = null;
     const relNext = document.querySelector("link[rel='next'], a[rel='next']");
-    if (relNext && relNext.href) next = relNext.href;
+    if (relNext && isHttp(relNext.href)) next = relNext.href;
     if (!next && opts.next) {
       const el = document.querySelector(opts.next);
-      if (el && el.href) next = el.href;
+      if (el && isHttp(el.href)) next = el.href;
     }
     if (!next) {
       for (const a of document.querySelectorAll("a[href]")) {
         const t = textOf(a);
-        if (/^(次へ|次へ\s*[>＞›»]?|次の\s*\d*\s*件?\s*[>＞›»]?|次ページ|次のページ|次|[>＞›»]|next\s*[>›»]?)$/i.test(t) && /^https?:/.test(a.href)) {
+        if (/^(次へ|次へ\s*[>＞›»]?|次の\s*\d*\s*件?\s*[>＞›»]?|次ページ|次のページ|次|[>＞›»]|next\s*[>›»]?)$/i.test(t) && isHttp(a.href)) {
           next = a.href;
           break;
         }
@@ -712,12 +715,12 @@
     const base = noHash(location.href).replace(/\/?$/, "/");
     for (const a of document.querySelectorAll("a[href]")) {
       const href = noHash(a.href || "");
-      if (href.startsWith(base) && href.length > base.length && !NOT_DETAIL.test(href)) {
+      if (isHttp(href) && href.startsWith(base) && href.length > base.length && !NOT_DETAIL.test(href)) {
         if (!subpages.some((s) => s.url === href)) subpages.push({ url: href, text: textOf(a).slice(0, 60) });
       }
     }
     const pdfs = [...document.querySelectorAll("a[href]")]
-      .filter((a) => /\.pdf(\?|$)/i.test(a.href))
+      .filter((a) => isHttp(a.href) && /\.pdf(\?|$)/i.test(a.href))
       .map((a) => ({ url: a.href, text: textOf(a).slice(0, 80) }));
     return {
       jpx: VERSION,

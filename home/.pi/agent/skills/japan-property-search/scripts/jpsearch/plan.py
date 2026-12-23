@@ -15,6 +15,7 @@ robots.txt forbids the URL or could not be read.
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,41 @@ DISCOVER_CACHE_DAYS = 30
 MAX_DETAIL_TRIES_PER_PROPERTY = 3
 # A page that failed to load (a timeout, a dropped connection) is fetched once more in the same run.
 MAX_ATTEMPTS = 2
+_NON_PUBLIC_SUFFIXES = (".localhost", ".local", ".internal", ".ts.net", ".home.arpa")
+
+
+def is_public_http_url(url: object) -> bool:
+    """True when `url` is a well-formed http(s) URL pointing at a public host or IP."""
+    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if parts.scheme not in ("http", "https") or not parts.netloc or not host:
+        return False
+    if host == "localhost" or host.endswith(_NON_PUBLIC_SUFFIXES):
+        return False
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+def _same_origin(a: str, b: str) -> bool:
+    pa, pb = urlsplit(a), urlsplit(b)
+    return (pa.scheme, pa.netloc.lower()) == (pb.scheme, pb.netloc.lower())
+
+
+def _origin_slug(scheme: str, netloc: str, host: str) -> str:
+    if scheme == "https" and netloc == host:
+        return host
+    return "%s-%s" % (scheme, netloc)
 
 
 @dataclass(frozen=True)
@@ -150,7 +186,7 @@ class Planner:
         self.retry_failed = retry_failed
         self.tasks: List[Dict[str, Any]] = []
         self.cards: Dict[str, Dict[str, Any]] = {}
-        self._robots: Dict[str, RobotsVerdict] = {}
+        self._robots: Dict[Tuple[str, str], RobotsVerdict] = {}
 
     def _next_attempt(self, envelope: Optional[Dict[str, Any]]) -> Optional[int]:
         """The number of the next try when a capture failed to load and may be fetched again, else None.
@@ -166,24 +202,29 @@ class Planner:
     # ------------------------------------------------------------ robots
 
     def _verdict(self, url: str) -> RobotsVerdict:
+        if not is_public_http_url(url):
+            return RobotsVerdict("closed", None, "only public http:// and https:// URLs may be fetched")
         parts = urlsplit(url)
-        host = parts.hostname or ""
-        if host not in self._robots:
-            path = self.ws.robots_path(host)
+        host = (parts.hostname or "").lower()
+        netloc = parts.netloc.lower()
+        key = (parts.scheme, netloc)
+        if key not in self._robots:
+            slug_key = _origin_slug(parts.scheme, netloc, host)
+            path = self.ws.robots_path(slug_key)
             envelope = read_json(path)
             attempt = self._next_attempt(envelope)
             if attempt is not None:
                 verdict = RobotsVerdict("pending", None, "retrying robots.txt after: %s" % str(envelope["error"])[:120])
             else:
                 verdict = robots_verdict(envelope)
-            self._robots[host] = verdict
+            self._robots[key] = verdict
             self.tasks.append(
                 {
-                    "id": "robots:" + host,
+                    "id": "robots:" + slug_key,
                     "kind": "robots",
                     "source": None,
                     "host": host,
-                    "url": "%s://%s/robots.txt" % (parts.scheme or "https", parts.netloc),
+                    "url": "%s://%s/robots.txt" % (parts.scheme, netloc),
                     "out": self.ws.relative(path),
                     "status": TODO if verdict.state == "pending" else DONE,
                     "why": verdict.note,
@@ -191,10 +232,12 @@ class Planner:
                     "extract": {"fn": "robots"},
                 }
             )
-        return self._robots[host]
+        return self._robots[key]
 
     def _status(self, url: str, out: Path) -> Tuple[str, str, int]:
         """(status, why, attempt) for fetching `url` into `out`; `attempt` numbers the try a `todo` stands for."""
+        if not is_public_http_url(url):
+            return DISALLOWED, "only public http:// and https:// URLs may be fetched", 1
         verdict = self._verdict(url)
         attempt, why = 1, ""
         if out.exists():
@@ -216,8 +259,9 @@ class Planner:
             return DISALLOWED, "robots.txt disallows this URL", attempt
         return TODO, why, attempt
 
-    def _delay(self, host: str) -> float:
-        verdict = self._robots.get(host)
+    def _delay(self, url: str) -> float:
+        parts = urlsplit(url) if is_public_http_url(url) else None
+        verdict = self._robots.get((parts.scheme, parts.netloc.lower())) if parts else None
         stated = robots.crawl_delay(verdict.rules) if verdict and verdict.rules else None
         return max(self.profile.request_delay_seconds, stated or 0.0)
 
@@ -354,7 +398,9 @@ class Planner:
             if not self._wants_next(search, page, records, land_floor, number):
                 return
             following = address(number + 1) if search.paginates_by_url else page.next_url
-            if not following or not following.startswith("http"):
+            if not following or not is_public_http_url(following):
+                return
+            if not search.paginates_by_url and not _same_origin(following, url):
                 return
             if step == search.max_pages - 1:
                 task["truncated"] = True
@@ -511,7 +557,7 @@ class Planner:
         self._hand_captures()
         self._details()
         for task in self.tasks:
-            task["delay_seconds"] = self._delay(task["host"])
+            task["delay_seconds"] = self._delay(task["url"])
         counts: Dict[str, int] = {}
         for task in self.tasks:
             counts[task["status"]] = counts.get(task["status"], 0) + 1

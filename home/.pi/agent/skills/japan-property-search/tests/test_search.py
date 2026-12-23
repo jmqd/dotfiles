@@ -25,6 +25,7 @@ import listings  # noqa: E402
 import pipeline  # noqa: E402
 import plan as planning  # noqa: E402
 import registry  # noqa: E402
+import report  # noqa: E402
 import robots  # noqa: E402
 import state as state_store  # noqa: E402
 import text  # noqa: E402
@@ -1157,6 +1158,110 @@ class BuildingAReportFromPagesFiledByHand(unittest.TestCase):
         self.assertNotIn(" auto ", listed)
         self.assertRegex(listed, r"\d+ sources")
         self.assertIn("How to search it by hand", self.run_cli("sources", "--id", listed.splitlines()[1].split()[0]))
+
+
+class SecurityHardening(PlanFixture):
+    registry_data = {
+        "sources": [
+            {
+                "id": "demo",
+                "name": "Demo",
+                "kind": "portal",
+                "home": "https://demo.example/",
+                "searches": [
+                    {
+                        "listing_type": "used_house",
+                        "scope": "prefecture",
+                        "url": "https://demo.example/{pref}/houses",
+                        "per_page": 2,
+                        "max_pages": 5,
+                    }
+                ],
+            }
+        ]
+    }
+
+    def test_non_public_and_non_http_card_urls_are_disallowed_without_robots_tasks(self) -> None:
+        self.allow_everything()
+        first = self.todo()[0]
+        bad_urls = [
+            "javascript://demo.example/%0aalert(1)",
+            "file://demo.example/etc/passwd",
+            "http://127.0.0.1:8788/api/graph",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://localhost/local",
+            "https://macbook.taild6d9b.ts.net/omp/",
+        ]
+        self.results(first, [dict(card(i + 1, 400), url=u) for i, u in enumerate(bad_urls)])
+        document = self.plan()
+        details = {t["url"]: t for t in document["tasks"] if t["kind"] == "detail"}
+        for bad in bad_urls:
+            self.assertEqual(details[bad]["status"], planning.DISALLOWED, bad)
+        robots_tasks = [t for t in document["tasks"] if t["kind"] == "robots"]
+        self.assertEqual([t["url"] for t in robots_tasks], ["https://demo.example/robots.txt"])
+
+    def test_scheme_change_does_not_reuse_https_robots_verdict(self) -> None:
+        self.allow_everything()
+        first = self.todo()[0]
+        self.results(first, [dict(card(1, 400), url="http://demo.example/tokyo/h1")])
+        document = self.plan()
+        detail = next(t for t in document["tasks"] if t["kind"] == "detail")
+        self.assertEqual(detail["status"], planning.WAITING)
+        robots_urls = sorted(t["url"] for t in document["tasks"] if t["kind"] == "robots")
+        self.assertEqual(robots_urls, ["http://demo.example/robots.txt", "https://demo.example/robots.txt"])
+
+    def test_pagination_rejects_off_origin_and_non_public_next_urls(self) -> None:
+        self.allow_everything()
+        first = self.todo()[0]
+        for bad_next in (
+            "javascript:alert(1)",
+            "http://127.0.0.1:8788/next",
+            "https://evil.example/page2",
+            "http://demo.example/page2",
+        ):
+            with self.subTest(bad_next):
+                self.capture(first, {"info": {"next": bad_next}, "blocked": [], "cards": [card(1, 400), card(2, 350)]})
+                self.assertEqual([t["page"] for t in self.lists(self.plan()["tasks"])], [1])
+        self.capture(first, {"info": {"next": "https://demo.example/tokyo/houses?p=2"}, "blocked": [], "cards": [card(1, 400), card(2, 350)]})
+        self.assertEqual([t["page"] for t in self.lists(self.todo())], [2])
+
+    def test_reports_reject_non_http_links_and_images(self) -> None:
+        prop = dedupe.merge(
+            [
+                listings.normalise(
+                    "demo",
+                    "used_house",
+                    "javascript:alert(1)",
+                    "Bad link",
+                    pairs(所在地="東京都港区南麻布3", 土地面積="300m2", 建物面積="400m2", 構造="RC造", 価格="3億円"),
+                    None,
+                    "data:image/svg+xml,<svg onload=alert(1)>",
+                    "2026-11-25",
+                )
+            ]
+        )
+        prop["status"] = criteria.MATCH
+        coverage = [
+            {
+                "id": "demo", "name": "Demo", "kind": "portal", "home": "javascript:alert(2)", "access": "", "rank": 1,
+                "covers_profile": True, "outcome": "searched", "pages": 1, "pages_unread": 0, "pages_failed": 0,
+                "pages_disallowed": 0, "cards": 1, "details": 0, "details_failed": 0, "details_gone": 0,
+                "details_deferred": 0, "details_unread": 0, "truncated": [], "problems": [],
+            },
+            {
+                "id": "byhand", "name": "By hand", "kind": "resort", "home": "file:///etc/passwd", "access": "", "rank": 2,
+                "covers_profile": True, "outcome": "manual", "pages": 0, "pages_unread": 0, "pages_failed": 0,
+                "pages_disallowed": 0, "cards": 0, "details": 0, "details_failed": 0, "details_gone": 0,
+                "details_deferred": 0, "details_unread": 0, "truncated": [], "problems": [],
+            },
+        ]
+        html_doc = report.html_report(self.ws, self.profile, [prop], [], [], coverage, 0, 1)
+        self.assertNotIn("javascript:", html_doc)
+        self.assertNotIn("data:image/svg+xml", html_doc)
+        self.assertNotIn("file:///etc/passwd", html_doc)
+        self.assertIn("no photo captured", html_doc)
+        md_doc = report.markdown_report(self.ws, self.profile, [prop], [], [], coverage)
+        self.assertNotIn("javascript:", md_doc)
 
 
 if __name__ == "__main__":
