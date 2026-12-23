@@ -20,7 +20,7 @@ let
 
       host="''${NAS_HOST:-jmws}"
       root="''${NAS_MOUNT_ROOT:-$HOME/nas}"
-      shares=(shared backups media)
+      shares=(shared)
 
       usage() {
         cat <<USAGE

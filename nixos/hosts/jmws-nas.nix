@@ -89,15 +89,17 @@ in
   # any other tailnet device (tagged family devices included) could
   # otherwise write as anyone. Frigate writes as root, so its share maps
   # every write to jmq:nas (all_squash). Acknowledge writes only once
-  # committed, so an NAS interruption cannot lose accepted data.
+  # committed, so an NAS interruption cannot lose accepted data. Use nohide
+  # on each child export instead of crossmnt on /srv/nas so a client only
+  # crosses into subvolumes that explicitly list it.
   services.nfs.server = {
     enable = true;
     exports = ''
-      /srv/nas         ${glass}(ro,fsid=0,no_subtree_check,crossmnt) ${macbook}(ro,fsid=0,no_subtree_check,crossmnt)
-      /srv/nas/shared  ${glass}(rw,sync,no_subtree_check) ${macbook}(rw,sync,no_subtree_check)
-      /srv/nas/backups ${glass}(rw,sync,no_subtree_check)
-      /srv/nas/media   ${glass}(rw,sync,no_subtree_check)
-      /srv/nas/frigate ${glass}(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=2000)
+      /srv/nas         ${glass}(ro,fsid=0,no_subtree_check) ${macbook}(ro,fsid=0,no_subtree_check)
+      /srv/nas/shared  ${glass}(rw,sync,no_subtree_check,nohide) ${macbook}(rw,sync,no_subtree_check,nohide)
+      /srv/nas/backups ${glass}(rw,sync,no_subtree_check,nohide)
+      /srv/nas/media   ${glass}(rw,sync,no_subtree_check,nohide)
+      /srv/nas/frigate ${glass}(rw,sync,no_subtree_check,nohide,all_squash,anonuid=1000,anongid=2000)
     '';
   };
   # Every client mounts NFSv4, which needs only nfsd's TCP port. Without v3,

@@ -43,7 +43,7 @@ in
     # NAS conventions; the nas helper also exposes NAS_HOST/NAS_MOUNT_ROOT.
     JM_NAS_HOST = jmwsHost;
     JM_NAS_MOUNT_ROOT = nasRoot;
-    JM_NAS_SHARES = "shared backups media";
+    JM_NAS_SHARES = "shared";
     JM_NAS_SHARED_DIR = "${nasRoot}/shared";
     JM_NAS_BACKUPS_DIR = "${nasRoot}/backups";
     JM_NAS_MEDIA_DIR = "${nasRoot}/media";
