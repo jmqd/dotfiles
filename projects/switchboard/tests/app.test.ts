@@ -1076,6 +1076,7 @@ async function bootApp(options: {
     "entities.js",
     "finder.js",
     "graph.js",
+    "diagram.js",
     "textbox.js",
     "keys.js",
     "app.js",
