@@ -199,6 +199,19 @@ const WRITINGREVIEW_NOTICE = [
 	"Unless the user asked you to apply the edits, stay review-only and offer to apply them in the reported order. When applying to files, keep the author's voice and meaning, run the repository's relevant checks (for example, Markdown lint or doc tests), and commit following the repository's commit conventions. Do not push, comment on, or edit anything on GitHub unless the user asks.",
 ].join("\n");
 
+const CHANGECLASS_NOTICE = [
+	"The user invoked the `changeclass` keyword to classify a change and rank it High, Medium or Low.",
+	"",
+	"Scope: each PR the user gave (a URL, `#N`, or a bare number), else the commit, range, or path they named, else the current branch against its merge base with the default branch, plus uncommitted work. For a PR, read `gh pr view <N>` and `gh pr diff <N>`; do not `git fetch` or check anything out.",
+	"",
+	"1. Read `~/src/dotfiles/skills/change-classification.md` and apply it exactly: its classes, the order of its groups, and its rank rule. If the file is missing, say so and ask where it is; do not invent classes.",
+	"2. Classify from the diff and the code around it, not from the title or description. Name one primary class (with its kind, when the class has kinds), the secondary classes, and the commit verb of the primary class. When the guide says the change is two changes, say which files or commits belong to each part.",
+	"3. Rate visibility, impact, severity, and risk, each with one line of evidence (`file:line`, or a fact from the diff or the PR). Mark a rating you could not settle the way the guide says. Derive the rank from the guide's rule and name the line of the rule that decided it.",
+	"4. Report in the guide's format: one block for one change, one table row per change for several. When the title's verb contradicts the class, add one sentence that says so and gives a subject line that fits.",
+	"",
+	"Stay read-only: never edit, retitle, label, comment on, or push anything unless the user asks in this message.",
+].join("\n");
+
 // Table of custom magic words. Each entry gets animated gradient highlighting
 // in omp's TUI and injects a hidden notice before the agent turn starts.
 // Built-in omp hue ranges for reference:
@@ -324,6 +337,16 @@ export const CUSTOM_MAGIC_WORDS: readonly MagicWordDefinition[] = [
 		summary: "Five-writer prose review merged into one ordered edit plan",
 		example: "writingreview docs/README.md",
 		notice: WRITINGREVIEW_NOTICE,
+	},
+	{
+		id: "changeclass",
+		word: "changeclass",
+		// Teal -> azure -> indigo: labelled bins on a shelf.
+		hue: [176, 268],
+		lightness: [56, 44],
+		summary: "Classify a change and rank it High/Med/Low via the guide",
+		example: "changeclass <pr-url>",
+		notice: CHANGECLASS_NOTICE,
 	},
 ];
 

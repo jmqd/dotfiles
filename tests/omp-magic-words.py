@@ -42,6 +42,7 @@ CUSTOM_WORDS = [
     "prtriage",
     "personareview",
     "writingreview",
+    "changeclass",
 ]
 
 
