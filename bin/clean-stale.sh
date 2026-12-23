@@ -634,20 +634,21 @@ children() {
 git_in() {
 	local dir="$1"
 	shift
-	LC_ALL=C GIT_OPTIONAL_LOCKS=0 git -C "$dir" -c core.fsmonitor=false "$@"
+	LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -C "$dir" -c core.fsmonitor=false -c protocol.allow=never "$@"
 }
 
 git_repo() {
 	local repo="$1"
 	shift
-	LC_ALL=C GIT_OPTIONAL_LOCKS=0 git --git-dir="$repo" -c core.fsmonitor=false "$@"
+	LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git --git-dir="$repo" -c core.fsmonitor=false -c protocol.allow=never "$@"
 }
 
 # Config keys that make git run a command: filters run while status,
-# diff, and hash-object read files, and an include can pull in any of
-# them. git_in already turns fsmonitor off, and none of the commands this
-# tool runs fires a hook.
-readonly command_keys='^(filter\..*\.(clean|smudge|process)|diff\..*\.(textconv|command)|merge\..*\.driver|include(if\..*)?\.path)$'
+# diff, and hash-object read files, promisor/remote settings run upload-pack
+# or ssh on lazy fetch, and an include can pull in any of them. git_in
+# already disables fsmonitor, lazy fetches, and protocols, and none of the
+# commands this tool runs fires a hook.
+readonly command_keys='^(filter\..*\.(clean|smudge|process)|diff\..*\.(textconv|command)|merge\..*\.driver|include(if\..*)?\.path|extensions\.partialclone|remote\..*\.(promisor|uploadpack)|core\.(sshcommand|gitproxy|alternaterefscommand)|protocol\..*\.allow)$'
 
 # Succeeds when git config FILE sets a key in command_keys or cannot be
 # read; fails when FILE is absent or sets none.
@@ -1406,6 +1407,10 @@ plan_worktree_prunes() {
 	LC_ALL=C sort -u "$work/prune-repos.unsorted" >"$work/prune-repos"
 	while IFS= read -r repo <&3; do
 		safe_path "$repo" || continue
+		if config_runs_commands "$repo/config"; then
+			note "$repo" "repository config can run commands; not inspected"
+			continue
+		fi
 		if ! git_repo "$repo" worktree prune -n -v --expire="$git_expire" >"$work/prune-preview" 2>&1; then
 			note "$repo" "git worktree prune --dry-run failed"
 			continue

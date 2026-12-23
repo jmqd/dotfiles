@@ -306,11 +306,26 @@ filtered_repo() {
 }
 filtered_marker="$fixture/filter-ran"
 embedded_marker="$fixture/embedded-filter-ran"
+promisor_marker="$fixture/promisor-ran"
 filtered_repo "$tmp/filtered" "$filtered_marker"
 git init -q -b main "$tmp/embedding"
 filtered_repo "$tmp/embedding/inner" "$embedded_marker"
 git -C "$tmp/embedding" update-index --add --cacheinfo "160000,$(git -C "$tmp/embedding/inner" rev-parse HEAD),inner"
 git -C "$tmp/embedding" commit -qm embed
+
+# An unpacked repo with promisor/uploadpack config and a gone worktree must
+# trigger neither a lazy fetch nor an unguarded worktree prune.
+git init -q -b main "$tmp/promisor"
+file "$tmp/promisor/a.txt"
+git -C "$tmp/promisor" add a.txt
+git -C "$tmp/promisor" commit -qm init
+git -C "$tmp/promisor" worktree add -q -b gone "$tmp/promisor-wt"
+rm -rf "$tmp/promisor-wt"
+git -C "$tmp/promisor" config core.repositoryformatversion 1
+git -C "$tmp/promisor" config extensions.partialclone origin
+git -C "$tmp/promisor" config remote.origin.url "$origin"
+git -C "$tmp/promisor" config remote.origin.promisor true
+git -C "$tmp/promisor" config remote.origin.uploadpack "touch $promisor_marker"
 
 # omp task copies, each with an owner record.
 (exit 0) &
@@ -472,6 +487,7 @@ expected_kept=(
 	"$src/old2/target/task/probe/a.txt"
 	"$tmp/filtered/a.txt"
 	"$tmp/embedding/inner/a.txt"
+	"$tmp/promisor/a.txt"
 	"$src/wt-dirty/notes.txt"
 	"$src/wt-diverged/feature.txt"
 	"$src/wt-detached"
@@ -495,6 +511,8 @@ expected_notes=(
 	"$HOME/.cache/tool/repo: uncommitted changes"
 	"$tmp/filtered: repository config can run commands; not inspected"
 	"$tmp/embedding: has submodules"
+	"$tmp/promisor: repository config can run commands; not inspected"
+	"$tmp/promisor/.git: repository config can run commands; not inspected"
 	"$HOME/.omp/wt/dirty/m: uncommitted changes (orphaned omp task copy)"
 	"$toolchains/1.80.0-test-host: selected by $src/pinned/rust-toolchain.toml and 1 more"
 	"$toolchains/1.72.0-test-host: selected by $src/legacy/rust-toolchain"
@@ -610,8 +628,8 @@ if planned | grep -Fxq -- "$src/legacy"; then
 fi
 
 output="$(cat "$out_main")"
-for marker in "$filtered_marker" "$embedded_marker"; do
-	[ ! -e "$marker" ] || fail "dry run ran a filter from a checkout's git config: $marker"
+for marker in "$filtered_marker" "$embedded_marker" "$promisor_marker"; do
+	[ ! -e "$marker" ] || fail "dry run ran a command from a checkout's git config: $marker"
 done
 for path in "${expected_gone[@]}"; do
 	planned | grep -Fxq -- "$path" || fail "dry run does not list $path${nl}$output"
