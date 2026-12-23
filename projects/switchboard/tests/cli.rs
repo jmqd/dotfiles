@@ -9131,7 +9131,7 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     );
     world.model(
         "project-dashboard",
-        r#"{"overview": "Turns open PRs and sessions into simple project tiles.\n\nClick a tile to see links and diagrams.", "statusPoints": ["Session s1 wiring the dashboard endpoint"], "diagrams": [{"title": "Pipeline", "caption": "Two-stage project flow", "content": "+----------+     +-----------+\n| Sessions | --> | Dashboard |\n+----------+     +-----------+"}]}"#,
+        r#"{"overview": "Turns open PRs and sessions into simple project tiles.\n\nClick a tile to see links and diagrams.", "nextAction": "Wire the project health strip into the UI.", "statusPoints": ["Session s1 wiring the dashboard endpoint"], "risksOrMissed": ["Remember to add mobile responsive tests"], "diagrams": [{"title": "Pipeline", "caption": "Two-stage project flow", "content": "+----------+     +-----------+\n| Sessions | --> | Dashboard |\n+----------+     +-----------+"}]}"#,
     );
 
     let server = world.serve();
@@ -9161,6 +9161,14 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     assert_eq!(body1["state"], "ready");
     assert_eq!(body1["cached"], false);
     assert_eq!(body1["model"], "anthropic/claude-sonnet-5-6:low");
+    assert_eq!(
+        body1["dashboard"]["nextAction"],
+        "Wire the project health strip into the UI."
+    );
+    assert_eq!(
+        body1["dashboard"]["risksOrMissed"],
+        json!(["Remember to add mobile responsive tests"])
+    );
     assert_eq!(body1["dashboard"]["diagrams"][0]["title"], "Pipeline");
     assert_eq!(world.asked("project-dashboard"), 1);
 

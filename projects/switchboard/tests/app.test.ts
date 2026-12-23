@@ -3450,3 +3450,160 @@ test("catch-up panel renders quick wins, safe close-out ACP action, review tab j
   assert.equal(app.getState().slot.target.id, "s-rev");
   assert.equal(app.getState().slot.tab, "review");
 });
+
+test("project dashboard renders primary CTA, worktree/review health drill-downs, nextAction, and risksOrMissed", async () => {
+  const graph = {
+    version: 1,
+    generatedAt: 1_700_000_000_000,
+    leaseError: null,
+    historyCount: 0,
+    historyDays: 7,
+    projects: [
+      {
+        id: "p-health",
+        name: "WAL Locking",
+        summary: "Fixes lease locks across worktree moves.",
+        durable: false,
+        inferred: true,
+        phase: "stalled",
+        phaseReason: "3 blocks waiting for review (~2m)",
+        nextStep: "Review 3 blocks (~2m)",
+        sessions: ["s-rev"],
+        prs: [],
+        mergedPrs: ["pr-7"],
+        objects: [],
+        repositories: ["acme/turso"],
+        attention: 0,
+        dirtyFiles: 2,
+        commitsAhead: 1,
+        reviewBlocks: 3,
+        reviewMinutes: 2,
+        leverageFlags: 0,
+      },
+    ],
+    workstreams: [],
+    overlaps: [],
+    inbox: [],
+    worktrees: [
+      {
+        id: "wt-1",
+        path: "/w/wal",
+        folder: "~/w/wal",
+        repository: "acme/turso",
+        branch: "feat/wal",
+        ahead: 1,
+        behind: 0,
+        dirtyCount: 2,
+        modifiedFiles: ["src/wal.rs", "src/lock.rs"],
+        sessions: ["s-rev"],
+      },
+    ],
+    artifacts: [],
+    watches: [],
+    watchEvents: [],
+    reviewQueue: [
+      {
+        session: "s-rev",
+        subject: { worktree: "/w/wal", head: "abcdef1" },
+        mixed: false,
+        blocks: { state: "counted", pending: 3, seconds: 110 },
+        reading: { state: "unread" },
+      },
+    ],
+    reviewSeq: 0,
+    sessions: [
+      {
+        id: "s-rev",
+        harness: "omp",
+        root: "omp",
+        controlMode: "acpHosted",
+        cwd: "/w/wal",
+        folder: "~/w/wal",
+        repository: "acme/turso",
+        branch: "feat/wal",
+        worktree: {
+          id: "wt-1",
+          path: "/w/wal",
+          folder: "~/w/wal",
+          ahead: 1,
+          behind: 0,
+          dirtyCount: 2,
+          modifiedFiles: ["src/wal.rs", "src/lock.rs"],
+        },
+        title: "WAL work",
+        titleOrigin: "omp",
+        liveness: "live",
+        activity: "idle",
+        subagents: 0,
+        modified: 10,
+        unsupported: false,
+        objects: [],
+        related: [],
+      },
+    ],
+    objects: [
+      { id: "pr-7", kind: "pullRequest", label: "#7 Prior fix", state: "merged", authored: true, inferred: false },
+    ],
+    edges: [],
+  };
+
+  const app = await bootApp({
+    fetchImpl: async (url: string) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({ projectModel: "anthropic/claude-sonnet-5-6:low" }) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => graph };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      if (url === "/api/projects/p-health/dashboard") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            digest: "d-health",
+            model: "anthropic/claude-sonnet-5-6:low",
+            cached: false,
+            dashboard: {
+              overview: "Tightens WAL locks.",
+              nextAction: "Review the 3 pending trueflow blocks before opening a PR.",
+              statusPoints: ["2 dirty files remain uncommitted"],
+              risksOrMissed: ["No open PR yet for feat/wal"],
+              diagrams: [],
+            },
+          }),
+        };
+      }
+      if (url.includes("/worktrees/wt-1/diff")) return { ok: true, status: 200, json: async () => ({ id: "wt-1", path: "/w/wal", folder: "~/w/wal", files: [], truncated: false }) };
+      if (url.includes("/review")) return { ok: true, status: 200, json: async () => ({ state: "noChanges", scope: { basis: "sessionStart", branch: "feat/wal", head: "abcdef1" } }) };
+      if (url.includes("/leverage")) return { ok: true, status: 200, json: async () => ({ state: "off" }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  vm.runInContext('openTarget({ type: "project", id: "p-health", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+
+  const dash = app.doc.getElementById("projects-dash-view")!;
+  const cta = dash.querySelector(".project-primary-cta")!;
+  assert.equal(cta.textContent, "Review 3 blocks (~2m)");
+  assert.match(dash.textContent, /Review the 3 pending trueflow blocks before opening a PR/);
+  assert.match(dash.textContent, /Watch out \/ potentially missed/);
+  assert.match(dash.textContent, /No open PR yet for feat\/wal/);
+  assert.match(dash.textContent, /2 dirty files/);
+  assert.match(dash.textContent, /#7 merged/);
+
+  // Clicking the Worktree health pill opens the worktree diff buffer.
+  dash.querySelector('.health-pill[data-health-kind="worktree"]')!.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().view, "workspace");
+  assert.equal(app.getState().slot.target.type, "worktree");
+  assert.equal(app.getState().slot.target.id, "wt-1");
+
+  // Going back and clicking the Primary CTA opens the session's Review tab.
+  vm.runInContext("goBackTarget()", app.page);
+  await app.flushMicrotasks();
+  app.doc.querySelector("#projects-dash-view .project-primary-cta")!.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().view, "workspace");
+  assert.equal(app.getState().slot.target.type, "session");
+  assert.equal(app.getState().slot.target.id, "s-rev");
+  assert.equal(app.getState().slot.tab, "review");
+});

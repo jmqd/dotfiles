@@ -36,7 +36,7 @@ use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::bridge::{Action, Bridge, CommandError};
 use crate::command_probe::{CommandProbe, ProbeError};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
-use crate::engine::{SessionView, Snapshot, StateView};
+use crate::engine::{ProjectPhase, SessionView, Snapshot, StateView};
 use crate::github::Resolution;
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, IntentParse};
@@ -2217,13 +2217,31 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
     let mut digest_parts: Vec<String> = vec![
         project.name.clone(),
         project.summary.clone().unwrap_or_default(),
+        project_phase_words(project.phase).to_owned(),
+        project.phase_reason.clone().unwrap_or_default(),
+        format!(
+            "d{}a{}r{}f{}",
+            usize::from(project.dirty_files > 0),
+            u8::from(project.commits_ahead > 0),
+            project.review_blocks,
+            project.leverage_flags
+        ),
     ];
+    digest_parts.extend(project.merged_prs.iter().cloned());
+
+    let review_by_session: HashMap<&str, &crate::review_queue::Entry> = snapshot
+        .graph
+        .review_queue
+        .iter()
+        .map(|e| (e.session.as_str(), e))
+        .collect();
 
     for s in &member_sessions {
         digest_parts.push(s.id.clone());
         digest_parts.push(s.title.clone());
         digest_parts.push(activity_words(s.activity).to_owned());
         digest_parts.push(s.branch.clone().unwrap_or_default());
+        digest_parts.push(s.last_stop_reason.clone().unwrap_or_default());
         digest_parts.push(
             s.summary
                 .as_ref()
@@ -2261,7 +2279,7 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
     }
 
     let part_refs: Vec<&str> = digest_parts.iter().map(String::as_str).collect();
-    let digest = llm::digest(&runner.model, "project-dashboard-v1", &part_refs);
+    let digest = llm::digest(&runner.model, "project-dashboard-v2", &part_refs);
 
     let lock = shared.dashboards.lock_for(id);
     let _guard = lock.lock().await;
@@ -2318,11 +2336,41 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
                 })
                 .collect();
 
+            let (review_blocks, review_minutes, leverage_flags) = review_by_session
+                .get(s.id.as_str())
+                .map_or((0, 0, 0), |entry| {
+                    let (blocks, mins) = match entry.work.blocks {
+                        crate::review_queue::Blocks::Counted { pending, seconds } => {
+                            let m = if seconds == 0 {
+                                0
+                            } else {
+                                seconds.div_ceil(60) as u32
+                            };
+
+                            (pending as u32, m)
+                        }
+                        crate::review_queue::Blocks::Unknown { .. } => (0, 0),
+                    };
+                    let flags = match entry.reading {
+                        crate::review_queue::ReviewBadge::Ready { open, .. } => open as u32,
+                        _ => 0,
+                    };
+
+                    (blocks, mins, flags)
+                });
+
             ProjectDashboardSession {
                 title: &s.title,
                 repository: s.repository.as_deref(),
                 branch: s.branch.as_deref(),
                 activity: activity_words(s.activity),
+                dirty_files: s.worktree.as_ref().map_or(0, |wt| wt.dirty_count),
+                commits_ahead: s.worktree.as_ref().map_or(0, |wt| wt.ahead),
+                commits_behind: s.worktree.as_ref().map_or(0, |wt| wt.behind),
+                review_blocks,
+                review_minutes,
+                leverage_flags,
+                last_stop_reason: s.last_stop_reason.as_deref(),
                 summary: s
                     .summary
                     .as_ref()
@@ -2389,12 +2437,20 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
             format!("{a} <-> {b} ({})", reasons.join(", "))
         })
         .collect();
+    let merged_prs: Vec<&str> = project
+        .merged_prs
+        .iter()
+        .filter_map(|oid| snapshot.details.get(oid).map(|d| d.view.label.as_str()))
+        .collect();
     let prompt = llm::project_dashboard_prompt(&ProjectDashboardInput {
         name: &project.name,
         summary: project.summary.as_deref(),
+        phase: project_phase_words(project.phase),
+        phase_reason: project.phase_reason.as_deref(),
         repositories: &project.repositories,
         sessions: session_inputs,
         prs: pr_inputs,
+        merged_prs,
         other_objects,
         overlaps,
     });
@@ -2436,6 +2492,16 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         dashboard,
     })
     .into_response()
+}
+
+fn project_phase_words(phase: ProjectPhase) -> &'static str {
+    match phase {
+        ProjectPhase::NeedsYou => "needs you",
+        ProjectPhase::ReadyToShip => "ready to ship",
+        ProjectPhase::Stalled => "stalled",
+        ProjectPhase::LikelyDone => "likely done",
+        ProjectPhase::InFlight => "in flight",
+    }
 }
 
 /// What a model is told of the work of the session `id`, and the session's

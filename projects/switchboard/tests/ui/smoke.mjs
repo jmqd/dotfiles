@@ -192,6 +192,8 @@ async function projects(page, size) {
   const dashWhere = `${size.width}x${size.height} project dashboard`;
   await page.locator("#projects-grid-view .project-tile").first().click();
   await page.locator("#projects-dash-view .project-dash-columns").waitFor();
+  await page.locator("#projects-dash-view .project-primary-cta").waitFor();
+  await page.locator("#projects-dash-view .project-health-bar").waitFor();
   await checkNoPageScroll(page, dashWhere);
   await shoot(page, "project-dashboard", size);
   checkErrors(dashWhere);

@@ -36,8 +36,11 @@ const PROJECT_NAME_CHARS: usize = 70;
 const PROJECT_SUMMARY_CHARS: usize = 480;
 const PROJECT_NEXT_STEP_CHARS: usize = 140;
 const DASHBOARD_OVERVIEW_CHARS: usize = 1800;
+const DASHBOARD_NEXT_ACTION_CHARS: usize = 200;
 const DASHBOARD_POINT_CHARS: usize = 240;
 const DASHBOARD_POINTS_MAX: usize = 8;
+const DASHBOARD_RISK_CHARS: usize = 220;
+const DASHBOARD_RISKS_MAX: usize = 5;
 const DASHBOARD_DIAGRAMS_MAX: usize = 3;
 const DASHBOARD_DIAGRAM_TITLE_CHARS: usize = 80;
 const DASHBOARD_DIAGRAM_CAPTION_CHARS: usize = 180;
@@ -962,6 +965,13 @@ pub struct ProjectDashboardSession<'a> {
     pub repository: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub activity: &'a str,
+    pub dirty_files: usize,
+    pub commits_ahead: u32,
+    pub commits_behind: u32,
+    pub review_blocks: u32,
+    pub review_minutes: u32,
+    pub leverage_flags: u32,
+    pub last_stop_reason: Option<&'a str>,
     pub summary: Option<&'a str>,
     pub recent_prompts: &'a [String],
     pub objects: Vec<&'a str>,
@@ -985,9 +995,12 @@ pub struct ProjectDashboardPr<'a> {
 pub struct ProjectDashboardInput<'a> {
     pub name: &'a str,
     pub summary: Option<&'a str>,
+    pub phase: &'a str,
+    pub phase_reason: Option<&'a str>,
     pub repositories: &'a [String],
     pub sessions: Vec<ProjectDashboardSession<'a>>,
     pub prs: Vec<ProjectDashboardPr<'a>>,
+    pub merged_prs: Vec<&'a str>,
     pub other_objects: Vec<&'a str>,
     pub overlaps: Vec<String>,
 }
@@ -1002,13 +1015,18 @@ pub struct ProjectDiagram {
     pub content: String,
 }
 
-/// The LLM-generated overview, status points, and diagrams for one project.
+/// The LLM-generated overview, status points, next action, risks, and diagrams
+/// for one project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDashboardBrief {
     pub overview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub status_points: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risks_or_missed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagrams: Vec<ProjectDiagram>,
 }
@@ -1022,8 +1040,13 @@ pub fn project_dashboard_prompt(input: &ProjectDashboardInput<'_>) -> String {
          15 seconds. No fluff, no buzzwords, and never invent facts not grounded in the data.\n\
          - `overview`: 1 or 2 short plain paragraphs explaining what this project builds or fixes, \
          why it matters, and how its PRs and sessions fit together.\n\
+         - `nextAction`: 1 short concrete sentence naming the single best next step for the \
+         developer right now (or `null` if simply waiting on an active agent or external review).\n\
          - `statusPoints`: 2 to 5 crisp concrete bullets saying what is working, blocked, failing \
-         CI, waiting on review, or needs to happen next.\n\
+         CI, waiting on review, or ready to close.\n\
+         - `risksOrMissed`: 0 to 4 concrete warnings about anything that looks dropped, left \
+         uncommitted/unpushed/unreviewed, stopped abnormally, or easy to overlook (use `[]` if \
+         nothing looks missed).\n\
          - `diagrams`: 0 to 2 compact ASCII or Unicode box-drawing diagrams that genuinely make \
          this project easier to understand (architecture, data flow, PR stack, or state flow).\n\
            * Use plain monospace box characters (`+---+`, `|`, `-->`, `┌───┐`, `│`, `──▶`).\n\
@@ -1031,12 +1054,18 @@ pub fn project_dashboard_prompt(input: &ProjectDashboardInput<'_>) -> String {
            * Label boxes with real names, modules, branches, or PR numbers from the data.\n\
            * Omit diagrams (`[]`) if the project is too simple for a diagram to help.\n\n\
          Reply with one JSON object and nothing else:\n\
-         {\"overview\": \"<1-2 short paragraphs>\", \"statusPoints\": [\"<bullet>\"], \
+         {\"overview\": \"<1-2 short paragraphs>\", \"nextAction\": \"<1 short sentence or null>\", \
+         \"statusPoints\": [\"<bullet>\"], \"risksOrMissed\": [\"<concrete warning>\"], \
          \"diagrams\": [{\"title\": \"<short title>\", \"caption\": \"<optional 1-line note>\", \
          \"content\": \"<multiline ASCII diagram>\"}]}\n\n",
     );
 
     text.push_str(&format!("Project: {}\n", input.name));
+
+    match input.phase_reason {
+        Some(reason) => text.push_str(&format!("Current status: {} ({reason})\n", input.phase)),
+        None => text.push_str(&format!("Current status: {}\n", input.phase)),
+    }
 
     if let Some(summary) = input.summary {
         text.push_str(&format!("Compiled summary: {summary}\n"));
@@ -1046,6 +1075,13 @@ pub fn project_dashboard_prompt(input: &ProjectDashboardInput<'_>) -> String {
         text.push_str(&format!(
             "Repositories: {}\n",
             input.repositories.join(", ")
+        ));
+    }
+
+    if !input.merged_prs.is_empty() {
+        text.push_str(&format!(
+            "Merged/closed PRs linked: {}\n",
+            input.merged_prs.join("; ")
         ));
     }
 
@@ -1107,6 +1143,36 @@ pub fn project_dashboard_prompt(input: &ProjectDashboardInput<'_>) -> String {
                 text.push_str(&format!(" on {branch}"));
             }
 
+            if session.dirty_files > 0 {
+                text.push_str(&format!(" | {} uncommitted files", session.dirty_files));
+            }
+
+            if session.commits_ahead > 0 {
+                text.push_str(&format!(" | {} commits ahead", session.commits_ahead));
+            }
+
+            if session.commits_behind > 0 {
+                text.push_str(&format!(" | {} commits behind", session.commits_behind));
+            }
+
+            if session.review_blocks > 0 {
+                text.push_str(&format!(
+                    " | {} review blocks (~{}m)",
+                    session.review_blocks, session.review_minutes
+                ));
+            }
+
+            if session.leverage_flags > 0 {
+                text.push_str(&format!(
+                    " | {} review decisions open",
+                    session.leverage_flags
+                ));
+            }
+
+            if let Some(stop) = session.last_stop_reason {
+                text.push_str(&format!(" | stopped abnormally: {stop}"));
+            }
+
             text.push('\n');
 
             if let Some(summary) = session.summary {
@@ -1162,18 +1228,34 @@ pub fn project_dashboard(reply: &str) -> Option<ProjectDashboardBrief> {
     struct Reply {
         overview: String,
         #[serde(default)]
+        next_action: Option<String>,
+        #[serde(default)]
         status_points: Vec<String>,
+        #[serde(default)]
+        risks_or_missed: Vec<String>,
         #[serde(default)]
         diagrams: Vec<RawDiagram>,
     }
     let reply: Reply = extract_json(reply)?;
     let overview = clip(stated(&reply.overview)?, DASHBOARD_OVERVIEW_CHARS);
+    let next_action = reply
+        .next_action
+        .as_deref()
+        .and_then(stated)
+        .map(|s| clip(s, DASHBOARD_NEXT_ACTION_CHARS));
     let status_points: Vec<String> = reply
         .status_points
         .iter()
         .filter_map(|p| stated(p))
         .map(|p| clip(p, DASHBOARD_POINT_CHARS))
         .take(DASHBOARD_POINTS_MAX)
+        .collect();
+    let risks_or_missed: Vec<String> = reply
+        .risks_or_missed
+        .iter()
+        .filter_map(|r| stated(r))
+        .map(|r| clip(r, DASHBOARD_RISK_CHARS))
+        .take(DASHBOARD_RISKS_MAX)
         .collect();
     let diagrams: Vec<ProjectDiagram> = reply
         .diagrams
@@ -1201,7 +1283,9 @@ pub fn project_dashboard(reply: &str) -> Option<ProjectDashboardBrief> {
 
     Some(ProjectDashboardBrief {
         overview,
+        next_action,
         status_points,
+        risks_or_missed,
         diagrams,
     })
 }
@@ -1551,7 +1635,9 @@ mod tests {
         let raw = r#"```json
 {
   "overview": "Rewrites WAL lock recovery so moved worktrees stay held.\n\nTwo sessions drive PR #12 and its tests.",
+  "nextAction": "Fix the lease fixture failure on PR #12.",
   "statusPoints": ["PR #12 open, CI failing on lease fixture", "  ", "Session s1 waiting for approval"],
+  "risksOrMissed": ["2 uncommitted files left in the worktree", " "],
   "diagrams": [
     {"title": "Lease flow", "caption": "How worktree moves resolve locks", "content": "+------+     +------+\n| Host | --> | Lock |\n+------+     +------+"},
     {"title": "Empty", "content": "   \n  "}
@@ -1561,11 +1647,19 @@ mod tests {
         let parsed = project_dashboard(raw).unwrap();
         assert!(parsed.overview.contains("Rewrites WAL lock recovery"));
         assert_eq!(
+            parsed.next_action.as_deref(),
+            Some("Fix the lease fixture failure on PR #12.")
+        );
+        assert_eq!(
             parsed.status_points,
             vec![
                 "PR #12 open, CI failing on lease fixture",
                 "Session s1 waiting for approval"
             ]
+        );
+        assert_eq!(
+            parsed.risks_or_missed,
+            vec!["2 uncommitted files left in the worktree"]
         );
         assert_eq!(parsed.diagrams.len(), 1);
         assert_eq!(parsed.diagrams[0].title, "Lease flow");

@@ -11382,13 +11382,22 @@ function projectDashboardStamp(project, graph) {
     project.id,
     project.name,
     project.summary ?? null,
+    project.phase ?? null,
+    project.phaseReason ?? null,
+    project.dirtyFiles ?? 0,
+    project.commitsAhead ?? 0,
+    project.reviewBlocks ?? 0,
+    project.leverageFlags ?? 0,
+    project.mergedPrs ?? [],
     (project.sessions ?? []).map((sid) => {
       const s = sessionsById.get(sid);
-      return s ? [s.id, s.title, s.activity, s.branch, s.shortSummary, s.summary?.text] : [sid];
+      return s
+        ? [s.id, s.title, s.activity, s.branch, s.lastStopReason ?? null, s.shortSummary, s.summary?.text]
+        : [sid];
     }),
     (project.prs ?? []).map((pid) => {
       const o = objectsById.get(pid);
-      return o ? [o.id, o.label, o.state, o.ciState, o.reviewDecision, o.unresolvedThreads] : [pid];
+      return o ? [o.id, o.label, o.state, o.ciState, o.reviewDecision, o.mergeState ?? null, o.unresolvedThreads] : [pid];
     }),
   ]);
 }
@@ -12037,19 +12046,194 @@ function renderProjectDiagramCard(diagram) {
   );
 }
 
+function prReadyToMerge(pr) {
+  return (
+    pr &&
+    pr.state === "open" &&
+    pr.ciState === "success" &&
+    pr.reviewDecision === "approved" &&
+    (pr.unresolvedThreads ?? 0) === 0 &&
+    !["dirty", "behind", "blocked"].includes(pr.mergeState ?? "")
+  );
+}
+
+function projectPrimaryAction(project, graph, ctx) {
+  const { memberSessions, memberPrs, projectOverlaps, reviewSession, flagSession, dirtyWorktree, closableAcp } = ctx;
+  const permSessions = new Set((graph.pendingPermissions ?? []).map((p) => p.session));
+  const waiting = memberSessions.find(
+    (s) => s.activity === "waitingOnUser" || permSessions.has(s.id),
+  );
+  if (waiting) {
+    return {
+      label: "Answer waiting session",
+      title: `Jump to waiting session “${waiting.title}”`,
+      tone: "primary",
+      run: () => {
+        state.slot.tab = "chat";
+        openTarget({ type: "session", id: waiting.id, scope: "live" });
+      },
+    };
+  }
+  const highOverlap = projectOverlaps.find((ov) => ov.severity === "high");
+  if (highOverlap) {
+    return {
+      label: "Resolve overlap…",
+      title: "Consolidate or resolve overlapping sessions",
+      tone: "primary",
+      run: () => openConsolidateSheet(highOverlap.sessions),
+    };
+  }
+  if ((project.leverageFlags ?? 0) > 0 && flagSession) {
+    return {
+      label: `Answer ${plural(project.leverageFlags, "review decision")}`,
+      title: `Open ${flagSession.title} on its Review tab`,
+      tone: "primary",
+      run: () => {
+        state.slot.tab = "review";
+        openTarget({ type: "session", id: flagSession.id, scope: "live" });
+      },
+    };
+  }
+  const hasWorking = memberSessions.some((s) => s.activity === "working");
+  const brokenPr = !hasWorking
+    ? memberPrs.find(
+        (pr) =>
+          pr.ciState === "failure" ||
+          pr.reviewDecision === "changesRequested" ||
+          pr.mergeState === "dirty" ||
+          (pr.unresolvedThreads ?? 0) > 0,
+      )
+    : null;
+  if (brokenPr) {
+    const tag = shortPrTag(brokenPr);
+    const touching = memberSessions.find((s) =>
+      (s.objects ?? []).some((e) => e.object === brokenPr.id),
+    );
+    if (touching) {
+      return {
+        label: `Fix ${tag} in session`,
+        title: `Open session “${touching.title}” to address ${brokenPr.label}`,
+        tone: "primary",
+        run: () => {
+          state.slot.tab = "chat";
+          openTarget({ type: "session", id: touching.id, scope: "live" });
+        },
+      };
+    }
+    return {
+      label: `Fix ${tag} in new session`,
+      title: `Start a local session linked to ${brokenPr.label}`,
+      tone: "primary",
+      run: () => drivePrInSession(brokenPr, graph),
+    };
+  }
+  const readyPr = memberPrs.find(prReadyToMerge);
+  if (readyPr) {
+    const tag = shortPrTag(readyPr);
+    return {
+      label: readyPr.url ? `Open ${tag} to merge ↗` : `Inspect ${tag}`,
+      title: readyPr.label,
+      tone: "primary",
+      run: () => {
+        if (readyPr.url) openExternalUrl(readyPr.url);
+        else openTarget({ type: "object", id: readyPr.id, scope: "live" });
+      },
+    };
+  }
+  if ((project.reviewBlocks ?? 0) > 0 && reviewSession) {
+    const mins = (project.reviewMinutes ?? 0) > 0 ? ` (~${project.reviewMinutes}m)` : "";
+    return {
+      label: `Review ${plural(project.reviewBlocks, "block")}${mins}`,
+      title: `Open ${reviewSession.title} on its Review tab`,
+      tone: "primary",
+      run: () => {
+        state.slot.tab = "review";
+        openTarget({ type: "session", id: reviewSession.id, scope: "live" });
+      },
+    };
+  }
+  const aborted = memberSessions.find((s) => s.activity !== "working" && s.lastStopReason);
+  if (aborted) {
+    return {
+      label: `Inspect stopped session`,
+      title: `Open “${aborted.title}” (stopped: ${aborted.lastStopReason})`,
+      tone: "primary",
+      run: () => {
+        state.slot.tab = "chat";
+        openTarget({ type: "session", id: aborted.id, scope: "live" });
+      },
+    };
+  }
+  if (dirtyWorktree && memberPrs.length === 0) {
+    return {
+      label: "Inspect dirty worktree",
+      title: `Open worktree diff for ${dirtyWorktree.folder}`,
+      tone: "primary",
+      run: () => openTarget({ type: "worktree", id: dirtyWorktree.id, scope: "live" }),
+    };
+  }
+  if ((project.phase ?? "inFlight") === "likelyDone" && closableAcp.length > 0) {
+    return {
+      label:
+        closableAcp.length === 1
+          ? "Close finished session"
+          : `Close ${closableAcp.length} finished sessions`,
+      title: "Close clean finished ACP-hosted sessions in this project",
+      tone: "primary",
+      run: () => void closeCatchUpSessions(closableAcp),
+    };
+  }
+  return null;
+}
+
 function renderProjectDashboard(container, project, graph) {
   const sessionsById = new Map((graph.sessions ?? []).map((s) => [s.id, s]));
   const objectsById = new Map((graph.objects ?? []).map((o) => [o.id, o]));
   const memberSessions = (project.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
   const memberPrs = (project.prs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
+  const mergedPrs = (project.mergedPrs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
   const relatedObjects = (project.objects ?? []).map((id) => objectsById.get(id)).filter(Boolean);
   const sessionSet = new Set(memberSessions.map((s) => s.id));
   const projectOverlaps = (graph.overlaps ?? []).filter(
-    (ov) => sessionSet.has(ov.sessions[0]) && sessionSet.has(ov.sessions[1]),
+    (ov) => sessionSet.has(ov.sessions[0]) || sessionSet.has(ov.sessions[1]),
   );
   const projectArtifacts = (graph.artifacts ?? []).filter((art) =>
     (art.sessions ?? []).some((sid) => sessionSet.has(sid)),
   );
+  const reviewBySession = new Map((graph.reviewQueue ?? []).map((e) => [e.session, e]));
+  const flagSession =
+    memberSessions.find((s) => {
+      const r = reviewBySession.get(s.id)?.reading;
+      return r?.state === "ready" && (r.open ?? 0) > 0;
+    }) ?? null;
+  const reviewSession =
+    flagSession ??
+    memberSessions.find((s) => {
+      const b = reviewBySession.get(s.id)?.blocks;
+      return b?.state === "counted" && (b.pending ?? 0) > 0;
+    }) ??
+    memberSessions.find((s) => reviewBySession.has(s.id)) ??
+    null;
+  const dirtyWorktree =
+    memberSessions
+      .map((s) => s.worktree)
+      .filter(Boolean)
+      .find((wt) => (wt.dirtyCount ?? 0) > 0 || (wt.ahead ?? 0) > 0 || (wt.behind ?? 0) > 0) ?? null;
+  const stoppedSession =
+    memberSessions.find((s) => s.activity !== "working" && s.lastStopReason) ?? null;
+  const closableAcp =
+    (project.dirtyFiles ?? 0) === 0 && (project.commitsAhead ?? 0) === 0
+      ? memberSessions.filter((s) => s.controlMode === "acpHosted").map((s) => s.id)
+      : [];
+  const primaryAction = projectPrimaryAction(project, graph, {
+    memberSessions,
+    memberPrs,
+    projectOverlaps,
+    reviewSession,
+    flagSession,
+    dirtyWorktree,
+    closableAcp,
+  });
 
   const stamp = projectDashboardStamp(project, graph);
   const modelOff = state.configLoaded && !state.projectModel;
@@ -12072,6 +12256,7 @@ function renderProjectDashboard(container, project, graph) {
     dash?.dashboard ?? null,
     projectOverlaps.map(overlapId),
     projectArtifacts.map((a) => a.id),
+    primaryAction?.label ?? null,
     focusGraphSignature(graph, focusUri, preLayout),
     state.graphDepth,
     state.graphIncludeMentioned,
@@ -12088,6 +12273,21 @@ function renderProjectDashboard(container, project, graph) {
   const modelLabel = shortModelName(dash?.model ?? state.projectModel);
 
   const heroNodes = [];
+  const nextGuidance =
+    (dash?.state === "ready" ? dash.dashboard?.nextAction : null) ??
+    project.nextStep ??
+    null;
+  if (nextGuidance) {
+    const pm = projectPhaseMeta(project.phase ?? "inFlight");
+    heroNodes.push(
+      el(
+        "div",
+        { class: `project-dash-next phase-${pm.cls}` },
+        el("strong", {}, "Next: "),
+        el("span", {}, mdInlineNodes(parseInline(nextGuidance))),
+      ),
+    );
+  }
   if (dash?.state === "ready" && dash.dashboard) {
     heroNodes.push(el("div", { class: "project-dash-overview" }, renderMarkdown(dash.dashboard.overview)));
     if ((dash.dashboard.statusPoints?.length ?? 0) > 0) {
@@ -12096,6 +12296,20 @@ function renderProjectDashboard(container, project, graph) {
           "ul",
           { class: "project-status-list" },
           dash.dashboard.statusPoints.map((point) => el("li", {}, mdInlineNodes(parseInline(point)))),
+        ),
+      );
+    }
+    if ((dash.dashboard.risksOrMissed?.length ?? 0) > 0) {
+      heroNodes.push(
+        el(
+          "div",
+          { class: "project-dash-risks" },
+          el("div", { class: "project-dash-risks-title" }, "Watch out / potentially missed"),
+          el(
+            "ul",
+            { class: "project-status-list" },
+            dash.dashboard.risksOrMissed.map((item) => el("li", {}, mdInlineNodes(parseInline(item)))),
+          ),
         ),
       );
     }
@@ -12144,6 +12358,114 @@ function renderProjectDashboard(container, project, graph) {
     }
   }
 
+  const healthItems = [];
+  if (dirtyWorktree || (project.dirtyFiles ?? 0) > 0 || (project.commitsAhead ?? 0) > 0 || (project.commitsBehind ?? 0) > 0) {
+    const wtParts = [
+      (project.dirtyFiles ?? 0) > 0 && plural(project.dirtyFiles, "dirty file"),
+      (project.commitsAhead ?? 0) > 0 && `↑${project.commitsAhead}`,
+      (project.commitsBehind ?? 0) > 0 && `↓${project.commitsBehind}`,
+    ].filter(Boolean);
+    healthItems.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: `health-pill${(project.dirtyFiles ?? 0) > 0 ? " is-warn" : ""}`,
+          "data-health-kind": "worktree",
+          title: dirtyWorktree ? `Open worktree diff for ${dirtyWorktree.folder}` : "Worktree status",
+          onclick: () => {
+            if (dirtyWorktree) openTarget({ type: "worktree", id: dirtyWorktree.id, scope: "live" });
+          },
+        },
+        el("span", { class: "health-label" }, "Worktree"),
+        el("span", { class: "mono" }, wtParts.join(" · ")),
+      ),
+    );
+  }
+  if ((project.reviewBlocks ?? 0) > 0 || (project.leverageFlags ?? 0) > 0) {
+    const revParts = [
+      (project.reviewBlocks ?? 0) > 0 &&
+        `${plural(project.reviewBlocks, "block")}${(project.reviewMinutes ?? 0) > 0 ? ` (~${project.reviewMinutes}m)` : ""}`,
+      (project.leverageFlags ?? 0) > 0 && plural(project.leverageFlags, "open decision"),
+    ].filter(Boolean);
+    healthItems.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: `health-pill${(project.leverageFlags ?? 0) > 0 ? " is-warn" : " is-ok"}`,
+          "data-health-kind": "review",
+          title: reviewSession ? `Open ${reviewSession.title} on its Review tab` : "Review status",
+          onclick: () => {
+            if (!reviewSession) return;
+            state.slot.tab = "review";
+            openTarget({ type: "session", id: reviewSession.id, scope: "live" });
+          },
+        },
+        el("span", { class: "health-label" }, "Review"),
+        el("span", {}, revParts.join(" · ")),
+      ),
+    );
+  }
+  if (stoppedSession) {
+    healthItems.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "health-pill is-warn",
+          "data-health-kind": "stopped",
+          title: `Open stopped session “${stoppedSession.title}”`,
+          onclick: () => {
+            state.slot.tab = "chat";
+            openTarget({ type: "session", id: stoppedSession.id, scope: "live" });
+          },
+        },
+        el("span", { class: "health-label" }, "Stopped"),
+        el("span", {}, `${stoppedSession.lastStopReason} · ${stoppedSession.title}`),
+      ),
+    );
+  }
+  if (mergedPrs.length > 0) {
+    const cleanTree = (project.dirtyFiles ?? 0) === 0 && (project.commitsAhead ?? 0) === 0;
+    healthItems.push(
+      el(
+        "div",
+        { class: "health-shipped-group", "data-health-kind": "merged" },
+        el("span", { class: "health-label" }, "Shipped"),
+        ...mergedPrs.map((pr) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "chip",
+              title: pr.label,
+              onclick: () => openTarget({ type: "object", id: pr.id, scope: "live" }),
+            },
+            el("span", { class: "label mono" }, `✓ ${shortPrTag(pr)} ${pr.state === "closed" ? "closed" : "merged"}`),
+          ),
+        ),
+        memberSessions.length > 0 &&
+          el(
+            "span",
+            { class: cleanTree ? "catchup-safe" : "catchup-unsafe" },
+            cleanTree ? "clean tree" : "uncommitted work",
+          ),
+        (project.phase ?? "inFlight") === "likelyDone" &&
+          closableAcp.length > 0 &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () => void closeCatchUpSessions(closableAcp),
+            },
+            closableAcp.length === 1 ? "Close finished" : `Close ${closableAcp.length} finished`,
+          ),
+      ),
+    );
+  }
+
   const diagrams = dash?.state === "ready" ? (dash.dashboard?.diagrams ?? []) : [];
 
   fill(
@@ -12167,6 +12489,17 @@ function renderProjectDashboard(container, project, graph) {
         el(
           "div",
           { class: "project-dash-actions" },
+          primaryAction &&
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn primary project-primary-cta",
+                title: primaryAction.title,
+                onclick: () => primaryAction.run(),
+              },
+              primaryAction.label,
+            ),
           !modelOff &&
             el(
               "button",
@@ -12183,7 +12516,7 @@ function renderProjectDashboard(container, project, graph) {
             "button",
             {
               type: "button",
-              class: "btn primary",
+              class: primaryAction ? "btn" : "btn primary",
               title: "Start a new session linked to this project",
               onclick: () =>
                 newSession({
@@ -12225,6 +12558,12 @@ function renderProjectDashboard(container, project, graph) {
         ...(project.repositories ?? []).map((repo) => el("span", { class: "grey-pill mono" }, repo)),
       ),
     ),
+    healthItems.length > 0 &&
+      el(
+        "section",
+        { class: "project-health-bar", "aria-label": "Code and review health" },
+        healthItems,
+      ),
     heroNodes.length > 0 && el("section", { class: "project-dash-hero", "aria-label": "Project summary" }, heroNodes),
     diagrams.length > 0 &&
       el(

@@ -1101,8 +1101,28 @@ offers three unforced choices:
      opening a project dashboard lazily fetches `GET /api/projects/{id}/dashboard`
      (single-flight deduplicated and cached in memory + Turso `model_replies`
      under a content digest, with `POST /api/projects/{id}/dashboard/refresh`
-     to regenerate), rendering a concise developer overview, status bullets,
-     and compact copyable ASCII/Unicode diagrams alongside the clickable links.
+     to regenerate), rendering a concise developer overview, `nextAction`,
+     status bullets, `risksOrMissed` callouts, and compact copyable
+     ASCII/Unicode diagrams alongside the clickable links.
+   - **Operational status buckets, Catch-Up panel & Dashboard health/CTA**:
+     - Every project carries a deterministic operational `ProjectPhase`
+       (`needsYou`, `readyToShip`, `stalled`, `likelyDone`, `inFlight`),
+       `phaseReason`, `nextStep`, `mergedPrs`, worktree dirty/ahead/behind
+       rollups, and trueflow/leverage review counts. Model hints in
+       `project-compile-v2` refine ambiguous clean idle projects without
+       ever overriding trusted safety checks (dirty files, unpushed commits,
+       open PRs, active work, or unreviewed blocks).
+     - The Projects grid shows status filter pills and a collapsible
+       three-column **Now & Catch-Up** panel (`Graph.catchUp`: Unblock &
+       Quick Wins, Ready to Close Out with clean-tree safety checks and
+       one-click ACP close-out, and Things Missed) backed by persistent
+       `triage_states` dismissals (`catchup:*`).
+     - Each Project Dashboard surfaces a deterministic **Primary Next Action
+       CTA** (answer waiting session, resolve overlap, answer flagged review
+       decisions, fix failing PR, open green PR to merge, review trueflow
+       blocks, inspect dirty worktree, or close finished ACP sessions) and a
+       clickable **Code & Review Health strip** linking straight to worktree
+       diffs, session Review tabs, and shipped/merged PR close-out actions.
 
 ### Upstream: submitting input from an extension
 

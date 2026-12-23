@@ -2441,6 +2441,75 @@ button.grey-pill:focus-visible,
   flex-wrap: wrap;
   gap: 6px;
 }
+.project-health-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.health-pill:hover { border-color: var(--accent); background: var(--surface-alt); }
+.health-pill.is-warn { border-color: var(--warn); color: var(--warn-text); }
+.health-pill.is-ok { border-color: var(--ok); color: var(--ok-text); }
+.health-label {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+.health-shipped-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--done);
+  background: var(--surface);
+  font-size: 12px;
+}
+.project-dash-next {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border-left: 3px solid var(--accent);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--fg);
+}
+.project-dash-next.phase-bad { border-left-color: var(--bad); }
+.project-dash-next.phase-ok { border-left-color: var(--ok); }
+.project-dash-next.phase-warn { border-left-color: var(--warn); }
+.project-dash-next.phase-done { border-left-color: var(--done); }
+.project-dash-risks {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--warn);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.project-dash-risks-title {
+  font-size: 11.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--warn-text);
+}
 .project-dash-hero {
   background: var(--surface);
   border: 1px solid var(--border);
