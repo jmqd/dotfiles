@@ -74,6 +74,16 @@ stdenvNoCC.mkDerivation {
       }
   '';
 
+  doInstallCheck = stdenvNoCC.hostPlatform.isDarwin;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    # Team Q6L2SF6YDW is Anthropic PBC. A valid signature from anyone else must fail.
+    /usr/bin/codesign --verify --strict \
+      -R='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"' \
+      "$out/bin/.claude-wrapped"
+    runHook postInstallCheck
+  '';
+
   meta = {
     description = "Agentic coding tool that lives in your terminal (manually pinned ahead of nixpkgs)";
     homepage = "https://github.com/anthropics/claude-code";

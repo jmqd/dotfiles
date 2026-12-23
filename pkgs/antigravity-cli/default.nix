@@ -47,6 +47,17 @@ stdenvNoCC.mkDerivation {
 
   nativeInstallCheckInputs = [ versionCheckHook ];
   doInstallCheck = true;
+  installCheckPhase = ''
+    ${lib.optionalString stdenvNoCC.hostPlatform.isDarwin ''
+      # Verify Apple's signature before preInstallCheck executes versionCheckHook.
+      # Team EQHXZ8M8AV is Google LLC. A valid signature from anyone else must fail.
+      /usr/bin/codesign --verify --strict \
+        -R='anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"' \
+        "$out/bin/agy"
+    ''}
+    runHook preInstallCheck
+    runHook postInstallCheck
+  '';
 
   meta = {
     description = "Google's Antigravity terminal agent client (manually pinned ahead of nixpkgs)";

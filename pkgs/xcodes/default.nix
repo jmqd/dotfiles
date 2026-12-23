@@ -43,12 +43,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   nativeInstallCheckInputs = [ versionCheckHook ];
   versionCheckProgramArg = "version";
   installCheckPhase = ''
-    runHook preInstallCheck
+    # Verify Apple's signature before preInstallCheck executes versionCheckHook.
     # Team ZU6GR6B2FY signs xcodes releases. A valid signature from anyone
     # else must fail.
     /usr/bin/codesign --verify --strict \
       -R='anchor apple generic and certificate leaf[subject.OU] = "ZU6GR6B2FY"' \
       $out/bin/xcodes
+    runHook preInstallCheck
     runHook postInstallCheck
   '';
 
