@@ -847,6 +847,7 @@ mod tests {
             unread: false,
             liveness: Liveness::Live,
             activity: Activity::Idle,
+            last_stop_reason: None,
             tty: None,
             subagents: 0,
             created: Some("2026-12-05T00:00:00Z".into()),

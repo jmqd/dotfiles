@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::engine::ProjectPhase;
 use crate::object::{EdgeKind, LABEL_MAX, ellipsize, hex};
 use crate::run::run;
 use crate::transcript::clip;
@@ -33,6 +34,7 @@ const SHORT_SUMMARY_CHARS: usize = 100;
 const SUMMARY_CHARS: usize = 600;
 const PROJECT_NAME_CHARS: usize = 70;
 const PROJECT_SUMMARY_CHARS: usize = 480;
+const PROJECT_NEXT_STEP_CHARS: usize = 140;
 const DASHBOARD_OVERVIEW_CHARS: usize = 1800;
 const DASHBOARD_POINT_CHARS: usize = 240;
 const DASHBOARD_POINTS_MAX: usize = 8;
@@ -593,6 +595,13 @@ pub struct ProjectSessionInput<'a> {
     pub repository: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub activity: &'a str,
+    pub dirty_files: usize,
+    pub commits_ahead: u32,
+    pub last_stop_reason: Option<&'a str>,
+    pub review_blocks: u32,
+    pub leverage_flags: u32,
+    /// Labels of merged or closed PRs linked by this session.
+    pub merged_prs: Vec<&'a str>,
     /// Aliases of included open PRs (`p1`, `p2`, ...) linked by this session.
     pub pr_aliases: Vec<String>,
     /// Labels of other strongly linked non-PR objects.
@@ -630,8 +639,28 @@ pub struct CompiledProject {
     pub same_as: Option<usize>,
     pub name: String,
     pub summary: String,
+    pub status: Option<ProjectPhase>,
+    pub next_step: Option<String>,
     pub sessions: Vec<usize>,
     pub prs: Vec<usize>,
+}
+
+fn parse_project_phase(raw: &str) -> Option<ProjectPhase> {
+    let normalized: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    match normalized.as_str() {
+        "needsyou" => Some(ProjectPhase::NeedsYou),
+        "readytoship" => Some(ProjectPhase::ReadyToShip),
+        "stalled" => Some(ProjectPhase::Stalled),
+        "likelydone" => Some(ProjectPhase::LikelyDone),
+        "inflight" => Some(ProjectPhase::InFlight),
+        _ => None,
+    }
 }
 
 pub fn project_compile_prompt(
@@ -653,13 +682,21 @@ pub fn project_compile_prompt(
          category prefixes like `OMP:` or `UI:`).\n\
          - Write `summary` as a 2 to 3 sentence simple, grug-brained developer explanation: \
          plain concrete words saying what problem this solves or what it builds, and where it \
-         stands right now (WIP, CI failing, waiting on review, ready). No corporate jargon or \
-         filler.\n\
+         stands right now (WIP, CI failing, waiting on review, ready, or looks finished). No \
+         corporate jargon or filler.\n\
+         - Set `status` to one of: `\"needsYou\"`, `\"readyToShip\"`, `\"stalled\"`, \
+         `\"likelyDone\"`, or `\"inFlight\"`. Use `\"likelyDone\"` only when the work looks \
+         finished (e.g. merged PR, answered question, or finished task with clean tree) and the \
+         user can close the session.\n\
+         - Set `nextStep` to one crisp concrete imperative action (at most 12 words, e.g. \
+         `\"Fix failing test on #12\"`, `\"Merge #18\"`, `\"Close idle session\"`, or `null` \
+         if simply waiting on a running agent or external review).\n\
          - If a project clearly continues one of the previous projects listed below, set \
          `sameAs` to its key (like `\"g1\"`) and keep its title stable unless the scope changed.\n\n\
          Reply with one JSON object and nothing else:\n\
          {\"projects\": [{\"sameAs\": \"g1\", \"title\": \"<short clear title>\", \
-         \"summary\": \"<2-3 simple sentences>\", \"sessions\": [\"s1\"], \"prs\": [\"p1\"]}]}\n\
+         \"summary\": \"<2-3 simple sentences>\", \"status\": \"inFlight\", \
+         \"nextStep\": \"<short next action or null>\", \"sessions\": [\"s1\"], \"prs\": [\"p1\"]}]}\n\
          (`sameAs` may be null or omitted for a new project.)\n\n";
 
     let mut footer = String::new();
@@ -719,6 +756,30 @@ pub fn project_compile_prompt(
 
             if let Some(branch) = session.branch {
                 line.push_str(&format!(" | branch {branch}"));
+            }
+
+            if session.dirty_files > 0 {
+                line.push_str(&format!(" | dirty {}", session.dirty_files));
+            }
+
+            if session.commits_ahead > 0 {
+                line.push_str(&format!(" | ahead {}", session.commits_ahead));
+            }
+
+            if let Some(stop) = session.last_stop_reason {
+                line.push_str(&format!(" | stopped:{stop}"));
+            }
+
+            if session.review_blocks > 0 {
+                line.push_str(&format!(" | review {} blocks", session.review_blocks));
+            }
+
+            if session.leverage_flags > 0 {
+                line.push_str(&format!(" | {} flags", session.leverage_flags));
+            }
+
+            if !session.merged_prs.is_empty() {
+                line.push_str(&format!(" | merged {}", session.merged_prs.join("; ")));
             }
 
             if !session.pr_aliases.is_empty() {
@@ -818,6 +879,10 @@ pub fn compiled_projects(
         title: String,
         summary: String,
         #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        next_step: Option<String>,
+        #[serde(default)]
         sessions: Vec<String>,
         #[serde(default)]
         prs: Vec<String>,
@@ -871,10 +936,18 @@ pub fn compiled_projects(
             .and_then(|n| n.parse::<usize>().ok())
             .and_then(|n| n.checked_sub(1))
             .filter(|i| *i < prev_count && seen_prev.insert(*i));
+        let status = group.status.as_deref().and_then(parse_project_phase);
+        let next_step = group
+            .next_step
+            .as_deref()
+            .and_then(stated)
+            .map(|s| clip(s, PROJECT_NEXT_STEP_CHARS));
         projects.push(CompiledProject {
             same_as,
             name,
             summary,
+            status,
+            next_step,
             sessions,
             prs,
         });
@@ -1405,7 +1478,7 @@ mod tests {
         assert_eq!(
             compiled_projects(
                 &reply(
-                    r#"[{"sameAs": "g1", "title": "OMP: Lease recovery", "summary": "Fixes leases after moving worktrees. PR #12 is open.", "sessions": ["s3", "s1"], "prs": ["p1"]}, {"title": "Solo PR", "summary": "Small docs cleanup.", "prs": ["p2"]}]"#
+                    r#"[{"sameAs": "g1", "title": "OMP: Lease recovery", "summary": "Fixes leases after moving worktrees. PR #12 is open.", "status": "needsYou", "nextStep": "Fix failing test on #12", "sessions": ["s3", "s1"], "prs": ["p1"]}, {"title": "Solo PR", "summary": "Small docs cleanup.", "status": "bogusStatus", "sessions": [], "prs": ["p2"]}]"#
                 ),
                 3,
                 2,
@@ -1416,6 +1489,8 @@ mod tests {
                     same_as: Some(0),
                     name: "Lease recovery".into(),
                     summary: "Fixes leases after moving worktrees. PR #12 is open.".into(),
+                    status: Some(ProjectPhase::NeedsYou),
+                    next_step: Some("Fix failing test on #12".into()),
                     sessions: vec![0, 2],
                     prs: vec![0],
                 },
@@ -1423,6 +1498,8 @@ mod tests {
                     same_as: None,
                     name: "Solo PR".into(),
                     summary: "Small docs cleanup.".into(),
+                    status: None,
+                    next_step: None,
                     sessions: vec![],
                     prs: vec![1],
                 },
@@ -1451,7 +1528,7 @@ mod tests {
         assert_eq!(
             compiled_projects(
                 &reply(
-                    r#"[{"title": "A", "summary": "First.", "sessions": ["s1", "s2"], "prs": ["p1"]}, {"title": "B", "summary": "Dup.", "sessions": ["s2"], "prs": ["p1"]}]"#
+                    r#"[{"title": "A", "summary": "First.", "status": "likely_done", "sessions": ["s1", "s2"], "prs": ["p1"]}, {"title": "B", "summary": "Dup.", "sessions": ["s2"], "prs": ["p1"]}]"#
                 ),
                 2,
                 1,
@@ -1461,6 +1538,8 @@ mod tests {
                 same_as: None,
                 name: "A".into(),
                 summary: "First.".into(),
+                status: Some(ProjectPhase::LikelyDone),
+                next_step: None,
                 sessions: vec![0, 1],
                 prs: vec![0],
             }])

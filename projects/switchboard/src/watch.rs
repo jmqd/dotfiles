@@ -1186,6 +1186,7 @@ mod tests {
             unread: false,
             liveness: crate::engine::Liveness::Live,
             activity,
+            last_stop_reason: None,
             tty: None,
             subagents: 0,
             created: None,

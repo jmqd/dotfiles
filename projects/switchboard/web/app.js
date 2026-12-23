@@ -224,6 +224,7 @@ const state = {
   home: { query: "", scopes: [], hits: [], index: 0 },
   projectModel: null,
   activeProjectId: null,
+  projectsPhase: "all", // "all" | "needsYou" | "readyToShip" | "stalled" | "likelyDone" | "inFlight"
   projectsFilter: "",
   projectPointId: null,
   projectsRefreshing: false,
@@ -10307,8 +10308,9 @@ document.addEventListener("keydown", (e) => {
       document.activeElement.blur();
     } else if (state.view === "projects" && state.activeProjectId) {
       showProjectsView();
-    } else if (state.view === "projects" && state.projectsFilter) {
+    } else if (state.view === "projects" && (state.projectsFilter || state.projectsPhase !== "all")) {
       state.projectsFilter = "";
+      state.projectsPhase = "all";
       projectsFilterBox?.set("");
       renderProjectsView();
     } else if (
@@ -11472,17 +11474,37 @@ async function recompileProjects() {
   }
 }
 
+const PROJECT_PHASES = [
+  { id: "needsYou", label: "Needs you", cls: "bad" },
+  { id: "readyToShip", label: "Ready to ship", cls: "ok" },
+  { id: "stalled", label: "Stalled", cls: "warn" },
+  { id: "likelyDone", label: "Likely done", cls: "done" },
+  { id: "inFlight", label: "In flight", cls: "neutral" },
+];
+
+function projectPhaseMeta(phase) {
+  return PROJECT_PHASES.find((p) => p.id === phase) ?? PROJECT_PHASES[PROJECT_PHASES.length - 1];
+}
+
 function filteredProjects(graph) {
   const projects = graph?.projects ?? [];
+  const phaseFiltered =
+    state.projectsPhase && state.projectsPhase !== "all"
+      ? projects.filter((p) => (p.phase ?? "inFlight") === state.projectsPhase)
+      : projects;
   const q = state.projectsFilter.trim().toLowerCase();
-  if (!q) return projects;
+  if (!q) return phaseFiltered;
   const tokens = q.split(/\s+/).filter(Boolean);
   const sessionsById = new Map((graph?.sessions ?? []).map((s) => [s.id, s]));
   const objectsById = new Map((graph?.objects ?? []).map((o) => [o.id, o]));
-  return projects.filter((p) => {
+  return phaseFiltered.filter((p) => {
+    const phaseInfo = projectPhaseMeta(p.phase);
     const parts = [
       p.name,
       p.summary ?? "",
+      phaseInfo.label,
+      p.phaseReason ?? "",
+      p.nextStep ?? "",
       ...(p.repositories ?? []),
       ...(p.sessions ?? []).map((sid) => {
         const s = sessionsById.get(sid);
@@ -11492,6 +11514,7 @@ function filteredProjects(graph) {
         const o = objectsById.get(pid);
         return o ? `${o.label} ${o.headBranch ?? ""}` : pid;
       }),
+      ...(p.mergedPrs ?? []).map((pid) => objectsById.get(pid)?.label ?? pid),
     ];
     const hay = parts.join(" ").toLowerCase();
     return tokens.every((t) => hay.includes(t));
@@ -11534,10 +11557,13 @@ function showProjectsView() {
 function renderProjectTile(project, sessionsById, objectsById, isPoint) {
   const memberSessions = (project.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
   const memberPrs = (project.prs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
+  const mergedPrs = (project.mergedPrs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
   const waiting = memberSessions.filter((s) => s.activity === "waitingOnUser").length;
   const working = memberSessions.filter((s) => s.activity === "working").length;
   const failingCi = memberPrs.filter((o) => o.ciState === "failure").length;
   const changesReq = memberPrs.filter((o) => o.reviewDecision === "changesRequested").length;
+  const phase = project.phase ?? "inFlight";
+  const phaseMeta = projectPhaseMeta(phase);
 
   const fallbackCounts = [
     memberSessions.length > 0 && plural(memberSessions.length, "live session"),
@@ -11548,13 +11574,39 @@ function renderProjectTile(project, sessionsById, objectsById, isPoint) {
     (fallbackCounts.length > 0
       ? `${fallbackCounts.join(" and ")}.`
       : "No active sessions or pull requests yet.");
+  const nextLine = project.nextStep ?? project.phaseReason ?? null;
+  const hygienePills = [
+    mergedPrs.length > 0 &&
+      el(
+        "span",
+        { class: "grey-pill project-pill-merged" },
+        mergedPrs.length === 1
+          ? `✓ ${shortPrTag(mergedPrs[0])} ${mergedPrs[0].state === "closed" ? "closed" : "merged"}`
+          : `✓ ${mergedPrs.length} merged`,
+      ),
+    (project.dirtyFiles ?? 0) > 0 &&
+      el("span", { class: "grey-pill project-pill-warn mono" }, `${project.dirtyFiles} dirty`),
+    (project.commitsAhead ?? 0) > 0 &&
+      el("span", { class: "grey-pill mono" }, `↑${project.commitsAhead}`),
+    (project.commitsBehind ?? 0) > 0 &&
+      el("span", { class: "grey-pill mono" }, `↓${project.commitsBehind}`),
+    (project.reviewBlocks ?? 0) > 0 &&
+      el(
+        "span",
+        { class: "grey-pill" },
+        `${plural(project.reviewBlocks, "block")}${project.reviewMinutes > 0 ? ` · ~${project.reviewMinutes}m` : ""}`,
+      ),
+    (project.leverageFlags ?? 0) > 0 &&
+      el("span", { class: "badge warn" }, plural(project.leverageFlags, "flag")),
+  ].filter(Boolean);
 
   return el(
     "article",
     clickableCardProps(
       {
-        class: `project-tile${isPoint ? " is-point" : ""}`,
+        class: `project-tile phase-${phase}${isPoint ? " is-point" : ""}`,
         "data-project-id": project.id,
+        "data-project-phase": phase,
       },
       () => {
         state.projectPointId = project.id;
@@ -11568,27 +11620,36 @@ function renderProjectTile(project, sessionsById, objectsById, isPoint) {
       el(
         "div",
         { class: "project-tile-badges" },
-        project.attention > 0 &&
-          el("span", { class: `badge ${failingCi > 0 || changesReq > 0 ? "bad" : "warn"}` }, `${project.attention} need you`),
+        el(
+          "span",
+          { class: `phase-pill phase-${phaseMeta.cls}`, title: project.phaseReason ?? phaseMeta.label },
+          phaseMeta.label,
+        ),
         project.durable && el("span", { class: "grey-pill" }, "pinned"),
       ),
     ),
     el("p", { class: "project-tile-summary" }, summaryText),
-    memberPrs.length > 0 &&
+    nextLine &&
+      el(
+        "div",
+        { class: `project-tile-next phase-${phaseMeta.cls}` },
+        el("span", { class: "project-next-arrow", "aria-hidden": "true" }, "→"),
+        el("span", {}, nextLine),
+      ),
+    (memberPrs.length > 0 || hygienePills.length > 0) &&
       el(
         "div",
         { class: "project-tile-chips" },
-        memberPrs.slice(0, 4).map((pr) => {
-          const shortMatch = /^#(\d+)\b/.exec(pr.label ?? "");
-          const label = shortMatch ? `#${shortMatch[1]}` : pr.label;
-          return el(
+        memberPrs.slice(0, 4).map((pr) =>
+          el(
             "span",
             { class: "chip", title: pr.label },
             el("span", { class: `dot sm ${objectDotClass(pr)}` }),
-            el("span", { class: "label mono" }, label),
-          );
-        }),
+            el("span", { class: "label mono" }, shortPrTag(pr)),
+          ),
+        ),
         memberPrs.length > 4 && el("span", { class: "grey-pill" }, `+${memberPrs.length - 4}`),
+        hygienePills,
       ),
     el(
       "div",
@@ -11620,6 +11681,11 @@ function renderProjectTile(project, sessionsById, objectsById, isPoint) {
         el("span", { class: "project-tile-repos mono", title: project.repositories.join(", ") }, project.repositories.join(" · ")),
     ),
   );
+}
+
+function shortPrTag(pr) {
+  const shortMatch = /^#(\d+)\b/.exec(pr.label ?? "");
+  return shortMatch ? `#${shortMatch[1]}` : pr.label;
 }
 
 function renderProjectPrCard(pr, project, graph, sessionsById) {
@@ -11898,7 +11964,14 @@ function renderProjectDashboard(container, project, graph) {
         "div",
         { class: "project-dash-title-row" },
         el("h2", { "data-entity": focusUri }, project.name),
-        project.attention > 0 && el("span", { class: "badge warn" }, `${project.attention} need attention`),
+        (() => {
+          const pm = projectPhaseMeta(project.phase ?? "inFlight");
+          return el(
+            "span",
+            { class: `phase-pill phase-${pm.cls}`, title: project.phaseReason ?? pm.label },
+            pm.label,
+          );
+        })(),
         project.durable && el("span", { class: "grey-pill" }, "pinned"),
         project.inferred && el("span", { class: "grey-pill" }, "model compiled"),
         el("span", { class: "grey-pill" }, plural(memberPrs.length, "open PR")),
@@ -12072,6 +12145,48 @@ function renderProjectsView() {
     refreshBtn.hidden = state.configLoaded && !state.projectModel;
   }
 
+  const phaseBar = $("projects-phase-bar");
+  if (phaseBar) {
+    const counts = new Map();
+    for (const p of projects) {
+      const ph = p.phase ?? "inFlight";
+      counts.set(ph, (counts.get(ph) ?? 0) + 1);
+    }
+    const pills = [
+      { id: "all", label: "All", cls: "neutral", count: projects.length },
+      ...PROJECT_PHASES.map((ph) => ({ ...ph, count: counts.get(ph.id) ?? 0 })).filter(
+        (ph) => ph.count > 0 || state.projectsPhase === ph.id,
+      ),
+    ];
+    const phaseSig = JSON.stringify([state.projectsPhase, pills.map((p) => [p.id, p.count])]);
+    if (phaseBar.dataset.sig !== phaseSig) {
+      phaseBar.dataset.sig = phaseSig;
+      phaseBar.hidden = projects.length === 0;
+      fill(
+        phaseBar,
+        pills.map((pill) => {
+          const active = state.projectsPhase === pill.id;
+          return el(
+            "button",
+            {
+              type: "button",
+              role: "tab",
+              class: `phase-filter-pill phase-${pill.cls}${active ? " is-active" : ""}`,
+              "aria-selected": active ? "true" : "false",
+              "data-phase-filter": pill.id,
+              onclick: () => {
+                state.projectsPhase = pill.id;
+                renderProjectsView();
+              },
+            },
+            el("span", {}, pill.label),
+            el("span", { class: "phase-filter-count" }, String(pill.count)),
+          );
+        }),
+      );
+    }
+  }
+
   const visible = filteredProjects(graph);
   if (visible.length > 0 && !visible.some((p) => p.id === state.projectPointId)) {
     state.projectPointId = visible[0].id;
@@ -12081,23 +12196,41 @@ function renderProjectsView() {
 
   const sig = JSON.stringify([
     graph.version,
+    state.projectsPhase,
     state.projectsFilter,
     state.projectPointId,
-    visible.map((p) => [p.id, p.name, p.summary, p.attention, p.sessions, p.prs, p.repositories]),
+    visible.map((p) => [
+      p.id,
+      p.name,
+      p.summary,
+      p.phase,
+      p.phaseReason,
+      p.nextStep,
+      p.attention,
+      p.dirtyFiles,
+      p.commitsAhead,
+      p.commitsBehind,
+      p.reviewBlocks,
+      p.reviewMinutes,
+      p.leverageFlags,
+      p.mergedPrs,
+      p.sessions,
+      p.prs,
+      p.repositories,
+    ]),
   ]);
   if (body.dataset.sig === sig) return;
   body.dataset.sig = sig;
 
   if (visible.length === 0) {
+    const emptyMsg = state.projectsFilter.trim()
+      ? `No projects match “${state.projectsFilter.trim()}”.`
+      : state.projectsPhase !== "all"
+        ? `No projects in “${projectPhaseMeta(state.projectsPhase).label}”.`
+        : "No open sessions or pull requests to group into projects right now.";
     fill(
       body,
-      el(
-        "p",
-        { class: "muted" },
-        state.projectsFilter.trim()
-          ? `No projects match “${state.projectsFilter.trim()}”.`
-          : "No open sessions or pull requests to group into projects right now.",
-      ),
+      el("p", { class: "muted" }, emptyMsg),
     );
     return;
   }

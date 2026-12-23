@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::acp::{self, AcpHub};
@@ -27,7 +27,8 @@ use crate::store::{
     StoredResolution, TriageDisposition, TriageRecord, WorkstreamStatus,
 };
 use crate::think::{
-    Ask, Inference, Linked, ModelSlot, Narration, PasteFacts, build_project_view, often_named,
+    Ask, Inference, Linked, ModelSlot, Narration, PasteFacts, ProjectContext, ProjectMeta,
+    build_project_view, often_named,
 };
 use crate::transcript::{Context, Facts, Header, LastEvent, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
@@ -248,6 +249,10 @@ pub struct SessionView {
     pub unread: bool,
     pub liveness: Liveness,
     pub activity: Activity,
+    /// Last assistant stop reason when the turn did not end normally (e.g.
+    /// `"aborted"` or `"error"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stop_reason: Option<String>,
     pub tty: Option<String>,
     pub subagents: usize,
     pub created: Option<String>,
@@ -303,6 +308,10 @@ pub enum InferredField {
 }
 
 fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
@@ -456,6 +465,18 @@ pub struct SightingRef {
     pub sighting: Sighting,
 }
 
+/// Operational status bucket of a project, ordered from most urgent to calmest
+/// so project views surface blockers, quick wins, and finishable work first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectPhase {
+    NeedsYou,
+    ReadyToShip,
+    Stalled,
+    LikelyDone,
+    InFlight,
+}
+
 /// A compiled or durable project unifying related live sessions and open PRs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -468,13 +489,32 @@ pub struct ProjectView {
     pub hue: Option<String>,
     pub durable: bool,
     pub inferred: bool,
+    pub phase: ProjectPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     pub sessions: Vec<String>,
     pub prs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_prs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<String>,
     pub attention: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub review_blocks: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub review_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub leverage_flags: u32,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dirty_files: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub commits_ahead: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub commits_behind: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2619,6 +2659,20 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let reviews = self.reviews.published();
+        let review_queue = if thinking == LlmPolicy::Ask {
+            self.reviews.entries(&views)
+        } else {
+            Vec::new()
+        };
+        let now_ms = unix_millis(SystemTime::now());
+        let project_ctx = ProjectContext {
+            details: &details,
+            overlaps: &overlaps,
+            review_queue: &review_queue,
+            pending_permissions: &pending_permissions,
+            now_ms,
+        };
 
         // Build durable projects first, then compile all remaining live
         // sessions and eligible open PRs into a smaller set of projects.
@@ -2671,18 +2725,21 @@ impl Engine {
 
                 let summary = (!ws_summaries.is_empty()).then(|| ws_summaries.join(" "));
                 out.push(build_project_view(
-                    record.id.clone(),
-                    record.name.clone(),
-                    summary,
-                    record.hue.clone(),
-                    true,
-                    false,
+                    ProjectMeta {
+                        id: record.id.clone(),
+                        name: record.name.clone(),
+                        summary,
+                        hue: record.hue.clone(),
+                        durable: true,
+                        inferred: false,
+                        status_hint: None,
+                        llm_next_step: None,
+                        created_at: Some(record.created_at),
+                        updated_at: Some(record.updated_at),
+                    },
                     &member_sessions,
                     &member_prs,
-                    &details,
-                    &pending_permissions,
-                    Some(record.created_at),
-                    Some(record.updated_at),
+                    &project_ctx,
                 ));
             }
 
@@ -2724,10 +2781,9 @@ impl Engine {
             let (compiled, pending) = self.compile_projects(
                 &eligible_sessions,
                 &eligible_prs,
-                &details,
                 &all_shown_overlaps,
+                &project_ctx,
                 narrations_pending,
-                &pending_permissions,
             );
 
             if eligible_sessions.is_empty() && eligible_prs.is_empty() {
@@ -2925,9 +2981,9 @@ impl Engine {
                 (
                     !p.durable,
                     if p.durable {
-                        0usize
+                        ProjectPhase::NeedsYou
                     } else {
-                        usize::from(p.attention == 0)
+                        p.phase
                     },
                     if p.durable {
                         0usize
@@ -3150,12 +3206,6 @@ impl Engine {
             (ws, self.watch_events.iter().take(30).cloned().collect())
         } else {
             (Vec::new(), Vec::new())
-        };
-        let reviews = self.reviews.published();
-        let review_queue = if thinking == LlmPolicy::Ask {
-            self.reviews.entries(&views)
-        } else {
-            Vec::new()
         };
         let inbox = if thinking == LlmPolicy::Ask {
             build_inbox(
@@ -4214,6 +4264,18 @@ impl Engine {
             Some((false, false)) if facts.tail.last == LastEvent::Nothing => Activity::Idle,
             _ => activity(session.liveness, &facts.tail),
         };
+        let last_stop_reason = match &facts.tail.last {
+            LastEvent::Assistant { stop_reason }
+                if !stop_reason.is_empty()
+                    && stop_reason != "stop"
+                    && stop_reason != "toolUse"
+                    && stop_reason != "end_turn" =>
+            {
+                Some(stop_reason.clone())
+            }
+            _ => None,
+        };
+
         SessionView {
             resume_command: harness.resume_command(&id),
             id,
@@ -4240,6 +4302,7 @@ impl Engine {
             unread: false,
             liveness: session.liveness,
             activity: derived_activity,
+            last_stop_reason,
             tty,
             subagents: parts.subagents,
             created: session.head.header.created.clone(),
@@ -5351,6 +5414,18 @@ fn build_graph_edges(
             });
         }
 
+        for pr_id in &proj.merged_prs {
+            push(GraphEdge {
+                from: format!("object:{pr_id}"),
+                to: proj_uri.clone(),
+                kind: RelationKind::BelongsTo,
+                main: false,
+                weight: 3,
+                label: Some("shipped in project".into()),
+                manual: false,
+            });
+        }
+
         for oid in &proj.objects {
             push(GraphEdge {
                 from: format!("object:{oid}"),
@@ -5772,6 +5847,7 @@ mod tests {
             unread: false,
             liveness: Liveness::Live,
             activity: Activity::Working,
+            last_stop_reason: None,
             tty: None,
             subagents: 0,
             created: None,

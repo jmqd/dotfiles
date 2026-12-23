@@ -765,6 +765,7 @@ function buildIndexDom(doc: FakeDocument): void {
             mk("button", { type: "button", id: "btn-projects-refresh", class: "btn" }, "Recompile"),
           ),
         ),
+        mk("div", { id: "projects-phase-bar", class: "projects-phase-bar", role: "tablist" }),
         mk("div", { id: "projects-grid-body" }),
       ),
       mk("div", { id: "projects-dash-view", class: "projects-shell", hidden: true }),
@@ -3136,4 +3137,131 @@ test("Projects tile page opens from Home, filters tiles, loads lazy Project Dash
   assert.equal(app.getState().view, "projects");
   assert.equal(app.getState().activeProjectId, null);
   assert.equal(app.doc.getElementById("projects-grid-view")!.hidden, false);
+});
+
+test("projects phase filter pills narrow tiles and show next-step & hygiene metadata", async () => {
+  const graph = {
+    version: 1,
+    generatedAt: 1_700_000_000_000,
+    leaseError: null,
+    historyCount: 0,
+    historyDays: 7,
+    projects: [
+      {
+        id: "p-red",
+        name: "Lease recovery",
+        summary: "Fixes lease locks.",
+        durable: false,
+        inferred: true,
+        phase: "needsYou",
+        phaseReason: "CI failing on #12",
+        nextStep: "Fix lease timeout test on #12",
+        sessions: ["s1"],
+        prs: ["pr-12"],
+        objects: [],
+        repositories: ["acme/turso"],
+        attention: 1,
+      },
+      {
+        id: "p-done",
+        name: "Docs refresh",
+        summary: "Updated CLI docs.",
+        durable: false,
+        inferred: true,
+        phase: "likelyDone",
+        phaseReason: "#7 merged · clean tree",
+        nextStep: "Close finished session",
+        sessions: ["s2"],
+        prs: [],
+        mergedPrs: ["pr-7"],
+        objects: [],
+        repositories: ["acme/turso"],
+        attention: 0,
+      },
+    ],
+    workstreams: [],
+    overlaps: [],
+    inbox: [],
+    worktrees: [],
+    artifacts: [],
+    watches: [],
+    watchEvents: [],
+    reviewQueue: [],
+    reviewSeq: 0,
+    sessions: [
+      {
+        id: "s1",
+        harness: "omp",
+        root: "omp",
+        controlMode: "acpHosted",
+        cwd: "/w/a",
+        folder: "~/w/a",
+        repository: "acme/turso",
+        branch: "feat/lease",
+        title: "Fix leases",
+        titleOrigin: "omp",
+        liveness: "live",
+        activity: "idle",
+        subagents: 0,
+        modified: 20,
+        unsupported: false,
+        objects: [],
+        related: [],
+      },
+      {
+        id: "s2",
+        harness: "omp",
+        root: "omp",
+        controlMode: "acpHosted",
+        cwd: "/w/b",
+        folder: "~/w/b",
+        repository: "acme/turso",
+        branch: "docs/cli",
+        title: "Docs cleanup",
+        titleOrigin: "omp",
+        liveness: "live",
+        activity: "idle",
+        subagents: 0,
+        modified: 10,
+        unsupported: false,
+        objects: [],
+        related: [],
+      },
+    ],
+    objects: [
+      { id: "pr-12", kind: "pullRequest", label: "#12 Lease locks", state: "open", ciState: "failure", authored: true, inferred: false },
+      { id: "pr-7", kind: "pullRequest", label: "#7 CLI docs", state: "merged", authored: true, inferred: false },
+    ],
+    edges: [],
+  };
+
+  const app = await bootApp({
+    fetchImpl: async (url: string) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({ projectModel: "anthropic/claude-sonnet-5-6:low" }) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => graph };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  vm.runInContext("showProjectsView()", app.page);
+  assert.equal(app.doc.querySelectorAll(".project-tile").length, 2);
+  const pills = app.doc.querySelectorAll("#projects-phase-bar .phase-filter-pill");
+  assert.deepEqual(
+    pills.map((b) => b.dataset.phaseFilter),
+    ["all", "needsYou", "likelyDone"],
+  );
+  assert.match(app.doc.getElementById("projects-grid-body")!.textContent, /Fix lease timeout test on #12/);
+  assert.match(app.doc.getElementById("projects-grid-body")!.textContent, /#7 merged/);
+
+  // Clicking Likely done narrows to only the finished project.
+  pills.find((b) => b.dataset.phaseFilter === "likelyDone")!.click();
+  const visible = app.doc.querySelectorAll(".project-tile");
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].dataset.projectId, "p-done");
+
+  // Pressing Esc resets the phase filter back to All.
+  app.fireKey(app.doc.body, "Escape");
+  assert.equal(app.getState().projectsPhase, "all");
+  assert.equal(app.doc.querySelectorAll(".project-tile").length, 2);
 });

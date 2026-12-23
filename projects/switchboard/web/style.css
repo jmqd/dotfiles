@@ -2098,6 +2098,60 @@ button.grey-pill:focus-visible,
   min-width: 160px;
 }
 .projects-filter-bar > .textbox { flex: 1; }
+.projects-phase-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.phase-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg-soft);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.phase-filter-pill:hover { border-color: var(--border-strong); background: var(--surface-alt); }
+.phase-filter-pill.is-active {
+  border-color: var(--accent);
+  background: var(--active-bg);
+  color: var(--accent);
+}
+.phase-filter-pill.phase-bad.is-active { border-color: var(--bad); color: var(--bad-text); background: var(--surface); }
+.phase-filter-pill.phase-ok.is-active { border-color: var(--ok); color: var(--ok-text); background: var(--surface); }
+.phase-filter-pill.phase-warn.is-active { border-color: var(--warn); color: var(--warn-text); background: var(--surface); }
+.phase-filter-pill.phase-done.is-active { border-color: var(--done); color: var(--done); background: var(--surface); }
+.phase-filter-count {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  color: var(--muted);
+}
+.phase-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--pill-bg);
+  color: var(--fg-soft);
+  white-space: nowrap;
+}
+.phase-pill.phase-bad { border-color: var(--bad); color: var(--bad-text); background: transparent; }
+.phase-pill.phase-ok { border-color: var(--ok); color: var(--ok-text); background: transparent; }
+.phase-pill.phase-warn { border-color: var(--warn); color: var(--warn-text); background: transparent; }
+.phase-pill.phase-done { border-color: var(--done); color: var(--done); background: transparent; }
 .projects-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
@@ -2115,6 +2169,29 @@ button.grey-pill:focus-visible,
   transition: border-color 120ms ease, box-shadow 120ms ease;
   min-width: 0;
 }
+.project-tile.phase-needsYou { border-left: 3px solid var(--bad); }
+.project-tile.phase-readyToShip { border-left: 3px solid var(--ok); }
+.project-tile.phase-stalled { border-left: 3px solid var(--warn); }
+.project-tile.phase-likelyDone { border-left: 3px solid var(--done); }
+.project-tile-next {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--surface-alt);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--fg-soft);
+  overflow-wrap: anywhere;
+}
+.project-tile-next.phase-bad { color: var(--bad-text); }
+.project-tile-next.phase-ok { color: var(--ok-text); }
+.project-tile-next.phase-warn { color: var(--warn-text); }
+.project-tile-next.phase-done { color: var(--done); }
+.project-next-arrow { font-weight: 700; flex: none; }
+.project-pill-merged { color: var(--done); border: 1px solid var(--done); background: transparent; }
+.project-pill-warn { color: var(--warn-text); }
 .project-tile:hover,
 .project-tile:focus-visible {
   border-color: var(--accent);

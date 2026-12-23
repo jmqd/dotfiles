@@ -9202,3 +9202,197 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     let _ = server.wait_for(|_| world.asked("project-compile") > before_compile);
     assert_eq!(world.asked("project-compile"), before_compile + 1);
 }
+
+#[test]
+fn projects_expose_operational_phases_next_steps_and_merged_pr_rollups() {
+    let world = World::new();
+    let repo_done = world.path("repo-done");
+    let repo_dirty = world.path("repo-dirty");
+    fs::create_dir_all(&repo_done).unwrap();
+    fs::create_dir_all(&repo_dirty).unwrap();
+
+    let clean_status = [
+        "# branch.oid 1111111111111111111111111111111111111111",
+        "# branch.head feat/docs",
+        "# branch.ab +0 -0",
+        "",
+    ]
+    .join("\0");
+    let dirty_status = [
+        "# branch.oid 2222222222222222222222222222222222222222",
+        "# branch.head feat/cache",
+        "# branch.ab +0 -0",
+        "1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb README.md",
+        "",
+    ]
+    .join("\0");
+    fs::write(world.path("status-clean"), clean_status).unwrap();
+    fs::write(world.path("status-dirty"), dirty_status).unwrap();
+    let git_script = format!(
+        "#!/bin/sh\n\
+         dir=\"\"\n\
+         if [ \"$1\" = \"-C\" ]; then dir=\"$2\"; fi\n\
+         case \"$*\" in\n\
+           *--show-toplevel*) printf '%s\\n' \"$dir\" ;;\n\
+           *--porcelain=v2*)\n\
+             case \"$dir\" in\n\
+               *repo-dirty*) exec cat '{}' ;;\n\
+               *) exec cat '{}' ;;\n\
+             esac ;;\n\
+           *worktree\\ list*) exit 0 ;;\n\
+           *rev-parse*) printf 'main\\n' ;;\n\
+           *) printf 'https://github.com/acme/turso.git\\n' ;;\n\
+         esac\n",
+        world.path("status-dirty").display(),
+        world.path("status-clean").display(),
+    );
+    world.program("git", &git_script);
+    world.program(
+        "gh",
+        &format!(
+            "#!/bin/sh\nexec cat '{}'\n",
+            world.path("gh.json").display()
+        ),
+    );
+
+    // Lexicographical ID order maps s1_done -> s1, s2_dirty -> s2, s3_wait ->
+    // s3.
+    world.session_with_header(
+        "s1_done",
+        "Docs update",
+        json!({ "cwd": repo_done }),
+        &[
+            user("u1", "Check PR https://github.com/acme/turso/pull/7"),
+            calls(
+                "t0",
+                "c0",
+                "bash",
+                json!({"command": "gh pr view https://github.com/acme/turso/pull/7"}),
+            ),
+            result("r0", "c0", "bash", "state: MERGED"),
+            says("a1", "Docs PR #7 is merged."),
+        ],
+    );
+    world.session_with_header(
+        "s2_dirty",
+        "Cache prototype",
+        json!({ "cwd": repo_dirty }),
+        &[
+            user("u1", "Draft cache eviction"),
+            says("a1", "Left draft changes in README."),
+        ],
+    );
+    world.session_with_header(
+        "s3_wait",
+        "Need decision",
+        json!({ "cwd": repo_done }),
+        &[
+            user("u1", "Migrate storage"),
+            calls("t1", "c1", "ask", json!({"question": "Proceed?"})),
+        ],
+    );
+    world.hold(&["s1_done", "s2_dirty", "s3_wait"]);
+    world.github(json!({
+        "data": {
+            "r0": {
+                "t7": {
+                    "__typename": "PullRequest",
+                    "number": 7,
+                    "title": "CLI docs",
+                    "bodyText": "Updates CLI reference",
+                    "prState": "MERGED",
+                    "isDraft": false,
+                    "url": "https://github.com/acme/turso/pull/7",
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "updatedAt": "2026-12-02T00:00:00Z",
+                    "headRefName": "feat/docs",
+                    "baseRefName": "main",
+                    "repository": { "nameWithOwner": "acme/turso" },
+                    "author": { "login": "jmq" }
+                }
+            },
+            "authored": {
+                "nodes": [
+                    {
+                        "__typename": "PullRequest",
+                        "number": 9,
+                        "title": "Green PR",
+                        "bodyText": "Ready to merge",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/turso/pull/9",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-02T00:00:00Z",
+                        "headRefName": "feat/green",
+                        "baseRefName": "main",
+                        "reviewDecision": "APPROVED",
+                        "mergeStateStatus": "CLEAN",
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "statusCheckRollup": { "state": "SUCCESS" }
+                                }
+                            }]
+                        },
+                        "repository": { "nameWithOwner": "acme/turso" },
+                        "author": { "login": "jmq" }
+                    }
+                ]
+            },
+            "reviewRequested": { "nodes": [] }
+        }
+    }));
+
+    // The model deliberately marks the dirty session `likelyDone` to verify the
+    // trusted classifier overrides it to `stalled`.
+    world.model(
+        "project-compile",
+        r#"{"projects": [
+            {"title": "Merged Docs", "summary": "Docs PR #7 landed.", "status": "likelyDone", "nextStep": "Close idle session", "sessions": ["s1"], "prs": []},
+            {"title": "Dirty Cache", "summary": "Cache WIP.", "status": "likelyDone", "nextStep": "Close session", "sessions": ["s2"], "prs": []},
+            {"title": "Storage Migration", "summary": "Waiting on user answer.", "status": "needsYou", "nextStep": "Answer storage question", "sessions": ["s3"], "prs": []},
+            {"title": "Green Ship", "summary": "Approved PR ready to land.", "status": "readyToShip", "nextStep": "Merge #9", "sessions": [], "prs": ["p1"]}
+        ]}"#,
+    );
+
+    let server = world.serve();
+    let graph = server.wait_for(|g| {
+        g["projects"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "Merged Docs"))
+    });
+    let projects = graph["projects"].as_array().unwrap();
+    let phases: Vec<(&str, &str)> = projects
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["phase"].as_str().unwrap()))
+        .collect();
+    // Operational urgency order: needsYou -> readyToShip -> stalled ->
+    // likelyDone.
+    assert_eq!(
+        phases,
+        vec![
+            ("Storage Migration", "needsYou"),
+            ("Green Ship", "readyToShip"),
+            ("Dirty Cache", "stalled"),
+            ("Merged Docs", "likelyDone"),
+        ]
+    );
+
+    let dirty = projects
+        .iter()
+        .find(|p| p["name"] == "Dirty Cache")
+        .unwrap();
+    assert_eq!(dirty["dirtyFiles"], 1);
+    assert_ne!(
+        dirty["nextStep"].as_str(),
+        Some("Close session"),
+        "LLM close-out hint must be overridden when tree is dirty"
+    );
+
+    let merged = projects
+        .iter()
+        .find(|p| p["name"] == "Merged Docs")
+        .unwrap();
+    assert_eq!(merged["mergedPrs"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["nextStep"], "Close idle session");
+}

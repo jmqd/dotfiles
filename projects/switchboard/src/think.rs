@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::acp;
 use crate::engine::{
     Activity, DiscoveredSession, Engine, LlmPolicy, MergedEdge, MergedSession, ObjectDetail,
-    ObjectKind, OverlapView, ProjectView, SessionView, SightingRef, StateView, Summary,
-    SummaryOrigin, TitleOrigin,
+    ObjectKind, OverlapView, ProjectPhase, ProjectView, SessionView, SightingRef, StateView,
+    Summary, SummaryOrigin, TitleOrigin,
 };
 use crate::github::{CiState, Resolution, ReviewDecision};
 use crate::harness::{self, HarnessKind};
@@ -24,8 +24,9 @@ use crate::llm::{
     self, CandidateObject, LlmRunner, PastedThread, PreviousProject, ProjectPrInput,
     ProjectSessionInput, SessionDigest, SessionObjects,
 };
-use crate::object::{EdgeKind, ObjectKey, hex};
-use crate::relate::{self, Reason};
+use crate::object::{EdgeKind, ObjectKey, ellipsize, hex};
+use crate::relate::{self, OverlapSeverity, Reason};
+use crate::review_queue::{self, Blocks, ReviewBadge};
 use crate::store::{self, ReplyMeta};
 use crate::transcript::{EvidenceError, Sighting, clip};
 
@@ -563,10 +564,9 @@ impl Engine {
         &mut self,
         sessions: &[&SessionView],
         prs: &[&ObjectDetail],
-        details: &BTreeMap<String, ObjectDetail>,
-        overlaps: &[OverlapView],
+        grouping_overlaps: &[OverlapView],
+        ctx: &ProjectContext<'_>,
         narrations_pending: bool,
-        pending_permissions: &[acp::PermissionView],
     ) -> (Vec<ProjectView>, bool) {
         if sessions.is_empty() && prs.is_empty() {
             return (Vec::new(), false);
@@ -579,7 +579,7 @@ impl Engine {
             .map(|m| self.cfg.project_model.as_deref().unwrap_or(m).to_owned())
         else {
             return (
-                fallback_projects(sessions, prs, details, overlaps, pending_permissions),
+                fallback_projects(sessions, prs, grouping_overlaps, ctx),
                 false,
             );
         };
@@ -591,12 +591,17 @@ impl Engine {
                 &self.last_compiled_projects,
                 sessions,
                 prs,
-                details,
-                overlaps,
-                pending_permissions,
+                grouping_overlaps,
+                ctx,
             );
             return (carried, true);
         }
+
+        let review_by_session: HashMap<&str, &review_queue::Entry> = ctx
+            .review_queue
+            .iter()
+            .map(|e| (e.session.as_str(), e))
+            .collect();
 
         let mut parts: Vec<String> = Vec::new();
         parts.push("sessions".to_owned());
@@ -614,11 +619,32 @@ impl Engine {
             );
             parts.push(s.repository.clone().unwrap_or_default());
             parts.push(s.branch.clone().unwrap_or_default());
+            let dirty_flag = s.worktree.as_ref().is_some_and(|wt| wt.dirty_count > 0);
+            let ahead_flag = s.worktree.as_ref().is_some_and(|wt| wt.ahead > 0);
+            let review_flag = review_by_session.get(s.id.as_str()).is_some_and(|entry| {
+                matches!(entry.work.blocks, Blocks::Counted { pending, .. } if pending > 0)
+                    || matches!(entry.reading, ReviewBadge::Ready { open, .. } if open > 0)
+            });
+            parts.push(format!(
+                "d{}a{}r{}s:{}",
+                u8::from(dirty_flag),
+                u8::from(ahead_flag),
+                u8::from(review_flag),
+                s.last_stop_reason.as_deref().unwrap_or(""),
+            ));
             parts.extend(
                 s.objects
                     .iter()
                     .filter(|e| e.kind >= EdgeKind::Viewed)
-                    .map(|e| e.object.clone()),
+                    .map(|e| {
+                        let state_tag = ctx
+                            .details
+                            .get(&e.object)
+                            .and_then(|d| state_words(d.view.state))
+                            .unwrap_or("");
+
+                        format!("{}:{state_tag}", e.object)
+                    }),
             );
             parts.push(String::new());
         }
@@ -646,7 +672,7 @@ impl Engine {
         }
 
         let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let key = llm::digest(&model, "project-compile-v1", &part_refs);
+        let key = llm::digest(&model, "project-compile-v2", &part_refs);
         self.uses_reply(&key);
 
         let session_pos: HashMap<&str, usize> = sessions
@@ -687,14 +713,14 @@ impl Engine {
                     llm::compiled_projects(reply, sessions.len(), prs.len(), prev_entries.len())
                 else {
                     return (
-                        fallback_projects(sessions, prs, details, overlaps, pending_permissions),
+                        fallback_projects(sessions, prs, grouping_overlaps, ctx),
                         false,
                     );
                 };
 
                 if compiled.is_empty() {
                     return (
-                        fallback_projects(sessions, prs, details, overlaps, pending_permissions),
+                        fallback_projects(sessions, prs, grouping_overlaps, ctx),
                         false,
                     );
                 }
@@ -755,18 +781,21 @@ impl Engine {
                     let member_prs: Vec<&ObjectDetail> =
                         group.prs.iter().map(|&i| prs[i]).collect();
                     out.push(build_project_view(
-                        id,
-                        group.name,
-                        Some(group.summary),
-                        None,
-                        false,
-                        true,
+                        ProjectMeta {
+                            id,
+                            name: group.name,
+                            summary: Some(group.summary),
+                            hue: None,
+                            durable: false,
+                            inferred: true,
+                            status_hint: group.status,
+                            llm_next_step: group.next_step,
+                            created_at: None,
+                            updated_at: None,
+                        },
                         &member_sessions,
                         &member_prs,
-                        details,
-                        pending_permissions,
-                        None,
-                        None,
+                        ctx,
                     ));
                 }
 
@@ -789,9 +818,8 @@ impl Engine {
                     out.extend(fallback_projects(
                         &leftover_sessions,
                         &leftover_prs,
-                        details,
-                        overlaps,
-                        pending_permissions,
+                        grouping_overlaps,
+                        ctx,
                     ));
                 }
 
@@ -804,6 +832,7 @@ impl Engine {
                     .enumerate()
                     .map(|(s_idx, s)| {
                         let mut pr_aliases = Vec::new();
+                        let mut merged_prs = Vec::new();
                         let mut other_objects = Vec::new();
 
                         for edge in &s.objects {
@@ -823,10 +852,34 @@ impl Engine {
                                 if !pr_sessions[p_idx].contains(&s_alias) {
                                     pr_sessions[p_idx].push(s_alias);
                                 }
-                            } else if let Some(detail) = details.get(&edge.object) {
-                                other_objects.push(detail.view.label.as_str());
+                            } else if let Some(detail) = ctx.details.get(&edge.object) {
+                                if detail.view.kind == ObjectKind::PullRequest
+                                    && matches!(
+                                        detail.view.state,
+                                        StateView::Merged | StateView::Closed
+                                    )
+                                {
+                                    merged_prs.push(detail.view.label.as_str());
+                                } else {
+                                    other_objects.push(detail.view.label.as_str());
+                                }
                             }
                         }
+
+                        let (review_blocks, leverage_flags) = review_by_session
+                            .get(s.id.as_str())
+                            .map_or((0, 0), |entry| {
+                                let blocks = match entry.work.blocks {
+                                    Blocks::Counted { pending, .. } => pending as u32,
+                                    Blocks::Unknown { .. } => 0,
+                                };
+                                let flags = match entry.reading {
+                                    ReviewBadge::Ready { open, .. } => open as u32,
+                                    _ => 0,
+                                };
+
+                                (blocks, flags)
+                            });
 
                         ProjectSessionInput {
                             title: &s.title,
@@ -838,6 +891,12 @@ impl Engine {
                             repository: s.repository.as_deref(),
                             branch: s.branch.as_deref(),
                             activity: activity_words(s.activity),
+                            dirty_files: s.worktree.as_ref().map_or(0, |wt| wt.dirty_count),
+                            commits_ahead: s.worktree.as_ref().map_or(0, |wt| wt.ahead),
+                            last_stop_reason: s.last_stop_reason.as_deref(),
+                            review_blocks,
+                            leverage_flags,
+                            merged_prs,
                             pr_aliases,
                             other_objects,
                         }
@@ -894,9 +953,8 @@ impl Engine {
                     &self.last_compiled_projects,
                     sessions,
                     prs,
-                    details,
-                    overlaps,
-                    pending_permissions,
+                    grouping_overlaps,
+                    ctx,
                 );
 
                 (carried, pending)
@@ -1189,29 +1247,430 @@ pub(crate) fn review_words(decision: Option<ReviewDecision>) -> Option<&'static 
     }
 }
 
+const STALL_IDLE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Snapshot-wide context shared across all projects assembled in one pass.
+pub(crate) struct ProjectContext<'a> {
+    pub(crate) details: &'a BTreeMap<String, ObjectDetail>,
+    /// Unmuted overlaps for operational attention & phase classification.
+    pub(crate) overlaps: &'a [OverlapView],
+    pub(crate) review_queue: &'a [review_queue::Entry],
+    pub(crate) pending_permissions: &'a [acp::PermissionView],
+    /// Current wall-clock time in unix milliseconds (passed explicitly so stall
+    /// thresholds stay deterministic in tests).
+    pub(crate) now_ms: u64,
+}
+
+/// Identifying metadata and optional model hints for one project view.
+pub(crate) struct ProjectMeta {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) summary: Option<String>,
+    pub(crate) hue: Option<String>,
+    pub(crate) durable: bool,
+    pub(crate) inferred: bool,
+    pub(crate) status_hint: Option<ProjectPhase>,
+    pub(crate) llm_next_step: Option<String>,
+    pub(crate) created_at: Option<i64>,
+    pub(crate) updated_at: Option<i64>,
+}
+
+fn short_pr_ref(pr: &ObjectDetail) -> String {
+    if let Some(num) = pr
+        .view
+        .label
+        .strip_prefix('#')
+        .and_then(|rest| rest.split_whitespace().next())
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("#{num}");
+    }
+
+    if let Some((_, num)) = pr.key.rsplit_once('#') {
+        return format!("#{num}");
+    }
+
+    pr.view.label.clone()
+}
+
+pub(crate) fn pr_is_ready_to_ship(pr: &ObjectDetail) -> bool {
+    pr.view.state == StateView::Open
+        && pr.view.ci_state == Some(CiState::Success)
+        && pr.view.review_decision == Some(ReviewDecision::Approved)
+        && pr.view.unresolved_threads == 0
+        && !matches!(
+            pr.view.merge_state.as_deref(),
+            Some("dirty" | "behind" | "blocked")
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_project_view(
-    id: String,
-    name: String,
-    summary: Option<String>,
-    hue: Option<String>,
-    durable: bool,
-    inferred: bool,
+fn classify_project_phase(
     sessions: &[&SessionView],
     prs: &[&ObjectDetail],
-    details: &BTreeMap<String, ObjectDetail>,
-    pending_permissions: &[acp::PermissionView],
-    created_at: Option<i64>,
-    updated_at: Option<i64>,
+    merged_prs: &[&ObjectDetail],
+    perm_sessions: &HashSet<&str>,
+    has_high_overlap: bool,
+    dirty_files: usize,
+    commits_ahead: u32,
+    review_blocks: u32,
+    review_minutes: u32,
+    leverage_flags: u32,
+    status_hint: Option<ProjectPhase>,
+    now_ms: u64,
+) -> (ProjectPhase, Option<String>, Option<String>) {
+    let waiting_sessions: Vec<&SessionView> = sessions
+        .iter()
+        .copied()
+        .filter(|s| s.activity == Activity::WaitingOnUser || perm_sessions.contains(s.id.as_str()))
+        .collect();
+    let working_count = sessions
+        .iter()
+        .filter(|s| s.activity == Activity::Working)
+        .count();
+    let has_working = working_count > 0;
+    let all_quiet = !sessions.is_empty()
+        && sessions.iter().all(|s| {
+            matches!(
+                s.activity,
+                Activity::Idle | Activity::Unknown | Activity::Interrupted | Activity::Closed
+            )
+        });
+    let aborted_session = sessions
+        .iter()
+        .copied()
+        .find(|s| s.activity != Activity::Working && s.last_stop_reason.is_some());
+
+    let failing_pr = prs
+        .iter()
+        .copied()
+        .find(|p| p.view.ci_state == Some(CiState::Failure));
+    let changes_req_pr = prs
+        .iter()
+        .copied()
+        .find(|p| p.view.review_decision == Some(ReviewDecision::ChangesRequested));
+    let conflict_pr = prs
+        .iter()
+        .copied()
+        .find(|p| p.view.merge_state.as_deref() == Some("dirty"));
+    let unresolved_pr = prs.iter().copied().find(|p| p.view.unresolved_threads > 0);
+    let ready_prs: Vec<&ObjectDetail> = prs
+        .iter()
+        .copied()
+        .filter(|p| pr_is_ready_to_ship(p))
+        .collect();
+
+    // 1. NeedsYou: blocked on human answer, critical collision, leverage flags,
+    // or an unworked broken/contested PR.
+    if let Some(waiter) = waiting_sessions.first() {
+        let n = waiting_sessions.len();
+        let reason = if n == 1 {
+            "1 session waiting on you".to_owned()
+        } else {
+            format!("{n} sessions waiting on you")
+        };
+        let next = format!("Answer waiting session “{}”", ellipsize(&waiter.title, 56));
+        return (ProjectPhase::NeedsYou, Some(reason), Some(next));
+    }
+
+    if has_high_overlap {
+        return (
+            ProjectPhase::NeedsYou,
+            Some("Critical session overlap".to_owned()),
+            Some("Resolve overlapping edits across sessions".to_owned()),
+        );
+    }
+
+    if leverage_flags > 0 {
+        let noun = if leverage_flags == 1 {
+            "decision"
+        } else {
+            "decisions"
+        };
+        return (
+            ProjectPhase::NeedsYou,
+            Some(format!("{leverage_flags} review {noun} to answer")),
+            Some(format!("Answer {leverage_flags} flagged {noun} in Review")),
+        );
+    }
+
+    if !has_working {
+        if let Some(pr) = failing_pr {
+            let tag = short_pr_ref(pr);
+            return (
+                ProjectPhase::NeedsYou,
+                Some(format!("CI failing on {tag}")),
+                Some(format!("Fix failing CI on {tag}")),
+            );
+        }
+
+        if let Some(pr) = changes_req_pr {
+            let tag = short_pr_ref(pr);
+            return (
+                ProjectPhase::NeedsYou,
+                Some(format!("Changes requested on {tag}")),
+                Some(format!("Address review feedback on {tag}")),
+            );
+        }
+
+        if let Some(pr) = conflict_pr {
+            let tag = short_pr_ref(pr);
+            return (
+                ProjectPhase::NeedsYou,
+                Some(format!("Merge conflict on {tag}")),
+                Some(format!("Rebase and resolve conflicts on {tag}")),
+            );
+        }
+
+        if let Some(pr) = unresolved_pr {
+            let tag = short_pr_ref(pr);
+            let n = pr.view.unresolved_threads;
+            let noun = if n == 1 { "thread" } else { "threads" };
+            return (
+                ProjectPhase::NeedsYou,
+                Some(format!("{n} unresolved {noun} on {tag}")),
+                Some(format!("Resolve {n} review {noun} on {tag}")),
+            );
+        }
+    }
+
+    // 2. ReadyToShip: approved, green, clean open PR ready to merge.
+    if let Some(pr) = ready_prs.first() {
+        let tag = short_pr_ref(pr);
+        let reason = if ready_prs.len() == 1 {
+            format!("{tag} approved & green")
+        } else {
+            format!("{} PRs ready to merge", ready_prs.len())
+        };
+        return (
+            ProjectPhase::ReadyToShip,
+            Some(reason),
+            Some(format!("Merge {tag}")),
+        );
+    }
+
+    // 3. Actively running sessions stay InFlight.
+    if has_working {
+        let reason = if working_count == 1 {
+            "1 session working".to_owned()
+        } else {
+            format!("{working_count} sessions working")
+        };
+        return (ProjectPhase::InFlight, Some(reason), None);
+    }
+
+    // 4. LikelyDone: trusted boundary enforces strict safety invariants. The
+    // model hint can never mark dirty, unpushed, open-PR, unreviewed, or
+    // abnormally-stopped work as likely done.
+    let clean_finishable = prs.is_empty()
+        && dirty_files == 0
+        && commits_ahead == 0
+        && review_blocks == 0
+        && all_quiet
+        && aborted_session.is_none();
+
+    if clean_finishable {
+        if let Some(shipped) = merged_prs.first() {
+            let tag = short_pr_ref(shipped);
+            let verb = if shipped.view.state == StateView::Merged {
+                "merged"
+            } else {
+                "closed"
+            };
+            let sess_noun = if sessions.len() == 1 {
+                "session"
+            } else {
+                "sessions"
+            };
+            return (
+                ProjectPhase::LikelyDone,
+                Some(format!("{tag} {verb} · clean tree")),
+                Some(format!("Close finished {sess_noun}")),
+            );
+        }
+
+        if status_hint == Some(ProjectPhase::LikelyDone) {
+            let sess_noun = if sessions.len() == 1 {
+                "session"
+            } else {
+                "sessions"
+            };
+            return (
+                ProjectPhase::LikelyDone,
+                Some("Idle & clean · looks finished".to_owned()),
+                Some(format!("Review and close idle {sess_noun}")),
+            );
+        }
+    }
+
+    // 5. Stalled: aborted turn, unshipped idle changes, unreviewed local
+    // commits, unattended draft PR, or stale idle work.
+    if let Some(aborted) = aborted_session {
+        let stop = aborted.last_stop_reason.as_deref().unwrap_or("stopped");
+        return (
+            ProjectPhase::Stalled,
+            Some(format!("Session stopped ({stop})")),
+            Some(format!(
+                "Inspect stopped session “{}”",
+                ellipsize(&aborted.title, 56)
+            )),
+        );
+    }
+
+    if prs.is_empty() && (dirty_files > 0 || commits_ahead > 0) {
+        let mut parts = Vec::new();
+
+        if dirty_files > 0 {
+            let noun = if dirty_files == 1 { "file" } else { "files" };
+            parts.push(format!("{dirty_files} uncommitted {noun}"));
+        }
+
+        if commits_ahead > 0 {
+            let noun = if commits_ahead == 1 {
+                "commit"
+            } else {
+                "commits"
+            };
+            parts.push(format!("{commits_ahead} unpushed {noun}"));
+        }
+
+        let reason = format!("{} · no PR", parts.join(", "));
+        let next = if dirty_files > 0 {
+            "Commit or clean uncommitted changes".to_owned()
+        } else {
+            "Push commits or open a PR".to_owned()
+        };
+        return (ProjectPhase::Stalled, Some(reason), Some(next));
+    }
+
+    if review_blocks > 0 && all_quiet {
+        let noun = if review_blocks == 1 {
+            "block"
+        } else {
+            "blocks"
+        };
+        let time = if review_minutes > 0 {
+            format!(" (~{review_minutes}m)")
+        } else {
+            String::new()
+        };
+        return (
+            ProjectPhase::Stalled,
+            Some(format!("{review_blocks} {noun} waiting for review{time}")),
+            Some(format!("Review {review_blocks} {noun}{time}")),
+        );
+    }
+
+    if sessions.is_empty()
+        && let Some(draft) = prs
+            .iter()
+            .copied()
+            .find(|p| p.view.state == StateView::Draft)
+    {
+        let tag = short_pr_ref(draft);
+        return (
+            ProjectPhase::Stalled,
+            Some(format!("Draft {tag} with no active session")),
+            Some(format!("Finish or close draft {tag}")),
+        );
+    }
+
+    let latest_modified = sessions.iter().map(|s| s.modified).max().unwrap_or(0);
+    let stale_idle = all_quiet
+        && now_ms > 0
+        && latest_modified > 0
+        && now_ms.saturating_sub(latest_modified) >= STALL_IDLE_MS;
+
+    if stale_idle && (!prs.is_empty() || dirty_files > 0 || commits_ahead > 0) {
+        return (
+            ProjectPhase::Stalled,
+            Some("Idle over 24h".to_owned()),
+            Some("Check status or close out".to_owned()),
+        );
+    }
+
+    if status_hint == Some(ProjectPhase::Stalled) {
+        return (
+            ProjectPhase::Stalled,
+            Some("Idle · may be stalled".to_owned()),
+            Some("Check next step or close out".to_owned()),
+        );
+    }
+
+    // 6. Calm InFlight default.
+    if let Some(pr) = prs
+        .iter()
+        .copied()
+        .find(|p| p.view.ci_state == Some(CiState::Pending))
+    {
+        let tag = short_pr_ref(pr);
+        return (
+            ProjectPhase::InFlight,
+            Some(format!("CI running on {tag}")),
+            None,
+        );
+    }
+
+    if let Some(pr) = prs
+        .iter()
+        .copied()
+        .find(|p| p.view.review_decision == Some(ReviewDecision::ReviewRequired))
+    {
+        let tag = short_pr_ref(pr);
+        return (
+            ProjectPhase::InFlight,
+            Some(format!("Awaiting review on {tag}")),
+            None,
+        );
+    }
+
+    if let Some(pr) = prs.first() {
+        let tag = short_pr_ref(pr);
+        return (ProjectPhase::InFlight, Some(format!("{tag} open")), None);
+    }
+
+    if !sessions.is_empty() {
+        return (
+            ProjectPhase::InFlight,
+            Some("Idle · clean tree".to_owned()),
+            None,
+        );
+    }
+
+    (ProjectPhase::InFlight, None, None)
+}
+
+pub(crate) fn build_project_view(
+    meta: ProjectMeta,
+    sessions: &[&SessionView],
+    prs: &[&ObjectDetail],
+    ctx: &ProjectContext<'_>,
 ) -> ProjectView {
     let pr_set: HashSet<&str> = prs.iter().map(|p| p.view.id.as_str()).collect();
-    let perm_sessions: HashSet<&str> = pending_permissions
+    let session_set: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    let perm_sessions: HashSet<&str> = ctx
+        .pending_permissions
         .iter()
         .map(|p| p.session.as_str())
         .collect();
+    let review_by_session: HashMap<&str, &review_queue::Entry> = ctx
+        .review_queue
+        .iter()
+        .map(|e| (e.session.as_str(), e))
+        .collect();
+
     let mut repos: BTreeSet<String> = BTreeSet::new();
     let mut extra_objects: BTreeSet<String> = BTreeSet::new();
+    let mut merged_pr_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_worktrees: HashSet<&str> = HashSet::new();
+    let mut seen_subjects: HashSet<String> = HashSet::new();
     let mut attention = 0usize;
+    let mut dirty_files = 0usize;
+    let mut commits_ahead = 0u32;
+    let mut commits_behind = 0u32;
+    let mut review_blocks = 0u32;
+    let mut review_seconds = 0u64;
+    let mut leverage_flags = 0u32;
 
     for s in sessions {
         if let Some(ref repo) = s.repository {
@@ -1222,16 +1681,44 @@ pub(crate) fn build_project_view(
             attention += 1;
         }
 
+        if let Some(ref wt) = s.worktree
+            && seen_worktrees.insert(wt.id.as_str())
+        {
+            dirty_files = dirty_files.saturating_add(wt.dirty_count);
+            commits_ahead = commits_ahead.saturating_add(wt.ahead);
+            commits_behind = commits_behind.saturating_add(wt.behind);
+        }
+
+        if let Some(entry) = review_by_session.get(s.id.as_str())
+            && seen_subjects.insert(entry.work.subject.id())
+        {
+            if let Blocks::Counted { pending, seconds } = entry.work.blocks {
+                review_blocks = review_blocks.saturating_add(pending as u32);
+                review_seconds = review_seconds.saturating_add(seconds);
+            }
+
+            if let ReviewBadge::Ready { open, .. } = entry.reading {
+                leverage_flags = leverage_flags.saturating_add(open as u32);
+            }
+        }
+
         for edge in &s.objects {
             if edge.kind >= EdgeKind::Viewed && !pr_set.contains(edge.object.as_str()) {
-                extra_objects.insert(edge.object.clone());
+                if let Some(detail) = ctx.details.get(&edge.object)
+                    && detail.view.kind == ObjectKind::PullRequest
+                    && matches!(detail.view.state, StateView::Merged | StateView::Closed)
+                {
+                    merged_pr_ids.insert(edge.object.clone());
+                } else {
+                    extra_objects.insert(edge.object.clone());
+                }
             }
         }
     }
 
     let mut by_canonical: HashMap<&str, &str> = HashMap::new();
 
-    for (oid, detail) in details {
+    for (oid, detail) in ctx.details {
         by_canonical.insert(detail.key.as_str(), oid.as_str());
     }
 
@@ -1242,6 +1729,7 @@ pub(crate) fn build_project_view(
 
         if pr.view.ci_state == Some(CiState::Failure)
             || pr.view.review_decision == Some(ReviewDecision::ChangesRequested)
+            || pr.view.merge_state.as_deref() == Some("dirty")
             || pr.view.unresolved_threads > 0
         {
             attention += 1;
@@ -1253,6 +1741,7 @@ pub(crate) fn build_project_view(
 
                 if let Some(oid) = by_canonical.get(key.as_str())
                     && !pr_set.contains(*oid)
+                    && !merged_pr_ids.contains(*oid)
                 {
                     extra_objects.insert((*oid).to_owned());
                 }
@@ -1260,20 +1749,82 @@ pub(crate) fn build_project_view(
         }
     }
 
+    let has_high_overlap = ctx.overlaps.iter().any(|ov| {
+        ov.severity == OverlapSeverity::High
+            && (session_set.contains(ov.sessions[0].as_str())
+                || session_set.contains(ov.sessions[1].as_str()))
+    });
+
+    if has_high_overlap {
+        attention += 1;
+    }
+
+    if leverage_flags > 0 {
+        attention += 1;
+    }
+
+    let merged_prs: Vec<String> = merged_pr_ids.into_iter().collect();
+    let merged_pr_details: Vec<&ObjectDetail> = merged_prs
+        .iter()
+        .filter_map(|id| ctx.details.get(id))
+        .collect();
+    let review_minutes = if review_seconds == 0 {
+        0
+    } else {
+        review_seconds.div_ceil(60) as u32
+    };
+
+    let (phase, phase_reason, deterministic_next) = classify_project_phase(
+        sessions,
+        prs,
+        &merged_pr_details,
+        &perm_sessions,
+        has_high_overlap,
+        dirty_files,
+        commits_ahead,
+        review_blocks,
+        review_minutes,
+        leverage_flags,
+        meta.status_hint,
+        ctx.now_ms,
+    );
+    // Only prefer the model's `nextStep` when its status hint does not
+    // contradict a stricter deterministic classification (e.g. a dirty tree or
+    // failing CI overrides an LLM "likelyDone" close-out suggestion).
+    let trust_llm_next = match meta.status_hint {
+        Some(hint) => hint == phase,
+        None => true,
+    };
+    let next_step = if trust_llm_next {
+        meta.llm_next_step.or(deterministic_next)
+    } else {
+        deterministic_next.or(meta.llm_next_step)
+    };
+
     ProjectView {
-        id,
-        name,
-        summary,
-        hue,
-        durable,
-        inferred,
+        id: meta.id,
+        name: meta.name,
+        summary: meta.summary,
+        hue: meta.hue,
+        durable: meta.durable,
+        inferred: meta.inferred,
+        phase,
+        phase_reason,
+        next_step,
         sessions: sessions.iter().map(|s| s.id.clone()).collect(),
         prs: prs.iter().map(|p| p.view.id.clone()).collect(),
+        merged_prs,
         objects: extra_objects.into_iter().collect(),
         repositories: repos.into_iter().collect(),
         attention,
-        created_at,
-        updated_at,
+        review_blocks,
+        review_minutes,
+        leverage_flags,
+        dirty_files,
+        commits_ahead,
+        commits_behind,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
     }
 }
 
@@ -1284,12 +1835,11 @@ fn carry_or_fallback(
     previous: &[ProjectView],
     sessions: &[&SessionView],
     prs: &[&ObjectDetail],
-    details: &BTreeMap<String, ObjectDetail>,
-    overlaps: &[OverlapView],
-    pending_permissions: &[acp::PermissionView],
+    grouping_overlaps: &[OverlapView],
+    ctx: &ProjectContext<'_>,
 ) -> Vec<ProjectView> {
     if previous.is_empty() {
-        return fallback_projects(sessions, prs, details, overlaps, pending_permissions);
+        return fallback_projects(sessions, prs, grouping_overlaps, ctx);
     }
 
     let session_by_id: HashMap<&str, &SessionView> =
@@ -1319,18 +1869,21 @@ fn carry_or_fallback(
         }
 
         out.push(build_project_view(
-            prev.id.clone(),
-            prev.name.clone(),
-            prev.summary.clone(),
-            prev.hue.clone(),
-            false,
-            prev.inferred,
+            ProjectMeta {
+                id: prev.id.clone(),
+                name: prev.name.clone(),
+                summary: prev.summary.clone(),
+                hue: prev.hue.clone(),
+                durable: false,
+                inferred: prev.inferred,
+                status_hint: Some(prev.phase),
+                llm_next_step: prev.next_step.clone(),
+                created_at: None,
+                updated_at: None,
+            },
             &member_sessions,
             &member_prs,
-            details,
-            pending_permissions,
-            None,
-            None,
+            ctx,
         ));
     }
 
@@ -1349,9 +1902,8 @@ fn carry_or_fallback(
         out.extend(fallback_projects(
             &remaining_sessions,
             &remaining_prs,
-            details,
-            overlaps,
-            pending_permissions,
+            grouping_overlaps,
+            ctx,
         ));
     }
 
@@ -1365,9 +1917,8 @@ fn carry_or_fallback(
 fn fallback_projects(
     sessions: &[&SessionView],
     prs: &[&ObjectDetail],
-    details: &BTreeMap<String, ObjectDetail>,
-    overlaps: &[OverlapView],
-    pending_permissions: &[acp::PermissionView],
+    grouping_overlaps: &[OverlapView],
+    ctx: &ProjectContext<'_>,
 ) -> Vec<ProjectView> {
     let n = sessions.len();
     let m = prs.len();
@@ -1445,7 +1996,7 @@ fn fallback_projects(
     }
 
     // Session <-> Session overlaps, lineage, or shared non-trunk branch.
-    for ov in overlaps {
+    for ov in grouping_overlaps {
         if let (Some(&a), Some(&b)) = (
             session_idx.get(ov.sessions[0].as_str()),
             session_idx.get(ov.sessions[1].as_str()),
@@ -1545,20 +2096,250 @@ fn fallback_projects(
             Some(format!("{}.", parts.join(" and ")))
         };
         out.push(build_project_view(
-            id,
-            name,
-            summary,
-            None,
-            false,
-            false,
+            ProjectMeta {
+                id,
+                name,
+                summary,
+                hue: None,
+                durable: false,
+                inferred: false,
+                status_hint: None,
+                llm_next_step: None,
+                created_at: None,
+                updated_at: None,
+            },
             &member_sessions,
             &member_prs,
-            details,
-            pending_permissions,
-            None,
-            None,
+            ctx,
         ));
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Liveness, ObjectView, SessionEdge, TitleSource};
+    use crate::harness::ControlMode;
+    use crate::leverage::ReviewTarget;
+    use crate::review::Oid;
+    use crate::review_queue::SessionWork;
+    use crate::worktree::WorktreeView;
+
+    fn sample_session(id: &str, activity: Activity) -> SessionView {
+        SessionView {
+            id: id.to_owned(),
+            harness: HarnessKind::Omp,
+            root: "omp".into(),
+            control_mode: ControlMode::AcpHosted,
+            resume_command: None,
+            cwd: "/work/repo".into(),
+            folder: "~/work/repo".into(),
+            repository: Some("acme/widgets".into()),
+            branch: Some("feat/x".into()),
+            worktree: Some(WorktreeView {
+                id: format!("wt-{id}"),
+                path: format!("/work/{id}"),
+                folder: format!("~/work/{id}"),
+                head_oid: Some("deadbeef".into()),
+                ahead: 0,
+                behind: 0,
+                dirty_count: 0,
+                modified_files: Vec::new(),
+            }),
+            title: format!("Session {id}"),
+            title_origin: TitleOrigin::Prompt,
+            topic: None,
+            short_summary: None,
+            summary: None,
+            project_id: None,
+            project: None,
+            workstream_id: None,
+            unread: false,
+            liveness: Liveness::Live,
+            activity,
+            last_stop_reason: None,
+            tty: None,
+            subagents: 0,
+            created: None,
+            modified: 1_000_000,
+            unsupported: false,
+            superseded_by: None,
+            objects: Vec::new(),
+            related: Vec::new(),
+        }
+    }
+
+    fn sample_pr(id: &str, number: u32, state: StateView) -> ObjectDetail {
+        ObjectDetail {
+            view: ObjectView {
+                id: id.to_owned(),
+                kind: ObjectKind::PullRequest,
+                label: format!("#{number} Fix race"),
+                url: Some(format!("https://github.com/acme/widgets/pull/{number}")),
+                repository: Some("acme/widgets".into()),
+                author: Some("jmq".into()),
+                updated_at: None,
+                state,
+                ci_state: None,
+                review_decision: None,
+                merge_state: None,
+                unresolved_threads: 0,
+                head_branch: Some("feat/x".into()),
+                base_branch: Some("main".into()),
+                anchors: Vec::new(),
+                authored: true,
+                review_requested: false,
+                inferred: false,
+            },
+            key: format!("acme/widgets#{number}"),
+            title: "Fix race".into(),
+            title_source: TitleSource::Source,
+            inference: None,
+            fetched_at: None,
+            resolution: None,
+            sessions: Vec::new(),
+        }
+    }
+
+    fn meta(status_hint: Option<ProjectPhase>) -> ProjectMeta {
+        ProjectMeta {
+            id: "p-1".into(),
+            name: "Test".into(),
+            summary: Some("Summary.".into()),
+            hue: None,
+            durable: false,
+            inferred: true,
+            status_hint,
+            llm_next_step: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn project_phase_classifies_needs_you_ready_to_ship_stalled_likely_done_and_in_flight() {
+        let empty_details = BTreeMap::new();
+        let base_ctx = ProjectContext {
+            details: &empty_details,
+            overlaps: &[],
+            review_queue: &[],
+            pending_permissions: &[],
+            now_ms: 1_000_000,
+        };
+
+        // 1. Waiting session -> NeedsYou.
+        let waiting = sample_session("s1", Activity::WaitingOnUser);
+        let pv = build_project_view(meta(None), &[&waiting], &[], &base_ctx);
+        assert_eq!(pv.phase, ProjectPhase::NeedsYou);
+        assert_eq!(pv.phase_reason.as_deref(), Some("1 session waiting on you"));
+
+        // 2. Approved green PR -> ReadyToShip.
+        let mut green_pr = sample_pr("pr-1", 42, StateView::Open);
+        green_pr.view.ci_state = Some(CiState::Success);
+        green_pr.view.review_decision = Some(ReviewDecision::Approved);
+        green_pr.view.merge_state = Some("clean".into());
+        let idle = sample_session("s2", Activity::Idle);
+        let pv = build_project_view(meta(None), &[&idle], &[&green_pr], &base_ctx);
+        assert_eq!(pv.phase, ProjectPhase::ReadyToShip);
+        assert_eq!(pv.next_step.as_deref(), Some("Merge #42"));
+
+        // 3. Unworked failing CI -> NeedsYou, but working session keeps it
+        //    InFlight.
+        let mut red_pr = sample_pr("pr-2", 43, StateView::Open);
+        red_pr.view.ci_state = Some(CiState::Failure);
+        let pv_idle = build_project_view(meta(None), &[&idle], &[&red_pr], &base_ctx);
+        assert_eq!(pv_idle.phase, ProjectPhase::NeedsYou);
+        let working = sample_session("s3", Activity::Working);
+        let pv_work = build_project_view(meta(None), &[&working], &[&red_pr], &base_ctx);
+        assert_eq!(pv_work.phase, ProjectPhase::InFlight);
+
+        // 4. Merged PR + clean idle tree -> LikelyDone.
+        let merged_pr = sample_pr("pr-merged", 7, StateView::Merged);
+        let mut details = BTreeMap::new();
+        details.insert("pr-merged".into(), merged_pr);
+        let mut done_sess = sample_session("s4", Activity::Idle);
+        done_sess.objects.push(SessionEdge {
+            object: "pr-merged".into(),
+            kind: EdgeKind::Acted,
+            main: true,
+            count: 1,
+            anchors: Vec::new(),
+            anchor_details: Vec::new(),
+            deep_url: None,
+        });
+        let merged_ctx = ProjectContext {
+            details: &details,
+            ..base_ctx
+        };
+        let pv_done = build_project_view(meta(None), &[&done_sess], &[], &merged_ctx);
+        assert_eq!(pv_done.phase, ProjectPhase::LikelyDone);
+        assert_eq!(pv_done.merged_prs, vec!["pr-merged"]);
+
+        // 5. Trust boundary: model hint `LikelyDone` MUST NOT override dirty
+        // worktree or unpushed commits; those surface as `Stalled`.
+        let mut dirty_sess = sample_session("s5", Activity::Idle);
+        dirty_sess.worktree.as_mut().unwrap().dirty_count = 3;
+        let pv_dirty = build_project_view(
+            meta(Some(ProjectPhase::LikelyDone)),
+            &[&dirty_sess],
+            &[],
+            &base_ctx,
+        );
+        assert_eq!(pv_dirty.phase, ProjectPhase::Stalled);
+        assert_eq!(pv_dirty.dirty_files, 3);
+
+        // 6. Clean idle session with LLM `LikelyDone` hint is accepted.
+        let pv_hint = build_project_view(
+            meta(Some(ProjectPhase::LikelyDone)),
+            &[&idle],
+            &[],
+            &base_ctx,
+        );
+        assert_eq!(pv_hint.phase, ProjectPhase::LikelyDone);
+
+        // 7. Aborted turn -> Stalled.
+        let mut aborted = sample_session("s6", Activity::Idle);
+        aborted.last_stop_reason = Some("aborted".into());
+        let pv_aborted = build_project_view(
+            meta(Some(ProjectPhase::LikelyDone)),
+            &[&aborted],
+            &[],
+            &base_ctx,
+        );
+        assert_eq!(pv_aborted.phase, ProjectPhase::Stalled);
+
+        // 8. Review queue rollups deduplicate shared subjects and flag open
+        //    decisions.
+        let entry = review_queue::Entry {
+            session: "s2".into(),
+            work: SessionWork {
+                subject: ReviewTarget {
+                    worktree: "/work/s2".into(),
+                    base: None,
+                    head: Oid::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap(),
+                    paths: Vec::new(),
+                },
+                branch: Some("feat/x".into()),
+                mixed: false,
+                commits: Some(2),
+                changed: None,
+                blocks: Blocks::Counted {
+                    pending: 4,
+                    seconds: 95,
+                },
+            },
+            reading: ReviewBadge::Ready { flags: 2, open: 1 },
+        };
+        let rev_ctx = ProjectContext {
+            review_queue: &[entry],
+            ..base_ctx
+        };
+        let pv_rev = build_project_view(meta(None), &[&idle], &[], &rev_ctx);
+        assert_eq!(pv_rev.phase, ProjectPhase::NeedsYou);
+        assert_eq!(pv_rev.review_blocks, 4);
+        assert_eq!(pv_rev.review_minutes, 2);
+        assert_eq!(pv_rev.leverage_flags, 1);
+    }
 }
