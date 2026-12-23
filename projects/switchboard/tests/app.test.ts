@@ -1004,9 +1004,17 @@ async function bootApp(options: {
   };
 
   let uuidSeq = 1;
+  const clipboardWrites: string[] = [];
   const ctx: Record<string, unknown> = {
     document: doc,
     window: undefined as unknown,
+    navigator: {
+      clipboard: {
+        writeText: async (text: string) => {
+          clipboardWrites.push(text);
+        },
+      },
+    },
     location: locationObj,
     history: {
       replaceState: (_s: unknown, _t: string, url: string) => {
@@ -1117,6 +1125,7 @@ async function bootApp(options: {
     page,
     getState,
     eventSources,
+    clipboardWrites,
     fetchCalls,
     timers,
     runTimers,
@@ -3023,11 +3032,24 @@ test("Projects tile page opens from Home, filters tiles, loads lazy Project Dash
             dashboard: {
               overview: "Rebuilds lease recovery so moved worktrees stay held.",
               statusPoints: ["PR #1 open on feat/wal", "Session s1 ready for review"],
+              diagramPlan: {
+                complexity: "low",
+                rationale: "One focused flow covers worktree lease validation.",
+              },
               diagrams: [
                 {
                   title: "Lease Flow",
                   caption: "Worktree -> lock check",
-                  content: "+----------+     +------+\n| Worktree | --> | Lock |\n+----------+     +------+",
+                  question: "How does a worktree resolve its lease?",
+                  spec: {
+                    kind: "flow",
+                    direction: "LR",
+                    nodes: [
+                      { id: "wt", label: "Worktree", kind: "file", status: "changed" },
+                      { id: "lock", label: "Lock Check", kind: "module", status: "ok", entityUri: "object:pr-1" },
+                    ],
+                    edges: [{ from: "wt", to: "lock", label: "verifies", tone: "accent" }],
+                  },
                 },
               ],
             },
@@ -3100,17 +3122,21 @@ test("Projects tile page opens from Home, filters tiles, loads lazy Project Dash
   await app.flushMicrotasks();
   assert.equal(refreshed, true);
 
-  // Clicking the tile opens its Project Dashboard and lazily fetches overview & ASCII diagram.
+  // Clicking the tile opens its Project Dashboard and lazily fetches overview & interactive SVG diagram.
   app.doc.querySelector(".project-tile")!.click();
   await app.flushMicrotasks();
   assert.equal(app.getState().activeProjectId, "p-wal");
   assert.equal(app.doc.getElementById("projects-dash-view")!.hidden, false);
   assert.equal(dashCalls.length, 1);
   assert.equal(dashCalls[0].url, "/api/projects/p-wal/dashboard");
-  const dashText = app.doc.getElementById("projects-dash-view")!.textContent;
+  const dashEl = app.doc.getElementById("projects-dash-view")!;
+  const dashText = dashEl.textContent;
   assert.match(dashText, /Rebuilds lease recovery/);
   assert.match(dashText, /Lease Flow/);
-  assert.match(dashText, /\+----------\+/);
+  assert.match(dashText, /low complexity/);
+  assert.ok(dashEl.querySelector(".project-diagram-card svg.dg-svg"));
+  assert.match(dashText, /Worktree/);
+  assert.match(dashText, /Lock Check/);
   assert.match(dashText, /#42 Fix WAL race/);
   assert.match(dashText, /Primary session/);
 
@@ -3607,4 +3633,161 @@ test("project dashboard renders primary CTA, worktree/review health drill-downs,
   assert.equal(app.getState().slot.target.type, "session");
   assert.equal(app.getState().slot.target.id, "s-rev");
   assert.equal(app.getState().slot.tab, "review");
+});
+
+test("interactive project diagrams support multi-archetype rendering, zoom, hover focus, lightbox, entity jump, and exports", async () => {
+  const graph = sampleGraph({
+    projects: [
+      {
+        id: "p-multi",
+        name: "Lease Stack",
+        summary: "Fixes worktree lease recovery across daemon and protocol.",
+        durable: false,
+        inferred: true,
+        phase: "inFlight",
+        sessions: ["s1"],
+        prs: ["pr-1"],
+        objects: [],
+        repositories: ["acme/turso"],
+        attention: 0,
+      },
+    ],
+  });
+
+  const app = await bootApp({
+    graph,
+    fetchImpl: async (url: string) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({ projectModel: "anthropic/claude-sonnet-5-6:low" }) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => graph };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url === "/api/projects/p-multi/dashboard") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            digest: "d-multi",
+            model: "anthropic/claude-sonnet-5-6:low",
+            cached: false,
+            dashboard: {
+              overview: "Multi-layer recovery across daemon and protocol.",
+              statusPoints: ["3 diagrams planned"],
+              diagramPlan: {
+                complexity: "high",
+                rationale: "Architecture, sequence, and state views separate structure, race timing, and lifecycle.",
+              },
+              diagrams: [
+                {
+                  title: "System Boundaries",
+                  caption: "Daemon and storage boundaries",
+                  spec: {
+                    kind: "architecture",
+                    direction: "LR",
+                    groups: [{ id: "g1", label: "Daemon", members: ["probe", "engine"] }],
+                    nodes: [
+                      { id: "probe", label: "Lease Probe", subtitle: "src/discover.rs", kind: "module", status: "changed", note: "Handles moved worktrees", entityUri: "session:s1" },
+                      { id: "engine", label: "Engine", kind: "service", status: "active" },
+                    ],
+                    edges: [{ from: "probe", to: "engine", label: "liveness", tone: "accent" }],
+                  },
+                },
+                {
+                  title: "Rename Race",
+                  caption: "Timing window during rename",
+                  spec: {
+                    kind: "sequence",
+                    participants: [
+                      { id: "wt", label: "Worktree", kind: "file" },
+                      { id: "probe", label: "Probe", kind: "module" },
+                    ],
+                    steps: [
+                      { from: "wt", to: "wt", label: "rename dir", kind: "self" },
+                      { from: "probe", to: "wt", label: "read sidecar", kind: "sync", tone: "bad", note: "Fails mid-rename" },
+                    ],
+                    phases: [{ label: "Race", fromStep: 1, toStep: 2, kind: "critical" }],
+                  },
+                },
+                {
+                  title: "Lease States",
+                  caption: "Recovery transitions",
+                  spec: {
+                    kind: "state",
+                    states: [
+                      { id: "held", label: "Held", kind: "initial", status: "ok" },
+                      { id: "lost", label: "Lost", kind: "error", status: "bad" },
+                    ],
+                    transitions: [
+                      { from: "held", to: "lost", label: "rename race", style: "error" },
+                      { from: "lost", to: "held", label: "re-probe", style: "recovery" },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  vm.runInContext('openTarget({ type: "project", id: "p-multi", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+
+  const dash = app.doc.getElementById("projects-dash-view")!;
+  const cards = dash.querySelectorAll(".project-diagram-card");
+  assert.equal(cards.length, 3);
+  assert.deepEqual(
+    cards.map((c) => c.dataset.diagramKind),
+    ["architecture", "sequence", "state"],
+  );
+  assert.match(dash.textContent, /Diagrams \(3\)/);
+  assert.match(dash.textContent, /high complexity/);
+
+  // Hovering a node activates subgraph focus highlighting and populates the inspector note.
+  const archCard = cards[0];
+  const archSvg = archCard.querySelector("svg.dg-svg")!;
+  const probeNode = archCard.querySelector('.dg-node[data-node-id="probe"]')!;
+  probeNode.dispatchEvent(new FakeEvent("mouseenter", { bubbles: false }));
+  assert.equal(archSvg.classList.contains("has-focus"), true);
+  assert.equal(probeNode.classList.contains("is-hot"), true);
+  assert.match(archCard.querySelector(".project-diagram-inspector")!.textContent, /Handles moved worktrees/);
+
+  // Zoom + updates the SVG viewBox width and label; Fit restores it.
+  const origVb = archSvg.getAttribute("viewBox")!;
+  archCard.querySelector('[data-dg-action="zoom-in"]')!.click();
+  const zoomedVb = archSvg.getAttribute("viewBox")!;
+  assert.notEqual(zoomedVb, origVb);
+  assert.equal(archCard.querySelector('[data-dg-action="zoom-reset"]')!.textContent, "125%");
+  archCard.querySelector('[data-dg-action="zoom-reset"]')!.click();
+  assert.equal(archSvg.getAttribute("viewBox"), origVb);
+
+  // Copy Mermaid, D2, and SVG buttons emit valid text.
+  archCard.querySelector('[data-dg-copy="mermaid"]')!.click();
+  archCard.querySelector('[data-dg-copy="d2"]')!.click();
+  archCard.querySelector('[data-dg-copy="svg"]')!.click();
+  await app.flushMicrotasks();
+  assert.equal(app.clipboardWrites.length, 3);
+  assert.match(app.clipboardWrites[0], /^flowchart LR/);
+  assert.match(app.clipboardWrites[1], /^direction: right/);
+  assert.match(app.clipboardWrites[2], /^<svg /);
+
+  // Expand opens the wide fullscreen lightbox modal and Esc closes it cleanly.
+  archCard.querySelector('[data-dg-action="expand"]')!.click();
+  const sheetModal = app.doc.getElementById("sheet-modal")!;
+  assert.equal(app.getState().mode, "sheet");
+  assert.equal(app.getState().sheetTag, "diagram");
+  assert.equal(sheetModal.classList.contains("is-wide"), true);
+  assert.ok(sheetModal.querySelector("svg.dg-svg"));
+  app.fireKey(app.doc.body, "Escape");
+  assert.equal(app.getState().mode, "normal");
+  assert.equal(sheetModal.classList.contains("is-wide"), false);
+
+  // Clicking an entity-linked SVG node jumps directly into that session in Workspace.
+  probeNode.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().view, "workspace");
+  assert.equal(app.getState().slot.target.type, "session");
+  assert.equal(app.getState().slot.target.id, "s1");
 });

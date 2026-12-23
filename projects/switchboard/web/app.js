@@ -8470,6 +8470,7 @@ function closeSheet() {
   sheetClosed = null;
   sheetReturnFocus = null;
   state.sheetTag = null;
+  $("sheet-modal")?.classList.remove("is-wide");
   if (state.mode === "sheet") setMode("normal");
   leaveDialog($("sheet-modal"), $("sheet-backdrop"), returnFocus);
   closed?.();
@@ -10362,6 +10363,19 @@ document.addEventListener("keydown", (e) => {
     ) {
       e.preventDefault();
       closeSheet();
+    } else if (state.sheetTag === "diagram" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const btn =
+        e.key === "+" || e.key === "="
+          ? $("sheet-modal")?.querySelector('[data-dg-action="zoom-in"]')
+          : e.key === "-"
+            ? $("sheet-modal")?.querySelector('[data-dg-action="zoom-out"]')
+            : e.key === "0"
+              ? $("sheet-modal")?.querySelector('[data-dg-action="zoom-reset"]')
+              : null;
+      if (btn) {
+        e.preventDefault();
+        btn.click();
+      }
     }
     return;
   }
@@ -12012,37 +12026,931 @@ function renderProjectPrCard(pr, project, graph, sessionsById) {
   );
 }
 
-function renderProjectDiagramCard(diagram) {
-  const copyBtn = el(
+let diagramSvgSeq = 0;
+
+function openDiagramEntity(uri) {
+  const parsed = parseNodeUri(uri);
+  if (!parsed) return;
+  if (state.mode === "sheet") closeSheet();
+  openTarget({ ...parsed, scope: "live" });
+}
+
+function diagramToneDefs(prefix) {
+  const tones = ["neutral", "accent", "ok", "warn", "bad", "muted"];
+  return svgEl(
+    "defs",
+    {},
+    tones.flatMap((tone) => [
+      svgEl(
+        "marker",
+        {
+          id: `${prefix}-arr-${tone}`,
+          viewBox: "0 0 10 10",
+          refX: "8.6",
+          refY: "5",
+          markerWidth: "6.5",
+          markerHeight: "6.5",
+          orient: "auto-start-reverse",
+        },
+        svgEl("path", { class: `dg-marker-fill tone-${tone}`, d: "M 1 1.6 L 9 5 L 1 8.4 z" }),
+      ),
+      svgEl(
+        "marker",
+        {
+          id: `${prefix}-open-${tone}`,
+          viewBox: "0 0 10 10",
+          refX: "8.2",
+          refY: "5",
+          markerWidth: "7",
+          markerHeight: "7",
+          orient: "auto-start-reverse",
+        },
+        svgEl("path", { class: `dg-marker-open tone-${tone}`, d: "M 1.5 1.8 L 8.5 5 L 1.5 8.2" }),
+      ),
+    ]),
+  );
+}
+
+function decisionPolygonPoints(n) {
+  const cut = 13;
+  const x0 = n.x;
+  const x1 = n.x + n.w;
+  const y0 = n.y;
+  const y1 = n.y + n.h;
+  return [
+    `${x0 + cut},${y0}`,
+    `${x1 - cut},${y0}`,
+    `${x1},${y0 + cut}`,
+    `${x1},${y1 - cut}`,
+    `${x1 - cut},${y1}`,
+    `${x0 + cut},${y1}`,
+    `${x0},${y1 - cut}`,
+    `${x0},${y0 + cut}`,
+  ].join(" ");
+}
+
+function diagramCopyButton(label, getText) {
+  const btn = el(
     "button",
     {
       type: "button",
-      class: "btn",
+      class: "btn dg-tool-btn",
+      title: `Copy as ${label}`,
+      "data-dg-copy": label.toLowerCase(),
       onclick: async () => {
         try {
-          await navigator.clipboard.writeText(diagram.content);
-          copyBtn.textContent = "Copied";
+          await navigator.clipboard.writeText(getText());
+          btn.textContent = `${label} ✓`;
           setTimeout(() => {
-            if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+            if (btn.isConnected) btn.textContent = label;
           }, 1400);
         } catch {
-          notifyError("Could not copy diagram to clipboard.");
+          notifyError(`Could not copy ${label} to clipboard.`);
         }
       },
     },
-    "Copy",
+    label,
   );
-  return el(
+  return btn;
+}
+
+/**
+ * Builds the interactive SVG viewport, zoom/pan controls, hover/focus subgraph
+ * highlighter, and detail inspector strip for one typed `ProjectDiagram`.
+ */
+function buildProjectDiagramViewer(diagram, layout, opts = {}) {
+  const inLightbox = Boolean(opts.lightbox);
+  const pfx = `dg-${++diagramSvgSeq}`;
+  const view = { scale: 1, x: 0, y: 0 };
+  let dragged = false;
+  let pointerState = null;
+
+  const hasLinkedEntities =
+    (layout.nodes?.some((n) => n.entityUri) ?? false) ||
+    (layout.participants?.some((p) => p.entityUri) ?? false) ||
+    (layout.states?.some((s) => s.entityUri) ?? false);
+
+  const defaultHint = hasLinkedEntities
+    ? "Hover or Tab nodes to trace paths · Click ↗ nodes to open PR/session · Drag or Ctrl+scroll to zoom"
+    : "Hover or Tab nodes to trace paths · Drag or Ctrl+scroll to zoom · Double-click to fit";
+
+  const inspector = el(
     "div",
-    { class: "project-diagram-card" },
+    { class: "project-diagram-inspector" },
+    el("span", { class: "muted" }, defaultHint),
+  );
+
+  function setInspector(item) {
+    if (!item) {
+      fill(inspector, el("span", { class: "muted" }, defaultHint));
+      return;
+    }
+    const parts = [];
+    if (item.badge) {
+      parts.push(el("span", { class: `grey-pill dg-insp-badge status-${item.status ?? "neutral"}` }, item.badge));
+    }
+    parts.push(el("strong", { class: "dg-insp-title" }, item.title));
+    if (item.subtitle) {
+      parts.push(el("span", { class: "mono muted dg-insp-sub" }, item.subtitle));
+    }
+    if (item.note) {
+      parts.push(el("span", { class: "dg-insp-note" }, item.note));
+    }
+    if (item.entityUri) {
+      parts.push(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "inline-link dg-insp-jump",
+            onclick: () => openDiagramEntity(item.entityUri),
+          },
+          "Open ↗",
+        ),
+      );
+    }
+    fill(inspector, parts);
+  }
+
+  const svg = svgEl(
+    "svg",
+    {
+      class: `dg-svg kind-${layout.kind}`,
+      viewBox: `0 0 ${layout.width} ${layout.height}`,
+      role: "group",
+      "aria-label": diagram.title,
+    },
+    diagramToneDefs(pfx),
+  );
+
+  const nodeEls = new Map();
+  const edgeEls = new Map();
+  const edgeLabelEls = new Map();
+  const stepEls = new Map();
+  const lifelineEls = new Map();
+
+  function clearFocus() {
+    svg.classList.remove("has-focus");
+    for (const elNode of svg.querySelectorAll(".is-hot")) {
+      elNode.classList.remove("is-hot");
+    }
+    setInspector(null);
+  }
+
+  function focusGraphNode(nodeId, item) {
+    clearFocus();
+    svg.classList.add("has-focus");
+    nodeEls.get(nodeId)?.classList.add("is-hot");
+    const adj = layout.adjacency?.get(nodeId);
+    if (adj) {
+      for (const nb of adj.neighbors) nodeEls.get(nb)?.classList.add("is-hot");
+      for (const ei of adj.edges) {
+        edgeEls.get(ei)?.classList.add("is-hot");
+        edgeLabelEls.get(ei)?.classList.add("is-hot");
+      }
+    }
+    setInspector(item);
+  }
+
+  function focusGraphEdge(edgeIdx, fromId, toId, item) {
+    clearFocus();
+    svg.classList.add("has-focus");
+    edgeEls.get(edgeIdx)?.classList.add("is-hot");
+    edgeLabelEls.get(edgeIdx)?.classList.add("is-hot");
+    nodeEls.get(fromId)?.classList.add("is-hot");
+    nodeEls.get(toId)?.classList.add("is-hot");
+    setInspector(item);
+  }
+
+  function focusParticipant(pid, item) {
+    clearFocus();
+    svg.classList.add("has-focus");
+    for (const elNode of nodeEls.get(pid) ?? []) elNode.classList.add("is-hot");
+    lifelineEls.get(pid)?.classList.add("is-hot");
+    for (const s of layout.steps ?? []) {
+      if (s.from === pid || s.to === pid) {
+        stepEls.get(s.index)?.classList.add("is-hot");
+        for (const nb of nodeEls.get(s.from) ?? []) nb.classList.add("is-hot");
+        for (const nb of nodeEls.get(s.to) ?? []) nb.classList.add("is-hot");
+      }
+    }
+    setInspector(item);
+  }
+
+  function focusSequenceStep(step) {
+    clearFocus();
+    svg.classList.add("has-focus");
+    stepEls.get(step.index)?.classList.add("is-hot");
+    for (const elNode of nodeEls.get(step.from) ?? []) elNode.classList.add("is-hot");
+    for (const elNode of nodeEls.get(step.to) ?? []) elNode.classList.add("is-hot");
+    lifelineEls.get(step.from)?.classList.add("is-hot");
+    lifelineEls.get(step.to)?.classList.add("is-hot");
+    const fromLabel = layout.participants[step.fromIdx]?.label ?? step.from;
+    const toLabel = layout.participants[step.toIdx]?.label ?? step.to;
+    setInspector({
+      badge: `STEP ${step.number}`,
+      status: step.tone === "bad" ? "bad" : step.tone === "ok" ? "ok" : step.tone === "warn" ? "warn" : "neutral",
+      title: step.label,
+      subtitle: step.isSelf ? fromLabel : `${fromLabel} → ${toLabel}`,
+      note: step.note,
+      entityUri: null,
+    });
+  }
+
+  if (layout.kind === "architecture" || layout.kind === "flow") {
+    // Layer 1: Container groups
+    for (const g of layout.groups) {
+      const tabW = Math.min(g.w - 20, Math.ceil(measureDiagramText(g.label, 11, true) + 18));
+      svg.append(
+        svgEl(
+          "g",
+          { class: `dg-group tone-${g.tone}`, "data-group-id": g.id },
+          svgEl("rect", { class: "dg-group-bg", x: g.x, y: g.y, width: g.w, height: g.h, rx: 12 }),
+          svgEl("rect", { class: "dg-group-tab", x: g.x + 10, y: g.y + 7, width: tabW, height: 18, rx: 6 }),
+          svgEl("text", { class: "dg-group-label", x: g.x + 19, y: g.y + 19.5 }, g.label),
+        ),
+      );
+    }
+
+    // Layer 2: Edges (hit target + styled path)
+    const labelLayer = svgEl("g", { class: "dg-edge-labels" });
+    for (const edge of layout.edges) {
+      const markerEnd = `url(#${pfx}-arr-${edge.tone})`;
+      const markerStart = edge.isBidirectional ? `url(#${pfx}-arr-${edge.tone})` : null;
+      const fromNode = layout.nodes.find((n) => n.id === edge.from);
+      const toNode = layout.nodes.find((n) => n.id === edge.to);
+      const edgeInfo = {
+        badge: edge.style === "bidirectional" ? "2-WAY" : edge.isBackEdge ? "CYCLE" : "FLOW",
+        status: edge.tone === "bad" ? "bad" : edge.tone === "ok" ? "ok" : edge.tone === "warn" ? "warn" : "neutral",
+        title: edge.label ?? `${fromNode?.label ?? edge.from} → ${toNode?.label ?? edge.to}`,
+        subtitle: edge.label ? `${fromNode?.label ?? edge.from} → ${toNode?.label ?? edge.to}` : null,
+        note: edge.note,
+        entityUri: null,
+      };
+      const edgeG = svgEl(
+        "g",
+        {
+          class: `dg-edge style-${edge.style} tone-${edge.tone}${edge.isBackEdge ? " is-back" : ""}`,
+          "data-edge-idx": edge.index,
+          onmouseenter: () => focusGraphEdge(edge.index, edge.from, edge.to, edgeInfo),
+        },
+        svgEl("path", { class: "dg-edge-hit", d: edge.path }),
+        svgEl("path", {
+          class: "dg-edge-path",
+          d: edge.path,
+          "marker-end": markerEnd,
+          "marker-start": markerStart,
+        }),
+      );
+      edgeEls.set(edge.index, edgeG);
+      svg.append(edgeG);
+
+      if (edge.labelBox) {
+        const lb = edge.labelBox;
+        const lblG = svgEl(
+          "g",
+          {
+            class: `dg-edge-label-group tone-${edge.tone}`,
+            "data-edge-idx": edge.index,
+            onmouseenter: () => focusGraphEdge(edge.index, edge.from, edge.to, edgeInfo),
+          },
+          svgEl("rect", { class: "dg-edge-pill", x: lb.x, y: lb.y, width: lb.w, height: lb.h, rx: 10 }),
+          svgEl(
+            "text",
+            {
+              class: "dg-edge-label",
+              x: lb.x + lb.w / 2,
+              y: lb.y + 13.5,
+              "text-anchor": "middle",
+            },
+            lb.text,
+          ),
+        );
+        edgeLabelEls.set(edge.index, lblG);
+        labelLayer.append(lblG);
+      }
+    }
+    svg.append(labelLayer);
+
+    // Layer 3: Nodes
+    for (const n of layout.nodes) {
+      const nodeInfo = {
+        badge: n.badge,
+        status: n.status,
+        title: n.label,
+        subtitle: n.subtitle,
+        note: n.note,
+        entityUri: n.entityUri,
+      };
+      const activate = () => {
+        if (dragged) return;
+        if (n.entityUri) openDiagramEntity(n.entityUri);
+        else focusGraphNode(n.id, nodeInfo);
+      };
+      const titleEls = n.titleLines.map((line, i) =>
+        svgEl("text", { class: "dg-node-title", x: n.x + (n.isDecision ? 20 : 14), y: n.y + 34 + i * 16 }, line),
+      );
+      const subStartY = n.y + 34 + n.titleLines.length * 16 + 2;
+      const subEls = n.subLines.map((line, i) =>
+        svgEl("text", { class: "dg-node-sub", x: n.x + (n.isDecision ? 20 : 14), y: subStartY + i * 13.5 }, line),
+      );
+      const tooltip = [n.label, n.subtitle, n.note].filter(Boolean).join(" — ");
+      const nodeG = svgEl(
+        "g",
+        {
+          class: `dg-node kind-${n.kind} status-${n.status}${n.entityUri ? " is-linked" : ""}`,
+          "data-node-id": n.id,
+          "data-entity": n.entityUri,
+          tabindex: "0",
+          role: "button",
+          "aria-label": `${n.badge}: ${n.label}${n.entityUri ? " (open)" : ""}`,
+          onmouseenter: () => focusGraphNode(n.id, nodeInfo),
+          onfocus: () => focusGraphNode(n.id, nodeInfo),
+          onclick: activate,
+          onkeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              activate();
+            }
+          },
+        },
+        svgEl("title", {}, tooltip),
+        n.isDecision
+          ? svgEl("polygon", { class: "dg-node-bg is-decision", points: decisionPolygonPoints(n) })
+          : svgEl("rect", { class: "dg-node-bg", x: n.x, y: n.y, width: n.w, height: n.h, rx: 10 }),
+        !n.isDecision &&
+          svgEl("rect", {
+            class: `dg-node-accent status-${n.status}`,
+            x: n.x + 1,
+            y: n.y + 7,
+            width: 3.5,
+            height: Math.max(12, n.h - 14),
+            rx: 2,
+          }),
+        svgEl("circle", {
+          class: `dg-status-dot status-${n.status}`,
+          cx: n.x + (n.isDecision ? 22 : 16),
+          cy: n.y + 15,
+          r: 3.5,
+        }),
+        svgEl(
+          "text",
+          {
+            class: "dg-node-badge",
+            x: n.x + (n.isDecision ? 31 : 25),
+            y: n.y + 18,
+          },
+          n.badge,
+        ),
+        n.entityUri &&
+          svgEl(
+            "text",
+            {
+              class: "dg-link-cue",
+              x: n.x + n.w - (n.isDecision ? 18 : 11),
+              y: n.y + 18,
+              "text-anchor": "end",
+            },
+            "↗",
+          ),
+        titleEls,
+        subEls,
+      );
+      nodeEls.set(n.id, nodeG);
+      svg.append(nodeG);
+    }
+  } else if (layout.kind === "sequence") {
+    // Phase bands behind lifelines and arrows.
+    for (const ph of layout.phases) {
+      svg.append(
+        svgEl(
+          "g",
+          { class: `dg-seq-phase kind-${ph.kind}` },
+          svgEl("rect", { class: "dg-phase-bg", x: ph.x, y: ph.y, width: ph.w, height: ph.h, rx: 8 }),
+          svgEl("rect", { class: "dg-phase-tag-bg", x: ph.x + 6, y: ph.y + 5, width: ph.tagW, height: 18, rx: 5 }),
+          svgEl("text", { class: "dg-phase-tag", x: ph.x + 14, y: ph.y + 17.5 }, ph.tagText),
+        ),
+      );
+    }
+
+    // Lifelines
+    for (const p of layout.participants) {
+      const line = svgEl("line", {
+        class: "dg-lifeline",
+        "data-participant": p.id,
+        x1: p.cx,
+        y1: layout.topY,
+        x2: p.cx,
+        y2: layout.bottomY,
+      });
+      lifelineEls.set(p.id, line);
+      svg.append(line);
+    }
+
+    // Participant header cards (and optional footers for tall diagrams)
+    const addParticipantBox = (p, boxY) => {
+      const pInfo = {
+        badge: p.badge,
+        status: p.status,
+        title: p.label,
+        subtitle: p.subtitle,
+        note: null,
+        entityUri: p.entityUri,
+      };
+      const activate = () => {
+        if (dragged) return;
+        if (p.entityUri) openDiagramEntity(p.entityUri);
+        else focusParticipant(p.id, pInfo);
+      };
+      const titleStartY = boxY + 28;
+      const titleEls = p.titleLines.map((line, i) =>
+        svgEl("text", { class: "dg-node-title", x: p.cx, y: titleStartY + i * 15, "text-anchor": "middle" }, line),
+      );
+      const subStartY = titleStartY + p.titleLines.length * 15 + 1;
+      const subEls = p.subLines.map((line, i) =>
+        svgEl("text", { class: "dg-node-sub", x: p.cx, y: subStartY + i * 13, "text-anchor": "middle" }, line),
+      );
+      const pG = svgEl(
+        "g",
+        {
+          class: `dg-node dg-participant kind-${p.kind} status-${p.status}${p.entityUri ? " is-linked" : ""}`,
+          "data-participant": p.id,
+          "data-entity": p.entityUri,
+          tabindex: "0",
+          role: "button",
+          "aria-label": `${p.badge}: ${p.label}${p.entityUri ? " (open)" : ""}`,
+          onmouseenter: () => focusParticipant(p.id, pInfo),
+          onfocus: () => focusParticipant(p.id, pInfo),
+          onclick: activate,
+          onkeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              activate();
+            }
+          },
+        },
+        svgEl("title", {}, [p.label, p.subtitle].filter(Boolean).join(" — ")),
+        svgEl("rect", { class: "dg-node-bg", x: p.x, y: boxY, width: p.w, height: p.h, rx: 9 }),
+        svgEl("rect", {
+          class: `dg-node-top-bar status-${p.status}`,
+          x: p.x + 8,
+          y: boxY + 1,
+          width: Math.max(12, p.w - 16),
+          height: 3,
+          rx: 1.5,
+        }),
+        svgEl("text", { class: "dg-node-badge", x: p.x + 10, y: boxY + 15 }, p.badge),
+        p.entityUri &&
+          svgEl("text", { class: "dg-link-cue", x: p.x + p.w - 10, y: boxY + 15, "text-anchor": "end" }, "↗"),
+        titleEls,
+        subEls,
+      );
+      if (!nodeEls.has(p.id)) nodeEls.set(p.id, []);
+      nodeEls.get(p.id).push(pG);
+      svg.append(pG);
+    };
+
+    for (const p of layout.participants) {
+      addParticipantBox(p, p.y);
+      if (layout.showFooters) addParticipantBox(p, layout.bottomY + 4);
+    }
+
+    // Steps
+    for (const s of layout.steps) {
+      const openMarker = s.kind === "reply" || s.kind === "async";
+      const markerEnd = `url(#${pfx}-${openMarker ? "open" : "arr"}-${s.tone})`;
+      const lb = s.labelBox;
+      const stepG = svgEl(
+        "g",
+        {
+          class: `dg-seq-step kind-${s.kind} tone-${s.tone}`,
+          "data-step-idx": s.index,
+          tabindex: "0",
+          onmouseenter: () => focusSequenceStep(s),
+          onfocus: () => focusSequenceStep(s),
+        },
+        svgEl("title", {}, [s.label, s.note].filter(Boolean).join(" — ")),
+        svgEl("path", { class: "dg-edge-hit", d: s.path }),
+        svgEl("path", { class: "dg-edge-path", d: s.path, "marker-end": markerEnd }),
+        svgEl("circle", { class: `dg-step-num-bg tone-${s.tone}`, cx: s.badgePos.x, cy: s.badgePos.y, r: 8.5 }),
+        svgEl(
+          "text",
+          {
+            class: "dg-step-num",
+            x: s.badgePos.x,
+            y: s.badgePos.y + 3.5,
+            "text-anchor": "middle",
+          },
+          String(s.number),
+        ),
+        svgEl("rect", { class: "dg-edge-pill", x: lb.x, y: lb.y, width: lb.w, height: lb.h, rx: 8 }),
+        lb.lines.map((line, i) =>
+          svgEl(
+            "text",
+            {
+              class: "dg-edge-label",
+              x: lb.x + lb.w / 2,
+              y: lb.y + 14.5 + i * 15,
+              "text-anchor": "middle",
+            },
+            line,
+          ),
+        ),
+      );
+      stepEls.set(s.index, stepG);
+      svg.append(stepG);
+    }
+
+    // Callout notes
+    for (const note of layout.notes) {
+      svg.append(
+        svgEl(
+          "g",
+          { class: `dg-seq-note tone-${note.tone}` },
+          svgEl("rect", { class: "dg-note-bg", x: note.x, y: note.y, width: note.w, height: note.h, rx: 8 }),
+          note.lines.map((line, i) =>
+            svgEl(
+              "text",
+              {
+                class: "dg-note-text",
+                x: note.x + note.w / 2,
+                y: note.y + 18 + i * 15,
+                "text-anchor": "middle",
+              },
+              line,
+            ),
+          ),
+        ),
+      );
+    }
+  } else if (layout.kind === "state") {
+    const labelLayer = svgEl("g", { class: "dg-edge-labels" });
+    for (const tr of layout.transitions) {
+      const fromSt = layout.states.find((s) => s.id === tr.from);
+      const toSt = layout.states.find((s) => s.id === tr.to);
+      const trInfo = {
+        badge: tr.style === "error" ? "ERROR" : tr.style === "recovery" ? "RECOVERY" : "TRANSITION",
+        status: tr.tone === "bad" ? "bad" : tr.tone === "ok" ? "ok" : "neutral",
+        title: tr.label ?? `${fromSt?.label ?? tr.from} → ${toSt?.label ?? tr.to}`,
+        subtitle: `${fromSt?.label ?? tr.from} → ${toSt?.label ?? tr.to}`,
+        note: tr.note,
+        entityUri: null,
+      };
+      const edgeG = svgEl(
+        "g",
+        {
+          class: `dg-edge style-${tr.style === "normal" ? "solid" : "dashed"} tone-${tr.tone}`,
+          "data-edge-idx": tr.index,
+          onmouseenter: () => focusGraphEdge(tr.index, tr.from, tr.to, trInfo),
+        },
+        svgEl("path", { class: "dg-edge-hit", d: tr.path }),
+        svgEl("path", {
+          class: "dg-edge-path",
+          d: tr.path,
+          "marker-end": `url(#${pfx}-arr-${tr.tone})`,
+        }),
+      );
+      edgeEls.set(tr.index, edgeG);
+      svg.append(edgeG);
+
+      if (tr.labelBox) {
+        const lb = tr.labelBox;
+        const lblG = svgEl(
+          "g",
+          {
+            class: `dg-edge-label-group tone-${tr.tone}`,
+            "data-edge-idx": tr.index,
+            onmouseenter: () => focusGraphEdge(tr.index, tr.from, tr.to, trInfo),
+          },
+          svgEl("rect", { class: "dg-edge-pill", x: lb.x, y: lb.y, width: lb.w, height: lb.h, rx: 10 }),
+          svgEl(
+            "text",
+            {
+              class: "dg-edge-label",
+              x: lb.x + lb.w / 2,
+              y: lb.y + 13.5,
+              "text-anchor": "middle",
+            },
+            lb.text,
+          ),
+        );
+        edgeLabelEls.set(tr.index, lblG);
+        labelLayer.append(lblG);
+      }
+    }
+    svg.append(labelLayer);
+
+    for (const s of layout.states) {
+      if (s.entryMarker) {
+        svg.append(
+          svgEl(
+            "g",
+            { class: "dg-state-entry" },
+            svgEl("circle", { class: "dg-state-entry-dot", cx: s.entryMarker.cx, cy: s.entryMarker.cy, r: 5 }),
+            svgEl("path", {
+              class: "dg-edge-path",
+              d: s.entryMarker.path,
+              "marker-end": `url(#${pfx}-arr-neutral)`,
+            }),
+          ),
+        );
+      }
+      const stInfo = {
+        badge: s.kind.toUpperCase(),
+        status: s.status,
+        title: s.label,
+        subtitle: s.subtitle,
+        note: s.note,
+        entityUri: s.entityUri,
+      };
+      const activate = () => {
+        if (dragged) return;
+        if (s.entityUri) openDiagramEntity(s.entityUri);
+        else focusGraphNode(s.id, stInfo);
+      };
+      const totalTextH = s.titleLines.length * 16 + (s.subLines.length ? 4 + s.subLines.length * 13.5 : 0);
+      const startY = s.y + (s.h - totalTextH) / 2 + 12.5;
+      const titleEls = s.titleLines.map((line, i) =>
+        svgEl("text", { class: "dg-node-title", x: s.cx, y: startY + i * 16, "text-anchor": "middle" }, line),
+      );
+      const subStartY = startY + s.titleLines.length * 16 + 2;
+      const subEls = s.subLines.map((line, i) =>
+        svgEl("text", { class: "dg-node-sub", x: s.cx, y: subStartY + i * 13.5, "text-anchor": "middle" }, line),
+      );
+      const stG = svgEl(
+        "g",
+        {
+          class: `dg-node dg-state kind-${s.kind} status-${s.status}${s.entityUri ? " is-linked" : ""}`,
+          "data-node-id": s.id,
+          "data-entity": s.entityUri,
+          tabindex: "0",
+          role: "button",
+          "aria-label": `${s.kind} state: ${s.label}${s.entityUri ? " (open)" : ""}`,
+          onmouseenter: () => focusGraphNode(s.id, stInfo),
+          onfocus: () => focusGraphNode(s.id, stInfo),
+          onclick: activate,
+          onkeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              activate();
+            }
+          },
+        },
+        svgEl("title", {}, [s.label, s.subtitle, s.note].filter(Boolean).join(" — ")),
+        svgEl("rect", { class: "dg-node-bg", x: s.x, y: s.y, width: s.w, height: s.h, rx: 20 }),
+        s.kind === "terminal" &&
+          svgEl("rect", {
+            class: "dg-state-inner",
+            x: s.x + 4,
+            y: s.y + 4,
+            width: s.w - 8,
+            height: s.h - 8,
+            rx: 16,
+          }),
+        svgEl("circle", {
+          class: `dg-status-dot status-${s.status}`,
+          cx: s.x + 16,
+          cy: s.cy,
+          r: 3.5,
+        }),
+        s.entityUri &&
+          svgEl("text", { class: "dg-link-cue", x: s.x + s.w - 12, y: s.y + 18, "text-anchor": "end" }, "↗"),
+        titleEls,
+        subEls,
+      );
+      nodeEls.set(s.id, stG);
+      svg.append(stG);
+    }
+  }
+
+  svg.addEventListener("mouseleave", clearFocus);
+  svg.addEventListener("focusout", (e) => {
+    if (!svg.contains(e.relatedTarget)) clearFocus();
+  });
+
+  // ViewBox-based pan & zoom (100% CSP-safe; crisp vector scaling at any zoom).
+  const fitBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn dg-tool-btn",
+      "data-dg-action": "zoom-reset",
+      title: "Reset zoom & pan (0)",
+      onclick: () => resetView(),
+    },
+    "Fit",
+  );
+
+  function applyView() {
+    const vw = layout.width / view.scale;
+    const vh = layout.height / view.scale;
+    const maxPanX = Math.max(layout.width * 0.4, layout.width - vw + layout.width * 0.25);
+    const maxPanY = Math.max(layout.height * 0.4, layout.height - vh + layout.height * 0.25);
+    view.x = Math.max(-layout.width * 0.25, Math.min(maxPanX, view.x));
+    view.y = Math.max(-layout.height * 0.25, Math.min(maxPanY, view.y));
+    svg.setAttribute(
+      "viewBox",
+      `${Math.round(view.x * 10) / 10} ${Math.round(view.y * 10) / 10} ${Math.round(vw * 10) / 10} ${Math.round(vh * 10) / 10}`,
+    );
+    fitBtn.textContent = Math.abs(view.scale - 1) < 0.02 ? "Fit" : `${Math.round(view.scale * 100)}%`;
+  }
+
+  function zoomBy(factor) {
+    const oldVw = layout.width / view.scale;
+    const oldVh = layout.height / view.scale;
+    const nextScale = Math.max(0.6, Math.min(3.0, view.scale * factor));
+    const newVw = layout.width / nextScale;
+    const newVh = layout.height / nextScale;
+    view.x += (oldVw - newVw) / 2;
+    view.y += (oldVh - newVh) / 2;
+    view.scale = nextScale;
+    applyView();
+  }
+
+  function resetView() {
+    view.scale = 1;
+    view.x = 0;
+    view.y = 0;
+    applyView();
+  }
+
+  const stage = el("div", { class: `project-diagram-stage${inLightbox ? " is-lightbox" : ""}` }, svg);
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    dragged = false;
+    pointerState = { startX: e.clientX, startY: e.clientY, origX: view.x, origY: view.y };
+  });
+  stage.addEventListener("pointermove", (e) => {
+    if (!pointerState) return;
+    const dxPx = e.clientX - pointerState.startX;
+    const dyPx = e.clientY - pointerState.startY;
+    if (!dragged && Math.hypot(dxPx, dyPx) < 5) return;
+    dragged = true;
+    stage.classList.add("is-panning");
+    const rect = svg.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const vw = layout.width / view.scale;
+      const vh = layout.height / view.scale;
+      view.x = pointerState.origX - (dxPx * vw) / rect.width;
+      view.y = pointerState.origY - (dyPx * vh) / rect.height;
+      applyView();
+    }
+  });
+  const endPan = () => {
+    pointerState = null;
+    stage.classList.remove("is-panning");
+    if (dragged) {
+      setTimeout(() => {
+        dragged = false;
+      }, 0);
+    }
+  };
+  stage.addEventListener("pointerup", endPan);
+  stage.addEventListener("pointercancel", endPan);
+  stage.addEventListener("dblclick", (e) => {
+    if (e.target.closest?.(".dg-node")) return;
+    resetView();
+  });
+  stage.addEventListener(
+    "wheel",
+    (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      zoomBy(e.deltaY < 0 ? 1.18 : 1 / 1.18);
+    },
+    { passive: false },
+  );
+
+  const controls = el(
+    "div",
+    { class: "project-diagram-controls" },
+    el(
+      "div",
+      { class: "seg-group", role: "group", "aria-label": "Diagram zoom" },
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn dg-tool-btn",
+          "data-dg-action": "zoom-out",
+          title: "Zoom out (-)",
+          "aria-label": "Zoom out",
+          onclick: () => zoomBy(1 / 1.25),
+        },
+        "−",
+      ),
+      fitBtn,
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn dg-tool-btn",
+          "data-dg-action": "zoom-in",
+          title: "Zoom in (+)",
+          "aria-label": "Zoom in",
+          onclick: () => zoomBy(1.25),
+        },
+        "+",
+      ),
+    ),
+    !inLightbox &&
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn dg-tool-btn",
+          "data-dg-action": "expand",
+          title: "Inspect diagram fullscreen",
+          onclick: () => openDiagramLightbox(diagram),
+        },
+        "Expand",
+      ),
+    diagramCopyButton("Mermaid", () => diagramToMermaid(diagram)),
+    diagramCopyButton("D2", () => diagramToD2(diagram)),
+    diagramCopyButton("SVG", () => diagramToStandaloneSvg(diagram, layout)),
+  );
+
+  return { controls, stage, inspector };
+}
+
+function openDiagramLightbox(diagram) {
+  const layout = typeof layoutProjectDiagram === "function" ? layoutProjectDiagram(diagram) : null;
+  if (!layout) return;
+  const kindMeta =
+    (typeof DIAGRAM_KIND_META !== "undefined" && DIAGRAM_KIND_META[layout.kind]) || {
+      label: layout.kind,
+      tone: "accent",
+    };
+  const { controls, stage, inspector } = buildProjectDiagramViewer(diagram, layout, { lightbox: true });
+  const modal = $("sheet-modal");
+  modal?.classList.add("is-wide");
+  openSheet(
+    [
+      el(
+        "div",
+        { class: "project-diagram-head" },
+        el(
+          "div",
+          { class: "project-diagram-title-wrap" },
+          el("span", { class: `dg-kind-pill tone-${kindMeta.tone}` }, kindMeta.label),
+          el("h3", { id: "sheet-title" }, diagram.title),
+        ),
+        controls,
+      ),
+      (diagram.caption || diagram.question) &&
+        el("p", { class: "project-diagram-caption" }, diagram.caption ?? diagram.question),
+      stage,
+      inspector,
+      el(
+        "div",
+        { class: "chips" },
+        el("span", { class: "muted grow" }, "Keys: + / − zoom · 0 fit · Esc close"),
+        el("button", { type: "button", class: "btn", onclick: closeSheet }, "Close"),
+      ),
+    ],
+    () => modal?.classList.remove("is-wide"),
+    "diagram",
+  );
+}
+
+function renderProjectDiagramCard(diagram) {
+  const layout = typeof layoutProjectDiagram === "function" ? layoutProjectDiagram(diagram) : null;
+  if (!layout) return null;
+  const kindMeta =
+    (typeof DIAGRAM_KIND_META !== "undefined" && DIAGRAM_KIND_META[layout.kind]) || {
+      label: layout.kind,
+      tone: "accent",
+    };
+  const { controls, stage, inspector } = buildProjectDiagramViewer(diagram, layout, { lightbox: false });
+
+  return el(
+    "article",
+    { class: "project-diagram-card", "data-diagram-kind": layout.kind },
     el(
       "div",
       { class: "project-diagram-head" },
-      el("h3", {}, diagram.title),
-      copyBtn,
+      el(
+        "div",
+        { class: "project-diagram-title-wrap" },
+        el("span", { class: `dg-kind-pill tone-${kindMeta.tone}` }, kindMeta.label),
+        el("h3", {}, diagram.title),
+      ),
+      controls,
     ),
-    diagram.caption && el("p", { class: "project-diagram-caption" }, diagram.caption),
-    el("pre", { class: "project-diagram-pre mono" }, diagram.content),
+    (diagram.caption || diagram.question) &&
+      el(
+        "p",
+        { class: "project-diagram-caption" },
+        diagram.caption && diagram.question && diagram.caption !== diagram.question
+          ? `${diagram.question} — ${diagram.caption}`
+          : diagram.caption ?? diagram.question,
+      ),
+    stage,
+    inspector,
   );
 }
 
@@ -12467,6 +13375,7 @@ function renderProjectDashboard(container, project, graph) {
   }
 
   const diagrams = dash?.state === "ready" ? (dash.dashboard?.diagrams ?? []) : [];
+  const diagramPlan = dash?.state === "ready" ? (dash.dashboard?.diagramPlan ?? null) : null;
 
   fill(
     container,
@@ -12568,9 +13477,21 @@ function renderProjectDashboard(container, project, graph) {
     diagrams.length > 0 &&
       el(
         "section",
-        { class: "detail-section", "aria-label": "Project diagrams" },
-        el("h3", {}, diagrams.length === 1 ? "Diagram" : `Diagrams (${diagrams.length})`),
-        el("div", { class: "project-diagrams-grid" }, diagrams.map(renderProjectDiagramCard)),
+        { class: "detail-section project-diagrams-section", "aria-label": "Project diagrams" },
+        el(
+          "div",
+          { class: "project-diagrams-head" },
+          el("h3", {}, diagrams.length === 1 ? "Diagram" : `Diagrams (${diagrams.length})`),
+          diagramPlan?.complexity &&
+            el(
+              "span",
+              { class: `grey-pill dg-complexity-${diagramPlan.complexity}` },
+              `${diagramPlan.complexity} complexity`,
+            ),
+          diagramPlan?.rationale &&
+            el("span", { class: "project-diagrams-rationale muted" }, diagramPlan.rationale),
+        ),
+        el("div", { class: "project-diagrams-stack" }, diagrams.map(renderProjectDiagramCard)),
       ),
     el(
       "section",
