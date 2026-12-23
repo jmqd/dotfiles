@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -17,20 +18,46 @@ static NSString *resolveStateDir(NSString *overrideDir) {
 }
 
 static NSUInteger resolvePort(NSString *stateDir, NSUInteger explicitPort) {
-  if (explicitPort > 0) return explicitPort;
+  if (explicitPort > 0 && explicitPort <= 65535) return explicitPort;
   NSString *infoPath = [stateDir stringByAppendingPathComponent:@"daemon.json"];
   NSData *data = [NSData dataWithContentsOfFile:infoPath];
   if (data) {
     id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if ([parsed isKindOfClass:[NSDictionary class]]) {
       NSNumber *p = parsed[@"port"];
-      if ([p isKindOfClass:[NSNumber class]] && p.unsignedIntegerValue > 0) {
-        return p.unsignedIntegerValue;
+      NSNumber *pidNum = parsed[@"pid"];
+      if ([p isKindOfClass:[NSNumber class]] && [pidNum isKindOfClass:[NSNumber class]]) {
+        NSUInteger port = p.unsignedIntegerValue;
+        long long pid = pidNum.longLongValue;
+        // Mirror actions::daemon_port: require a live PID owned by this user
+        // before sending the daemon token over loopback.
+        if (port > 0 && port <= 65535 && pid > 0 && kill((pid_t)pid, 0) == 0) {
+          return port;
+        }
       }
     }
   }
-  return 8788;
+  return 0;
 }
+
+@interface SwitchboardNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation SwitchboardNoRedirectDelegate
+
+- (void)URLSession:(NSURLSession *)session
+                          task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+                    newRequest:(NSURLRequest *)request
+             completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler {
+  (void)session;
+  (void)task;
+  (void)response;
+  (void)request;
+  completionHandler(nil);
+}
+
+@end
 
 static NSString *readToken(NSString *stateDir) {
   NSString *tokenPath = [stateDir stringByAppendingPathComponent:@"token"];
@@ -50,6 +77,7 @@ static NSString *readToken(NSString *stateDir) {
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic, strong) NSURLSession *pollSession;
 @property(nonatomic, assign) BOOL pollInFlight;
 @property(nonatomic, assign) NSUInteger loadedPort;
 @property(nonatomic, copy) NSString *loadedToken;
@@ -69,14 +97,15 @@ static NSString *readToken(NSString *stateDir) {
 - (void)loadDashboardWithCookie {
   NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
   NSString *token = readToken(self.stateDir);
-  NSURL *url = [self dashboardURLForPort:port];
-  if (!token) {
+  if (port == 0 || !token) {
     self.awaitingDaemon = YES;
     self.loadedPort = 0;
     self.loadedToken = nil;
-    [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    [self showOfflineMessage:(port == 0 ? @"Daemon is not running." : @"No daemon token yet.")
+                        port:port];
     return;
   }
+  NSURL *url = [self dashboardURLForPort:port];
   self.awaitingDaemon = NO;
   self.loadedPort = port;
   self.loadedToken = token;
@@ -184,19 +213,13 @@ static NSString *readToken(NSString *stateDir) {
   [self loadDashboardWithCookie];
 }
 
-/// Says why the window is empty, where it used to stay white: the daemon is
-/// not up yet, or launchd is restarting it.
-- (void)webView:(WKWebView *)webView
-    didFailProvisionalNavigation:(WKNavigation *)navigation
-                       withError:(NSError *)error {
-  (void)navigation;
-  // A load that a newer one replaced did not fail.
-  if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
-  self.awaitingDaemon = YES;
-  NSString *why = error.localizedDescription ?: @"";
+- (void)showOfflineMessage:(NSString *)message port:(NSUInteger)port {
+  NSString *why = message ?: @"";
   why = [why stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
   why = [why stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
   why = [why stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
+  NSString *detail =
+      port > 0 ? [NSString stringWithFormat:@"Port %lu: %@", (unsigned long)port, why] : why;
   NSString *page = [NSString
       stringWithFormat:
           @"<!doctype html><meta charset=\"utf-8\">"
@@ -222,12 +245,26 @@ static NSString *readToken(NSString *stateDir) {
            "background:var(--btn);color:var(--fg);}"
            "</style>"
            "<body><h2>Switchboard is not answering</h2>"
-           "<p>Port %lu: %@</p>"
+           "<p>%@</p>"
            "<p>The dashboard loads by itself once the daemon is up.</p>"
            "<div class=\"actions\"><a class=\"btn\" href=\"about:retry\">Retry</a>"
            "<span>or press <kbd>&#8984;R</kbd></span></div></body>",
-          (unsigned long)resolvePort(self.stateDir, self.explicitPort), why];
-  [webView loadHTMLString:page baseURL:nil];
+          detail];
+  [self.webView loadHTMLString:page baseURL:nil];
+}
+
+/// Says why the window is empty, where it used to stay white: the daemon is
+/// not up yet, or launchd is restarting it.
+- (void)webView:(WKWebView *)webView
+    didFailProvisionalNavigation:(WKNavigation *)navigation
+                       withError:(NSError *)error {
+  (void)webView;
+  (void)navigation;
+  // A load that a newer one replaced did not fail.
+  if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
+  self.awaitingDaemon = YES;
+  [self showOfflineMessage:error.localizedDescription
+                      port:resolvePort(self.stateDir, self.explicitPort)];
 }
 
 - (void)webView:(WKWebView *)webView
@@ -238,13 +275,13 @@ static NSString *readToken(NSString *stateDir) {
 
 - (void)pollWaitingCount {
   if (self.pollInFlight) return;
+  NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
   NSString *token = readToken(self.stateDir);
-  if (!token) {
+  if (port == 0 || !token) {
     self.statusItem.button.title = @"SB";
     if (self.loadedToken == nil) self.awaitingDaemon = YES;
     return;
   }
-  NSUInteger port = resolvePort(self.stateDir, self.explicitPort);
   NSURL *url = [NSURL
       URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%lu/api/graph",
                                                (unsigned long)port]];
@@ -256,7 +293,7 @@ static NSString *readToken(NSString *stateDir) {
   req.timeoutInterval = 3.0;
 
   self.pollInFlight = YES;
-  NSURLSessionDataTask *task = [NSURLSession.sharedSession
+  NSURLSessionDataTask *task = [self.pollSession
       dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
           NSInteger statusCode = [response isKindOfClass:[NSHTTPURLResponse class]]
@@ -340,6 +377,11 @@ static NSString *readToken(NSString *stateDir) {
   self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   self.window.contentView = self.webView;
 
+  self.pollSession =
+      [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                    delegate:[[SwitchboardNoRedirectDelegate alloc] init]
+                               delegateQueue:nil];
+
   [self reloadPage:nil];
   [NSApp activateIgnoringOtherApps:YES];
   [self.window makeKeyAndOrderFront:nil];
@@ -357,6 +399,8 @@ static NSString *readToken(NSString *stateDir) {
   (void)notification;
   [self.pollTimer invalidate];
   self.pollTimer = nil;
+  [self.pollSession invalidateAndCancel];
+  self.pollSession = nil;
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -371,15 +415,21 @@ static NSString *readToken(NSString *stateDir) {
   (void)webView;
   NSURL *url = navigationAction.request.URL;
   if ([url.absoluteString isEqualToString:@"about:retry"]) {
-    [self reloadPage:nil];
+    self.pollSession =
+      [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                    delegate:[[SwitchboardNoRedirectDelegate alloc] init]
+                               delegateQueue:nil];
+
+  [self reloadPage:nil];
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
   }
   NSString *scheme = url.scheme.lowercaseString;
   NSString *host = url.host.lowercaseString;
+  NSUInteger daemonPort = resolvePort(self.stateDir, self.explicitPort);
   BOOL isDaemon =
-      [scheme isEqualToString:@"http"] &&
-      url.port.unsignedIntegerValue == resolvePort(self.stateDir, self.explicitPort) &&
+      daemonPort > 0 && [scheme isEqualToString:@"http"] && url.port != nil &&
+      url.port.unsignedIntegerValue == daemonPort &&
       ([host isEqualToString:@"switchboard.localhost"] || [host isEqualToString:@"localhost"] ||
        [host isEqualToString:@"127.0.0.1"]);
   // `about:` is the page this window writes when the daemon does not answer.
