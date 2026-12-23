@@ -73,8 +73,13 @@ impl HarnessKind {
     /// CLI command that resumes this session in a terminal, when supported.
     pub fn resume_command(self, id: &str) -> Option<String> {
         let raw = self.raw_id(id);
+
+        if !crate::object::is_valid_raw_id(raw) {
+            return None;
+        }
+
         match self {
-            HarnessKind::Omp => Some(format!("omp --resume {raw}")),
+            HarnessKind::Omp => Some(format!("omp --resume={raw}")),
             HarnessKind::Pi => None,
             HarnessKind::Claude => Some(format!("claude --resume {raw}")),
             HarnessKind::Antigravity => Some(format!("agy resume {raw}")),
@@ -397,7 +402,8 @@ fn read_claude_head(path: &Path) -> io::Result<Option<(Header, Option<String>)>>
             created = val.timestamp.map(Cow::into_owned);
         }
     }
-    let Some(raw_id) = session_id else {
+
+    let Some(raw_id) = session_id.filter(|id| crate::object::is_valid_raw_id(id)) else {
         return Ok(None);
     };
     Ok(Some((
@@ -427,6 +433,7 @@ fn read_agy_head(path: &Path, index: &RootIndex) -> io::Result<Option<(Header, O
         .and_then(Path::parent)
         .and_then(Path::file_name)
         .and_then(|n| n.to_str())
+        .filter(|id| crate::object::is_valid_raw_id(id))
     else {
         return Ok(None);
     };
@@ -481,7 +488,12 @@ fn read_gemini_head(
     let Ok(meta) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
-    let Some(raw_id) = meta.get("sessionId").and_then(Value::as_str) else {
+
+    let Some(raw_id) = meta
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| crate::object::is_valid_raw_id(id))
+    else {
         return Ok(None);
     };
     let created = meta
@@ -732,7 +744,8 @@ fn read_codex_head(path: &Path) -> io::Result<Option<(Header, Option<String>)>> 
         .or_else(|| payload.get("session_id"))
         .or_else(|| val.get("id"))
         .and_then(Value::as_str);
-    let Some(raw_id) = raw_id else {
+
+    let Some(raw_id) = raw_id.filter(|id| crate::object::is_valid_raw_id(id)) else {
         return Ok(None);
     };
     let cwd = payload

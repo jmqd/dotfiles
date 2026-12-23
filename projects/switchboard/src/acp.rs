@@ -1185,6 +1185,13 @@ impl AcpHub {
                     .and_then(Value::as_str)
                     .ok_or("ACP session/new returned no sessionId")?
                     .to_owned();
+
+                if !crate::object::is_valid_raw_id(&raw_id) {
+                    return Err(format!(
+                        "ACP session/new returned invalid sessionId {raw_id:?}"
+                    ));
+                }
+
                 (starting, raw_id, turns)
             }
             Protocol::OmpRpc => self.start_omp(cwd, &[]).await?,
@@ -1222,7 +1229,15 @@ impl AcpHub {
         session_id: &str,
         cwd: &WorkDir,
     ) -> Result<String, ResumeError> {
-        let full_id = harness.format_id(harness.raw_id(session_id));
+        let raw_check = harness.raw_id(session_id);
+
+        if !crate::object::is_valid_raw_id(raw_check) {
+            return Err(ResumeError::Failed(format!(
+                "invalid session id {session_id:?}"
+            )));
+        }
+
+        let full_id = harness.format_id(raw_check);
         // One resume of a session at a time. The agent of a resume under way
         // may hold the session already, and a second resume would take that
         // agent for a terminal's and refuse.
@@ -1287,8 +1302,9 @@ impl AcpHub {
                 (starting, turns)
             }
             Protocol::OmpRpc => {
+                let flag = format!("--resume={raw_id}");
                 let (starting, opened, turns) = self
-                    .start_omp(cwd, &["--resume", &raw_id])
+                    .start_omp(cwd, &[&flag])
                     .await
                     .map_err(ResumeError::Failed)?;
                 // `--resume` takes a prefix of an id too, which can name
@@ -1325,6 +1341,11 @@ impl AcpHub {
         initial_prompt: Option<String>,
     ) -> Result<String, String> {
         let raw_source = harness.raw_id(source_session_id).to_owned();
+
+        if !crate::object::is_valid_raw_id(&raw_source) {
+            return Err(format!("invalid source session id {source_session_id:?}"));
+        }
+
         let (starting, new_raw, turns) = match self.bins.command_for(harness)?.protocol {
             Protocol::Acp => {
                 let (starting, turns) = self.start_acp(harness, cwd).await?;
@@ -1345,10 +1366,19 @@ impl AcpHub {
                     .and_then(Value::as_str)
                     .ok_or("ACP session/fork returned no sessionId")?
                     .to_owned();
+
+                if !crate::object::is_valid_raw_id(&new_raw) {
+                    return Err(format!(
+                        "ACP session/fork returned invalid sessionId {new_raw:?}"
+                    ));
+                }
+
                 (starting, new_raw, turns)
             }
             Protocol::OmpRpc => {
-                let started = self.start_omp(cwd, &["--fork", &raw_source]).await?;
+                let flag = format!("--fork={raw_source}");
+                let started = self.start_omp(cwd, &[&flag]).await?;
+
                 if started.1 == raw_source {
                     return Err(format!("omp opened {raw_source} instead of forking it"));
                 }
@@ -2245,6 +2275,13 @@ impl AcpHub {
             .as_str()
             .ok_or_else(|| peer.with_stderr("omp get_state returned no sessionId".into()))?
             .to_owned();
+
+        if !crate::object::is_valid_raw_id(&raw_id) {
+            return Err(peer.with_stderr(format!(
+                "omp get_state returned invalid sessionId {raw_id:?}"
+            )));
+        }
+
         let listed = peer
             .command(
                 json!({ "type": "get_available_commands" }),
@@ -3754,10 +3791,36 @@ done
         }
         assert!(!hub.is_hosted("s1") && !hub.is_hosted("s1-other"));
         assert!(
-            read(&log).starts_with("args --mode rpc --resume s1\n"),
+            read(&log).starts_with("args --mode rpc --resume=s1\n"),
             "{}",
             read(&log)
         );
+    }
+
+    #[tokio::test]
+    async fn resume_and_fork_reject_flag_like_or_path_traversal_session_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = WorkDir::parse(dir.path().to_str().unwrap()).unwrap();
+        let log = dir.path().join("omp.log");
+        let omp = omp_rpc(dir.path(), &log, "s1", "");
+        let hub = hub_with(omp, nowhere("agy"));
+
+        for bad in ["--plan-yolo", "omp:--config=evil", "../escape"] {
+            assert!(
+                hub.resume_session(HarnessKind::Omp, bad, &cwd)
+                    .await
+                    .is_err(),
+                "resume accepted {bad:?}"
+            );
+            assert!(
+                hub.fork_session(HarnessKind::Omp, bad, &cwd, None)
+                    .await
+                    .is_err(),
+                "fork accepted {bad:?}"
+            );
+        }
+
+        assert!(!log.exists(), "omp should never spawn for invalid ids");
     }
 
     #[tokio::test]

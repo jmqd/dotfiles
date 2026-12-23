@@ -3959,7 +3959,7 @@ sid=acp-new-1
 for arg; do last=$arg; done
 case "$*" in
 *--resume*)
-  sid=$last
+  sid=${last#--resume=}
   @RESUMED@
   ;;
 *--fork*) sid=acp-fork-1 ;;
@@ -4422,7 +4422,7 @@ fn a_session_that_a_terminal_took_is_not_resumed_into_a_hidden_fork() {
         (&json!("acp-fork-1"), &json!("s-closed"))
     );
     let log = logged(&agent.log, r#""message":"continue""#);
-    assert!(log.contains("started --mode rpc --fork s-closed"), "{log}");
+    assert!(log.contains("started --mode rpc --fork=s-closed"), "{log}");
     assert!(!log.contains("--resume"), "{log}");
 }
 
@@ -8688,7 +8688,7 @@ fn concurrent_prompts_to_external_live_tui_spawn_only_one_fork() {
         log.contains("first prompt") && log.contains("second prompt")
     });
     assert_eq!(
-        log.matches("--fork s-ext").count(),
+        log.matches("--fork=s-ext").count(),
         1,
         "expected a single fork: {log}"
     );

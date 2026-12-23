@@ -243,9 +243,20 @@ pub fn hex(bytes: &[u8]) -> String {
 /// travel in URLs and frames.
 pub fn is_valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
+        && !id.starts_with('-')
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
+}
+
+/// Unprefixed harness session id used in CLI flags, resume commands, and
+/// virtual transcript filenames.
+pub fn is_valid_raw_id(raw: &str) -> bool {
+    (1..=128).contains(&raw.len())
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// `12 Mar 10:42` in UTC.
@@ -355,6 +366,12 @@ mod tests {
     fn a_valid_id_is_a_short_name_without_path_or_markup_characters() {
         assert!(is_valid_id("01a23f91-8379-7408-bf0d-68035ac89916"));
         assert!(is_valid_id("claude:01a23f91-8379-7408-bf0d-68035ac89916"));
+        assert!(!is_valid_id("--plan-yolo"));
+        assert!(is_valid_raw_id("01a23f91-8379-7408-bf0d-68035ac89916"));
+
+        for bad in ["", "-x", "--resume", "omp:s1", "../escape", "a b"] {
+            assert!(!is_valid_raw_id(bad), "{bad:?}");
+        }
 
         for bad in ["", "a/b", "..", "a b", "<x>", &"a".repeat(129)] {
             assert!(!is_valid_id(bad), "{bad:?}");

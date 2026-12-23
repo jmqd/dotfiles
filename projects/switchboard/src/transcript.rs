@@ -274,7 +274,8 @@ impl Facts {
         if entry.kind == "session" {
             let version = entry.version.unwrap_or(1);
             self.unsupported = version > SUPPORTED_SESSION_VERSION;
-            if let Some(id) = entry.id {
+
+            if let Some(id) = entry.id.filter(|id| crate::object::is_valid_id(id)) {
                 self.header = Some(Header {
                     id,
                     version,

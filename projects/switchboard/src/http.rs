@@ -1224,6 +1224,10 @@ async fn prompt(
     Path(id): Path<String>,
     Json(body): Json<Prompt>,
 ) -> Response {
+    if !object::is_valid_id(&id) {
+        return failure(StatusCode::BAD_REQUEST, "malformed session id");
+    }
+
     if body.text.trim().is_empty() || body.text.chars().count() > PROMPT_CHARS {
         return failure(
             StatusCode::BAD_REQUEST,
