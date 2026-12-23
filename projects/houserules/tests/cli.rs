@@ -193,3 +193,53 @@ fn unknown_rule_is_rejected() {
     let (code, _) = run(dir.path(), &["--check", "--only", "no-such-rule"]);
     assert_eq!(code, 2);
 }
+
+#[test]
+fn base_mode_rejects_option_like_revision_without_writing_files() {
+    let dir = repo_with_changes();
+    let victim = dir.path().join("must-not-exist");
+    let flag = format!("--base=--output={}", victim.display());
+    let (code, _) = run(dir.path(), &["--check", &flag]);
+    assert_eq!(code, 2);
+    assert!(
+        !victim.exists(),
+        "git --output created {}",
+        victim.display()
+    );
+}
+
+#[test]
+fn walk_and_base_modes_ignore_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().expect("outside dir");
+    let external = outside.path().join("external.rs");
+    fs::write(&external, OLD_VIOLATION).expect("write external");
+
+    let dir = repo_with_changes();
+    let link = dir.path().join("src/link.rs");
+    symlink(&external, &link).expect("symlink");
+
+    let (code, stdout) = run(dir.path(), &["--check"]);
+    assert_eq!(code, 1);
+    assert!(!stdout.contains("link.rs"), "{stdout}");
+    assert!(!stdout.contains("external.rs"), "{stdout}");
+
+    let (code, stdout) = run(dir.path(), &["--check", "--base", "HEAD"]);
+    assert_eq!(code, 1);
+    assert!(!stdout.contains("link.rs"), "{stdout}");
+
+    let (code, _) = run(dir.path(), &["--base", "HEAD"]);
+    assert_eq!(code, 0);
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("lstat")
+            .file_type()
+            .is_symlink(),
+        "symlink was replaced"
+    );
+    assert_eq!(
+        fs::read_to_string(&external).expect("read external"),
+        OLD_VIOLATION
+    );
+}

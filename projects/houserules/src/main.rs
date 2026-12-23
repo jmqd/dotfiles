@@ -117,7 +117,7 @@ fn collect_targets(cli: &Cli) -> Result<Vec<(PathBuf, ChangedLines)>, String> {
         Some(base) => diff::changed_since(base, &cli.paths)
             .map_err(|err| err.to_string())?
             .into_iter()
-            .filter(|(path, _)| is_rust(path) && path.is_file())
+            .filter(|(path, _)| is_rust(path) && is_regular_file(path))
             .collect(),
         None => walk(&cli.paths)?
             .into_iter()
@@ -155,13 +155,19 @@ fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
             };
             let path = entry.path();
 
-            if path.is_file() && is_rust(path) {
+            if is_regular_file(path) && is_rust(path) {
                 files.insert(fs::canonicalize(path).map_err(|err| err.to_string())?);
             }
         }
     }
 
     Ok(files)
+}
+
+/// True only for non-symlink regular files so a symlink cannot direct edits
+/// outside the tree or be replaced with its target's contents.
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn is_permission_denied(err: &ignore::Error) -> bool {
