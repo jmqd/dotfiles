@@ -153,6 +153,7 @@ enum Comparison {
 }
 
 fn compare(pinned: &PinFile, release: Release) -> anyhow::Result<Comparison> {
+    upstream::validate_version(&release.version)?;
     let same_artifacts = release.sources.len() == pinned.sources.len()
         && release.sources.iter().all(|(system, candidate)| {
             pinned.sources.get(system).is_some_and(|source| {
@@ -641,6 +642,16 @@ mod tests {
             compare(&nine, ten).expect("compares"),
             Comparison::Outdated(_)
         ));
+    }
+
+    #[test]
+    fn shell_metacharacters_in_upstream_version_are_refused() {
+        let crafted = release("9.9.9$(id)", "https://example.com/1.0.dmg", None);
+        let error = compare(&pinned(), crafted).err().expect("refused");
+        assert!(
+            error.to_string().contains("invalid upstream version"),
+            "{error}"
+        );
     }
 
     #[test]

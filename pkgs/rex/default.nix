@@ -52,7 +52,7 @@ stdenvNoCC.mkDerivation {
       "$app"
     test -x "$app/Contents/MacOS/Rex"
     test -x "$app/${cliPath}"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${version}"
+    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = ${lib.escapeShellArg version}
     runHook postInstallCheck
   '';
 

@@ -42,7 +42,7 @@ pub fn latest(
     artifact: Artifact,
     options: &LatestOptions<'_>,
 ) -> anyhow::Result<Release> {
-    match upstream {
+    let release = match upstream {
         Upstream::NpmPlatforms {
             version_package,
             packages,
@@ -72,6 +72,7 @@ pub fn latest(
             let mut per_system = Vec::with_capacity(feeds.len());
             for (system, feed) in *feeds {
                 let releases: Releases = fetch::get_json(feed)?;
+                validate_version(&releases.current_release)?;
                 // The DMG directory sits beside RELEASES.json.
                 let base = feed
                     .rsplit_once('/')
@@ -96,6 +97,7 @@ pub fn latest(
                 .mac
                 .get("universal-package")
                 .context("Tailscale index lists no universal macOS package")?;
+            validate_package_filename(file)?;
             let url = format!("{BASE}{file}");
             Ok(Release {
                 version: index.version,
@@ -116,7 +118,38 @@ pub fn latest(
                 .with_context(|| format!("reading {info_plist} from {url}"))?;
             Ok((version, prefetched.hash))
         }),
+    }?;
+    validate_version(&release.version)?;
+    Ok(release)
+}
+
+/// Rejects upstream version strings that could inject URL path segments or
+/// shell syntax when written into a pin file.
+pub fn validate_version(version: &str) -> anyhow::Result<()> {
+    validate_token(version, 128, "upstream version")
+}
+
+/// Rejects filenames from remote indexes that contain path traversal, query
+/// parameters, or shell/URL metacharacters.
+pub fn validate_package_filename(file: &str) -> anyhow::Result<()> {
+    validate_token(file, 256, "upstream package filename")
+}
+
+fn validate_token(value: &str, max_len: usize, label: &str) -> anyhow::Result<()> {
+    let bytes = value.as_bytes();
+
+    if bytes.is_empty()
+        || bytes.len() > max_len
+        || !bytes[0].is_ascii_alphanumeric()
+        || value.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        bail!("invalid {label} {value:?}");
     }
+
+    Ok(())
 }
 
 fn resolve_unversioned_dmg_with(
@@ -206,6 +239,7 @@ fn npm_platforms(
     const REGISTRY: &str = "https://registry.npmjs.org";
 
     let latest: Manifest = fetch::get_json(&format!("{REGISTRY}/{version_package}/latest"))?;
+    validate_version(&latest.version)?;
     let version = &latest.version;
     let results: Vec<anyhow::Result<(String, Candidate)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = packages
@@ -451,6 +485,43 @@ mod tests {
         );
         assert!(sri_from_github_digest("sha512:00").is_err());
         assert!(sri_from_github_digest("sha256:zz").is_err());
+    }
+
+    #[test]
+    fn version_and_package_filename_reject_injection_and_traversal() {
+        use super::{validate_package_filename, validate_version};
+
+        for ok in ["1.0.1", "26.1215.61830", "1.2.3-rc.1+build_4"] {
+            validate_version(ok).expect("valid version");
+        }
+
+        for bad in [
+            "",
+            "-1.0.0",
+            ".1.0.0",
+            "1.0..2",
+            "9.9.9$(id)",
+            "1.0.0`id`",
+            "1.0.0\" ; id",
+            "1.0/../../evil",
+            "1.0.0?foo=bar",
+            "1.0.0\n2.0.0",
+        ] {
+            assert!(validate_version(bad).is_err(), "accepted {bad:?}");
+        }
+
+        validate_package_filename("Tailscale-1.106.7-macos.pkg").expect("valid filename");
+
+        for bad in [
+            "",
+            "../evil.pkg",
+            "sub/Tailscale.pkg",
+            "Tailscale.pkg?x=1",
+            "Tailscale.pkg#frag",
+            "Tailscale 1.0.pkg",
+        ] {
+            assert!(validate_package_filename(bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]

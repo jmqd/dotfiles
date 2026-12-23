@@ -49,7 +49,7 @@ stdenvNoCC.mkDerivation {
       -R='anchor apple generic and certificate leaf[subject.OU] = "C9VQZ78H85"' \
       "$app"
     test -x "$app/Contents/MacOS/Wispr Flow"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${version}"
+    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = ${lib.escapeShellArg version}
     runHook postInstallCheck
   '';
 
