@@ -9395,4 +9395,59 @@ fn projects_expose_operational_phases_next_steps_and_merged_pr_rollups() {
         .unwrap();
     assert_eq!(merged["mergedPrs"].as_array().unwrap().len(), 1);
     assert_eq!(merged["nextStep"], "Close idle session");
+
+    // Catch-Up surfaces quick wins, safe close-out for the clean merged
+    // session, and unshipped dirty changes under missed; dismissing via
+    // triageMark persists.
+    let catch_up = &graph["catchUp"];
+    assert!(
+        catch_up["quickWins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "sessionWaiting")
+    );
+    assert!(
+        catch_up["quickWins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "readyToMergePr")
+    );
+    let close_item = catch_up["readyToClose"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "mergedPrSession")
+        .expect("merged PR session should appear in readyToClose");
+    assert_eq!(close_item["safeToClose"], true);
+    let missed_dirty = catch_up["missed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "unshippedChanges")
+        .expect("dirty idle session without PR should appear in missed");
+
+    let (st, _) = server.post(
+        "/api/actions",
+        json!({
+            "type": "triageMark",
+            "items": [{
+                "key": missed_dirty["key"],
+                "stateDigest": missed_dirty["stateDigest"]
+            }],
+            "disposition": "seen"
+        }),
+    );
+    assert_eq!(st, 200);
+    let after = server.wait_for(|g| {
+        g["catchUp"]["missed"]
+            .as_array()
+            .is_none_or(|arr| arr.iter().all(|i| i["key"] != missed_dirty["key"]))
+    });
+    assert!(
+        after["catchUp"]["missed"]
+            .as_array()
+            .is_none_or(|arr| arr.iter().all(|i| i["key"] != missed_dirty["key"]))
+    );
 }

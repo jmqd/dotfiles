@@ -548,7 +548,7 @@ impl Git<'_> {
 }
 
 /// Seconds since 1970 of an RFC 3339 time such as `2026-01-01T00:00:00.000Z`.
-fn unix_seconds(time: &str) -> Option<i64> {
+pub(crate) fn unix_seconds(time: &str) -> Option<i64> {
     let bytes = time.as_bytes();
     let shaped = bytes.len() >= 20
         && bytes[4] == b'-'

@@ -1210,6 +1210,7 @@ mod tests {
                 history_days: 7,
                 projects: Vec::new(),
                 projects_pending: false,
+                catch_up: Default::default(),
                 workstreams: Vec::new(),
                 overlaps: Vec::new(),
                 muted_overlaps: Vec::new(),

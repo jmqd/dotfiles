@@ -228,6 +228,7 @@ const state = {
   projectsFilter: "",
   projectPointId: null,
   projectsRefreshing: false,
+  catchUpCollapsed: false,
   graphMode: "focus", // "focus" | "global"
   graphDepth: 2,
   graphIncludeMentioned: false,
@@ -11554,6 +11555,229 @@ function showProjectsView() {
   render();
 }
 
+function openCatchUpItem(item) {
+  if (!item?.targetUri) return;
+  if (item.targetTab) state.slot.tab = item.targetTab;
+  openEntityUri(item.targetUri);
+}
+
+async function closeCatchUpSessions(sessionIds) {
+  const unique = [...new Set((sessionIds ?? []).filter(Boolean))];
+  if (unique.length === 0) return;
+  if (unique.length === 1) {
+    const res = await daemonAction({ type: "acpClose", session: unique[0] });
+    if (res.ok) notifyInfo("Closed finished session.");
+    return;
+  }
+  const res = await daemonAction({ type: "batchCloseAcp", sessions: unique });
+  if (!res.ok) return;
+  const closed = Array.isArray(res.data?.closed) ? res.data.closed : unique;
+  if (closed.length === 0) {
+    notifyError("No selected sessions were ACP-hosted and closed.");
+    return;
+  }
+  notifyInfo(`Closed ${plural(closed.length, "finished session")}.`);
+}
+
+function catchUpBadge(item) {
+  switch (item.kind) {
+    case "permissionWaiting":
+      return ["permission", "warn"];
+    case "sessionWaiting":
+      return ["waiting", "warn"];
+    case "readyToMergePr":
+      return ["ready", "ok"];
+    case "mergedPrSession":
+      return [item.safeToClose ? "merged · clean" : "merged · dirty", item.safeToClose ? "ok" : "warn"];
+    case "supersededSession":
+      return [item.safeToClose ? "superseded" : "superseded · dirty", item.safeToClose ? "ok" : "warn"];
+    case "likelyDoneProject":
+      return ["likely done", "done"];
+    case "criticalOverlap":
+      return ["overlap", "bad"];
+    case "unworkedPrIssue":
+      return ["PR needs work", "bad"];
+    case "abortedSession":
+      return ["stopped", "warn"];
+    case "reviewDue":
+      return ["review", "ok"];
+    case "unshippedChanges":
+      return ["unshipped", "warn"];
+    case "staleReviewRequest":
+      return ["review req", "warn"];
+    default:
+      return ["item", ""];
+  }
+}
+
+function renderCatchUpRow(item) {
+  const [badgeText, badgeTone] = catchUpBadge(item);
+  const closable = item.closeSessionIds ?? [];
+  return el(
+    "li",
+    { class: "catchup-row", "data-catchup-key": item.key, "data-catchup-kind": item.kind },
+    el(
+      "button",
+      {
+        type: "button",
+        class: "catchup-row-main",
+        onclick: () => openCatchUpItem(item),
+      },
+      el(
+        "div",
+        { class: "catchup-row-top" },
+        el("span", { class: `badge${badgeTone ? ` ${badgeTone}` : ""}` }, badgeText),
+        el("span", { class: "catchup-row-title", title: item.title }, item.title),
+      ),
+      (item.detail || item.safetyNote) &&
+        el(
+          "div",
+          { class: "catchup-row-detail" },
+          item.detail ?? "",
+          item.detail && item.safetyNote ? " · " : "",
+          item.safetyNote ? el("span", { class: item.safeToClose ? "catchup-safe" : "catchup-unsafe" }, item.safetyNote) : null,
+        ),
+    ),
+    el(
+      "div",
+      { class: "catchup-row-actions" },
+      closable.length > 0 &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn catchup-close-btn",
+            title: `Close ${plural(closable.length, "clean finished ACP session")}`,
+            onclick: (e) => {
+              e.stopPropagation();
+              void closeCatchUpSessions(closable);
+            },
+          },
+          closable.length > 1 ? `Close (${closable.length})` : "Close",
+        ),
+      item.url &&
+        item.kind === "readyToMergePr" &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: "Open pull request on GitHub",
+            onclick: (e) => {
+              e.stopPropagation();
+              openExternalUrl(item.url);
+            },
+          },
+          "Merge ↗",
+        ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn catchup-dismiss-btn",
+          title: "Dismiss until state changes",
+          "aria-label": `Dismiss ${item.title}`,
+          onclick: (e) => {
+            e.stopPropagation();
+            void markTriageItem(item, "seen");
+          },
+        },
+        "×",
+      ),
+    ),
+  );
+}
+
+function renderCatchUpPanel(container, graph) {
+  if (!container) return;
+  const cu = graph?.catchUp ?? {};
+  const quickWins = cu.quickWins ?? [];
+  const readyToClose = cu.readyToClose ?? [];
+  const missed = cu.missed ?? [];
+  const total = quickWins.length + readyToClose.length + missed.length;
+  const sig = JSON.stringify([state.catchUpCollapsed, quickWins, readyToClose, missed]);
+  if (container.dataset.sig === sig) return;
+  container.dataset.sig = sig;
+
+  if (total === 0) {
+    container.hidden = true;
+    fill(container);
+    return;
+  }
+
+  container.hidden = false;
+  const allSafeCloseIds = [
+    ...new Set(readyToClose.flatMap((it) => (it.safeToClose ? (it.closeSessionIds ?? []) : []))),
+  ];
+  const columns = [
+    { id: "quickWins", title: "Unblock & Quick Wins", items: quickWins },
+    { id: "readyToClose", title: "Ready to Close Out", items: readyToClose },
+    { id: "missed", title: "Things Missed", items: missed },
+  ].filter((col) => col.items.length > 0);
+
+  fill(
+    container,
+    el(
+      "div",
+      { class: "catchup-head" },
+      el(
+        "div",
+        { class: "catchup-head-title" },
+        el("h3", {}, "Now & Catch-Up"),
+        quickWins.length > 0 && el("span", { class: "badge ok" }, plural(quickWins.length, "quick win")),
+        readyToClose.length > 0 && el("span", { class: "phase-pill phase-done" }, `${readyToClose.length} ready to close`),
+        missed.length > 0 && el("span", { class: "badge warn" }, `${missed.length} missed`),
+      ),
+      el(
+        "div",
+        { class: "catchup-head-actions" },
+        allSafeCloseIds.length > 1 &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "Close all clean finished ACP-hosted sessions",
+              onclick: () => void closeCatchUpSessions(allSafeCloseIds),
+            },
+            `Close ${allSafeCloseIds.length} safe`,
+          ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            "aria-expanded": state.catchUpCollapsed ? "false" : "true",
+            onclick: () => {
+              state.catchUpCollapsed = !state.catchUpCollapsed;
+              renderProjectsView();
+            },
+          },
+          state.catchUpCollapsed ? "Show" : "Hide",
+        ),
+      ),
+    ),
+    !state.catchUpCollapsed &&
+      el(
+        "div",
+        { class: `catchup-columns cols-${columns.length}` },
+        columns.map((col) =>
+          el(
+            "div",
+            { class: "catchup-col", "data-catchup-col": col.id },
+            el(
+              "div",
+              { class: "catchup-col-head" },
+              el("span", {}, col.title),
+              el("span", { class: "grey-pill" }, String(col.items.length)),
+            ),
+            el("ul", { class: "catchup-list" }, col.items.map(renderCatchUpRow)),
+          ),
+        ),
+      ),
+  );
+}
+
 function renderProjectTile(project, sessionsById, objectsById, isPoint) {
   const memberSessions = (project.sessions ?? []).map((id) => sessionsById.get(id)).filter(Boolean);
   const memberPrs = (project.prs ?? []).map((id) => objectsById.get(id)).filter(Boolean);
@@ -11599,6 +11823,10 @@ function renderProjectTile(project, sessionsById, objectsById, isPoint) {
     (project.leverageFlags ?? 0) > 0 &&
       el("span", { class: "badge warn" }, plural(project.leverageFlags, "flag")),
   ].filter(Boolean);
+  const closableAcp =
+    phase === "likelyDone" && (project.dirtyFiles ?? 0) === 0 && (project.commitsAhead ?? 0) === 0
+      ? memberSessions.filter((s) => s.controlMode === "acpHosted").map((s) => s.id)
+      : [];
 
   return el(
     "article",
@@ -11677,8 +11905,26 @@ function renderProjectTile(project, sessionsById, objectsById, isPoint) {
           ),
         memberSessions.length === 0 && memberPrs.length === 0 && el("span", {}, "Empty"),
       ),
-      (project.repositories?.length ?? 0) > 0 &&
-        el("span", { class: "project-tile-repos mono", title: project.repositories.join(", ") }, project.repositories.join(" · ")),
+      el(
+        "span",
+        { class: "project-tile-foot-right" },
+        closableAcp.length > 0 &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn project-tile-close-btn",
+              title: `Close ${plural(closableAcp.length, "clean finished ACP session")}`,
+              onclick: (e) => {
+                e.stopPropagation();
+                void closeCatchUpSessions(closableAcp);
+              },
+            },
+            closableAcp.length > 1 ? `Close ${closableAcp.length} finished` : "Close finished",
+          ),
+        (project.repositories?.length ?? 0) > 0 &&
+          el("span", { class: "project-tile-repos mono", title: project.repositories.join(", ") }, project.repositories.join(" · ")),
+      ),
     ),
   );
 }
@@ -12186,6 +12432,8 @@ function renderProjectsView() {
       );
     }
   }
+
+  renderCatchUpPanel($("projects-catchup"), graph);
 
   const visible = filteredProjects(graph);
   if (visible.length > 0 && !visible.some((p) => p.id === state.projectPointId)) {

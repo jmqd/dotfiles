@@ -20,7 +20,7 @@ use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, SessionInput};
-use crate::review::Writer;
+use crate::review::{self, Writer};
 use crate::review_queue::{self, ReviewQueue};
 use crate::store::{
     self, CacheKey, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, ReplyMeta, Store,
@@ -28,7 +28,7 @@ use crate::store::{
 };
 use crate::think::{
     Ask, Inference, Linked, ModelSlot, Narration, PasteFacts, ProjectContext, ProjectMeta,
-    build_project_view, often_named,
+    build_project_view, often_named, pr_is_ready_to_ship,
 };
 use crate::transcript::{Context, Facts, Header, LastEvent, Sighting, Tail, clip};
 use crate::transform::TransformConfig;
@@ -587,6 +587,76 @@ pub struct InboxItemView {
     pub at: u64,
 }
 
+/// Category of an item surfaced in the Projects Catch-Up panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatchUpKind {
+    // Quick wins
+    PermissionWaiting,
+    SessionWaiting,
+    ReadyToMergePr,
+    // Ready to close out
+    MergedPrSession,
+    SupersededSession,
+    LikelyDoneProject,
+    // Things missed & hygiene
+    CriticalOverlap,
+    UnworkedPrIssue,
+    AbortedSession,
+    ReviewDue,
+    UnshippedChanges,
+    StaleReviewRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatchUpItem {
+    /// Stable key for persistent dismissal via `triage_states` (`catchup:...`).
+    pub key: String,
+    pub kind: CatchUpKind,
+    pub state_digest: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub target_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_tab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub safe_to_close: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_session_ids: Vec<String>,
+}
+
+/// Actionable digest shown at the top of the Projects view: quick wins to
+/// unblock or ship now, finished sessions safe to close out, and things that
+/// look dropped or missed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatchUpView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_wins: Vec<CatchUpItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_to_close: Vec<CatchUpItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missed: Vec<CatchUpItem>,
+}
+
+impl CatchUpView {
+    pub fn is_empty(&self) -> bool {
+        self.quick_wins.is_empty() && self.ready_to_close.is_empty() && self.missed.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Graph {
@@ -607,6 +677,9 @@ pub struct Graph {
     /// snapshot.
     #[serde(default, skip_serializing_if = "is_false")]
     pub projects_pending: bool,
+    /// Digest of quick wins, closable sessions, and missed/dropped work.
+    #[serde(default, skip_serializing_if = "CatchUpView::is_empty")]
+    pub catch_up: CatchUpView,
     /// Groups of related sessions (durable workstreams merged with project &
     /// overlap clusters).
     pub workstreams: Vec<WorkstreamView>,
@@ -3220,6 +3293,20 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let catch_up = if thinking == LlmPolicy::Ask {
+            build_catch_up(
+                &views,
+                &details,
+                &projects,
+                &overlaps,
+                &pending_permissions,
+                &review_queue,
+                &self.triage_states,
+                now_ms,
+            )
+        } else {
+            CatchUpView::default()
+        };
         let edges = build_graph_edges(
             &views,
             &details,
@@ -3240,6 +3327,7 @@ impl Engine {
                 history_days: self.cfg.history.as_secs() / (24 * 60 * 60),
                 projects,
                 projects_pending,
+                catch_up,
                 workstreams,
                 overlaps,
                 muted_overlaps,
@@ -4992,6 +5080,723 @@ fn build_inbox(
     items
 }
 
+const STALE_REVIEW_REQUEST_SECS: i64 = 24 * 60 * 60;
+
+fn tree_safety(session: &SessionView) -> (bool, String) {
+    let dirty = session.worktree.as_ref().map_or(0, |wt| wt.dirty_count);
+    let ahead = session.worktree.as_ref().map_or(0, |wt| wt.ahead);
+
+    if dirty == 0 && ahead == 0 {
+        let host = if session.control_mode == ControlMode::AcpHosted {
+            "Clean tree · safe to close"
+        } else {
+            "Clean tree · external terminal"
+        };
+        return (true, host.to_owned());
+    }
+
+    let mut parts = Vec::new();
+
+    if dirty > 0 {
+        let noun = if dirty == 1 { "file" } else { "files" };
+        parts.push(format!("{dirty} uncommitted {noun}"));
+    }
+
+    if ahead > 0 {
+        let noun = if ahead == 1 { "commit" } else { "commits" };
+        parts.push(format!("{ahead} unpushed {noun}"));
+    }
+
+    (
+        false,
+        format!("{} — inspect before closing", parts.join(", ")),
+    )
+}
+
+/// Builds the three-column Catch-Up digest for the Projects page, filtered
+/// against dismissed `triage_states` (`catchup:*` keys).
+#[allow(clippy::too_many_arguments)]
+fn build_catch_up(
+    views: &[SessionView],
+    details: &BTreeMap<String, ObjectDetail>,
+    projects: &[ProjectView],
+    overlaps: &[OverlapView],
+    permissions: &[acp::PermissionView],
+    review_queue: &[review_queue::Entry],
+    triage_states: &BTreeMap<String, TriageRecord>,
+    now_ms: u64,
+) -> CatchUpView {
+    let by_id: HashMap<&str, &SessionView> = views.iter().map(|v| (v.id.as_str(), v)).collect();
+    let project_by_pr: HashMap<&str, &str> = projects
+        .iter()
+        .flat_map(|p| p.prs.iter().map(move |oid| (oid.as_str(), p.id.as_str())))
+        .collect();
+    let is_dismissed = |key: &str, digest: &str| {
+        triage_states
+            .get(key)
+            .is_some_and(|rec| rec.state_digest == digest)
+    };
+
+    let mut out = CatchUpView::default();
+    let mut perm_sessions: HashSet<&str> = HashSet::new();
+
+    // --- 1. Unblock & Quick Wins ---
+    for perm in permissions {
+        perm_sessions.insert(perm.session.as_str());
+        let sess = by_id.get(perm.session.as_str()).copied();
+        let key = format!("catchup:perm:{}", perm.request_id);
+        let digest = perm.request_id.clone();
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        out.quick_wins.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::PermissionWaiting,
+            state_digest: digest,
+            title: perm.title.clone(),
+            detail: sess.map(|s| format!("Permission needed in {}", s.title)),
+            target_uri: format!("session:{}", perm.session),
+            target_tab: Some("chat".into()),
+            project_id: sess.and_then(|s| s.project_id.clone()),
+            session_id: Some(perm.session.clone()),
+            object_id: None,
+            url: None,
+            safe_to_close: false,
+            safety_note: None,
+            close_session_ids: Vec::new(),
+        });
+    }
+
+    for v in views {
+        if v.liveness != Liveness::Live
+            || v.superseded_by.is_some()
+            || v.activity != Activity::WaitingOnUser
+            || perm_sessions.contains(v.id.as_str())
+        {
+            continue;
+        }
+
+        let key = format!("catchup:wait:{}", v.id);
+        let digest = format!("wait:{}", v.modified);
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        out.quick_wins.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::SessionWaiting,
+            state_digest: digest,
+            title: v.title.clone(),
+            detail: v
+                .short_summary
+                .clone()
+                .or_else(|| {
+                    v.project
+                        .as_ref()
+                        .filter(|p| p.as_str() != v.title.as_str())
+                        .map(|p| format!("Waiting on you · {p}"))
+                })
+                .or_else(|| Some("Waiting on your reply".into())),
+            target_uri: format!("session:{}", v.id),
+            target_tab: Some("chat".into()),
+            project_id: v.project_id.clone(),
+            session_id: Some(v.id.clone()),
+            object_id: None,
+            url: None,
+            safe_to_close: false,
+            safety_note: None,
+            close_session_ids: Vec::new(),
+        });
+    }
+
+    let live_ids: HashSet<&str> = views
+        .iter()
+        .filter(|v| v.liveness == Liveness::Live && v.superseded_by.is_none())
+        .map(|v| v.id.as_str())
+        .collect();
+
+    for detail in details.values() {
+        if detail.view.kind != ObjectKind::PullRequest || !pr_is_ready_to_ship(detail) {
+            continue;
+        }
+
+        let linked_by_live = detail
+            .sessions
+            .iter()
+            .any(|os| os.kind >= EdgeKind::Viewed && live_ids.contains(os.session.as_str()));
+
+        if !detail.view.authored && !linked_by_live {
+            continue;
+        }
+
+        let key = format!("catchup:merge:{}", detail.view.id);
+        let digest = format!(
+            "merge:{:?}:{:?}:{:?}:{}",
+            detail.view.state,
+            detail.view.ci_state,
+            detail.view.review_decision,
+            detail.view.merge_state.as_deref().unwrap_or(""),
+        );
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        out.quick_wins.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::ReadyToMergePr,
+            state_digest: digest,
+            title: detail.view.label.clone(),
+            detail: Some("Approved · CI green · ready to merge".into()),
+            target_uri: format!("object:{}", detail.view.id),
+            target_tab: None,
+            project_id: project_by_pr
+                .get(detail.view.id.as_str())
+                .map(|id| (*id).to_owned()),
+            session_id: None,
+            object_id: Some(detail.view.id.clone()),
+            url: detail.view.url.clone(),
+            safe_to_close: false,
+            safety_note: None,
+            close_session_ids: Vec::new(),
+        });
+    }
+
+    // --- 2. Ready to Close Out ---
+    let mut covered_close_sessions: HashSet<&str> = HashSet::new();
+
+    for v in views {
+        if v.liveness != Liveness::Live || v.activity == Activity::Working {
+            continue;
+        }
+
+        if let Some(ref survivor_id) = v.superseded_by {
+            let (safe, safety_note) = tree_safety(v);
+            let dirty = v.worktree.as_ref().map_or(0, |wt| wt.dirty_count);
+            let ahead = v.worktree.as_ref().map_or(0, |wt| wt.ahead);
+            let key = format!("catchup:close-superseded:{}", v.id);
+            let digest = format!("{survivor_id}:{dirty}:{ahead}");
+
+            if is_dismissed(&key, &digest) {
+                covered_close_sessions.insert(v.id.as_str());
+                continue;
+            }
+
+            let survivor_title = by_id
+                .get(survivor_id.as_str())
+                .map(|s| s.title.as_str())
+                .unwrap_or(survivor_id.as_str());
+            let close_session_ids = if safe && v.control_mode == ControlMode::AcpHosted {
+                vec![v.id.clone()]
+            } else {
+                Vec::new()
+            };
+            let target_uri = if !safe && let Some(ref wt) = v.worktree {
+                format!("worktree:{}", wt.id)
+            } else {
+                format!("session:{}", v.id)
+            };
+            covered_close_sessions.insert(v.id.as_str());
+            out.ready_to_close.push(CatchUpItem {
+                key,
+                kind: CatchUpKind::SupersededSession,
+                state_digest: digest,
+                title: v.title.clone(),
+                detail: Some(format!("Consolidated into {survivor_title}")),
+                target_uri,
+                target_tab: Some("chat".into()),
+                project_id: v.project_id.clone(),
+                session_id: Some(v.id.clone()),
+                object_id: None,
+                url: None,
+                safe_to_close: safe,
+                safety_note: Some(safety_note),
+                close_session_ids,
+            });
+            continue;
+        }
+
+        let mut open_pr = false;
+        let mut shipped_prs: Vec<&ObjectDetail> = Vec::new();
+
+        for edge in &v.objects {
+            if edge.kind < EdgeKind::Viewed {
+                continue;
+            }
+
+            let Some(detail) = details.get(&edge.object) else {
+                continue;
+            };
+
+            if detail.view.kind != ObjectKind::PullRequest {
+                continue;
+            }
+
+            match detail.view.state {
+                StateView::Open | StateView::Draft | StateView::Unknown => open_pr = true,
+                StateView::Merged | StateView::Closed => shipped_prs.push(detail),
+            }
+        }
+
+        if !open_pr && !shipped_prs.is_empty() {
+            shipped_prs.sort_by(|a, b| a.view.id.cmp(&b.view.id));
+            let (safe, safety_note) = tree_safety(v);
+            let dirty = v.worktree.as_ref().map_or(0, |wt| wt.dirty_count);
+            let ahead = v.worktree.as_ref().map_or(0, |wt| wt.ahead);
+            let shipped_ids: Vec<&str> = shipped_prs.iter().map(|p| p.view.id.as_str()).collect();
+            let key = format!("catchup:close-merged:{}", v.id);
+            let digest = format!("{}:{dirty}:{ahead}", shipped_ids.join(","));
+            covered_close_sessions.insert(v.id.as_str());
+
+            if is_dismissed(&key, &digest) {
+                continue;
+            }
+
+            let first = shipped_prs[0];
+            let verb = if first.view.state == StateView::Merged {
+                "merged"
+            } else {
+                "closed"
+            };
+            let detail_text = if shipped_prs.len() == 1 {
+                format!("{} {verb}", first.view.label)
+            } else {
+                format!("{} linked PRs merged/closed", shipped_prs.len())
+            };
+            let close_session_ids = if safe && v.control_mode == ControlMode::AcpHosted {
+                vec![v.id.clone()]
+            } else {
+                Vec::new()
+            };
+            let target_uri = if !safe && let Some(ref wt) = v.worktree {
+                format!("worktree:{}", wt.id)
+            } else {
+                format!("session:{}", v.id)
+            };
+            out.ready_to_close.push(CatchUpItem {
+                key,
+                kind: CatchUpKind::MergedPrSession,
+                state_digest: digest,
+                title: v.title.clone(),
+                detail: Some(detail_text),
+                target_uri,
+                target_tab: Some("chat".into()),
+                project_id: v.project_id.clone(),
+                session_id: Some(v.id.clone()),
+                object_id: Some(first.view.id.clone()),
+                url: first.view.url.clone(),
+                safe_to_close: safe,
+                safety_note: Some(safety_note),
+                close_session_ids,
+            });
+        }
+    }
+
+    for proj in projects {
+        if proj.phase != ProjectPhase::LikelyDone || proj.sessions.is_empty() {
+            continue;
+        }
+
+        let uncovered: Vec<&SessionView> = proj
+            .sessions
+            .iter()
+            .filter(|sid| !covered_close_sessions.contains(sid.as_str()))
+            .filter_map(|sid| by_id.get(sid.as_str()).copied())
+            .collect();
+
+        if uncovered.is_empty() {
+            continue;
+        }
+
+        let safe = proj.dirty_files == 0 && proj.commits_ahead == 0;
+        let close_session_ids: Vec<String> = if safe {
+            uncovered
+                .iter()
+                .filter(|s| s.control_mode == ControlMode::AcpHosted)
+                .map(|s| s.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let key = format!("catchup:close-project:{}", proj.id);
+        let digest = format!(
+            "{}:{}:{}",
+            proj.sessions.join(","),
+            proj.merged_prs.join(","),
+            proj.dirty_files,
+        );
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        let safety_note = if !safe {
+            "Uncommitted or unpushed work — inspect before closing".to_owned()
+        } else if close_session_ids.is_empty() {
+            "Clean tree · external terminal".to_owned()
+        } else if close_session_ids.len() == uncovered.len() {
+            "Clean tree · safe to close".to_owned()
+        } else {
+            format!(
+                "Clean tree · {}/{} closable here",
+                close_session_ids.len(),
+                uncovered.len()
+            )
+        };
+        out.ready_to_close.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::LikelyDoneProject,
+            state_digest: digest,
+            title: proj.name.clone(),
+            detail: proj
+                .phase_reason
+                .clone()
+                .or_else(|| Some("Idle & clean · looks finished".into())),
+            target_uri: format!("project:{}", proj.id),
+            target_tab: None,
+            project_id: Some(proj.id.clone()),
+            session_id: (uncovered.len() == 1).then(|| uncovered[0].id.clone()),
+            object_id: None,
+            url: None,
+            safe_to_close: safe,
+            safety_note: Some(safety_note),
+            close_session_ids,
+        });
+    }
+
+    // --- 3. Things Missed & Hygiene ---
+    let mut overlap_keys = HashSet::new();
+
+    for ov in overlaps {
+        if ov.severity != OverlapSeverity::High {
+            continue;
+        }
+
+        let (Some(a), Some(b)) = (
+            by_id.get(ov.sessions[0].as_str()).copied(),
+            by_id.get(ov.sessions[1].as_str()).copied(),
+        ) else {
+            continue;
+        };
+
+        if a.superseded_by.is_some() || b.superseded_by.is_some() {
+            continue;
+        }
+
+        let (sa, sb) = if a.id <= b.id { (a, b) } else { (b, a) };
+        let key = format!("catchup:overlap:{}:{}", sa.id, sb.id);
+        let digest = serde_json::to_string(&ov.details).unwrap_or_default();
+
+        if !overlap_keys.insert(key.clone()) || is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        let (first, second) = if (&a.title, &a.id) <= (&b.title, &b.id) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        out.missed.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::CriticalOverlap,
+            state_digest: digest,
+            title: format!("{} ↔ {}", first.title, second.title),
+            detail: Some(
+                ov.details
+                    .iter()
+                    .map(overlap_reason)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            ),
+            target_uri: format!("overlap:{}:{}", sa.id, sb.id),
+            target_tab: None,
+            project_id: sa.project_id.clone().or_else(|| sb.project_id.clone()),
+            session_id: Some(sa.id.clone()),
+            object_id: None,
+            url: None,
+            safe_to_close: false,
+            safety_note: None,
+            close_session_ids: Vec::new(),
+        });
+    }
+
+    for detail in details.values() {
+        let obj = &detail.view;
+
+        if obj.kind != ObjectKind::PullRequest
+            || !matches!(obj.state, StateView::Open | StateView::Draft)
+        {
+            continue;
+        }
+
+        let live_touching: Vec<&SessionView> = detail
+            .sessions
+            .iter()
+            .filter(|os| os.kind >= EdgeKind::Viewed)
+            .filter_map(|os| by_id.get(os.session.as_str()).copied())
+            .filter(|s| s.liveness == Liveness::Live && s.superseded_by.is_none())
+            .collect();
+        let has_working = live_touching
+            .iter()
+            .any(|s| s.activity == Activity::Working);
+
+        if obj.authored || !live_touching.is_empty() {
+            let mut reasons = Vec::new();
+
+            if obj.ci_state == Some(CiState::Failure) {
+                reasons.push("CI failing".to_owned());
+            }
+
+            if obj.review_decision == Some(ReviewDecision::ChangesRequested) {
+                reasons.push("changes requested".to_owned());
+            }
+
+            if obj.merge_state.as_deref() == Some("dirty") {
+                reasons.push("merge conflict".to_owned());
+            }
+
+            if obj.unresolved_threads > 0 {
+                let n = obj.unresolved_threads;
+                let noun = if n == 1 { "thread" } else { "threads" };
+                reasons.push(format!("{n} unresolved {noun}"));
+            }
+
+            if !reasons.is_empty() && !has_working {
+                let key = format!("catchup:pr-missed:{}", obj.id);
+                let digest = format!(
+                    "{}:{}",
+                    reasons.join("|"),
+                    obj.anchors
+                        .iter()
+                        .map(|a| a.url.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+
+                if !is_dismissed(&key, &digest) {
+                    out.missed.push(CatchUpItem {
+                        key,
+                        kind: CatchUpKind::UnworkedPrIssue,
+                        state_digest: digest,
+                        title: obj.label.clone(),
+                        detail: Some(format!("{} · no active session", reasons.join(" · "))),
+                        target_uri: format!("object:{}", obj.id),
+                        target_tab: None,
+                        project_id: project_by_pr
+                            .get(obj.id.as_str())
+                            .map(|id| (*id).to_owned()),
+                        session_id: live_touching.first().map(|s| s.id.clone()),
+                        object_id: Some(obj.id.clone()),
+                        url: obj.url.clone(),
+                        safe_to_close: false,
+                        safety_note: None,
+                        close_session_ids: Vec::new(),
+                    });
+                }
+            }
+        } else if obj.review_requested
+            && let Some(updated_secs) = obj.updated_at.as_deref().and_then(review::unix_seconds)
+            && now_ms > 0
+        {
+            let now_secs = (now_ms / 1000) as i64;
+
+            if now_secs.saturating_sub(updated_secs) >= STALE_REVIEW_REQUEST_SECS {
+                let key = format!("catchup:stale-review:{}", obj.id);
+                let digest = obj.updated_at.clone().unwrap_or_default();
+
+                if !is_dismissed(&key, &digest) {
+                    let days = now_secs.saturating_sub(updated_secs) / 86_400;
+                    let age = if days <= 1 {
+                        "untouched >24h".to_owned()
+                    } else {
+                        format!("untouched {days}d")
+                    };
+                    out.missed.push(CatchUpItem {
+                        key,
+                        kind: CatchUpKind::StaleReviewRequest,
+                        state_digest: digest,
+                        title: obj.label.clone(),
+                        detail: Some(format!("Review requested · {age}")),
+                        target_uri: format!("object:{}", obj.id),
+                        target_tab: None,
+                        project_id: None,
+                        session_id: None,
+                        object_id: Some(obj.id.clone()),
+                        url: obj.url.clone(),
+                        safe_to_close: false,
+                        safety_note: None,
+                        close_session_ids: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    for v in views {
+        if v.liveness != Liveness::Live
+            || v.superseded_by.is_some()
+            || v.activity == Activity::Working
+        {
+            continue;
+        }
+
+        if let Some(ref stop) = v.last_stop_reason {
+            let key = format!("catchup:aborted:{}", v.id);
+            let digest = format!("{stop}:{}", v.modified);
+
+            if !is_dismissed(&key, &digest) {
+                out.missed.push(CatchUpItem {
+                    key,
+                    kind: CatchUpKind::AbortedSession,
+                    state_digest: digest,
+                    title: v.title.clone(),
+                    detail: Some(format!("Turn stopped ({stop})")),
+                    target_uri: format!("session:{}", v.id),
+                    target_tab: Some("chat".into()),
+                    project_id: v.project_id.clone(),
+                    session_id: Some(v.id.clone()),
+                    object_id: None,
+                    url: None,
+                    safe_to_close: false,
+                    safety_note: None,
+                    close_session_ids: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let mut reviewed_sessions: HashSet<&str> = HashSet::new();
+
+    for entry in review_queue {
+        let Some(v) = by_id.get(entry.session.as_str()).copied() else {
+            continue;
+        };
+
+        if !entry.due(v) {
+            continue;
+        }
+
+        let summary = entry.summary();
+
+        if summary.is_empty() {
+            continue;
+        }
+
+        let key = format!("catchup:review:{}", v.id);
+        let digest = format!("{}#{}", entry.work.subject.id(), summary);
+        reviewed_sessions.insert(v.id.as_str());
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        out.missed.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::ReviewDue,
+            state_digest: digest,
+            title: v.title.clone(),
+            detail: Some(summary),
+            target_uri: format!("session:{}", v.id),
+            target_tab: Some("review".into()),
+            project_id: v.project_id.clone(),
+            session_id: Some(v.id.clone()),
+            object_id: None,
+            url: None,
+            safe_to_close: false,
+            safety_note: None,
+            close_session_ids: Vec::new(),
+        });
+    }
+
+    for v in views {
+        if v.liveness != Liveness::Live
+            || v.superseded_by.is_some()
+            || v.activity != Activity::Idle
+            || covered_close_sessions.contains(v.id.as_str())
+            || reviewed_sessions.contains(v.id.as_str())
+        {
+            continue;
+        }
+
+        let Some(ref wt) = v.worktree else {
+            continue;
+        };
+
+        if wt.dirty_count == 0 && wt.ahead == 0 {
+            continue;
+        }
+
+        let has_open_pr = v.objects.iter().any(|edge| {
+            edge.kind >= EdgeKind::Viewed
+                && details.get(&edge.object).is_some_and(|d| {
+                    d.view.kind == ObjectKind::PullRequest
+                        && matches!(
+                            d.view.state,
+                            StateView::Open | StateView::Draft | StateView::Unknown
+                        )
+                })
+        });
+
+        if has_open_pr {
+            continue;
+        }
+
+        let key = format!("catchup:unshipped:{}", v.id);
+        let digest = format!("{}:{}:{}", wt.id, wt.dirty_count, wt.ahead);
+
+        if is_dismissed(&key, &digest) {
+            continue;
+        }
+
+        let mut parts = Vec::new();
+
+        if wt.dirty_count > 0 {
+            let noun = if wt.dirty_count == 1 { "file" } else { "files" };
+            parts.push(format!("{} uncommitted {noun}", wt.dirty_count));
+        }
+
+        if wt.ahead > 0 {
+            let noun = if wt.ahead == 1 { "commit" } else { "commits" };
+            parts.push(format!("{} unpushed {noun}", wt.ahead));
+        }
+
+        out.missed.push(CatchUpItem {
+            key,
+            kind: CatchUpKind::UnshippedChanges,
+            state_digest: digest,
+            title: v.title.clone(),
+            detail: Some(format!("{} · no open PR", parts.join(", "))),
+            target_uri: format!("worktree:{}", wt.id),
+            target_tab: None,
+            project_id: v.project_id.clone(),
+            session_id: Some(v.id.clone()),
+            object_id: None,
+            url: None,
+            safe_to_close: false,
+            safety_note: None,
+            close_session_ids: Vec::new(),
+        });
+    }
+
+    out.quick_wins
+        .sort_by(|a, b| (a.kind, &a.title, &a.key).cmp(&(b.kind, &b.title, &b.key)));
+    out.ready_to_close.sort_by(|a, b| {
+        (a.kind, !a.safe_to_close, &a.title, &a.key).cmp(&(
+            b.kind,
+            !b.safe_to_close,
+            &b.title,
+            &b.key,
+        ))
+    });
+    out.missed
+        .sort_by(|a, b| (a.kind, &a.title, &a.key).cmp(&(b.kind, &b.title, &b.key)));
+
+    out
+}
+
 fn build_worktree_nodes(
     views: &[SessionView],
     extra_worktrees: &[Worktree],
@@ -5527,6 +6332,7 @@ mod tests {
                 history_days: 7,
                 projects: Vec::new(),
                 projects_pending: false,
+                catch_up: CatchUpView::default(),
                 workstreams: Vec::new(),
                 overlaps: Vec::new(),
                 muted_overlaps: Vec::new(),
@@ -5952,6 +6758,177 @@ mod tests {
                 (InboxKind::TurnUnread, "Older reply"),
                 (InboxKind::CriticalOverlap, "Delta ↔ Echo"),
             ]
+        );
+    }
+
+    #[test]
+    fn catch_up_separates_quick_wins_safe_closeouts_missed_items_and_honors_dismissals() {
+        let now_ms: u64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+        let mut waiting = live_view("s-wait", "Waiting session");
+        waiting.activity = Activity::WaitingOnUser;
+
+        let mut merged_clean = live_view("s-done-clean", "Docs merged");
+        merged_clean.activity = Activity::Idle;
+        merged_clean.control_mode = ControlMode::AcpHosted;
+        merged_clean.worktree = Some(WorktreeView {
+            id: "wt-clean".into(),
+            path: "/work/clean".into(),
+            folder: "~/work/clean".into(),
+            head_oid: None,
+            ahead: 0,
+            behind: 0,
+            dirty_count: 0,
+            modified_files: Vec::new(),
+        });
+        merged_clean.objects.push(SessionEdge {
+            object: "pr-merged".into(),
+            kind: EdgeKind::Acted,
+            main: true,
+            count: 1,
+            anchors: Vec::new(),
+            anchor_details: Vec::new(),
+            deep_url: None,
+        });
+
+        let mut merged_dirty = live_view("s-done-dirty", "Dirty merged");
+        merged_dirty.activity = Activity::Idle;
+        merged_dirty.control_mode = ControlMode::AcpHosted;
+        merged_dirty.worktree = Some(WorktreeView {
+            id: "wt-dirty".into(),
+            path: "/work/dirty".into(),
+            folder: "~/work/dirty".into(),
+            head_oid: None,
+            ahead: 0,
+            behind: 0,
+            dirty_count: 2,
+            modified_files: vec!["a.rs".into(), "b.rs".into()],
+        });
+        merged_dirty.objects.push(SessionEdge {
+            object: "pr-merged".into(),
+            kind: EdgeKind::Acted,
+            main: true,
+            count: 1,
+            anchors: Vec::new(),
+            anchor_details: Vec::new(),
+            deep_url: None,
+        });
+
+        let mut aborted = live_view("s-abort", "Aborted run");
+        aborted.activity = Activity::Idle;
+        aborted.last_stop_reason = Some("aborted".into());
+
+        let mut unshipped = live_view("s-unshipped", "Local draft");
+        unshipped.activity = Activity::Idle;
+        unshipped.worktree = Some(WorktreeView {
+            id: "wt-unshipped".into(),
+            path: "/work/unshipped".into(),
+            folder: "~/work/unshipped".into(),
+            head_oid: None,
+            ahead: 2,
+            behind: 0,
+            dirty_count: 0,
+            modified_files: Vec::new(),
+        });
+
+        let views = vec![waiting, merged_clean, merged_dirty, aborted, unshipped];
+
+        let mut details = BTreeMap::new();
+        let make_pr = |id: &str, num: u32, state: StateView| ObjectDetail {
+            view: ObjectView {
+                id: id.into(),
+                kind: ObjectKind::PullRequest,
+                label: format!("#{num} PR {num}"),
+                url: Some(format!("https://github.com/acme/w/pull/{num}")),
+                repository: Some("acme/w".into()),
+                author: Some("jmq".into()),
+                updated_at: Some("2025-12-28T00:00:00Z".into()),
+                state,
+                ci_state: None,
+                review_decision: None,
+                merge_state: None,
+                unresolved_threads: 0,
+                head_branch: None,
+                base_branch: None,
+                anchors: Vec::new(),
+                authored: false,
+                review_requested: false,
+                inferred: false,
+            },
+            key: format!("acme/w#{num}"),
+            title: format!("PR {num}"),
+            title_source: TitleSource::Source,
+            inference: None,
+            fetched_at: None,
+            resolution: None,
+            sessions: Vec::new(),
+        };
+        details.insert(
+            "pr-merged".into(),
+            make_pr("pr-merged", 7, StateView::Merged),
+        );
+
+        let mut green_pr = make_pr("pr-green", 14, StateView::Open);
+        green_pr.view.authored = true;
+        green_pr.view.ci_state = Some(CiState::Success);
+        green_pr.view.review_decision = Some(ReviewDecision::Approved);
+        green_pr.view.merge_state = Some("clean".into());
+        details.insert("pr-green".into(), green_pr);
+
+        let mut stale_review = make_pr("pr-review", 99, StateView::Open);
+        stale_review.view.review_requested = true;
+        details.insert("pr-review".into(), stale_review);
+
+        let cu = build_catch_up(
+            &views,
+            &details,
+            &[],
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+            now_ms,
+        );
+
+        assert_eq!(
+            cu.quick_wins.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![CatchUpKind::SessionWaiting, CatchUpKind::ReadyToMergePr]
+        );
+        assert_eq!(cu.ready_to_close.len(), 2);
+        // Clean tree comes first and exposes one-click ACP close; dirty tree
+        // does not.
+        assert!(cu.ready_to_close[0].safe_to_close);
+        assert_eq!(cu.ready_to_close[0].close_session_ids, vec!["s-done-clean"]);
+        assert!(!cu.ready_to_close[1].safe_to_close);
+        assert!(cu.ready_to_close[1].close_session_ids.is_empty());
+        assert_eq!(cu.ready_to_close[1].target_uri, "worktree:wt-dirty");
+
+        assert_eq!(
+            cu.missed.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![
+                CatchUpKind::AbortedSession,
+                CatchUpKind::UnshippedChanges,
+                CatchUpKind::StaleReviewRequest,
+            ]
+        );
+
+        // Dismissing an item via triage_states hides it until its digest
+        // changes.
+        let mut triage = BTreeMap::new();
+        triage.insert(
+            cu.missed[0].key.clone(),
+            TriageRecord {
+                item_key: cu.missed[0].key.clone(),
+                disposition: TriageDisposition::Seen,
+                state_digest: cu.missed[0].state_digest.clone(),
+                updated_at: 1,
+            },
+        );
+        let cu2 = build_catch_up(&views, &details, &[], &[], &[], &[], &triage, now_ms);
+        assert_eq!(cu2.missed.len(), 2);
+        assert!(
+            cu2.missed
+                .iter()
+                .all(|i| i.kind != CatchUpKind::AbortedSession)
         );
     }
 }

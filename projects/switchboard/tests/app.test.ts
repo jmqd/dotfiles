@@ -766,6 +766,7 @@ function buildIndexDom(doc: FakeDocument): void {
           ),
         ),
         mk("div", { id: "projects-phase-bar", class: "projects-phase-bar", role: "tablist" }),
+        mk("section", { id: "projects-catchup", class: "projects-catchup", hidden: true }),
         mk("div", { id: "projects-grid-body" }),
       ),
       mk("div", { id: "projects-dash-view", class: "projects-shell", hidden: true }),
@@ -3264,4 +3265,188 @@ test("projects phase filter pills narrow tiles and show next-step & hygiene meta
   app.fireKey(app.doc.body, "Escape");
   assert.equal(app.getState().projectsPhase, "all");
   assert.equal(app.doc.querySelectorAll(".project-tile").length, 2);
+});
+
+test("catch-up panel renders quick wins, safe close-out ACP action, review tab jump, and triage dismiss", async () => {
+  const actions: any[] = [];
+  const graph = {
+    version: 1,
+    generatedAt: 1_700_000_000_000,
+    leaseError: null,
+    historyCount: 0,
+    historyDays: 7,
+    projects: [
+      {
+        id: "p-done",
+        name: "Docs refresh",
+        summary: "Merged #7.",
+        durable: false,
+        inferred: true,
+        phase: "likelyDone",
+        phaseReason: "#7 merged · clean tree",
+        sessions: ["s-done"],
+        prs: [],
+        mergedPrs: ["pr-7"],
+        objects: [],
+        repositories: ["acme/turso"],
+        attention: 0,
+      },
+    ],
+    catchUp: {
+      quickWins: [
+        {
+          key: "catchup:merge:pr-9",
+          kind: "readyToMergePr",
+          stateDigest: "d1",
+          title: "#9 Ready PR",
+          detail: "Approved · CI green · ready to merge",
+          targetUri: "object:pr-9",
+          objectId: "pr-9",
+          url: "https://github.com/acme/turso/pull/9",
+        },
+      ],
+      readyToClose: [
+        {
+          key: "catchup:close-merged:s-done",
+          kind: "mergedPrSession",
+          stateDigest: "d2",
+          title: "Docs cleanup",
+          detail: "#7 CLI docs merged",
+          targetUri: "session:s-done",
+          targetTab: "chat",
+          sessionId: "s-done",
+          safeToClose: true,
+          safetyNote: "Clean tree · safe to close",
+          closeSessionIds: ["s-done"],
+        },
+      ],
+      missed: [
+        {
+          key: "catchup:review:s-rev",
+          kind: "reviewDue",
+          stateDigest: "d3",
+          title: "Cache PR review",
+          detail: "3 blocks (~2m)",
+          targetUri: "session:s-rev",
+          targetTab: "review",
+          sessionId: "s-rev",
+        },
+      ],
+    },
+    workstreams: [],
+    overlaps: [],
+    inbox: [],
+    worktrees: [],
+    artifacts: [],
+    watches: [],
+    watchEvents: [],
+    reviewQueue: [],
+    reviewSeq: 0,
+    sessions: [
+      {
+        id: "s-done",
+        harness: "omp",
+        root: "omp",
+        controlMode: "acpHosted",
+        cwd: "/w/done",
+        folder: "~/w/done",
+        repository: "acme/turso",
+        branch: "docs/cli",
+        title: "Docs cleanup",
+        titleOrigin: "omp",
+        liveness: "live",
+        activity: "idle",
+        subagents: 0,
+        modified: 10,
+        unsupported: false,
+        objects: [],
+        related: [],
+      },
+      {
+        id: "s-rev",
+        harness: "omp",
+        root: "omp",
+        controlMode: "acpHosted",
+        cwd: "/w/rev",
+        folder: "~/w/rev",
+        repository: "acme/turso",
+        branch: "feat/cache",
+        title: "Cache PR review",
+        titleOrigin: "omp",
+        liveness: "live",
+        activity: "idle",
+        subagents: 0,
+        modified: 20,
+        unsupported: false,
+        objects: [],
+        related: [],
+      },
+    ],
+    objects: [
+      { id: "pr-7", kind: "pullRequest", label: "#7 CLI docs", state: "merged", authored: true, inferred: false },
+      { id: "pr-9", kind: "pullRequest", label: "#9 Ready PR", state: "open", ciState: "success", reviewDecision: "approved", authored: true, inferred: false },
+    ],
+    edges: [],
+  };
+
+  const app = await bootApp({
+    fetchImpl: async (url: string, init?: any) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({}) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => graph };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      if (url === "/api/actions" && init?.method === "POST") {
+        actions.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/conversation")) return { ok: true, status: 200, json: async () => ({ turns: [], earlier: null }) };
+      if (url.includes("/review")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "noChanges", scope: { basis: "sessionStart", branch: "feat/cache", head: "abcdef1" } }),
+        };
+      }
+      if (url.includes("/leverage")) {
+        return { ok: true, status: 200, json: async () => ({ state: "off" }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  vm.runInContext("showProjectsView()", app.page);
+  const panel = app.doc.getElementById("projects-catchup")!;
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.querySelectorAll(".catchup-row").length, 3);
+
+  // Close button on Ready to Close row invokes acpClose.
+  panel.querySelector(".catchup-close-btn")!.click();
+  await app.flushMicrotasks();
+  assert.deepEqual(actions[0], { type: "acpClose", session: "s-done" });
+
+  // Dismiss button calls triageMark with the item's key & digest.
+  const dismissBtn = panel.querySelector('.catchup-row[data-catchup-key="catchup:merge:pr-9"] .catchup-dismiss-btn')!;
+  dismissBtn.click();
+  await app.flushMicrotasks();
+  assert.deepEqual(actions[1], {
+    type: "triageMark",
+    items: [{ key: "catchup:merge:pr-9", stateDigest: "d1" }],
+    disposition: "seen",
+  });
+
+  // Hide/Show toggles panel columns.
+  const toggleBtn = panel.querySelectorAll(".catchup-head-actions button").find((b) => b.textContent === "Hide")!;
+  toggleBtn.click();
+  assert.equal(app.getState().catchUpCollapsed, true);
+  assert.equal(panel.querySelectorAll(".catchup-col").length, 0);
+  panel.querySelectorAll(".catchup-head-actions button").find((b) => b.textContent === "Show")!.click();
+  assert.equal(app.getState().catchUpCollapsed, false);
+  assert.equal(panel.querySelectorAll(".catchup-col").length, 3);
+
+  // Clicking a Review Due missed row jumps directly to Workspace on the Review tab.
+  const reviewBtn = panel.querySelector('.catchup-row[data-catchup-key="catchup:review:s-rev"] .catchup-row-main')!;
+  reviewBtn.click();
+  await app.flushMicrotasks();
+  assert.equal(app.getState().view, "workspace");
+  assert.equal(app.getState().slot.target.id, "s-rev");
+  assert.equal(app.getState().slot.tab, "review");
 });

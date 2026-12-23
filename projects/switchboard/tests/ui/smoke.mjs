@@ -184,6 +184,7 @@ async function projects(page, size) {
   const gridWhere = `${size.width}x${size.height} projects grid`;
   await page.locator("#home-categories .home-tile", { hasText: "Projects" }).click();
   await page.locator("#projects-grid-view .project-tile").first().waitFor();
+  await page.locator("#projects-catchup .catchup-row").first().waitFor();
   await checkNoPageScroll(page, gridWhere);
   await shoot(page, "projects-grid", size);
   checkErrors(gridWhere);
