@@ -1218,6 +1218,38 @@ pub fn parse_diagram(
     fallback_question: Option<&str>,
     aliases: &EntityAliasTable,
 ) -> Result<ProjectDiagram, Vec<String>> {
+    let Some(raw) = extract_json::<serde_json::Value>(reply) else {
+        return Err(vec![
+            "reply did not contain a JSON object with a `spec` field".to_owned(),
+        ]);
+    };
+
+    validate_diagram_value(
+        raw,
+        Some(expected_kind),
+        fallback_title,
+        fallback_question,
+        aliases,
+    )
+}
+
+/// Validates and grounds a structured diagram JSON object (such as one authored
+/// programmatically via the orchestrator or MCP server) into a canonical
+/// [`ProjectDiagram`], returning concrete structural issues on failure.
+pub fn validate_diagram(
+    raw: serde_json::Value,
+    aliases: &EntityAliasTable,
+) -> Result<ProjectDiagram, Vec<String>> {
+    validate_diagram_value(raw, None, "", None, aliases)
+}
+
+fn validate_diagram_value(
+    value: serde_json::Value,
+    expected_kind: Option<DiagramKind>,
+    fallback_title: &str,
+    fallback_question: Option<&str>,
+    aliases: &EntityAliasTable,
+) -> Result<ProjectDiagram, Vec<String>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct RawDiagramReply {
@@ -1230,11 +1262,11 @@ pub fn parse_diagram(
         spec: serde_json::Value,
     }
 
-    let Some(raw) = extract_json::<RawDiagramReply>(reply) else {
-        return Err(vec![
-            "reply did not contain a JSON object with a `spec` field".to_owned(),
-        ]);
-    };
+    let raw: RawDiagramReply = serde_json::from_value(value).map_err(|err| {
+        vec![format!(
+            "diagram must be a JSON object with a `spec` field: {err}"
+        )]
+    })?;
 
     let title = raw
         .title
@@ -1260,7 +1292,13 @@ pub fn parse_diagram(
         .get("kind")
         .and_then(serde_json::Value::as_str)
         .and_then(parse_kind_str)
-        .unwrap_or(expected_kind);
+        .or(expected_kind)
+        .ok_or_else(|| {
+            vec![
+                "spec.kind must be one of `architecture`, `flow`, `sequence`, or `state`"
+                    .to_owned(),
+            ]
+        })?;
 
     let spec = match spec_kind {
         DiagramKind::Architecture => {

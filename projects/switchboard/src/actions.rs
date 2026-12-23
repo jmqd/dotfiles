@@ -18,13 +18,32 @@ use tokio::process::Command as AsyncCommand;
 
 use crate::acp::DeliveryMode;
 use crate::auth::{Ticket, Token};
+use crate::engine::ProjectPhase;
 use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::refs;
 use crate::review::{MarkRequest, StatedPlan, Verdict};
 use crate::run::run;
-use crate::store::{TriageDisposition, WorkstreamStatus};
+use crate::store::{
+    SuggestionBucket, SuggestionKind, SuggestionStatus, TriageDisposition, WorkstreamStatus,
+};
 use crate::watch::{WatchRepeat, WatchStatus};
+
+/// Target scope for programmatic cache invalidation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "camelCase")]
+pub enum CacheTarget {
+    AllProjects,
+    ProjectDashboard {
+        #[serde(rename = "projectId", alias = "project_id")]
+        project_id: String,
+    },
+    SessionSummary {
+        #[serde(rename = "sessionId", alias = "session_id")]
+        session_id: String,
+    },
+    AllSummaries,
+}
 
 const DAEMON_INFO: &str = "daemon.json";
 const LOGIN_PAGE: &str = "login.html";
@@ -304,6 +323,157 @@ pub enum DaemonAction {
     UnlinkNodes {
         a: String,
         b: String,
+    },
+    /// Sets or patches durable overrides on a Switchboard entity URI
+    /// (`session:*`, `project:*`, `object:*`, `workstream:*`).
+    SetEntityOverride {
+        uri: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default, rename = "clearTitle", alias = "clear_title")]
+        clear_title: bool,
+        #[serde(default)]
+        topic: Option<String>,
+        #[serde(default, rename = "clearTopic", alias = "clear_topic")]
+        clear_topic: bool,
+        #[serde(default, rename = "shortSummary", alias = "short_summary")]
+        short_summary: Option<String>,
+        #[serde(default, rename = "clearShortSummary", alias = "clear_short_summary")]
+        clear_short_summary: bool,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default, rename = "clearSummary", alias = "clear_summary")]
+        clear_summary: bool,
+        #[serde(default)]
+        phase: Option<ProjectPhase>,
+        #[serde(default, rename = "clearPhase", alias = "clear_phase")]
+        clear_phase: bool,
+        #[serde(default, rename = "phaseReason", alias = "phase_reason")]
+        phase_reason: Option<String>,
+        #[serde(default, rename = "clearPhaseReason", alias = "clear_phase_reason")]
+        clear_phase_reason: bool,
+        #[serde(default, rename = "nextStep", alias = "next_step")]
+        next_step: Option<String>,
+        #[serde(default, rename = "clearNextStep", alias = "clear_next_step")]
+        clear_next_step: bool,
+        #[serde(default)]
+        hue: Option<String>,
+        #[serde(default, rename = "clearHue", alias = "clear_hue")]
+        clear_hue: bool,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default, rename = "clearNote", alias = "clear_note")]
+        clear_note: bool,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// Clears all overrides on a Switchboard entity URI.
+    ClearEntityOverride {
+        uri: String,
+    },
+    /// Updates or patches a project's dashboard brief (`overview`,
+    /// `nextAction`, `statusPoints`, `risksOrMissed`).
+    UpdateProjectDashboard {
+        #[serde(rename = "projectId", alias = "project_id")]
+        project_id: String,
+        #[serde(default)]
+        overview: Option<String>,
+        #[serde(default, rename = "clearOverview", alias = "clear_overview")]
+        clear_overview: bool,
+        #[serde(default, rename = "nextAction", alias = "next_action")]
+        next_action: Option<String>,
+        #[serde(default, rename = "clearNextAction", alias = "clear_next_action")]
+        clear_next_action: bool,
+        #[serde(default, rename = "statusPoints", alias = "status_points")]
+        status_points: Option<Vec<String>>,
+        #[serde(default, rename = "clearStatusPoints", alias = "clear_status_points")]
+        clear_status_points: bool,
+        #[serde(default, rename = "risksOrMissed", alias = "risks_or_missed")]
+        risks_or_missed: Option<Vec<String>>,
+        #[serde(
+            default,
+            rename = "clearRisksOrMissed",
+            alias = "clear_risks_or_missed"
+        )]
+        clear_risks_or_missed: bool,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// Clears all brief and diagram overrides for a project dashboard.
+    ClearProjectDashboardOverride {
+        #[serde(rename = "projectId", alias = "project_id")]
+        project_id: String,
+    },
+    /// Adds or replaces a validated interactive diagram on a project dashboard.
+    UpsertProjectDiagram {
+        #[serde(rename = "projectId", alias = "project_id")]
+        project_id: String,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default, rename = "matchTitle", alias = "match_title")]
+        match_title: Option<String>,
+        diagram: Value,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// Deletes a diagram by index or title from a project dashboard.
+    DeleteProjectDiagram {
+        #[serde(rename = "projectId", alias = "project_id")]
+        project_id: String,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Invalidates cached summaries, project compilation, or project
+    /// dashboards.
+    InvalidateCache {
+        target: CacheTarget,
+    },
+    /// Creates a durable Switchboard suggestion/recommendation, optionally
+    /// carrying an executable `DaemonAction`.
+    CreateSuggestion {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, rename = "targetUri", alias = "target_uri")]
+        target_uri: Option<String>,
+        #[serde(default)]
+        bucket: Option<SuggestionBucket>,
+        #[serde(default)]
+        kind: Option<SuggestionKind>,
+        title: String,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        action: Option<Value>,
+        #[serde(default, rename = "actionLabel", alias = "action_label")]
+        action_label: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// Updates an existing suggestion (status, wording, bucket, or action).
+    UpdateSuggestion {
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        bucket: Option<SuggestionBucket>,
+        #[serde(default)]
+        kind: Option<SuggestionKind>,
+        #[serde(default)]
+        status: Option<SuggestionStatus>,
+        #[serde(default)]
+        action: Option<Value>,
+        #[serde(default, rename = "clearAction", alias = "clear_action")]
+        clear_action: bool,
+        #[serde(default, rename = "actionLabel", alias = "action_label")]
+        action_label: Option<String>,
+    },
+    /// Permanently deletes a suggestion by id.
+    DeleteSuggestion {
+        id: String,
     },
 }
 

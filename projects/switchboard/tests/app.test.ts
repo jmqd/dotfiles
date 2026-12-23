@@ -655,6 +655,7 @@ function buildIndexDom(doc: FakeDocument): void {
       mk("button", { type: "button", id: "btn-view-workspace", class: "tool-btn", "aria-pressed": "true" }, "Workspace"),
       mk("button", { type: "button", id: "btn-view-topology", class: "tool-btn", "aria-pressed": "false" }, "Graph"),
       mk("button", { type: "button", id: "btn-picker", class: "tool-btn" }, "Jump"),
+      mk("button", { type: "button", id: "btn-orchestrator", class: "tool-btn" }, "Orchestrator"),
       mk("button", { type: "button", id: "btn-spawn", class: "tool-btn" }, "+ Session"),
       mk("button", { type: "button", id: "btn-help", class: "tool-btn" }, "?"),
     ),
@@ -774,6 +775,7 @@ function buildIndexDom(doc: FakeDocument): void {
     mk("main", { id: "layout" }, rail, stage),
     mk("aside", { id: "hover-card", role: "dialog", hidden: true }),
     mk("aside", { id: "which-key", role: "dialog", hidden: true }),
+    mk("aside", { id: "orchestrator-dock", class: "orch-dock", "data-orch-mode": "bar", role: "dialog", hidden: true }),
     mk(
       "div",
       { id: "picker-backdrop", class: "modal-backdrop", hidden: true },
@@ -3606,4 +3608,383 @@ test("project dashboard renders primary CTA, worktree/review health drill-downs,
   assert.equal(app.getState().slot.target.type, "session");
   assert.equal(app.getState().slot.target.id, "s-rev");
   assert.equal(app.getState().slot.tab, "review");
+});
+
+test("SPC backtick opens orchestrator floating command bar with automatic point context, expands into docked drawer on send, streams partial, and Esc closes", async () => {
+  const postedPrompts: Array<Record<string, unknown>> = [];
+  const postedContexts: Array<Record<string, unknown>> = [];
+  const graph = {
+    version: 1,
+    generatedAt: 1,
+    leaseError: null,
+    historyCount: 0,
+    historyDays: 7,
+    dashboardSeq: 1,
+    projects: [
+      {
+        id: "p-orch",
+        name: "Switchboard Diagrams",
+        summary: "Structured project diagrams",
+        durable: false,
+        inferred: true,
+        phase: "inFlight",
+        phaseReason: "1 active session",
+        nextStep: "Refine architecture diagram",
+        sessions: ["s-1"],
+        prs: [],
+        repositories: ["acme/sb"],
+        attention: 0,
+      },
+    ],
+    workstreams: [],
+    overlaps: [],
+    inbox: [],
+    worktrees: [],
+    artifacts: [],
+    watches: [],
+    watchEvents: [],
+    reviewQueue: [],
+    reviewSeq: 0,
+    sessions: [
+      {
+        id: "s-1",
+        harness: "omp",
+        root: "omp",
+        controlMode: "acpHosted",
+        cwd: "/w/sb",
+        folder: "~/w/sb",
+        repository: "acme/sb",
+        branch: "feat/diagrams",
+        title: "Diagram IR",
+        titleOrigin: "omp",
+        liveness: "live",
+        activity: "idle",
+        subagents: 0,
+        modified: 10,
+        unsupported: false,
+        objects: [],
+        related: [],
+      },
+    ],
+    objects: [],
+    edges: [],
+  };
+
+  const app = await bootApp({
+    fetchImpl: async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/config") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projectModel: "anthropic/claude-sonnet-5-6:low",
+            orchestrator: {
+              harness: "omp",
+              sessionId: null,
+              connected: false,
+              running: false,
+              threads: [],
+              available: true,
+            },
+          }),
+        };
+      }
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => graph };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      if (url === "/api/projects/p-orch/dashboard") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            digest: "d-orch",
+            model: "anthropic/claude-sonnet-5-6:low",
+            cached: true,
+            dashboard: {
+              overview: "Builds typed diagrams.",
+              statusPoints: [],
+              risksOrMissed: [],
+              diagrams: [
+                {
+                  title: "Diagram Pipeline",
+                  caption: "Stage 1 -> Stage 2",
+                  spec: {
+                    kind: "flow",
+                    nodes: [
+                      { id: "n1", label: "Planner", entityUri: "session:s-1" },
+                      { id: "n2", label: "Renderer" },
+                    ],
+                    edges: [{ from: "n1", to: "n2", label: "spec" }],
+                  },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (url === "/api/orchestrator/context" && init?.method === "POST") {
+        postedContexts.push(JSON.parse(init.body ?? "{}"));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/orchestrator") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            harness: "omp",
+            sessionId: postedPrompts.length > 0 ? "orch-1" : null,
+            connected: postedPrompts.length > 0,
+            running: postedPrompts.length > 0,
+            threads: postedPrompts.length > 0 ? [{ sessionId: "orch-1", harness: "omp", title: "Simplify diagram", cwd: "/state/orchestrator", active: true, createdAt: 1, updatedAt: 1 }] : [],
+            available: true,
+          }),
+        };
+      }
+      if (url.startsWith("/api/orchestrator/conversation")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            turns:
+              postedPrompts.length > 0
+                ? [
+                    {
+                      id: "u1",
+                      role: "user",
+                      text: "<switchboard_context>\nScreen: view=projects\n</switchboard_context>\n\nSimplify diagram",
+                    },
+                    {
+                      id: "a1",
+                      role: "assistant",
+                      steps: [
+                        { kind: "tool", name: "mcp__switchboard_diagram_upsert" },
+                        { kind: "text", text: "Updated project:p-orch diagram." },
+                      ],
+                    },
+                  ]
+                : [],
+            earlier: null,
+          }),
+        };
+      }
+      if (url === "/api/orchestrator/prompt" && init?.method === "POST") {
+        const body = JSON.parse(init.body ?? "{}");
+        postedPrompts.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: "orch-1",
+            status: {
+              harness: "omp",
+              sessionId: "orch-1",
+              connected: true,
+              running: true,
+              threads: [{ sessionId: "orch-1", harness: "omp", title: "Simplify diagram", cwd: "/state/orchestrator", active: true, createdAt: 1, updatedAt: 1 }],
+              available: true,
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // Open project dashboard, mark s-1, and hover the diagram card.
+  vm.runInContext('state.marked.add("s-1"); openTarget({ type: "project", id: "p-orch", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  const diagCard = app.doc.querySelector('.project-diagram-card[data-diagram-index="0"]')!;
+  diagCard.dispatchEvent(new FakeEvent("mouseenter", { bubbles: false }));
+
+  // Press SPC ` to drop into the floating orchestrator command bar.
+  app.doc.dispatchEvent(new FakeEvent("keydown", { key: " " }));
+  assert.equal(app.getState().mode, "leader");
+  app.doc.dispatchEvent(new FakeEvent("keydown", { key: "`" }));
+  await app.flushMicrotasks();
+
+  const dock = app.doc.getElementById("orchestrator-dock")!;
+  assert.equal(dock.hidden, false);
+  assert.equal(dock.dataset.orchMode, "bar");
+  assert.equal(postedContexts.length, 1);
+  assert.equal(postedContexts[0].view, "projects");
+  assert.equal(postedContexts[0].pointUri, "project:p-orch");
+  assert.equal(postedContexts[0].diagramTitle, "Diagram Pipeline");
+  assert.deepEqual(postedContexts[0].markedUris, ["session:s-1"]);
+
+  // Context chips render and toggling one excludes it from the submitted context.
+  const markedChip = dock.querySelector('.orch-chip[data-context-chip="marked"]')!;
+  assert.ok(markedChip);
+  markedChip.click();
+  assert.equal(
+    dock.querySelector('.orch-chip[data-context-chip="marked"]')!.classList.contains("is-excluded"),
+    true,
+  );
+
+  // Typing a prompt and pressing Enter submits and expands into the docked drawer.
+  const input = dock.querySelector("textarea")!;
+  input.value = "Simplify this diagram";
+  input.dispatchEvent(new FakeEvent("input"));
+  input.dispatchEvent(new FakeEvent("keydown", { key: "Enter" }));
+  await app.flushMicrotasks();
+
+  assert.equal(postedPrompts.length, 1);
+  assert.equal(postedPrompts[0].text, "Simplify this diagram");
+  assert.deepEqual((postedPrompts[0].context as Record<string, unknown>).markedUris, []);
+  assert.equal((postedPrompts[0].context as Record<string, unknown>).pointUri, "project:p-orch");
+  assert.equal(dock.dataset.orchMode, "drawer");
+  assert.match(dock.textContent, /Updated project:p-orch diagram/);
+
+  // Streaming partial renders with clickable entity links.
+  app.eventSources[0].emit("partial", JSON.stringify({ session: "orch-1", text: "Inspecting session:s-1 now." }));
+  await app.flushMicrotasks();
+  assert.match(dock.textContent, /Inspecting session:s-1 now/);
+  assert.ok(dock.querySelector(".orch-entity-link"));
+
+  // Pressing Esc closes the orchestrator dock cleanly.
+  app.doc.dispatchEvent(new FakeEvent("keydown", { key: "Escape" }));
+  assert.equal(dock.hidden, true);
+});
+
+test("orchestrator suggestions strip applies/dismisses actions and dashboardSeq live-refreshes curated project dashboards", async () => {
+  const actionsSent: Array<Record<string, unknown>> = [];
+  const appliedIds: string[] = [];
+  let dashFetchCount = 0;
+  let currentDashOverview = "Initial brief";
+  const graph: Record<string, unknown> = {
+    version: 1,
+    generatedAt: 1,
+    leaseError: null,
+    historyCount: 0,
+    historyDays: 7,
+    dashboardSeq: 1,
+    dashboardOverridden: ["p-cur"],
+    entityOverrides: {
+      "project:p-cur": { uri: "project:p-cur", phase: "readyToShip", source: "orchestrator", updatedAt: 1 },
+    },
+    suggestions: [
+      {
+        id: "sug-1",
+        targetUri: "project:p-cur",
+        bucket: "quickWin",
+        kind: "nextStep",
+        title: "Pin follow-up PR",
+        detail: "Link PR #99 to this project.",
+        action: { type: "linkNodes", a: "project:p-cur", b: "https://github.com/acme/sb/pull/99" },
+        actionLabel: "Link PR #99",
+        source: "orchestrator",
+        status: "open",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    projects: [
+      {
+        id: "p-cur",
+        name: "Curated Project",
+        summary: "Orchestrator curated summary.",
+        durable: false,
+        inferred: false,
+        phase: "readyToShip",
+        phaseReason: "Verified",
+        nextStep: "Ship it",
+        sessions: [],
+        prs: [],
+        repositories: ["acme/sb"],
+        attention: 0,
+      },
+    ],
+    catchUp: { quickWins: [], readyToClose: [], missed: [] },
+    workstreams: [],
+    overlaps: [],
+    inbox: [],
+    worktrees: [],
+    artifacts: [],
+    watches: [],
+    watchEvents: [],
+    reviewQueue: [],
+    reviewSeq: 0,
+    sessions: [],
+    objects: [],
+    edges: [],
+  };
+
+  const app = await bootApp({
+    fetchImpl: async (url: string, init?: { method?: string; body?: string }) => {
+      if (url === "/api/config") return { ok: true, status: 200, json: async () => ({ projectModel: null }) };
+      if (url === "/api/graph") return { ok: true, status: 200, json: async () => structuredClone(graph) };
+      if (url === "/api/history") return { ok: true, status: 200, json: async () => ({ sessions: [], objects: [], edges: [] }) };
+      if (url === "/api/suggestions/sug-1/apply" && init?.method === "POST") {
+        appliedIds.push("sug-1");
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/actions" && init?.method === "POST") {
+        actionsSent.push(JSON.parse(init.body ?? "{}"));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url === "/api/projects/p-cur/dashboard") {
+        dashFetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ready",
+            digest: `d-${dashFetchCount}`,
+            model: "orchestrator",
+            cached: true,
+            overridden: true,
+            dashboard: {
+              overview: currentDashOverview,
+              statusPoints: [],
+              risksOrMissed: [],
+              diagrams: [],
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  // Projects view renders the Orchestrator Suggestions strip in Catch-Up even when built-in catchUp is empty.
+  vm.runInContext("showProjectsView()", app.page);
+  await app.flushMicrotasks();
+  const catchup = app.doc.getElementById("projects-catchup")!;
+  assert.equal(catchup.hidden, false);
+  assert.match(catchup.textContent, /Orchestrator Suggestions/);
+  assert.match(catchup.textContent, /Pin follow-up PR/);
+
+  // Clicking Apply hits `/api/suggestions/sug-1/apply`.
+  const applyBtn = catchup.querySelector('.suggestion-card[data-suggestion-id="sug-1"] .btn.primary')!;
+  applyBtn.click();
+  await app.flushMicrotasks();
+  assert.deepEqual(appliedIds, ["sug-1"]);
+
+  // Open the curated Project Dashboard (works even when projectModel is null!).
+  vm.runInContext('openTarget({ type: "project", id: "p-cur", scope: "live" })', app.page);
+  await app.flushMicrotasks();
+  const dash = app.doc.getElementById("projects-dash-view")!;
+  assert.equal(dashFetchCount, 1);
+  assert.match(dash.textContent, /Initial brief/);
+  assert.match(dash.textContent, /curated/);
+
+  // Bumping dashboardSeq via SSE triggers an immediate live dashboard re-fetch!
+  graph.version = 2;
+  graph.dashboardSeq = 2;
+  currentDashOverview = "Live updated brief from orchestrator";
+  app.eventSources[0].emit("version", "2");
+  await app.flushMicrotasks();
+  await app.flushMicrotasks();
+  assert.equal(dashFetchCount, 2);
+  assert.match(dash.textContent, /Live updated brief from orchestrator/);
+
+  // Clicking Dismiss on a suggestion dispatches `updateSuggestion` (`dismissed`).
+  const dismissBtn = [...dash.querySelectorAll('.suggestion-card[data-suggestion-id="sug-1"] button')].find(
+    (b) => b.textContent === "Dismiss",
+  )!;
+  dismissBtn.click();
+  await app.flushMicrotasks();
+  assert.ok(
+    actionsSent.some((a) => a.type === "updateSuggestion" && a.id === "sug-1" && a.status === "dismissed"),
+  );
 });

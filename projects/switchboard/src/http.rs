@@ -30,14 +30,17 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
 use crate::acp::{AcpHub, AutoFork, DeliveryMode, PromptError, ResumeError, WorkDir};
-use crate::actions::{self, DaemonAction};
+use crate::actions::{self, CacheTarget, DaemonAction};
 use crate::artifact;
 use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::bridge::{Action, Bridge, CommandError};
 use crate::command_probe::{CommandProbe, ProbeError};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
 use crate::diagram::{self, DiagramPlanSummary, EntityAliasTable, ProjectDiagram};
-use crate::engine::{ProjectPhase, SessionView, Snapshot, StateView};
+use crate::engine::{
+    EntityOverridePatch, ProjectDashboardPatch, ProjectPhase, SessionView, Snapshot, StateView,
+    SuggestionInput, SuggestionPatch,
+};
 use crate::github::Resolution;
 use crate::harness::{self, ControlMode, HarnessKind};
 use crate::intent::{self, IntentParse};
@@ -47,11 +50,15 @@ use crate::llm::{
     self, ProjectDashboardBrief, ProjectDashboardInput, ProjectDashboardPr, ProjectDashboardSession,
 };
 use crate::object::{self, EdgeKind};
+use crate::orchestrator::{self, OrchestratorManager, UiContext};
 use crate::relate::OverlapDetail;
 use crate::review::{
     self, Brief, Mark, Owner, Plan, Review, Reviewed, StatedPlan, Tools, Unavailable,
 };
-use crate::store::{TriageDisposition, WorkstreamStatus};
+use crate::store::{
+    OrchestratorSessionRecord, ProjectDashboardOverride, SuggestionStatus, TriageDisposition,
+    WorkstreamStatus,
+};
 use crate::svg;
 use crate::think::{activity_words, ci_words, review_words};
 use crate::transcript::EvidenceError;
@@ -164,6 +171,50 @@ pub enum Mutation {
     ReviewMarked {
         worktree: String,
     },
+    SetEntityOverride {
+        patch: EntityOverridePatch,
+    },
+    ClearEntityOverride {
+        uri: String,
+    },
+    UpdateProjectDashboard {
+        patch: ProjectDashboardPatch,
+    },
+    ClearProjectDashboardOverride {
+        project_id: String,
+    },
+    UpsertProjectDiagram {
+        project_id: String,
+        index: Option<usize>,
+        match_title: Option<String>,
+        diagram: ProjectDiagram,
+        base_diagrams: Vec<ProjectDiagram>,
+        source: Option<String>,
+    },
+    DeleteProjectDiagram {
+        project_id: String,
+        index: Option<usize>,
+        title: Option<String>,
+        base_diagrams: Vec<ProjectDiagram>,
+    },
+    InvalidateCache {
+        target: CacheTarget,
+    },
+    CreateSuggestion {
+        input: SuggestionInput,
+    },
+    UpdateSuggestion {
+        patch: SuggestionPatch,
+    },
+    DeleteSuggestion {
+        id: String,
+    },
+    RecordOrchestratorSession {
+        record: OrchestratorSessionRecord,
+    },
+    SetActiveOrchestratorSession {
+        session_id: Option<String>,
+    },
 }
 
 /// Work only the engine's owner can do, asked for by a request handler.
@@ -244,6 +295,10 @@ pub struct AppState {
     pub transforms: TransformConfig,
     pub suggested: SuggestionCache,
     pub dashboards: ProjectDashboardCache,
+    /// Dedicated Switchboard orchestrator session manager.
+    pub orchestrator: Arc<OrchestratorManager>,
+    /// Bumped whenever orchestrator status/threads/context change.
+    pub orchestrator_seq: watch::Sender<u64>,
     /// Where `switchboard open` leaves a sign-in ticket and the page that
     /// leads a browser to it.
     pub state_dir: std::path::PathBuf,
@@ -322,7 +377,7 @@ const DASHBOARDS_MAX: usize = 48;
 /// project dashboard generation.
 #[derive(Default)]
 pub struct ProjectDashboardCache {
-    entries: Mutex<VecDeque<(String, ProjectDashboardBrief)>>,
+    entries: Mutex<VecDeque<(String, String, ProjectDashboardBrief)>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -331,20 +386,41 @@ impl ProjectDashboardCache {
         let kept = self.entries.lock().unwrap_or_else(|e| e.into_inner());
 
         kept.iter()
-            .find(|(key, _)| key == digest)
-            .map(|(_, brief)| brief.clone())
+            .find(|(_, key, _)| key == digest)
+            .map(|(_, _, brief)| brief.clone())
     }
 
-    fn keep(&self, digest: String, brief: ProjectDashboardBrief) {
+    fn latest_for_project(&self, project_id: &str) -> Option<ProjectDashboardBrief> {
+        let kept = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+
+        kept.iter()
+            .rev()
+            .find(|(pid, _, _)| pid == project_id)
+            .map(|(_, _, brief)| brief.clone())
+    }
+
+    fn keep(&self, project_id: String, digest: String, brief: ProjectDashboardBrief) {
         let mut kept = self.entries.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let Some(pos) = kept.iter().position(|(key, _)| key == &digest) {
+        if let Some(pos) = kept.iter().position(|(_, key, _)| key == &digest) {
             kept.remove(pos);
         } else if kept.len() == DASHBOARDS_MAX {
             kept.pop_front();
         }
 
-        kept.push_back((digest, brief));
+        kept.push_back((project_id, digest, brief));
+    }
+
+    pub fn clear_project(&self, project_id: &str) {
+        let mut kept = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(pid, _, _)| pid != project_id);
+    }
+
+    pub fn clear_all(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn lock_for(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -553,6 +629,20 @@ pub fn router(shared: Arc<AppState>) -> Router {
             "/api/projects/{id}/dashboard/refresh",
             post(project_dashboard_refresh),
         )
+        .route("/api/overrides", get(list_overrides))
+        .route("/api/suggestions", get(list_suggestions))
+        .route("/api/suggestions/{id}/apply", post(apply_suggestion))
+        .route("/api/orchestrator", get(orchestrator_status))
+        .route(
+            "/api/orchestrator/conversation",
+            get(orchestrator_conversation),
+        )
+        .route("/api/orchestrator/prompt", post(orchestrator_prompt))
+        .route("/api/orchestrator/abort", post(orchestrator_abort))
+        .route("/api/orchestrator/reset", post(orchestrator_reset))
+        .route("/api/orchestrator/switch", post(orchestrator_switch))
+        .route("/api/orchestrator/context", post(orchestrator_context))
+        .route("/api/orchestrator/control", post(orchestrator_control))
         .route("/api/worktrees/{id}/diff", get(worktree_diff))
         .route("/api/artifacts/{id}", get(artifact_detail))
         .route("/api/watches", get(list_watches).post(post_watch))
@@ -2121,12 +2211,190 @@ enum ProjectDashboardResponse {
         digest: String,
         model: String,
         cached: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        overridden: bool,
         dashboard: ProjectDashboardBrief,
     },
     Off,
     Failed {
         why: String,
     },
+}
+
+fn deserialize_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" | "" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid boolean query value {other:?}"
+        ))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DashboardQuery {
+    #[serde(
+        default,
+        alias = "cached_only",
+        deserialize_with = "deserialize_query_bool"
+    )]
+    cached_only: bool,
+    #[serde(
+        default,
+        alias = "clear_override",
+        deserialize_with = "deserialize_query_bool"
+    )]
+    clear_override: bool,
+}
+
+fn apply_dashboard_override(
+    mut base: ProjectDashboardBrief,
+    ov: &ProjectDashboardOverride,
+) -> ProjectDashboardBrief {
+    if let Some(ref overview) = ov.overview {
+        base.overview.clone_from(overview);
+    }
+
+    if ov.clear_next_action {
+        base.next_action = None;
+    } else if let Some(ref next) = ov.next_action {
+        base.next_action = Some(next.clone());
+    }
+
+    if let Some(ref points) = ov.status_points {
+        base.status_points.clone_from(points);
+    }
+
+    if let Some(ref risks) = ov.risks_or_missed {
+        base.risks_or_missed.clone_from(risks);
+    }
+
+    if let Some(ref diagrams) = ov.diagrams {
+        base.diagrams.clone_from(diagrams);
+    }
+
+    base
+}
+
+fn override_only_dashboard(
+    project: &crate::engine::ProjectView,
+    ov: &ProjectDashboardOverride,
+) -> ProjectDashboardBrief {
+    let fallback_overview = project
+        .summary
+        .clone()
+        .unwrap_or_else(|| format!("Curated dashboard for {}.", project.name));
+
+    apply_dashboard_override(
+        ProjectDashboardBrief {
+            overview: fallback_overview,
+            next_action: project.next_step.clone(),
+            status_points: Vec::new(),
+            risks_or_missed: Vec::new(),
+            diagram_plan: None,
+            diagrams: Vec::new(),
+        },
+        ov,
+    )
+}
+
+fn build_project_alias_table(snapshot: &Snapshot, project_id: &str) -> EntityAliasTable {
+    let mut aliases = EntityAliasTable::default();
+
+    if let Some(project) = snapshot.graph.projects.iter().find(|p| p.id == project_id) {
+        let sessions_by_id: HashMap<&str, &SessionView> = snapshot
+            .graph
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+
+        for (idx, sid) in project.sessions.iter().enumerate() {
+            if let Some(s) = sessions_by_id.get(sid.as_str()) {
+                aliases.insert(
+                    format!("s{}", idx + 1),
+                    format!("session:{}", s.id),
+                    &s.title,
+                );
+            }
+        }
+
+        for (idx, oid) in project.prs.iter().enumerate() {
+            if let Some(d) = snapshot.details.get(oid) {
+                aliases.insert(
+                    format!("p{}", idx + 1),
+                    format!("object:{}", d.view.id),
+                    &d.view.label,
+                );
+            }
+        }
+
+        for (idx, oid) in project.merged_prs.iter().enumerate() {
+            if let Some(d) = snapshot.details.get(oid) {
+                aliases.insert(
+                    format!("m{}", idx + 1),
+                    format!("object:{}", d.view.id),
+                    &d.view.label,
+                );
+            }
+        }
+
+        for (idx, oid) in project.objects.iter().enumerate() {
+            if let Some(d) = snapshot.details.get(oid) {
+                aliases.insert(
+                    format!("o{}", idx + 1),
+                    format!("object:{}", d.view.id),
+                    &d.view.label,
+                );
+            }
+        }
+
+        aliases.insert(
+            format!("project:{}", project.id),
+            format!("project:{}", project.id),
+            &project.name,
+        );
+    }
+
+    // Also register direct URIs for all cataloged entities in the snapshot so
+    // programmatic diagram authors can reference any real Switchboard node.
+    for s in &snapshot.graph.sessions {
+        let uri = format!("session:{}", s.id);
+        aliases.insert(uri.clone(), uri, &s.title);
+    }
+
+    for d in snapshot.details.values() {
+        let uri = format!("object:{}", d.view.id);
+        aliases.insert(uri.clone(), uri, &d.view.label);
+    }
+
+    for p in &snapshot.graph.projects {
+        let uri = format!("project:{}", p.id);
+        aliases.insert(uri.clone(), uri, &p.name);
+    }
+
+    for wt in &snapshot.graph.worktrees {
+        let uri = format!("worktree:{}", wt.id);
+        aliases.insert(uri.clone(), uri, &wt.folder);
+    }
+
+    for art in &snapshot.graph.artifacts {
+        let uri = format!("artifact:{}", art.id);
+        aliases.insert(uri.clone(), uri, &art.title);
+    }
+
+    for ws in &snapshot.graph.workstreams {
+        let uri = format!("workstream:{}", ws.id);
+        aliases.insert(uri.clone(), uri, &ws.name);
+    }
+
+    aliases
 }
 
 fn pr_state_words(state: StateView) -> &'static str {
@@ -2178,18 +2446,38 @@ async fn refresh_projects(State(shared): State<Arc<AppState>>) -> Response {
 async fn project_dashboard_get(
     State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<DashboardQuery>,
 ) -> Response {
-    project_dashboard_load(&shared, &id, false).await
+    project_dashboard_load(&shared, &id, false, query.cached_only).await
 }
 
 async fn project_dashboard_refresh(
     State(shared): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<DashboardQuery>,
 ) -> Response {
-    project_dashboard_load(&shared, &id, true).await
+    if query.clear_override
+        && let Err(refused) = mutate(
+            &shared,
+            Mutation::ClearProjectDashboardOverride {
+                project_id: id.clone(),
+            },
+        )
+        .await
+    {
+        return refused;
+    }
+
+    shared.dashboards.clear_project(&id);
+    project_dashboard_load(&shared, &id, true, false).await
 }
 
-async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool) -> Response {
+async fn project_dashboard_load(
+    shared: &AppState,
+    id: &str,
+    force_refresh: bool,
+    cached_only: bool,
+) -> Response {
     if !object::is_valid_id(id) {
         return failure(StatusCode::BAD_REQUEST, "malformed project id");
     }
@@ -2200,7 +2488,23 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         return failure(StatusCode::NOT_FOUND, "unknown project");
     };
 
+    let dash_override = snapshot.dashboard_overrides.get(id).cloned();
+
     let Some(runner) = shared.project_runner.as_ref() else {
+        if let Some(ref ov) = dash_override {
+            return Json(ProjectDashboardResponse::Ready {
+                digest: format!("override:{id}:{}", ov.updated_at),
+                model: ov
+                    .source
+                    .clone()
+                    .unwrap_or_else(|| "orchestrator".to_owned()),
+                cached: true,
+                overridden: true,
+                dashboard: override_only_dashboard(project, ov),
+            })
+            .into_response();
+        }
+
         return Json(ProjectDashboardResponse::Off).into_response();
     };
 
@@ -2295,10 +2599,15 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
 
     if !force_refresh {
         if let Some(dashboard) = shared.dashboards.get(&digest) {
+            let (dashboard, overridden) = match &dash_override {
+                Some(ov) => (apply_dashboard_override(dashboard, ov), true),
+                None => (dashboard, false),
+            };
             return Json(ProjectDashboardResponse::Ready {
                 digest,
                 model: runner.model.clone(),
                 cached: true,
+                overridden,
                 dashboard,
             })
             .into_response();
@@ -2317,12 +2626,40 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
             && let Ok(Some(stored)) = rx.await
             && let Some(dashboard) = llm::stored_project_dashboard(&stored)
         {
-            shared.dashboards.keep(digest.clone(), dashboard.clone());
+            shared
+                .dashboards
+                .keep(id.to_owned(), digest.clone(), dashboard.clone());
+            let (dashboard, overridden) = match &dash_override {
+                Some(ov) => (apply_dashboard_override(dashboard, ov), true),
+                None => (dashboard, false),
+            };
             return Json(ProjectDashboardResponse::Ready {
                 digest,
                 model: runner.model.clone(),
                 cached: true,
+                overridden,
                 dashboard,
+            })
+            .into_response();
+        }
+
+        if cached_only {
+            if let Some(ref ov) = dash_override {
+                return Json(ProjectDashboardResponse::Ready {
+                    digest: format!("override:{id}:{}", ov.updated_at),
+                    model: ov
+                        .source
+                        .clone()
+                        .unwrap_or_else(|| "orchestrator".to_owned()),
+                    cached: true,
+                    overridden: true,
+                    dashboard: override_only_dashboard(project, ov),
+                })
+                .into_response();
+            }
+
+            return Json(ProjectDashboardResponse::Failed {
+                why: "no cached dashboard yet".to_owned(),
             })
             .into_response();
         }
@@ -2610,7 +2947,9 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         dashboard.diagrams = built.into_iter().map(|(_, d)| d).collect();
     }
 
-    shared.dashboards.keep(digest.clone(), dashboard.clone());
+    shared
+        .dashboards
+        .keep(id.to_owned(), digest.clone(), dashboard.clone());
 
     if let Ok(serialized) = serde_json::to_string(&dashboard) {
         let (tx, rx) = oneshot::channel();
@@ -2631,10 +2970,16 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         }
     }
 
+    let (dashboard, overridden) = match &dash_override {
+        Some(ov) => (apply_dashboard_override(dashboard, ov), true),
+        None => (dashboard, false),
+    };
+
     Json(ProjectDashboardResponse::Ready {
         digest,
         model: runner.model.clone(),
         cached: false,
+        overridden,
         dashboard,
     })
     .into_response()
@@ -3151,8 +3496,546 @@ async fn ui_config(State(shared): State<Arc<AppState>>) -> Response {
         "allowedUrlSchemes": ["https", "slack"],
         "harnesses": shared.acp.startable(),
         "projectModel": shared.project_runner.as_ref().map(|r| r.model.as_str()),
+        "orchestrator": shared.orchestrator.status(&shared.acp),
     }))
     .into_response()
+}
+
+async fn list_overrides(State(shared): State<Arc<AppState>>) -> Response {
+    let snap = shared.live();
+
+    Json(json!({
+        "entityOverrides": snap.graph.entity_overrides,
+        "dashboardOverrides": snap.dashboard_overrides,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SuggestionsQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, alias = "target_uri")]
+    target_uri: Option<String>,
+    #[serde(default)]
+    bucket: Option<String>,
+}
+
+async fn list_suggestions(
+    State(shared): State<Arc<AppState>>,
+    Query(query): Query<SuggestionsQuery>,
+) -> Response {
+    let snap = shared.live();
+    let status_filter = query.status.as_deref().unwrap_or("open");
+    let bucket_filter = query.bucket.as_deref().map(str::to_ascii_lowercase);
+    let filtered: Vec<_> = snap
+        .all_suggestions
+        .iter()
+        .filter(|s| {
+            let status_ok = match status_filter {
+                "all" => true,
+                "applied" => s.status == SuggestionStatus::Applied,
+                "dismissed" => s.status == SuggestionStatus::Dismissed,
+                _ => s.status == SuggestionStatus::Open,
+            };
+            let target_ok = query
+                .target_uri
+                .as_deref()
+                .is_none_or(|t| s.target_uri.as_deref() == Some(t));
+            let bucket_ok = bucket_filter.as_deref().is_none_or(|b| {
+                serde_json::to_string(&s.bucket)
+                    .map(|raw| raw.trim_matches('"').eq_ignore_ascii_case(b))
+                    .unwrap_or(false)
+            });
+
+            status_ok && target_ok && bucket_ok
+        })
+        .cloned()
+        .collect();
+
+    Json(json!({ "suggestions": filtered })).into_response()
+}
+
+async fn apply_suggestion(State(shared): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if !object::is_valid_id(&id) {
+        return failure(StatusCode::BAD_REQUEST, "malformed suggestion id");
+    }
+
+    let Some(suggestion) = shared
+        .live()
+        .all_suggestions
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown suggestion");
+    };
+
+    let mut action_result = None;
+
+    if let Some(raw_action) = suggestion.action {
+        let parsed: DaemonAction = match serde_json::from_value(raw_action) {
+            Ok(a) => a,
+            Err(err) => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid suggestion action: {err}"),
+                );
+            }
+        };
+        let resp = execute_action(Arc::clone(&shared), parsed).await;
+
+        if !resp.status().is_success() {
+            return resp;
+        }
+
+        action_result = Some(resp.status().as_u16());
+    }
+
+    let updated = mutate(
+        &shared,
+        Mutation::UpdateSuggestion {
+            patch: SuggestionPatch {
+                id,
+                status: Some(SuggestionStatus::Applied),
+                ..SuggestionPatch::default()
+            },
+        },
+    )
+    .await;
+
+    match updated {
+        Ok(mut val) => {
+            if let Some(code) = action_result
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert("actionStatus".to_owned(), json!(code));
+            }
+
+            Json(val).into_response()
+        }
+        Err(refused) => refused,
+    }
+}
+
+fn notify_orchestrator(shared: &AppState) {
+    shared.orchestrator_seq.send_modify(|seq| {
+        *seq = seq.saturating_add(1);
+    });
+}
+
+async fn orchestrator_status(State(shared): State<Arc<AppState>>) -> Response {
+    Json(shared.orchestrator.status(&shared.acp)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct OrchestratorConversationQuery {
+    #[serde(default, alias = "session_id")]
+    session_id: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn orchestrator_conversation(
+    State(shared): State<Arc<AppState>>,
+    Query(query): Query<OrchestratorConversationQuery>,
+) -> Response {
+    let status = shared.orchestrator.status(&shared.acp);
+
+    let Some(sid) = query.session_id.or(status.session_id) else {
+        return Json(crate::conversation::Conversation {
+            turns: Vec::new(),
+            earlier: None,
+        })
+        .into_response();
+    };
+
+    let Some((harness, path)) = shared.orchestrator.transcript_path(&shared.acp, &sid) else {
+        return Json(crate::conversation::Conversation {
+            turns: Vec::new(),
+            earlier: None,
+        })
+        .into_response();
+    };
+
+    let limit = query.limit.unwrap_or(TURNS).clamp(1, TURNS_MAX);
+    let read = shared
+        .reads
+        .run(move || harness::read_conversation(harness, &path, limit, query.before.as_deref()))
+        .await;
+
+    match read {
+        Ok(Ok(conv)) => Json(conv).into_response(),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Json(crate::conversation::Conversation {
+                turns: Vec::new(),
+                earlier: None,
+            })
+            .into_response()
+        }
+        Ok(Err(err)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => failure(StatusCode::INTERNAL_SERVER_ERROR, &err),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrchestratorPromptRequest {
+    text: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "deliver_as")]
+    deliver_as: Option<DeliveryMode>,
+    #[serde(default)]
+    context: Option<UiContext>,
+    #[serde(default = "default_true", alias = "include_context")]
+    include_context: bool,
+    #[serde(default, alias = "new_session")]
+    new_session: bool,
+    #[serde(default)]
+    harness: Option<HarnessKind>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn orchestrator_prompt(
+    State(shared): State<Arc<AppState>>,
+    Json(req): Json<OrchestratorPromptRequest>,
+) -> Response {
+    let typed = req.text.trim().to_owned();
+
+    if typed.is_empty() || typed.chars().count() > PROMPT_CHARS {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "a message holds 1 to 32000 characters",
+        );
+    }
+
+    if req.id.as_deref().is_some_and(|id| !object::is_valid_id(id)) {
+        return failure(StatusCode::BAD_REQUEST, "malformed message id");
+    }
+
+    if let Some(ctx) = req.context.clone() {
+        shared.orchestrator.set_context(ctx);
+    }
+
+    let harness = req.harness.unwrap_or(shared.orchestrator.config.harness);
+    let session_id = {
+        let _guard = shared.orchestrator.lifecycle.lock().await;
+        let active = shared.orchestrator.active_thread();
+
+        if req.new_session {
+            if let Some(ref prev) = active
+                && shared.acp.is_hosted(&prev.session_id)
+            {
+                drop(shared.acp.close_session(&prev.session_id).await);
+            }
+
+            match spawn_fresh_orchestrator(&shared, harness, req.model.as_deref(), Some(&typed))
+                .await
+            {
+                Ok(sid) => sid,
+                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        } else if let Some(ref prev) = active
+            && prev.harness == harness
+            && shared.acp.is_hosted(&prev.session_id)
+        {
+            prev.session_id.clone()
+        } else if let Some(ref prev) = active
+            && prev.harness == harness
+            && req.model.is_none()
+        {
+            match shared.orchestrator.prepare_launch(harness, None) {
+                Ok((cwd, options)) => {
+                    match shared
+                        .acp
+                        .resume_session_with(harness, &prev.session_id, &cwd, &options)
+                        .await
+                    {
+                        Ok(resumed) => {
+                            let transcript_path = shared
+                                .acp
+                                .session_file(&resumed)
+                                .or_else(|| prev.transcript_path.clone());
+                            let rec = OrchestratorSessionRecord {
+                                session_id: resumed.clone(),
+                                harness,
+                                title: prev.title.clone(),
+                                cwd: prev.cwd.clone(),
+                                transcript_path,
+                                active: true,
+                                created_at: prev.created_at,
+                                updated_at: crate::engine::unix_seconds(),
+                            };
+                            shared.orchestrator.record_local_thread(rec.clone());
+
+                            if let Err(refused) =
+                                mutate(&shared, Mutation::RecordOrchestratorSession { record: rec })
+                                    .await
+                            {
+                                return refused;
+                            }
+
+                            resumed
+                        }
+                        Err(_) => {
+                            match spawn_fresh_orchestrator(
+                                &shared,
+                                harness,
+                                req.model.as_deref(),
+                                Some(&typed),
+                            )
+                            .await
+                            {
+                                Ok(sid) => sid,
+                                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
+                            }
+                        }
+                    }
+                }
+                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        } else {
+            match spawn_fresh_orchestrator(&shared, harness, req.model.as_deref(), Some(&typed))
+                .await
+            {
+                Ok(sid) => sid,
+                Err(why) => return failure(StatusCode::BAD_GATEWAY, &why),
+            }
+        }
+    };
+
+    if session_id.is_empty() {
+        return failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to resolve orchestrator session",
+        );
+    }
+
+    let live = shared.live();
+    let effective_ctx = req.context.or_else(|| shared.orchestrator.latest_context());
+    let mention_session = effective_ctx
+        .as_ref()
+        .and_then(|c| c.point_uri.as_deref().or(c.target_uri.as_deref()))
+        .and_then(|uri| uri.strip_prefix("session:"));
+    let expanded = transform::expand_mentions(&typed, &live, mention_session).await;
+
+    let full_prompt = if req.include_context
+        && let Some(ref ctx) = effective_ctx
+        && let Some(block) = orchestrator::render_context_block(ctx, &live)
+    {
+        format!("{block}\n\n{}", expanded.text)
+    } else {
+        expanded.text
+    };
+
+    let mode = req.deliver_as.unwrap_or(DeliveryMode::FollowUp);
+
+    match shared
+        .acp
+        .prompt(&session_id, full_prompt, req.id, mode)
+        .await
+    {
+        Ok(()) => {
+            notify_orchestrator(&shared);
+
+            Json(json!({
+                "ok": true,
+                "sessionId": session_id,
+                "status": shared.orchestrator.status(&shared.acp),
+            }))
+            .into_response()
+        }
+        Err(why) => Undelivered::from(why).response(),
+    }
+}
+
+async fn spawn_fresh_orchestrator(
+    shared: &AppState,
+    harness: HarnessKind,
+    model_override: Option<&str>,
+    initial_title_hint: Option<&str>,
+) -> Result<String, String> {
+    let (cwd, options) = shared
+        .orchestrator
+        .prepare_launch(harness, model_override)?;
+    let session_id = shared
+        .acp
+        .create_session_with(harness, &cwd, None, &options)
+        .await?;
+    let transcript_path = shared.acp.session_file(&session_id);
+    let now = crate::engine::unix_seconds();
+    let title = initial_title_hint
+        .and_then(|t| t.lines().find(|l| !l.trim().is_empty()))
+        .map(|line| crate::object::ellipsize(line.trim(), 56));
+    let record = OrchestratorSessionRecord {
+        session_id: session_id.clone(),
+        harness,
+        title,
+        cwd: shared
+            .orchestrator
+            .workspace_dir()
+            .to_string_lossy()
+            .into_owned(),
+        transcript_path,
+        active: true,
+        created_at: now,
+        updated_at: now,
+    };
+    shared.orchestrator.record_local_thread(record.clone());
+
+    if mutate(shared, Mutation::RecordOrchestratorSession { record })
+        .await
+        .is_err()
+    {
+        return Err("cannot persist orchestrator session".into());
+    }
+
+    Ok(session_id)
+}
+
+async fn orchestrator_abort(State(shared): State<Arc<AppState>>) -> Response {
+    let status = shared.orchestrator.status(&shared.acp);
+
+    let Some(sid) = status.session_id else {
+        return failure(StatusCode::CONFLICT, "no active orchestrator session");
+    };
+
+    if !shared.acp.is_hosted(&sid) {
+        return failure(StatusCode::CONFLICT, "orchestrator session is not running");
+    }
+
+    match shared.acp.cancel(&sid).await {
+        Ok(()) => {
+            notify_orchestrator(&shared);
+
+            Json(json!({ "ok": true, "status": shared.orchestrator.status(&shared.acp) }))
+                .into_response()
+        }
+        Err(why) => failure(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
+async fn orchestrator_reset(State(shared): State<Arc<AppState>>) -> Response {
+    let _guard = shared.orchestrator.lifecycle.lock().await;
+    let snap = shared.acp.snapshot();
+
+    for s in snap.sessions.iter().filter(|s| s.orchestrator) {
+        drop(shared.acp.close_session(&s.session).await);
+    }
+
+    shared.orchestrator.set_local_active(None);
+
+    if let Err(refused) = mutate(
+        &shared,
+        Mutation::SetActiveOrchestratorSession { session_id: None },
+    )
+    .await
+    {
+        return refused;
+    }
+
+    notify_orchestrator(&shared);
+    Json(json!({ "ok": true, "status": shared.orchestrator.status(&shared.acp) })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrchestratorSwitchRequest {
+    #[serde(alias = "session_id")]
+    session_id: String,
+}
+
+async fn orchestrator_switch(
+    State(shared): State<Arc<AppState>>,
+    Json(req): Json<OrchestratorSwitchRequest>,
+) -> Response {
+    let _guard = shared.orchestrator.lifecycle.lock().await;
+    let threads = shared.orchestrator.threads();
+
+    if !threads.iter().any(|t| t.session_id == req.session_id) {
+        return failure(StatusCode::NOT_FOUND, "unknown orchestrator thread");
+    }
+
+    let snap = shared.acp.snapshot();
+
+    for s in snap
+        .sessions
+        .iter()
+        .filter(|s| s.orchestrator && s.session != req.session_id)
+    {
+        drop(shared.acp.close_session(&s.session).await);
+    }
+
+    shared.orchestrator.set_local_active(Some(&req.session_id));
+
+    if let Err(refused) = mutate(
+        &shared,
+        Mutation::SetActiveOrchestratorSession {
+            session_id: Some(req.session_id),
+        },
+    )
+    .await
+    {
+        return refused;
+    }
+
+    notify_orchestrator(&shared);
+    Json(json!({ "ok": true, "status": shared.orchestrator.status(&shared.acp) })).into_response()
+}
+
+async fn orchestrator_context(
+    State(shared): State<Arc<AppState>>,
+    Json(ctx): Json<UiContext>,
+) -> Response {
+    shared.orchestrator.set_context(ctx);
+    notify_orchestrator(&shared);
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct OrchestratorControlRequest {
+    #[serde(flatten)]
+    control: Control,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn orchestrator_control(
+    State(shared): State<Arc<AppState>>,
+    Json(req): Json<OrchestratorControlRequest>,
+) -> Response {
+    let status = shared.orchestrator.status(&shared.acp);
+
+    let Some(sid) = status.session_id else {
+        return failure(StatusCode::CONFLICT, "no active orchestrator session");
+    };
+
+    if !shared.acp.is_hosted(&sid) {
+        return failure(
+            StatusCode::CONFLICT,
+            "orchestrator session is not connected yet",
+        );
+    }
+
+    match shared
+        .acp
+        .control(&sid, &req.control, req.id.as_deref())
+        .await
+    {
+        Ok(()) => {
+            notify_orchestrator(&shared);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(why) => Undelivered::from(why).response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3238,6 +4121,10 @@ async fn dispatch_action(
     State(shared): State<Arc<AppState>>,
     Json(action): Json<DaemonAction>,
 ) -> Response {
+    execute_action(shared, action).await
+}
+
+async fn execute_action(shared: Arc<AppState>, action: DaemonAction) -> Response {
     match action {
         DaemonAction::PinObject {
             session,
@@ -3877,6 +4764,280 @@ async fn dispatch_action(
             }
             run_mutation(&shared, Mutation::UnlinkNodes { a, b }).await
         }
+        DaemonAction::SetEntityOverride {
+            uri,
+            title,
+            clear_title,
+            topic,
+            clear_topic,
+            short_summary,
+            clear_short_summary,
+            summary,
+            clear_summary,
+            phase,
+            clear_phase,
+            phase_reason,
+            clear_phase_reason,
+            next_step,
+            clear_next_step,
+            hue,
+            clear_hue,
+            note,
+            clear_note,
+            source,
+        } => {
+            if let Err(why) = crate::engine::normalize_entity_uri(&uri) {
+                return failure(StatusCode::BAD_REQUEST, &why);
+            }
+
+            run_mutation(
+                &shared,
+                Mutation::SetEntityOverride {
+                    patch: EntityOverridePatch {
+                        uri,
+                        title,
+                        clear_title,
+                        topic,
+                        clear_topic,
+                        short_summary,
+                        clear_short_summary,
+                        summary,
+                        clear_summary,
+                        phase,
+                        clear_phase,
+                        phase_reason,
+                        clear_phase_reason,
+                        next_step,
+                        clear_next_step,
+                        hue,
+                        clear_hue,
+                        note,
+                        clear_note,
+                        source,
+                    },
+                },
+            )
+            .await
+        }
+        DaemonAction::ClearEntityOverride { uri } => {
+            if let Err(why) = crate::engine::normalize_entity_uri(&uri) {
+                return failure(StatusCode::BAD_REQUEST, &why);
+            }
+
+            run_mutation(&shared, Mutation::ClearEntityOverride { uri }).await
+        }
+        DaemonAction::UpdateProjectDashboard {
+            project_id,
+            overview,
+            clear_overview,
+            next_action,
+            clear_next_action,
+            status_points,
+            clear_status_points,
+            risks_or_missed,
+            clear_risks_or_missed,
+            source,
+        } => {
+            if !object::is_valid_id(&project_id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed project id");
+            }
+
+            run_mutation(
+                &shared,
+                Mutation::UpdateProjectDashboard {
+                    patch: ProjectDashboardPatch {
+                        project_id,
+                        overview,
+                        clear_overview,
+                        next_action,
+                        clear_next_action,
+                        status_points,
+                        clear_status_points,
+                        risks_or_missed,
+                        clear_risks_or_missed,
+                        source,
+                    },
+                },
+            )
+            .await
+        }
+        DaemonAction::ClearProjectDashboardOverride { project_id } => {
+            if !object::is_valid_id(&project_id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed project id");
+            }
+
+            run_mutation(
+                &shared,
+                Mutation::ClearProjectDashboardOverride { project_id },
+            )
+            .await
+        }
+        DaemonAction::UpsertProjectDiagram {
+            project_id,
+            index,
+            match_title,
+            diagram,
+            source,
+        } => {
+            if !object::is_valid_id(&project_id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed project id");
+            }
+
+            let snap = shared.live();
+            let aliases = build_project_alias_table(&snap, &project_id);
+            let validated = match diagram::validate_diagram(diagram, &aliases) {
+                Ok(valid) => valid,
+                Err(issues) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": format!("invalid diagram: {}", issues.join("; ")),
+                            "issues": issues,
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let base_diagrams = shared
+                .dashboards
+                .latest_for_project(&project_id)
+                .map(|b| b.diagrams)
+                .unwrap_or_default();
+
+            run_mutation(
+                &shared,
+                Mutation::UpsertProjectDiagram {
+                    project_id,
+                    index,
+                    match_title,
+                    diagram: validated,
+                    base_diagrams,
+                    source,
+                },
+            )
+            .await
+        }
+        DaemonAction::DeleteProjectDiagram {
+            project_id,
+            index,
+            title,
+        } => {
+            if !object::is_valid_id(&project_id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed project id");
+            }
+
+            let base_diagrams = shared
+                .dashboards
+                .latest_for_project(&project_id)
+                .map(|b| b.diagrams)
+                .unwrap_or_default();
+
+            run_mutation(
+                &shared,
+                Mutation::DeleteProjectDiagram {
+                    project_id,
+                    index,
+                    title,
+                    base_diagrams,
+                },
+            )
+            .await
+        }
+        DaemonAction::InvalidateCache { target } => {
+            match &target {
+                CacheTarget::ProjectDashboard { project_id } => {
+                    shared.dashboards.clear_project(project_id);
+                }
+                CacheTarget::AllSummaries => {
+                    shared.dashboards.clear_all();
+                }
+                CacheTarget::AllProjects | CacheTarget::SessionSummary { .. } => {}
+            }
+
+            run_mutation(&shared, Mutation::InvalidateCache { target }).await
+        }
+        DaemonAction::CreateSuggestion {
+            id,
+            target_uri,
+            bucket,
+            kind,
+            title,
+            detail,
+            action,
+            action_label,
+            source,
+        } => {
+            if let Some(ref sid) = id
+                && !object::is_valid_id(sid)
+            {
+                return failure(StatusCode::BAD_REQUEST, "malformed suggestion id");
+            }
+
+            if let Some(ref uri) = target_uri
+                && !uri.trim().is_empty()
+                && let Err(why) = crate::engine::normalize_entity_uri(uri)
+            {
+                return failure(StatusCode::BAD_REQUEST, &why);
+            }
+
+            run_mutation(
+                &shared,
+                Mutation::CreateSuggestion {
+                    input: SuggestionInput {
+                        id,
+                        target_uri,
+                        bucket,
+                        kind,
+                        title,
+                        detail,
+                        action,
+                        action_label,
+                        source,
+                    },
+                },
+            )
+            .await
+        }
+        DaemonAction::UpdateSuggestion {
+            id,
+            title,
+            detail,
+            bucket,
+            kind,
+            status,
+            action,
+            clear_action,
+            action_label,
+        } => {
+            if !object::is_valid_id(&id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed suggestion id");
+            }
+
+            run_mutation(
+                &shared,
+                Mutation::UpdateSuggestion {
+                    patch: SuggestionPatch {
+                        id,
+                        title,
+                        detail,
+                        bucket,
+                        kind,
+                        status,
+                        action,
+                        clear_action,
+                        action_label,
+                    },
+                },
+            )
+            .await
+        }
+        DaemonAction::DeleteSuggestion { id } => {
+            if !object::is_valid_id(&id) {
+                return failure(StatusCode::BAD_REQUEST, "malformed suggestion id");
+            }
+
+            run_mutation(&shared, Mutation::DeleteSuggestion { id }).await
+        }
     }
 }
 
@@ -3897,6 +5058,8 @@ async fn events(
     let partials = bridge_partials
         .merge(acp_partials)
         .filter_map(|partial| Event::default().event("partial").json_data(partial).ok());
+    let orchestrator_updates = WatchStream::new(shared.orchestrator_seq.subscribe())
+        .map(|seq| Event::default().event("orchestrator").data(seq.to_string()));
     // Terminate SSE stream cleanly when daemon shutdown fires so graceful shutdown never hangs.
     let stop = WatchStream::new(shared.stopped.clone())
         .filter(|stopped| *stopped)
@@ -3906,6 +5069,7 @@ async fn events(
             .merge(bridge_views)
             .merge(acp_state)
             .merge(partials)
+            .merge(orchestrator_updates)
             .map(Some)
             .merge(stop)
             .map_while(|item| item)

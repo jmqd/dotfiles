@@ -91,6 +91,7 @@ const COMMAND_TITLES = {
   "picker.all": "Jump to anything",
   "picker.sessions": "Jump to session",
   "picker.objects": "Jump to PR / issue / Slack",
+  "orchestrator.prompt": "Switchboard orchestrator (prompt at point)",
   "slot.alternate": "Previous viewed item",
   "view.home": "Home: find anything",
   "view.projects": "Projects: compiled project tiles & dashboards",
@@ -162,6 +163,7 @@ const DEFAULT_KEYMAP = {
   },
   leader: {
     " ": "picker.all",
+    "`": "orchestrator.prompt",
     ".": "entity.act",
     n: "sidebar.inbox",
     p: "sidebar.prs",
@@ -258,6 +260,22 @@ const state = {
   hoverUri: null,
   pickerAll: [],
   pickerItems: [],
+  orchestrator: {
+    open: false,
+    mode: "bar", // "bar" | "drawer"
+    status: null,
+    conversation: { turns: [], earlier: null },
+    convSessionId: null,
+    loading: false,
+    sending: false,
+    error: null,
+    context: null,
+    contextExcluded: new Set(),
+    draft: "",
+    returnFocus: null,
+    diagramHover: null,
+    lastRunning: false,
+  },
   pickerIndex: 0,
   pickerBadge: "JUMP",
   sheetTag: null,
@@ -9436,7 +9454,7 @@ function helpKeyCap(key) {
 /** The help sheet's sections: a command goes under the first with a prefix it starts with. */
 const HELP_GROUPS = [
   ["Move around", ["nav.", "section.", "slot.", "sidebar.filter"]],
-  ["Open and act", ["entity.", "hover.", "picker.", "view."]],
+  ["Open and act", ["entity.", "hover.", "picker.", "orchestrator.", "view."]],
   ["Lists", ["sidebar.", "inbox."]],
   ["Sessions", ["mode.insert", "mode.steer", "acp.", "mark.", "batch.", "workstream.", "group.", "watch."]],
   ["Review", ["review."]],
@@ -9625,7 +9643,7 @@ function renderWhichKey(prefix) {
       ? groupCol
       : cmd.startsWith("sidebar.")
         ? sidebarCol
-        : cmd.startsWith("picker.") || cmd === "slot.alternate" || cmd === "help.toggle"
+        : cmd.startsWith("picker.") || cmd.startsWith("orchestrator.") || cmd === "slot.alternate" || cmd === "help.toggle"
           ? navCol
           : extraCol;
     column.push(row(one));
@@ -10078,6 +10096,9 @@ function executeCommand(cmd) {
     case "picker.objects":
       openPicker("objects");
       break;
+    case "orchestrator.prompt":
+      openOrchestrator();
+      break;
     case "view.home":
       showHome();
       break;
@@ -10299,6 +10320,10 @@ document.addEventListener("keydown", (e) => {
     }
     if (state.mode === "sheet") {
       closeSheet();
+      return;
+    }
+    if (state.orchestrator.open) {
+      closeOrchestrator();
       return;
     }
     if (
@@ -11389,6 +11414,8 @@ function projectDashboardStamp(project, graph) {
     project.reviewBlocks ?? 0,
     project.leverageFlags ?? 0,
     project.mergedPrs ?? [],
+    graph?.dashboardSeq ?? 0,
+    (graph?.dashboardOverridden ?? []).includes(project.id),
     (project.sessions ?? []).map((sid) => {
       const s = sessionsById.get(sid);
       return s
@@ -11444,6 +11471,7 @@ async function loadProjectDashboard(project, stamp, forceRefresh = false) {
       entry.state = "ready";
       entry.model = payload.model ?? null;
       entry.cached = Boolean(payload.cached);
+      entry.overridden = Boolean(payload.overridden);
       entry.dashboard = payload.dashboard;
       entry.error = null;
     } else if (payload.state === "off") {
@@ -11697,14 +11725,103 @@ function renderCatchUpRow(item) {
   );
 }
 
+function suggestionBucketLabel(bucket) {
+  if (bucket === "quickWin") return ["Quick win", "ok"];
+  if (bucket === "readyToClose") return ["Ready to close", "done"];
+  if (bucket === "missed") return ["Missed", "warn"];
+  return ["Suggestion", ""];
+}
+
+async function applySuggestionItem(suggestion) {
+  if (!suggestion?.id) return;
+  try {
+    const resp = await fetch(`/api/suggestions/${encodeURIComponent(suggestion.id)}/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (!resp.ok) {
+      let msg = `Could not apply suggestion (${resp.status}).`;
+      try {
+        const body = await resp.json();
+        if (body?.error) msg = body.error;
+      } catch {
+        // ignore
+      }
+      notifyError(msg);
+      return;
+    }
+    await loadGraph();
+  } catch {
+    notifyError("Could not reach the Switchboard daemon.");
+  }
+}
+
+async function dismissSuggestionItem(suggestion) {
+  if (!suggestion?.id) return;
+  await daemonAction({ type: "updateSuggestion", id: suggestion.id, status: "dismissed" });
+}
+
+function renderSuggestionCard(suggestion) {
+  const [bucketText, bucketTone] = suggestionBucketLabel(suggestion.bucket);
+  const targetLabelText = suggestion.targetUri ? entityDisplayLabel(suggestion.targetUri) : null;
+  return el(
+    "li",
+    { class: "suggestion-card", "data-suggestion-id": suggestion.id },
+    el(
+      "div",
+      { class: "suggestion-card-top" },
+      el("span", { class: `badge${bucketTone ? ` ${bucketTone}` : ""}` }, bucketText),
+      el("span", { class: "suggestion-title" }, suggestion.title),
+    ),
+    suggestion.detail && el("p", { class: "suggestion-detail" }, suggestion.detail),
+    el(
+      "div",
+      { class: "suggestion-actions" },
+      suggestion.action &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn primary",
+            onclick: () => void applySuggestionItem(suggestion),
+          },
+          suggestion.actionLabel || "Apply",
+        ),
+      suggestion.targetUri &&
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: `Open ${suggestion.targetUri}`,
+            onclick: () => openEntityUri(suggestion.targetUri),
+          },
+          targetLabelText,
+        ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn",
+          title: "Dismiss suggestion",
+          onclick: () => void dismissSuggestionItem(suggestion),
+        },
+        "Dismiss",
+      ),
+    ),
+  );
+}
+
 function renderCatchUpPanel(container, graph) {
   if (!container) return;
   const cu = graph?.catchUp ?? {};
   const quickWins = cu.quickWins ?? [];
   const readyToClose = cu.readyToClose ?? [];
   const missed = cu.missed ?? [];
-  const total = quickWins.length + readyToClose.length + missed.length;
-  const sig = JSON.stringify([state.catchUpCollapsed, quickWins, readyToClose, missed]);
+  const suggestions = graph?.suggestions ?? [];
+  const total = quickWins.length + readyToClose.length + missed.length + suggestions.length;
+  const sig = JSON.stringify([state.catchUpCollapsed, quickWins, readyToClose, missed, suggestions]);
   if (container.dataset.sig === sig) return;
   container.dataset.sig = sig;
 
@@ -11736,6 +11853,7 @@ function renderCatchUpPanel(container, graph) {
         quickWins.length > 0 && el("span", { class: "badge ok" }, plural(quickWins.length, "quick win")),
         readyToClose.length > 0 && el("span", { class: "phase-pill phase-done" }, `${readyToClose.length} ready to close`),
         missed.length > 0 && el("span", { class: "badge warn" }, `${missed.length} missed`),
+        suggestions.length > 0 && el("span", { class: "curated-pill" }, plural(suggestions.length, "suggestion")),
       ),
       el(
         "div",
@@ -11767,6 +11885,7 @@ function renderCatchUpPanel(container, graph) {
       ),
     ),
     !state.catchUpCollapsed &&
+      columns.length > 0 &&
       el(
         "div",
         { class: `catchup-columns cols-${columns.length}` },
@@ -11783,6 +11902,19 @@ function renderCatchUpPanel(container, graph) {
             el("ul", { class: "catchup-list" }, col.items.map(renderCatchUpRow)),
           ),
         ),
+      ),
+    !state.catchUpCollapsed &&
+      suggestions.length > 0 &&
+      el(
+        "div",
+        { class: "suggestions-strip", "data-suggestions-strip": "catchup" },
+        el(
+          "div",
+          { class: "suggestions-head" },
+          el("span", {}, "Orchestrator Suggestions"),
+          el("span", { class: "grey-pill" }, String(suggestions.length)),
+        ),
+        el("ul", { class: "suggestions-list" }, suggestions.map(renderSuggestionCard)),
       ),
   );
 }
@@ -11863,6 +11995,9 @@ function renderProjectTile(project, sessionsById, objectsById, isPoint) {
           phaseMeta.label,
         ),
         project.durable && el("span", { class: "grey-pill" }, "pinned"),
+        (Boolean(state.graph?.entityOverrides?.[`project:${project.id}`]) ||
+          (state.graph?.dashboardOverridden ?? []).includes(project.id)) &&
+          el("span", { class: "curated-pill" }, "curated"),
       ),
     ),
     el("p", { class: "project-tile-summary" }, summaryText),
@@ -12012,7 +12147,114 @@ function renderProjectPrCard(pr, project, graph, sessionsById) {
   );
 }
 
-function renderProjectDiagramCard(diagram) {
+function renderStructuredDiagramSpec(spec) {
+  if (!spec || typeof spec !== "object") return null;
+  const makePill = (label, subtitle, entityUri) => {
+    const content = [el("span", {}, label), subtitle && el("span", { class: "muted" }, `· ${subtitle}`)];
+    if (entityUri) {
+      return el(
+        "button",
+        {
+          type: "button",
+          class: "diagram-node-pill",
+          title: `Open ${entityUri}`,
+          onclick: () => openEntityUri(entityUri),
+        },
+        ...content,
+      );
+    }
+    return el("span", { class: "diagram-node-pill" }, ...content);
+  };
+
+  if (spec.kind === "architecture" || spec.kind === "flow") {
+    const nodes = spec.nodes ?? [];
+    const edges = spec.edges ?? [];
+    const byId = new Map(nodes.map((n) => [n.id, n.label]));
+    return el(
+      "div",
+      { class: "diagram-structured" },
+      nodes.length > 0 &&
+        el(
+          "div",
+          { class: "diagram-node-list" },
+          nodes.map((n) => makePill(n.label, n.subtitle, n.entity)),
+        ),
+      edges.length > 0 &&
+        el(
+          "ul",
+          { class: "diagram-edge-list" },
+          edges.map((e) =>
+            el(
+              "li",
+              { class: "diagram-edge-row" },
+              `${byId.get(e.from) ?? e.from} → ${byId.get(e.to) ?? e.to}${e.label ? ` (${e.label})` : ""}`,
+            ),
+          ),
+        ),
+    );
+  }
+  if (spec.kind === "sequence") {
+    const participants = spec.participants ?? [];
+    const steps = spec.steps ?? [];
+    const byId = new Map(participants.map((p) => [p.id, p.label]));
+    return el(
+      "div",
+      { class: "diagram-structured" },
+      participants.length > 0 &&
+        el(
+          "div",
+          { class: "diagram-node-list" },
+          participants.map((p) => makePill(p.label, p.subtitle, p.entity)),
+        ),
+      steps.length > 0 &&
+        el(
+          "ul",
+          { class: "diagram-edge-list" },
+          steps.map((s, i) =>
+            el(
+              "li",
+              { class: "diagram-edge-row" },
+              `${i + 1}. ${byId.get(s.from) ?? s.from} → ${byId.get(s.to) ?? s.to}: ${s.label}`,
+            ),
+          ),
+        ),
+    );
+  }
+  if (spec.kind === "state") {
+    const states = spec.states ?? [];
+    const transitions = spec.transitions ?? [];
+    const byId = new Map(states.map((s) => [s.id, s.label]));
+    return el(
+      "div",
+      { class: "diagram-structured" },
+      states.length > 0 &&
+        el(
+          "div",
+          { class: "diagram-node-list" },
+          states.map((s) => makePill(s.label, s.subtitle, s.entity)),
+        ),
+      transitions.length > 0 &&
+        el(
+          "ul",
+          { class: "diagram-edge-list" },
+          transitions.map((t) =>
+            el(
+              "li",
+              { class: "diagram-edge-row" },
+              `${byId.get(t.from) ?? t.from} —[${t.label}]→ ${byId.get(t.to) ?? t.to}`,
+            ),
+          ),
+        ),
+    );
+  }
+  return null;
+}
+
+function renderProjectDiagramCard(diagram, index = 0) {
+  const copyPayload =
+    typeof diagram.content === "string"
+      ? diagram.content
+      : JSON.stringify(diagram, null, 2);
   const copyBtn = el(
     "button",
     {
@@ -12020,7 +12262,7 @@ function renderProjectDiagramCard(diagram) {
       class: "btn",
       onclick: async () => {
         try {
-          await navigator.clipboard.writeText(diagram.content);
+          await navigator.clipboard.writeText(copyPayload);
           copyBtn.textContent = "Copied";
           setTimeout(() => {
             if (copyBtn.isConnected) copyBtn.textContent = "Copy";
@@ -12032,18 +12274,35 @@ function renderProjectDiagramCard(diagram) {
     },
     "Copy",
   );
-  return el(
+  const card = el(
     "div",
-    { class: "project-diagram-card" },
+    {
+      class: "project-diagram-card",
+      "data-diagram-title": diagram.title,
+      "data-diagram-index": String(index),
+      onmouseenter: () => {
+        state.orchestrator.diagramHover = { title: diagram.title, index };
+      },
+      onmouseleave: () => {
+        if (state.orchestrator.diagramHover?.index === index) {
+          state.orchestrator.diagramHover = null;
+        }
+      },
+    },
     el(
       "div",
       { class: "project-diagram-head" },
       el("h3", {}, diagram.title),
+      diagram.spec?.kind && el("span", { class: "grey-pill" }, diagram.spec.kind),
       copyBtn,
     ),
+    diagram.question && el("p", { class: "diagram-question" }, diagram.question),
     diagram.caption && el("p", { class: "project-diagram-caption" }, diagram.caption),
-    el("pre", { class: "project-diagram-pre mono" }, diagram.content),
+    typeof diagram.content === "string"
+      ? el("pre", { class: "project-diagram-pre mono" }, diagram.content)
+      : renderStructuredDiagramSpec(diagram.spec),
   );
+  return card;
 }
 
 function prReadyToMerge(pr) {
@@ -12237,11 +12496,22 @@ function renderProjectDashboard(container, project, graph) {
 
   const stamp = projectDashboardStamp(project, graph);
   const modelOff = state.configLoaded && !state.projectModel;
+  const hasDashboardOverride = (graph.dashboardOverridden ?? []).includes(project.id);
+  const hasEntityOverride = Boolean(graph.entityOverrides?.[`project:${project.id}`]);
   let dash = projectDashboards.get(project.id);
-  if (!modelOff && (!dash || (dash.stamp !== stamp && !dash.loading))) {
+  if ((!modelOff || hasDashboardOverride) && (!dash || (dash.stamp !== stamp && !dash.loading))) {
     void loadProjectDashboard(project, stamp, false);
     dash = projectDashboards.get(project.id);
   }
+
+  const projectMemberUris = new Set([
+    `project:${project.id}`,
+    ...(project.sessions ?? []).map((id) => `session:${id}`),
+    ...(project.prs ?? []).map((id) => `object:${id}`),
+  ]);
+  const projectSuggestions = (graph.suggestions ?? []).filter(
+    (s) => s.targetUri && projectMemberUris.has(s.targetUri),
+  );
 
   const focusUri = `project:${project.id}`;
   const preLayout = focusLayoutFor(graph, focusUri);
@@ -12251,9 +12521,13 @@ function renderProjectDashboard(container, project, graph) {
     dash?.loading ?? false,
     dash?.state ?? null,
     dash?.cached ?? false,
+    dash?.overridden ?? false,
     dash?.model ?? null,
     dash?.error ?? null,
     dash?.dashboard ?? null,
+    hasEntityOverride,
+    hasDashboardOverride,
+    projectSuggestions,
     projectOverlaps.map(overlapId),
     projectArtifacts.map((a) => a.id),
     primaryAction?.label ?? null,
@@ -12553,6 +12827,26 @@ function renderProjectDashboard(container, project, graph) {
         })(),
         project.durable && el("span", { class: "grey-pill" }, "pinned"),
         project.inferred && el("span", { class: "grey-pill" }, "model compiled"),
+        (hasEntityOverride || hasDashboardOverride || dash?.overridden) &&
+          el("span", { class: "curated-pill" }, "curated"),
+        (hasEntityOverride || hasDashboardOverride || dash?.overridden) &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "Revert orchestrator/user overrides for this project",
+              onclick: async () => {
+                if (hasEntityOverride) {
+                  await daemonAction({ type: "clearEntityOverride", uri: focusUri });
+                }
+                if (hasDashboardOverride || dash?.overridden) {
+                  await daemonAction({ type: "clearProjectDashboardOverride", projectId: project.id });
+                }
+              },
+            },
+            "Reset curated",
+          ),
         el("span", { class: "grey-pill" }, plural(memberPrs.length, "open PR")),
         el("span", { class: "grey-pill" }, plural(memberSessions.length, "live session")),
         ...(project.repositories ?? []).map((repo) => el("span", { class: "grey-pill mono" }, repo)),
@@ -12565,12 +12859,23 @@ function renderProjectDashboard(container, project, graph) {
         healthItems,
       ),
     heroNodes.length > 0 && el("section", { class: "project-dash-hero", "aria-label": "Project summary" }, heroNodes),
+    projectSuggestions.length > 0 &&
+      el(
+        "section",
+        { class: "detail-section", "aria-label": "Orchestrator suggestions" },
+        el("h3", {}, `Suggestions (${projectSuggestions.length})`),
+        el("ul", { class: "suggestions-list" }, projectSuggestions.map(renderSuggestionCard)),
+      ),
     diagrams.length > 0 &&
       el(
         "section",
         { class: "detail-section", "aria-label": "Project diagrams" },
         el("h3", {}, diagrams.length === 1 ? "Diagram" : `Diagrams (${diagrams.length})`),
-        el("div", { class: "project-diagrams-grid" }, diagrams.map(renderProjectDiagramCard)),
+        el(
+          "div",
+          { class: "project-diagrams-grid" },
+          diagrams.map((d, idx) => renderProjectDiagramCard(d, idx)),
+        ),
       ),
     el(
       "section",
@@ -12921,6 +13226,11 @@ async function loadConfig() {
     if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
     if (Array.isArray(cfg.harnesses)) state.harnesses = cfg.harnesses;
     state.projectModel = typeof cfg.projectModel === "string" ? cfg.projectModel : null;
+    if (cfg.orchestrator && typeof cfg.orchestrator === "object") {
+      state.orchestrator.status = cfg.orchestrator;
+      state.orchestrator.lastRunning = Boolean(cfg.orchestrator.running);
+      updateOrchestratorButton();
+    }
     state.configLoaded = true;
     if (state.graph) render();
     else updateModeBar();
@@ -13092,6 +13402,7 @@ $("btn-view-workspace").onclick = () => executeCommand("view.workspace");
 $("btn-view-topology").onclick = () => executeCommand("view.topology");
 if ($("btn-projects-refresh")) $("btn-projects-refresh").onclick = () => void recompileProjects();
 $("btn-picker").onclick = () => openPicker("all");
+if ($("btn-orchestrator")) $("btn-orchestrator").onclick = () => openOrchestrator();
 $("btn-spawn").onclick = () => newSession();
 $("btn-help").onclick = () => openHelpSheet();
 $("btn-home").onclick = () => executeCommand("view.home");
@@ -13392,7 +13703,35 @@ function connectEvents() {
     state.acp = next;
     state.acpLoaded = true;
     prunePartials();
+    const orchHosted = (next.sessions ?? []).find((s) => s.orchestrator);
+    const orchRunning = Boolean(orchHosted?.working);
+    if (orchHosted || state.orchestrator.lastRunning) {
+      const wasRunning = state.orchestrator.lastRunning;
+      state.orchestrator.lastRunning = orchRunning;
+      if (state.orchestrator.status) {
+        state.orchestrator.status = {
+          ...state.orchestrator.status,
+          connected: Boolean(orchHosted),
+          running: orchRunning,
+          queued: orchHosted?.queued ?? [],
+          model: orchHosted?.model ?? state.orchestrator.status.model,
+          thinking: orchHosted?.thinking ?? state.orchestrator.status.thinking,
+        };
+      }
+      updateOrchestratorButton();
+      if (wasRunning && !orchRunning) {
+        void loadOrchestratorStatus().then(() => loadOrchestratorConversation());
+      } else if (state.orchestrator.open) {
+        renderOrchestratorDock();
+      }
+    }
     render();
+  });
+  events.addEventListener("orchestrator", () => {
+    if (eventSource !== events) return;
+    void loadOrchestratorStatus().then(() => {
+      if (state.orchestrator.open) void loadOrchestratorConversation();
+    });
   });
   events.addEventListener("partial", (event) => {
     if (eventSource !== events) return;
@@ -13408,7 +13747,815 @@ function connectEvents() {
     if (t?.type === "session" && t.id === p.session && state.slot.tab === "chat") {
       schedulePanePartial();
     }
+    if (state.orchestrator.open && state.orchestrator.status?.sessionId === p.session) {
+      renderOrchestratorDock();
+    }
   });
+}
+
+// --- Switchboard Orchestrator (`SPC \``): Floating Command Bar -> Docked Drawer ---
+
+let orchestratorBox = null;
+let orchestratorDockSlots = null;
+
+function ensureOrchestratorDockEl() {
+  let dock = $("orchestrator-dock");
+  if (!dock) {
+    dock = el("aside", {
+      id: "orchestrator-dock",
+      class: "orch-dock",
+      "data-orch-mode": "bar",
+      role: "dialog",
+      "aria-label": "Switchboard Orchestrator",
+      hidden: true,
+    });
+    document.body.append(dock);
+  }
+  if (!orchestratorDockSlots || orchestratorDockSlots.dock !== dock) {
+    const box = ensureOrchestratorBox();
+    const head = el("div", { class: "orch-head" });
+    const ctx = el("div", { class: "orch-context-strip", "aria-label": "Attached point context" });
+    const perms = el("div", { class: "orch-perms", hidden: true });
+    const turns = el("div", { class: "orch-turns", "aria-live": "polite", hidden: true });
+    const composerMsg = el("div", { class: "orch-composer-msg", hidden: true });
+    const sendBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn primary",
+        onclick: () => {
+          const running = Boolean(state.orchestrator.status?.running || state.orchestrator.sending);
+          void sendOrchestratorPrompt(running ? "steer" : "followUp");
+        },
+      },
+      "Send",
+    );
+    const composer = el(
+      "div",
+      { class: "orch-composer" },
+      composerMsg,
+      el("div", { class: "orch-composer-row" }, el("div", { class: "grow" }, box.node), sendBtn),
+    );
+    // Mount the persistent skeleton once so background status/SSE refreshes
+    // never detach the textarea or dismiss an open @-mention popup.
+    fill(dock, head, ctx, perms, turns, composer);
+    orchestratorDockSlots = {
+      dock,
+      head,
+      ctx,
+      perms,
+      turns,
+      composerMsg,
+      sendBtn,
+      headSig: null,
+      ctxSig: null,
+      permsSig: null,
+      turnsSig: null,
+      msgSig: null,
+    };
+  }
+  return dock;
+}
+
+function ensureOrchestratorBox() {
+  if (orchestratorBox) return orchestratorBox;
+  orchestratorBox = textBox({
+    lines: "many",
+    rows: 2,
+    over: true,
+    label: "Ask Switchboard orchestrator",
+    placeholder: "Tell Switchboard what to update, summarize, diagram, suggest, or orchestrate… (@ to mention)",
+    submit: "send",
+    also: {
+      label: "steer",
+      run: () => void sendOrchestratorPrompt("steer"),
+    },
+    cancel: "close",
+    hints: [["@", "mention"]],
+    complete: mentionsAt,
+    onInput: (value) => {
+      state.orchestrator.draft = value;
+    },
+    onSubmit: () => {
+      void sendOrchestratorPrompt("followUp");
+    },
+    onCancel: () => {
+      closeOrchestrator();
+    },
+  });
+  return orchestratorBox;
+}
+
+function captureUiContext() {
+  let pointUri = null;
+  if (state.view === "home") {
+    const hit = state.home.hits[state.home.index];
+    pointUri = hit?.node?.uri ?? null;
+  } else if (state.view === "projects") {
+    if (state.activeProjectId) pointUri = `project:${state.activeProjectId}`;
+    else if (state.projectPointId) pointUri = `project:${state.projectPointId}`;
+  } else {
+    pointUri = resolveUriAtPoint();
+  }
+
+  let targetUri = null;
+  let targetTab = null;
+  if (state.view === "projects" && state.activeProjectId) {
+    targetUri = `project:${state.activeProjectId}`;
+    targetTab = "dashboard";
+  } else {
+    const t = currentTarget();
+    targetUri = entityUriOf(t);
+    targetTab = t?.type === "session" ? state.slot.tab : null;
+  }
+
+  const filter =
+    state.view === "home"
+      ? state.home.query
+      : state.view === "projects"
+        ? state.projectsFilter
+        : state.filterText;
+
+  let selection = null;
+  try {
+    const sel = globalThis.getSelection?.()?.toString?.()?.trim();
+    if (sel) selection = sel.slice(0, 1200);
+  } catch {
+    selection = null;
+  }
+
+  const markedUris = [...state.marked].map((id) => (id.includes(":") ? id : `session:${id}`));
+  const diagramHover = state.view === "projects" && state.activeProjectId ? state.orchestrator.diagramHover : null;
+
+  return {
+    view: state.view,
+    railMode: state.view === "workspace" ? state.railMode : null,
+    projectsPhase: state.view === "projects" ? state.projectsPhase : null,
+    filter: filter?.trim() ? filter.trim() : null,
+    pointUri,
+    hoverUri: state.hoverUri ?? null,
+    targetUri,
+    targetTab,
+    activeProjectId: state.view === "projects" ? state.activeProjectId : null,
+    diagramTitle: diagramHover?.title ?? null,
+    diagramIndex: diagramHover?.index ?? null,
+    markedUris,
+    selection,
+  };
+}
+
+function filteredOrchestratorContext(ctx, excluded) {
+  if (!ctx) return null;
+  const out = { ...ctx };
+  if (excluded.has("screen")) {
+    out.view = null;
+    out.railMode = null;
+    out.projectsPhase = null;
+    out.filter = null;
+  }
+  if (excluded.has("point")) {
+    out.pointUri = null;
+    out.hoverUri = null;
+  }
+  if (excluded.has("target")) {
+    out.targetUri = null;
+    out.targetTab = null;
+    out.activeProjectId = null;
+  }
+  if (excluded.has("diagram")) {
+    out.diagramTitle = null;
+    out.diagramIndex = null;
+  }
+  if (excluded.has("marked")) out.markedUris = [];
+  if (excluded.has("selection")) out.selection = null;
+  return out;
+}
+
+function entityDisplayLabel(uri) {
+  const entry = state.entities.get(uri);
+  if (!entry) return uri;
+  const d = entry.data;
+  if (entry.kind === "session") return d.title || d.id || uri;
+  if (entry.kind === "project") return d.name || d.id || uri;
+  if (entry.kind === "object") return d.label || d.title || d.id || uri;
+  if (entry.kind === "workstream") return d.name || d.id || uri;
+  if (entry.kind === "worktree") return d.branch || d.folder || d.path || uri;
+  if (entry.kind === "artifact") return d.title || d.displayPath || uri;
+  if (entry.kind === "watch") return d.trigger?.condition || d.rawText || uri;
+  return d?.title || d?.name || d?.label || uri;
+}
+
+function orchestratorContextChips(ctx) {
+  if (!ctx) return [];
+  const chips = [];
+  const screenLabel =
+    ctx.view === "projects" && ctx.activeProjectId
+      ? "Project Dashboard"
+      : ctx.view === "projects"
+        ? `Projects${ctx.projectsPhase && ctx.projectsPhase !== "all" ? ` (${ctx.projectsPhase})` : ""}`
+        : ctx.view === "workspace"
+          ? `Workspace · ${ctx.railMode ?? "sessions"}`
+          : ctx.view === "topology"
+            ? "Graph"
+            : "Home";
+  chips.push({ id: "screen", kind: "Screen", label: screenLabel });
+
+  const primaryUri = ctx.hoverUri || ctx.pointUri;
+  if (primaryUri) {
+    chips.push({ id: "point", kind: "Point", label: entityDisplayLabel(primaryUri) });
+  }
+  if (ctx.targetUri && ctx.targetUri !== primaryUri) {
+    chips.push({
+      id: "target",
+      kind: ctx.targetTab ? `Open (${ctx.targetTab})` : "Open",
+      label: entityDisplayLabel(ctx.targetUri),
+    });
+  }
+  if (ctx.diagramTitle) {
+    chips.push({ id: "diagram", kind: "Diagram", label: ctx.diagramTitle });
+  }
+  if ((ctx.markedUris?.length ?? 0) > 0) {
+    chips.push({ id: "marked", kind: "Marked", label: plural(ctx.markedUris.length, "item") });
+  }
+  if (ctx.selection) {
+    const preview = ctx.selection.length > 36 ? `${ctx.selection.slice(0, 36)}…` : ctx.selection;
+    chips.push({ id: "selection", kind: "Selection", label: `“${preview}”` });
+  }
+  return chips;
+}
+
+function updateOrchestratorButton() {
+  const btn = $("btn-orchestrator");
+  if (!btn) return;
+  const running = Boolean(state.orchestrator.status?.running);
+  btn.classList.toggle("is-running", running);
+  btn.setAttribute("aria-expanded", String(state.orchestrator.open));
+}
+
+function openOrchestrator(opts = {}) {
+  const orch = state.orchestrator;
+  if (!orch.open) {
+    orch.returnFocus = document.activeElement;
+  }
+  orch.context = captureUiContext();
+  orch.contextExcluded = new Set();
+  orch.error = null;
+  orch.open = true;
+  // Floating command bar on fresh/idle open; automatically stays expanded in
+  // drawer mode if a turn is running or caller asked for drawer.
+  if (opts.mode) {
+    orch.mode = opts.mode;
+  } else if (orch.status?.running) {
+    orch.mode = "drawer";
+  } else {
+    orch.mode = "bar";
+  }
+  updateOrchestratorButton();
+  renderOrchestratorDock();
+  const box = ensureOrchestratorBox();
+  box.focus();
+  // Push fresh point/screen context to daemon so `switchboard://context` is live.
+  void fetch("/api/orchestrator/context", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(orch.context),
+  }).catch(() => {});
+  void loadOrchestratorStatus().then(() => {
+    if (orch.mode === "drawer" || orch.status?.running) {
+      void loadOrchestratorConversation();
+    }
+  });
+}
+
+function closeOrchestrator() {
+  const orch = state.orchestrator;
+  if (!orch.open) return;
+  orch.open = false;
+  const dock = $("orchestrator-dock");
+  if (dock) dock.hidden = true;
+  updateOrchestratorButton();
+  if (state.mode === "insert" || state.mode === "steer") setMode("normal");
+  const target = orch.returnFocus;
+  orch.returnFocus = null;
+  if (target && target.isConnected && typeof target.focus === "function") {
+    target.focus();
+  }
+}
+
+async function loadOrchestratorStatus() {
+  try {
+    const resp = await fetch("/api/orchestrator");
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    state.orchestrator.status = data;
+    state.orchestrator.lastRunning = Boolean(data.running);
+    updateOrchestratorButton();
+    if (state.orchestrator.open) renderOrchestratorDock();
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function loadOrchestratorConversation() {
+  const sid = state.orchestrator.status?.sessionId ?? null;
+  if (!sid) {
+    state.orchestrator.conversation = { turns: [], earlier: null };
+    state.orchestrator.convSessionId = null;
+    if (state.orchestrator.open) renderOrchestratorDock();
+    return;
+  }
+  state.orchestrator.loading = true;
+  if (state.orchestrator.open) renderOrchestratorDock();
+  try {
+    const resp = await fetch(`/api/orchestrator/conversation?sessionId=${encodeURIComponent(sid)}&limit=40`);
+    if (resp.ok) {
+      const conv = await resp.json();
+      state.orchestrator.conversation = conv;
+      state.orchestrator.convSessionId = sid;
+    }
+  } catch {
+    // Keep prior turns on transient error.
+  } finally {
+    state.orchestrator.loading = false;
+    if (state.orchestrator.open) renderOrchestratorDock();
+  }
+}
+
+async function sendOrchestratorPrompt(deliverAs = "followUp") {
+  const orch = state.orchestrator;
+  const box = ensureOrchestratorBox();
+  const text = (box.value() ?? orch.draft ?? "").trim();
+  if (!text || orch.sending) return;
+
+  const effectiveCtx = filteredOrchestratorContext(orch.context, orch.contextExcluded);
+  orch.sending = true;
+  orch.error = null;
+  // Expand floating command bar into the docked drawer as soon as a turn runs!
+  orch.mode = "drawer";
+  box.set("");
+  orch.draft = "";
+  renderOrchestratorDock();
+
+  try {
+    const resp = await fetch("/api/orchestrator/prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text,
+        deliverAs,
+        context: effectiveCtx,
+        includeContext: Boolean(effectiveCtx),
+      }),
+    });
+    if (!resp.ok) {
+      let msg = `Orchestrator request failed (${resp.status}).`;
+      try {
+        const body = await resp.json();
+        if (body?.error) msg = body.error;
+      } catch {
+        // ignore
+      }
+      orch.error = msg;
+      box.set(text);
+      orch.draft = text;
+    } else {
+      const data = await resp.json();
+      if (data?.status) {
+        orch.status = data.status;
+        orch.lastRunning = Boolean(data.status.running);
+        updateOrchestratorButton();
+      }
+      await loadOrchestratorConversation();
+    }
+  } catch {
+    orch.error = "Could not reach the Switchboard daemon.";
+    box.set(text);
+    orch.draft = text;
+  } finally {
+    orch.sending = false;
+    renderOrchestratorDock();
+  }
+}
+
+async function abortOrchestrator() {
+  try {
+    const resp = await fetch("/api/orchestrator/abort", { method: "POST" });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data?.status) state.orchestrator.status = data.status;
+      updateOrchestratorButton();
+      renderOrchestratorDock();
+    }
+  } catch {
+    state.orchestrator.error = "Could not abort orchestrator turn.";
+    renderOrchestratorDock();
+  }
+}
+
+async function resetOrchestrator() {
+  try {
+    const resp = await fetch("/api/orchestrator/reset", { method: "POST" });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.orchestrator.status = data?.status ?? state.orchestrator.status;
+      state.orchestrator.conversation = { turns: [], earlier: null };
+      state.orchestrator.convSessionId = null;
+      state.orchestrator.error = null;
+      updateOrchestratorButton();
+      renderOrchestratorDock();
+    }
+  } catch {
+    state.orchestrator.error = "Could not reset orchestrator thread.";
+    renderOrchestratorDock();
+  }
+}
+
+async function switchOrchestratorThread(sessionId) {
+  if (!sessionId) return;
+  try {
+    const resp = await fetch("/api/orchestrator/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data?.status) state.orchestrator.status = data.status;
+      state.orchestrator.mode = "drawer";
+      updateOrchestratorButton();
+      await loadOrchestratorConversation();
+    }
+  } catch {
+    state.orchestrator.error = "Could not switch orchestrator thread.";
+    renderOrchestratorDock();
+  }
+}
+
+function splitContextPrefix(text) {
+  const raw = String(text ?? "");
+  const m = /^<switchboard_context>\n([\s\S]*?)\n<\/switchboard_context>\s*/.exec(raw);
+  if (!m) return { contextText: null, body: raw };
+  return { contextText: m[1], body: raw.slice(m[0].length) };
+}
+
+function linkifyEntityUris(node) {
+  // Replace inline `project:...`, `session:...`, `object:...`, `worktree:...`, `artifact:...`, `workstream:...`
+  // text matches with clickable entity buttons.
+  const URI_RE = /\b((?:session|project|object|worktree|artifact|workstream):[A-Za-z0-9._:@/-]+)\b/g;
+  const walk = (cur) => {
+    if (!cur?.childNodes?.length) return;
+    let changed = false;
+    const rebuilt = [];
+    for (const child of [...cur.childNodes]) {
+      const isText = child.nodeType === 3 || (typeof child.data === "string" && !child.localName);
+      if (isText) {
+        const txt = child.data ?? child.nodeValue ?? "";
+        URI_RE.lastIndex = 0;
+        if (!URI_RE.test(txt)) {
+          rebuilt.push(child);
+          continue;
+        }
+        changed = true;
+        URI_RE.lastIndex = 0;
+        let last = 0;
+        let match;
+        while ((match = URI_RE.exec(txt)) !== null) {
+          if (match.index > last) rebuilt.push(txt.slice(last, match.index));
+          const uri = match[1];
+          rebuilt.push(
+            el(
+              "button",
+              {
+                type: "button",
+                class: "orch-entity-link",
+                title: `Open ${uri}`,
+                onclick: () => openEntityUri(uri),
+              },
+              uri,
+            ),
+          );
+          last = match.index + uri.length;
+        }
+        if (last < txt.length) rebuilt.push(txt.slice(last));
+      } else {
+        if (child.localName !== "button" && child.localName !== "a") {
+          walk(child);
+        }
+        rebuilt.push(child);
+      }
+    }
+    if (changed) fill(cur, ...rebuilt);
+  };
+  walk(node);
+  return node;
+}
+
+function renderOrchestratorTurn(turn) {
+  if (turn.role === "user") {
+    const { contextText, body } = splitContextPrefix(turn.text);
+    return el(
+      "div",
+      { class: "orch-turn" },
+      el(
+        "div",
+        { class: "orch-msg is-user" },
+        contextText &&
+          el(
+            "details",
+            { class: "orch-ctx-inline" },
+            el("summary", {}, "Context attached"),
+            el("pre", {}, contextText),
+          ),
+        el("div", {}, body),
+      ),
+    );
+  }
+  const steps = turn.steps ?? [];
+  const textParts = [];
+  const tools = [];
+  for (const step of steps) {
+    if (step.kind === "text" && step.text) textParts.push(step.text);
+    else if (step.kind === "tool") tools.push(step);
+  }
+  if (textParts.length === 0 && tools.length === 0) return null;
+  const bodyEl =
+    textParts.length > 0
+      ? linkifyEntityUris(el("div", {}, renderMarkdown(textParts.join("\n\n"))))
+      : null;
+  return el(
+    "div",
+    { class: "orch-turn" },
+    el(
+      "div",
+      { class: "orch-msg is-assistant" },
+      tools.length > 0 &&
+        el(
+          "div",
+          { class: "orch-tools" },
+          tools.map((t) =>
+            el(
+              "span",
+              {
+                class: `orch-tool-pill${t.error ? " is-error" : ""}`,
+                title: t.detail ?? t.summary ?? t.name,
+              },
+              t.name,
+            ),
+          ),
+        ),
+      bodyEl,
+    ),
+  );
+}
+
+function renderOrchestratorDock() {
+  const orch = state.orchestrator;
+  const dock = ensureOrchestratorDockEl();
+  const slots = orchestratorDockSlots;
+  dock.hidden = !orch.open;
+  if (!orch.open) return;
+  dock.dataset.orchMode = orch.mode;
+
+  const status = orch.status;
+  const running = Boolean(status?.running || orch.sending);
+  const threads = status?.threads ?? [];
+  const activeSid = status?.sessionId ?? null;
+  const partial = activeSid ? state.partials.get(activeSid) : null;
+  const chips = orchestratorContextChips(orch.context);
+  const modelLabel = shortModelName(status?.model ?? status?.configuredModel) || status?.harness || "omp";
+
+  const headSig = JSON.stringify([
+    orch.mode,
+    running,
+    modelLabel,
+    activeSid,
+    threads.map((t) => [t.sessionId, t.title]),
+  ]);
+  if (slots.headSig !== headSig) {
+    slots.headSig = headSig;
+    fill(
+      slots.head,
+      el(
+        "div",
+        { class: "orch-head-title" },
+        el("span", { class: `dot sm is-${running ? "working" : "idle"}` }),
+        el("span", {}, "Orchestrator"),
+        el("span", { class: "grey-pill mono" }, modelLabel),
+        running && el("span", { class: "badge ok" }, "running"),
+      ),
+      el(
+        "div",
+        { class: "orch-head-actions" },
+        orch.mode === "drawer" &&
+          threads.length > 1 &&
+          el(
+            "select",
+            {
+              class: "orch-thread-select",
+              "aria-label": "Orchestrator thread",
+              onchange: (e) => void switchOrchestratorThread(e.target.value),
+            },
+            threads.map((t) =>
+              el(
+                "option",
+                { value: t.sessionId, selected: t.sessionId === activeSid },
+                t.title || t.sessionId.slice(0, 12),
+              ),
+            ),
+          ),
+        orch.mode === "bar"
+          ? el(
+              "button",
+              {
+                type: "button",
+                class: "btn",
+                title: "Expand docked conversation drawer",
+                onclick: () => {
+                  orch.mode = "drawer";
+                  renderOrchestratorDock();
+                  void loadOrchestratorConversation();
+                },
+              },
+              threads.length > 0 ? "Drawer" : "Expand",
+            )
+          : el(
+              "button",
+              {
+                type: "button",
+                class: "btn",
+                title: "Collapse to floating command bar",
+                onclick: () => {
+                  orch.mode = "bar";
+                  renderOrchestratorDock();
+                },
+              },
+              "Compact",
+            ),
+        activeSid &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "Start a fresh orchestrator thread",
+              onclick: () => void resetOrchestrator(),
+            },
+            "New",
+          ),
+        running &&
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              onclick: () => void abortOrchestrator(),
+            },
+            "Stop",
+          ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn",
+            title: "Close (Esc)",
+            onclick: () => closeOrchestrator(),
+          },
+          "×",
+        ),
+      ),
+    );
+  }
+
+  const ctxSig = JSON.stringify([chips, [...orch.contextExcluded].sort()]);
+  if (slots.ctxSig !== ctxSig) {
+    slots.ctxSig = ctxSig;
+    fill(
+      slots.ctx,
+      chips.length === 0
+        ? el("span", { class: "muted" }, "No point context")
+        : chips.map((c) => {
+            const excluded = orch.contextExcluded.has(c.id);
+            return el(
+              "button",
+              {
+                type: "button",
+                class: `orch-chip${excluded ? " is-excluded" : ""}`,
+                "data-context-chip": c.id,
+                title: excluded ? "Click to include in prompt" : "Click to exclude from prompt",
+                onclick: () => {
+                  if (orch.contextExcluded.has(c.id)) orch.contextExcluded.delete(c.id);
+                  else orch.contextExcluded.add(c.id);
+                  renderOrchestratorDock();
+                },
+              },
+              el("span", { class: "orch-chip-kind" }, `${c.kind}:`),
+              el("span", {}, c.label),
+            );
+          }),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn",
+          title: "Refresh point & screen context",
+          onclick: () => {
+            orch.context = captureUiContext();
+            orch.contextExcluded.clear();
+            renderOrchestratorDock();
+          },
+        },
+        "↻",
+      ),
+    );
+  }
+
+  const perms = status?.permissions ?? [];
+  slots.perms.hidden = perms.length === 0;
+  const permsSig = JSON.stringify(perms);
+  if (slots.permsSig !== permsSig) {
+    slots.permsSig = permsSig;
+    fill(
+      slots.perms,
+      perms.map((p) =>
+        el(
+          "div",
+          {},
+          el("strong", {}, p.title),
+          el(
+            "div",
+            { class: "chips" },
+            (p.options ?? []).map((opt) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  class: "btn primary",
+                  onclick: () =>
+                    void daemonAction({
+                      type: "resolvePermission",
+                      session: p.session,
+                      requestId: p.requestId,
+                      optionId: opt.optionId,
+                    }),
+                },
+                opt.name,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  const turns = orch.conversation?.turns ?? [];
+  const showTurns = orch.mode === "drawer";
+  slots.turns.hidden = !showTurns;
+  if (showTurns) {
+    const turnsSig = JSON.stringify([orch.loading, running, turns, partial]);
+    if (slots.turnsSig !== turnsSig) {
+      slots.turnsSig = turnsSig;
+      fill(
+        slots.turns,
+        turns.length === 0 && !partial
+          ? el(
+              "p",
+              { class: "orch-empty" },
+              orch.loading
+                ? "Loading conversation…"
+                : running
+                  ? "Thinking and talking to Switchboard…"
+                  : "Ask the Switchboard orchestrator to update summaries, refine diagrams, change statuses, add suggestions, or coordinate sessions.",
+            )
+          : turns.map(renderOrchestratorTurn),
+        partial &&
+          el(
+            "div",
+            { class: "orch-msg is-assistant is-partial" },
+            linkifyEntityUris(el("div", {}, renderMarkdown(partial))),
+          ),
+      );
+      if (typeof slots.turns.scrollHeight === "number") {
+        slots.turns.scrollTop = slots.turns.scrollHeight;
+      }
+    }
+  }
+
+  const unavailableText =
+    status && status.available === false ? status.unavailableReason || "Orchestrator harness unavailable." : null;
+  const msgSig = JSON.stringify([unavailableText, orch.error]);
+  slots.composerMsg.hidden = !unavailableText && !orch.error;
+  if (slots.msgSig !== msgSig) {
+    slots.msgSig = msgSig;
+    fill(
+      slots.composerMsg,
+      unavailableText && el("p", { class: "orch-error" }, unavailableText),
+      orch.error && el("p", { class: "orch-error", role: "alert" }, orch.error),
+    );
+  }
+
+  slots.sendBtn.disabled = Boolean(orch.sending || (status && status.available === false));
+  slots.sendBtn.textContent = orch.sending ? "Sending…" : running ? "Steer" : "Send";
 }
 
 async function bootstrap() {

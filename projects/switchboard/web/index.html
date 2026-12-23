@@ -20,6 +20,7 @@
     <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Main workspace (SPC v m)">Workspace</button>
     <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Interactive object graph (SPC v g)">Graph</button>
     <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
+    <button type="button" id="btn-orchestrator" class="tool-btn" title="Switchboard Orchestrator — prompt at point (SPC `)">Orchestrator <kbd>SPC `</kbd></button>
     <button type="button" id="btn-spawn" class="tool-btn" title="Start a session (SPC s n)">+ Session</button>
     <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
   </div>
@@ -151,6 +152,7 @@
 </main>
 <aside id="hover-card" role="dialog" aria-label="Entity details" hidden></aside>
 <aside id="which-key" role="dialog" aria-label="Leader key menu" hidden></aside>
+<aside id="orchestrator-dock" class="orch-dock" data-orch-mode="bar" role="dialog" aria-label="Switchboard Orchestrator" hidden></aside>
 <div id="picker-backdrop" class="modal-backdrop" hidden>
   <div id="picker-modal" role="dialog" aria-modal="true" aria-label="Jump picker">
     <div class="picker-head">

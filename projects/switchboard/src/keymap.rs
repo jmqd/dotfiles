@@ -53,6 +53,7 @@ impl KeymapConfig {
         ]);
         let leader = BTreeMap::from([
             (" ".into(), "picker.all".into()),
+            ("`".into(), "orchestrator.prompt".into()),
             (".".into(), "entity.act".into()),
             ("n".into(), "sidebar.inbox".into()),
             ("p".into(), "sidebar.prs".into()),
@@ -255,6 +256,10 @@ mod tests {
             Some("sidebar.watches")
         );
         assert_eq!(hjkl.leader.get(" ").map(String::as_str), Some("picker.all"));
+        assert_eq!(
+            hjkl.leader.get("`").map(String::as_str),
+            Some("orchestrator.prompt")
+        );
         // `s` alone is bound to nothing: the menu waits for the key after
         // it, so `n` there is never a key of the page.
         assert_eq!(hjkl.leader.get("s"), None);
