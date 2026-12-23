@@ -787,6 +787,10 @@ mod tests {
                 watch_events: Vec::new(),
                 review_queue: Vec::new(),
                 review_seq: 0,
+                dashboard_seq: 0,
+                suggestions: Vec::new(),
+                entity_overrides: BTreeMap::new(),
+                dashboard_overridden: Vec::new(),
                 sessions: vec![SessionView {
                     id: "s-beta".into(),
                     harness: HarnessKind::Omp,
@@ -830,6 +834,8 @@ mod tests {
             session_prompts: BTreeMap::new(),
             written: BTreeMap::new(),
             reviews: Arc::default(),
+            dashboard_overrides: BTreeMap::new(),
+            all_suggestions: Vec::new(),
             graph_json: std::sync::OnceLock::new(),
         };
 

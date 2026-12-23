@@ -65,6 +65,18 @@ let
         cfg.suggestModel
       ]
   )
+  ++ [
+    "--orchestrator-harness"
+    cfg.orchestrator.harness
+  ]
+  ++ lib.optionals (cfg.orchestrator.model != null) [
+    "--orchestrator-model"
+    cfg.orchestrator.model
+  ]
+  ++ lib.optionals (cfg.orchestrator.cwd != null) [
+    "--orchestrator-cwd"
+    cfg.orchestrator.cwd
+  ]
   ++ lib.concatMap (model: [
     "--review-model"
     model
@@ -241,6 +253,39 @@ in
         answers sooner, and more often with a reply that cannot be read, so
         that nothing is suggested that time.
       '';
+    };
+    orchestrator = {
+      harness = lib.mkOption {
+        type = lib.types.enum [
+          "omp"
+          "claude"
+          "gemini"
+          "agy"
+        ];
+        default = "omp";
+        description = ''
+          Agent harness hosting Switchboard's dedicated orchestrator session
+          (`SPC \``). Switchboard exposes itself to this session over MCP
+          (`switchboard mcp`).
+        '';
+      };
+      model = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "anthropic/claude-opus-5-6:medium";
+        description = ''
+          Optional model override for the Switchboard orchestrator session.
+          Null uses the harness's configured default model.
+        '';
+      };
+      cwd = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Optional extra workspace directory added to the orchestrator session
+          via `--add-dir` alongside its private `$STATE_DIR/orchestrator` dir.
+        '';
+      };
     };
     review = {
       queue = lib.mkOption {

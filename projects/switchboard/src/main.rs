@@ -19,7 +19,9 @@ mod intent;
 mod keymap;
 mod leverage;
 mod llm;
+mod mcp;
 mod object;
+mod orchestrator;
 mod refs;
 mod relate;
 mod review;
@@ -45,11 +47,16 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch as tokio_watch};
 
 use crate::acp::{AcpBinaries, AcpHub, DeliveryMode};
-use crate::actions::DaemonAction;
+use crate::actions::{CacheTarget, DaemonAction};
 use crate::discover::Root;
-use crate::engine::{Config, Engine, unix_seconds};
+use crate::engine::{
+    Config, Engine, EntityOverridePatch, ProjectDashboardPatch, ProjectPhase, SuggestionInput,
+    SuggestionPatch, unix_seconds,
+};
 use crate::harness::HarnessKind;
 use crate::keymap::{BindingOverride, KeymapConfig, KeymapPreset};
+use crate::orchestrator::{OrchestratorConfig, OrchestratorManager};
+use crate::store::{SuggestionBucket, SuggestionKind, SuggestionStatus};
 use crate::think::{ModelSlot, PendingAsk};
 use crate::transform::{PipelineOverride, TransformConfig, TransformOverride};
 
@@ -259,6 +266,33 @@ struct Common {
         hide_short_help = true
     )]
     suggest_model: Option<String>,
+    /// Harness hosting the dedicated Switchboard orchestrator session (`omp`,
+    /// `claude`, `gemini`, `agy`)
+    #[arg(
+        long,
+        global = true,
+        default_value = "omp",
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
+    orchestrator_harness: String,
+    /// Optional model override for the dedicated orchestrator session
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
+    orchestrator_model: Option<String>,
+    /// Optional additional workspace directory added to the orchestrator
+    /// session
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Model & Review",
+        hide_short_help = true
+    )]
+    orchestrator_cwd: Option<PathBuf>,
     /// Do not call the model
     #[arg(
         long,
@@ -372,6 +406,9 @@ enum Command {
         #[command(subcommand)]
         action: WatchCommand,
     },
+    /// Run Switchboard as a stdio Model Context Protocol (MCP) server for any
+    /// LLM client.
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -510,6 +547,55 @@ enum ActCommand {
     },
     /// Remove a manual link between two graph nodes.
     Unlink { a: String, b: String },
+    /// Set or update durable summary, title, or status overrides on an entity
+    /// URI.
+    Override {
+        uri: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        short_summary: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        phase: Option<String>,
+        #[arg(long)]
+        phase_reason: Option<String>,
+        #[arg(long)]
+        next_step: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Clear durable overrides on an entity URI.
+    ClearOverride { uri: String },
+    /// Create a durable Switchboard suggestion/recommendation.
+    Suggest {
+        title: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        detail: Option<String>,
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long)]
+        action_json: Option<String>,
+        #[arg(long)]
+        action_label: Option<String>,
+    },
+    /// Dismiss or delete a durable suggestion.
+    DismissSuggestion {
+        id: String,
+        #[arg(long)]
+        delete: bool,
+    },
+    /// Invalidate cached summaries, project compilations, or project
+    /// dashboards.
+    InvalidateCache {
+        /// Scope: `projects`, `dashboard`, `session`, or `all`.
+        scope: String,
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 fn config(common: Common) -> Result<Config, String> {
@@ -637,6 +723,12 @@ fn config(common: Common) -> Result<Config, String> {
         model: (!common.no_llm).then_some(common.model),
         project_model: (!common.no_llm).then_some(common.project_model),
         suggest_model: common.suggest_model,
+        orchestrator_harness: parse_startable_harness(&common.orchestrator_harness)?,
+        orchestrator_model: common
+            .orchestrator_model
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty()),
+        orchestrator_cwd: common.orchestrator_cwd,
         reviews: review_queue::Settings {
             scan: !common.no_review_queue,
             readers,
@@ -659,6 +751,16 @@ async fn main() -> ExitCode {
             Command::Open { port } => open_window(&cfg, port).await,
             Command::Act { action } => run_act(cfg, action).await,
             Command::Watch { action } => run_watch(cfg, action).await,
+            Command::Mcp => {
+                let state_dir = cfg.state_dir;
+
+                match tokio::task::spawn_blocking(move || mcp::run_stdio(&state_dir, HOST_NAME))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => Err(format!("MCP task stopped: {err}")),
+                }
+            }
         },
         Err(err) => Err(err),
     };
@@ -1138,8 +1240,146 @@ async fn run_act(cfg: Config, cmd: ActCommand) -> Result<(), String> {
         },
         ActCommand::Link { a, b, note } => DaemonAction::LinkNodes { a, b, note },
         ActCommand::Unlink { a, b } => DaemonAction::UnlinkNodes { a, b },
+        ActCommand::Override {
+            uri,
+            title,
+            short_summary,
+            summary,
+            phase,
+            phase_reason,
+            next_step,
+            note,
+        } => {
+            let parsed_phase = phase.as_deref().map(parse_project_phase).transpose()?;
+
+            DaemonAction::SetEntityOverride {
+                uri,
+                title,
+                clear_title: false,
+                topic: None,
+                clear_topic: false,
+                short_summary,
+                clear_short_summary: false,
+                summary,
+                clear_summary: false,
+                phase: parsed_phase,
+                clear_phase: false,
+                phase_reason,
+                clear_phase_reason: false,
+                next_step,
+                clear_next_step: false,
+                hue: None,
+                clear_hue: false,
+                note,
+                clear_note: false,
+                source: Some("cli".to_owned()),
+            }
+        }
+        ActCommand::ClearOverride { uri } => DaemonAction::ClearEntityOverride { uri },
+        ActCommand::Suggest {
+            title,
+            target,
+            detail,
+            bucket,
+            action_json,
+            action_label,
+        } => {
+            let parsed_bucket = bucket.as_deref().map(parse_suggestion_bucket).transpose()?;
+            let action = action_json
+                .as_deref()
+                .map(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .map_err(|e| format!("invalid --action-json: {e}"))
+                })
+                .transpose()?;
+
+            DaemonAction::CreateSuggestion {
+                id: None,
+                target_uri: target,
+                bucket: parsed_bucket,
+                kind: Some(SuggestionKind::Custom),
+                title,
+                detail,
+                action,
+                action_label,
+                source: Some("cli".to_owned()),
+            }
+        }
+        ActCommand::DismissSuggestion { id, delete } => {
+            if delete {
+                DaemonAction::DeleteSuggestion { id }
+            } else {
+                DaemonAction::UpdateSuggestion {
+                    id,
+                    title: None,
+                    detail: None,
+                    bucket: None,
+                    kind: None,
+                    status: Some(SuggestionStatus::Dismissed),
+                    action: None,
+                    clear_action: false,
+                    action_label: None,
+                }
+            }
+        }
+        ActCommand::InvalidateCache { scope, id } => {
+            let target = match scope.as_str() {
+                "projects" | "allProjects" => CacheTarget::AllProjects,
+                "dashboard" | "projectDashboard" => CacheTarget::ProjectDashboard {
+                    project_id: id.ok_or("--id <project-id> is required for dashboard scope")?,
+                },
+                "session" | "sessionSummary" => CacheTarget::SessionSummary {
+                    session_id: id.ok_or("--id <session-id> is required for session scope")?,
+                },
+                "all" | "allSummaries" => CacheTarget::AllSummaries,
+                other => {
+                    return Err(format!(
+                        "unknown cache scope {other:?}: expected projects, dashboard, session, or all"
+                    ));
+                }
+            };
+
+            DaemonAction::InvalidateCache { target }
+        }
     };
     run_action(cfg, action).await
+}
+
+fn parse_startable_harness(raw: &str) -> Result<HarnessKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "omp" => Ok(HarnessKind::Omp),
+        "claude" => Ok(HarnessKind::Claude),
+        "gemini" => Ok(HarnessKind::Gemini),
+        "agy" | "antigravity" => Ok(HarnessKind::Antigravity),
+        other => Err(format!(
+            "unsupported orchestrator harness {other:?}: expected omp, claude, gemini, or agy"
+        )),
+    }
+}
+
+fn parse_project_phase(raw: &str) -> Result<ProjectPhase, String> {
+    match raw.trim() {
+        "needsYou" | "needs-you" => Ok(ProjectPhase::NeedsYou),
+        "readyToShip" | "ready-to-ship" => Ok(ProjectPhase::ReadyToShip),
+        "stalled" => Ok(ProjectPhase::Stalled),
+        "likelyDone" | "likely-done" => Ok(ProjectPhase::LikelyDone),
+        "inFlight" | "in-flight" => Ok(ProjectPhase::InFlight),
+        other => Err(format!(
+            "unknown phase {other:?}: expected needsYou, readyToShip, stalled, likelyDone, or inFlight"
+        )),
+    }
+}
+
+fn parse_suggestion_bucket(raw: &str) -> Result<SuggestionBucket, String> {
+    match raw.trim() {
+        "quickWin" | "quick-win" => Ok(SuggestionBucket::QuickWin),
+        "readyToClose" | "ready-to-close" => Ok(SuggestionBucket::ReadyToClose),
+        "missed" => Ok(SuggestionBucket::Missed),
+        "insight" => Ok(SuggestionBucket::Insight),
+        other => Err(format!(
+            "unknown bucket {other:?}: expected quickWin, readyToClose, missed, or insight"
+        )),
+    }
 }
 
 async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
@@ -1461,7 +1701,169 @@ async fn run_action(cfg: Config, action: DaemonAction) -> Result<(), String> {
             );
             Ok(())
         }
-        DaemonAction::FocusTerminal { .. }
+        DaemonAction::SetEntityOverride {
+            uri,
+            title,
+            clear_title,
+            topic,
+            clear_topic,
+            short_summary,
+            clear_short_summary,
+            summary,
+            clear_summary,
+            phase,
+            clear_phase,
+            phase_reason,
+            clear_phase_reason,
+            next_step,
+            clear_next_step,
+            hue,
+            clear_hue,
+            note,
+            clear_note,
+            source,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let rec = engine
+                .set_entity_override(EntityOverridePatch {
+                    uri,
+                    title,
+                    clear_title,
+                    topic,
+                    clear_topic,
+                    short_summary,
+                    clear_short_summary,
+                    summary,
+                    clear_summary,
+                    phase,
+                    clear_phase,
+                    phase_reason,
+                    clear_phase_reason,
+                    next_step,
+                    clear_next_step,
+                    hue,
+                    clear_hue,
+                    note,
+                    clear_note,
+                    source,
+                })
+                .await?;
+            println!("{}", json!({ "ok": true, "override": rec }));
+            Ok(())
+        }
+        DaemonAction::ClearEntityOverride { uri } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let removed = engine.clear_entity_override(&uri).await?;
+            println!("{}", json!({ "ok": true, "removed": removed }));
+            Ok(())
+        }
+        DaemonAction::UpdateProjectDashboard {
+            project_id,
+            overview,
+            clear_overview,
+            next_action,
+            clear_next_action,
+            status_points,
+            clear_status_points,
+            risks_or_missed,
+            clear_risks_or_missed,
+            source,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let rec = engine
+                .update_project_dashboard_override(ProjectDashboardPatch {
+                    project_id,
+                    overview,
+                    clear_overview,
+                    next_action,
+                    clear_next_action,
+                    status_points,
+                    clear_status_points,
+                    risks_or_missed,
+                    clear_risks_or_missed,
+                    source,
+                })
+                .await?;
+            println!("{}", json!({ "ok": true, "override": rec }));
+            Ok(())
+        }
+        DaemonAction::ClearProjectDashboardOverride { project_id } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let removed = engine.clear_project_dashboard_override(&project_id).await?;
+            println!("{}", json!({ "ok": true, "removed": removed }));
+            Ok(())
+        }
+        DaemonAction::CreateSuggestion {
+            id,
+            target_uri,
+            bucket,
+            kind,
+            title,
+            detail,
+            action,
+            action_label,
+            source,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let rec = engine
+                .create_suggestion(SuggestionInput {
+                    id,
+                    target_uri,
+                    bucket,
+                    kind,
+                    title,
+                    detail,
+                    action,
+                    action_label,
+                    source,
+                })
+                .await?;
+            println!("{}", json!({ "ok": true, "suggestion": rec }));
+            Ok(())
+        }
+        DaemonAction::UpdateSuggestion {
+            id,
+            title,
+            detail,
+            bucket,
+            kind,
+            status,
+            action,
+            clear_action,
+            action_label,
+        } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let rec = engine
+                .update_suggestion(SuggestionPatch {
+                    id,
+                    title,
+                    detail,
+                    bucket,
+                    kind,
+                    status,
+                    action,
+                    clear_action,
+                    action_label,
+                })
+                .await?;
+            println!("{}", json!({ "ok": true, "suggestion": rec }));
+            Ok(())
+        }
+        DaemonAction::DeleteSuggestion { id } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let removed = engine.delete_suggestion(&id).await?;
+            println!("{}", json!({ "ok": true, "removed": removed }));
+            Ok(())
+        }
+        DaemonAction::InvalidateCache { target } => {
+            let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+            let cleared = engine.invalidate_cache(target).await?;
+            println!("{}", json!({ "ok": true, "cleared": cleared }));
+            Ok(())
+        }
+        DaemonAction::UpsertProjectDiagram { .. }
+        | DaemonAction::DeleteProjectDiagram { .. }
+        | DaemonAction::FocusTerminal { .. }
         | DaemonAction::SessionPrompt { .. }
         | DaemonAction::BatchPrompt { .. }
         | DaemonAction::SessionAbort { .. }
@@ -1592,6 +1994,12 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let trueflow_bin = cfg.trueflow.clone();
     let keymap = cfg.keymap.clone();
     let transforms = cfg.transforms.clone();
+    let orchestrator_cfg = OrchestratorConfig {
+        state_dir: state_dir.clone(),
+        harness: cfg.orchestrator_harness,
+        model: cfg.orchestrator_model.clone(),
+        extra_cwd: cfg.orchestrator_cwd.clone(),
+    };
     let acp_bins = AcpBinaries {
         omp: cfg.omp.clone(),
         agy: cfg.agy.clone(),
@@ -1600,6 +2008,9 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     };
     let command_probe = command_probe::CommandProbe::new(cfg.omp.clone());
     let mut engine = Engine::open(cfg).await.map_err(|e| e.to_string())?;
+    let orchestrator =
+        OrchestratorManager::new(orchestrator_cfg, engine.orchestrator_sessions_list());
+    let (orchestrator_seq, _) = tokio_watch::channel(0u64);
     // After the engine: holding the database is what makes this the one
     // daemon of the state directory, and so the owner of its socket.
     let bridge = bridge::Bridge::new();
@@ -1662,6 +2073,8 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         transforms,
         suggested: http::SuggestionCache::default(),
         dashboards: http::ProjectDashboardCache::default(),
+        orchestrator,
+        orchestrator_seq,
         state_dir: state_dir.clone(),
         stopped: stopped.clone(),
         reads: http::ReadPool::default(),
@@ -2038,6 +2451,82 @@ async fn apply_mutation(
             engine.reviews.touch(&worktree);
             Ok(actions::ok_response(None, None))
         }
+        http::Mutation::SetEntityOverride { patch } => {
+            let rec = engine.set_entity_override(patch).await?;
+            Ok(json!({ "ok": true, "override": rec }))
+        }
+        http::Mutation::ClearEntityOverride { uri } => {
+            let removed = engine.clear_entity_override(&uri).await?;
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
+        http::Mutation::UpdateProjectDashboard { patch } => {
+            let rec = engine.update_project_dashboard_override(patch).await?;
+            Ok(json!({ "ok": true, "override": rec }))
+        }
+        http::Mutation::ClearProjectDashboardOverride { project_id } => {
+            let removed = engine.clear_project_dashboard_override(&project_id).await?;
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
+        http::Mutation::UpsertProjectDiagram {
+            project_id,
+            index,
+            match_title,
+            diagram,
+            base_diagrams,
+            source,
+        } => {
+            let rec = engine
+                .upsert_project_diagram(
+                    &project_id,
+                    index,
+                    match_title.as_deref(),
+                    diagram,
+                    base_diagrams,
+                    source,
+                )
+                .await?;
+
+            Ok(json!({ "ok": true, "override": rec }))
+        }
+        http::Mutation::DeleteProjectDiagram {
+            project_id,
+            index,
+            title,
+            base_diagrams,
+        } => {
+            let removed = engine
+                .delete_project_diagram(&project_id, index, title.as_deref(), base_diagrams)
+                .await?;
+
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
+        http::Mutation::InvalidateCache { target } => {
+            let cleared = engine.invalidate_cache(target).await?;
+            Ok(json!({ "ok": true, "cleared": cleared }))
+        }
+        http::Mutation::CreateSuggestion { input } => {
+            let rec = engine.create_suggestion(input).await?;
+            Ok(json!({ "ok": true, "suggestion": rec }))
+        }
+        http::Mutation::UpdateSuggestion { patch } => {
+            let rec = engine.update_suggestion(patch).await?;
+            Ok(json!({ "ok": true, "suggestion": rec }))
+        }
+        http::Mutation::DeleteSuggestion { id } => {
+            let removed = engine.delete_suggestion(&id).await?;
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
+        http::Mutation::RecordOrchestratorSession { record } => {
+            engine.record_orchestrator_session(record).await?;
+            Ok(actions::ok_response(None, None))
+        }
+        http::Mutation::SetActiveOrchestratorSession { session_id } => {
+            engine
+                .set_active_orchestrator_session(session_id.as_deref())
+                .await?;
+
+            Ok(actions::ok_response(None, None))
+        }
     }
 }
 
@@ -2063,7 +2552,19 @@ fn mutation_needs_full_refresh(mutation: &http::Mutation) -> bool {
         | http::Mutation::UnlinkNodes { .. }
         | http::Mutation::AskReading { .. }
         | http::Mutation::AnswerFlag { .. }
-        | http::Mutation::ReviewMarked { .. } => false,
+        | http::Mutation::ReviewMarked { .. }
+        | http::Mutation::SetEntityOverride { .. }
+        | http::Mutation::ClearEntityOverride { .. }
+        | http::Mutation::UpdateProjectDashboard { .. }
+        | http::Mutation::ClearProjectDashboardOverride { .. }
+        | http::Mutation::UpsertProjectDiagram { .. }
+        | http::Mutation::DeleteProjectDiagram { .. }
+        | http::Mutation::InvalidateCache { .. }
+        | http::Mutation::CreateSuggestion { .. }
+        | http::Mutation::UpdateSuggestion { .. }
+        | http::Mutation::DeleteSuggestion { .. }
+        | http::Mutation::RecordOrchestratorSession { .. }
+        | http::Mutation::SetActiveOrchestratorSession { .. } => false,
     }
 }
 

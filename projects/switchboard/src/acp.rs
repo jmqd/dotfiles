@@ -110,6 +110,10 @@ pub struct AcpSessionView {
     pub cwd: String,
     pub working: bool,
     pub supports_steering: bool,
+    /// True for Switchboard's dedicated orchestrator session, kept separate
+    /// from regular coding sessions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orchestrator: bool,
     /// Messages waiting for the turn in progress to take them, oldest
     /// first, clipped for display.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -127,6 +131,20 @@ pub struct AcpSessionView {
     /// the fallback `modified` time until its transcript flushes to disk.
     #[serde(default)]
     pub created_at: u64,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Extra launch options for specialized hosted sessions (such as Switchboard's
+/// dedicated orchestrator session).
+#[derive(Clone, Debug, Default)]
+pub struct SpawnOptions {
+    pub extra_args: Vec<String>,
+    pub mcp_servers: Vec<Value>,
+    pub env: Vec<(String, String)>,
+    pub orchestrator: bool,
 }
 
 /// What omp printed for a slash command it ran without a turn, such as the
@@ -398,6 +416,8 @@ struct HostedSession {
     raw_id: String,
     harness: HarnessKind,
     cwd: String,
+    orchestrator: bool,
+    session_file: Option<String>,
     created_at: u64,
     partial: String,
     partial_dirty: bool,
@@ -1169,14 +1189,30 @@ impl AcpHub {
         cwd: &WorkDir,
         initial_prompt: Option<(String, Option<String>)>,
     ) -> Result<String, String> {
-        let (starting, raw_id, turns) = match self.bins.command_for(harness)?.protocol {
+        self.create_session_with(harness, cwd, initial_prompt, &SpawnOptions::default())
+            .await
+    }
+
+    /// Starts an agent on a new session with explicit [`SpawnOptions`].
+    pub async fn create_session_with(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        cwd: &WorkDir,
+        initial_prompt: Option<(String, Option<String>)>,
+        options: &SpawnOptions,
+    ) -> Result<String, String> {
+        let extra_refs: Vec<&str> = options.extra_args.iter().map(String::as_str).collect();
+        let (starting, raw_id, session_file, turns) = match self.bins.command_for(harness)?.protocol
+        {
             Protocol::Acp => {
-                let (starting, turns) = self.start_acp(harness, cwd).await?;
+                let (starting, turns) = self
+                    .start_acp(harness, cwd, &extra_refs, &options.env)
+                    .await?;
                 let reply = starting
                     .peer
                     .request(
                         "session/new",
-                        json!({ "cwd": cwd.as_str(), "mcpServers": [] }),
+                        json!({ "cwd": cwd.as_str(), "mcpServers": options.mcp_servers }),
                         SESSION_RPC_TIMEOUT,
                     )
                     .await?;
@@ -1185,9 +1221,10 @@ impl AcpHub {
                     .and_then(Value::as_str)
                     .ok_or("ACP session/new returned no sessionId")?
                     .to_owned();
-                (starting, raw_id, turns)
+
+                (starting, raw_id, None, turns)
             }
-            Protocol::OmpRpc => self.start_omp(cwd, &[]).await?,
+            Protocol::OmpRpc => self.start_omp(cwd, &extra_refs, &options.env).await?,
         };
         let full_id = harness.format_id(&raw_id);
         if !self.register(
@@ -1195,6 +1232,8 @@ impl AcpHub {
             raw_id,
             harness,
             cwd.as_str().to_owned(),
+            options.orchestrator,
+            session_file,
             turns,
             starting,
         ) {
@@ -1222,6 +1261,18 @@ impl AcpHub {
         session_id: &str,
         cwd: &WorkDir,
     ) -> Result<String, ResumeError> {
+        self.resume_session_with(harness, session_id, cwd, &SpawnOptions::default())
+            .await
+    }
+
+    /// Resumes an existing session with explicit [`SpawnOptions`].
+    pub async fn resume_session_with(
+        self: &Arc<Self>,
+        harness: HarnessKind,
+        session_id: &str,
+        cwd: &WorkDir,
+        options: &SpawnOptions,
+    ) -> Result<String, ResumeError> {
         let full_id = harness.format_id(harness.raw_id(session_id));
         // One resume of a session at a time. The agent of a resume under way
         // may hold the session already, and a second resume would take that
@@ -1245,8 +1296,10 @@ impl AcpHub {
             settled.await;
         };
         let raw_id = harness.raw_id(&full_id).to_owned();
-        // Only omp says who holds a session.
-        if harness == HarnessKind::Omp {
+
+        // Only omp says who holds a session; private orchestrator session dirs
+        // are owned exclusively by Switchboard.
+        if harness == HarnessKind::Omp && !options.orchestrator {
             let held = discover::held_leases(&self.bins.omp, &[raw_id.as_str()])
                 .await
                 .map_err(ResumeError::Failed)?;
@@ -1259,16 +1312,17 @@ impl AcpHub {
             .command_for(harness)
             .map_err(ResumeError::Failed)?
             .protocol;
-        let (starting, turns) = match protocol {
+        let extra_refs: Vec<&str> = options.extra_args.iter().map(String::as_str).collect();
+        let (starting, session_file, turns) = match protocol {
             Protocol::Acp => {
                 let (starting, turns) = self
-                    .start_acp(harness, cwd)
+                    .start_acp(harness, cwd, &extra_refs, &options.env)
                     .await
                     .map_err(ResumeError::Failed)?;
                 let params = json!({
                     "sessionId": raw_id,
                     "cwd": cwd.as_str(),
-                    "mcpServers": [],
+                    "mcpServers": options.mcp_servers,
                 });
                 if let Err(err) = starting
                     .peer
@@ -1284,11 +1338,15 @@ impl AcpHub {
                         .await
                         .map_err(ResumeError::Failed)?;
                 }
-                (starting, turns)
+
+                (starting, None, turns)
             }
             Protocol::OmpRpc => {
-                let (starting, opened, turns) = self
-                    .start_omp(cwd, &["--resume", &raw_id])
+                let mut omp_args: Vec<&str> = extra_refs;
+                omp_args.push("--resume");
+                omp_args.push(&raw_id);
+                let (starting, opened, session_file, turns) = self
+                    .start_omp(cwd, &omp_args, &options.env)
                     .await
                     .map_err(ResumeError::Failed)?;
                 // `--resume` takes a prefix of an id too, which can name
@@ -1298,7 +1356,8 @@ impl AcpHub {
                         "omp opened session {opened} when asked to resume {raw_id}"
                     )));
                 }
-                (starting, turns)
+
+                (starting, session_file, turns)
             }
         };
         // Nothing else hosts it by now: resumes of one session take turns,
@@ -1308,10 +1367,21 @@ impl AcpHub {
             raw_id,
             harness,
             cwd.as_str().to_owned(),
+            options.orchestrator,
+            session_file,
             turns,
             starting,
         );
         Ok(full_id)
+    }
+
+    /// Returns the transcript file path reported by the hosted agent, when
+    /// known.
+    pub fn session_file(&self, session_id: &str) -> Option<String> {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .and_then(|s| s.session_file.clone())
     }
 
     /// Forks an existing session into a new hosted session (ACP's
@@ -1325,42 +1395,48 @@ impl AcpHub {
         initial_prompt: Option<String>,
     ) -> Result<String, String> {
         let raw_source = harness.raw_id(source_session_id).to_owned();
-        let (starting, new_raw, turns) = match self.bins.command_for(harness)?.protocol {
-            Protocol::Acp => {
-                let (starting, turns) = self.start_acp(harness, cwd).await?;
-                let reply = starting
-                    .peer
-                    .request(
-                        "session/fork",
-                        json!({
-                            "sessionId": raw_source,
-                            "cwd": cwd.as_str(),
-                            "mcpServers": [],
-                        }),
-                        SESSION_RPC_TIMEOUT,
-                    )
-                    .await?;
-                let new_raw = reply
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .ok_or("ACP session/fork returned no sessionId")?
-                    .to_owned();
-                (starting, new_raw, turns)
-            }
-            Protocol::OmpRpc => {
-                let started = self.start_omp(cwd, &["--fork", &raw_source]).await?;
-                if started.1 == raw_source {
-                    return Err(format!("omp opened {raw_source} instead of forking it"));
+        let (starting, new_raw, session_file, turns) =
+            match self.bins.command_for(harness)?.protocol {
+                Protocol::Acp => {
+                    let (starting, turns) = self.start_acp(harness, cwd, &[], &[]).await?;
+                    let reply = starting
+                        .peer
+                        .request(
+                            "session/fork",
+                            json!({
+                                "sessionId": raw_source,
+                                "cwd": cwd.as_str(),
+                                "mcpServers": [],
+                            }),
+                            SESSION_RPC_TIMEOUT,
+                        )
+                        .await?;
+                    let new_raw = reply
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or("ACP session/fork returned no sessionId")?
+                        .to_owned();
+
+                    (starting, new_raw, None, turns)
                 }
-                started
-            }
-        };
+                Protocol::OmpRpc => {
+                    let started = self.start_omp(cwd, &["--fork", &raw_source], &[]).await?;
+
+                    if started.1 == raw_source {
+                        return Err(format!("omp opened {raw_source} instead of forking it"));
+                    }
+
+                    started
+                }
+            };
         let full_id = harness.format_id(&new_raw);
         if !self.register(
             full_id.clone(),
             new_raw,
             harness,
             cwd.as_str().to_owned(),
+            false,
+            session_file,
             turns,
             starting,
         ) {
@@ -2110,6 +2186,7 @@ impl AcpHub {
         harness: HarnessKind,
         cwd: &WorkDir,
         extra: &[&str],
+        extra_env: &[(String, String)],
     ) -> Result<(Starting, AgentOutput), String> {
         let launch = self.bins.command_for(harness)?;
         let mut cmd = Command::new(launch.program);
@@ -2122,6 +2199,11 @@ impl AcpHub {
             .env("SWITCHBOARD_DISABLED", "1")
             .process_group(0)
             .kill_on_drop(true);
+
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("cannot start {}: {err}", launch.program.display()))?;
@@ -2164,8 +2246,10 @@ impl AcpHub {
         self: &Arc<Self>,
         harness: HarnessKind,
         cwd: &WorkDir,
+        extra: &[&str],
+        extra_env: &[(String, String)],
     ) -> Result<(Starting, Turns), String> {
-        let (starting, output) = self.spawn_agent(harness, cwd, &[])?;
+        let (starting, output) = self.spawn_agent(harness, cwd, extra, extra_env)?;
         let peer = Arc::clone(&starting.peer);
         tokio::spawn(read_lines(
             Arc::clone(self),
@@ -2208,8 +2292,9 @@ impl AcpHub {
         self: &Arc<Self>,
         cwd: &WorkDir,
         extra: &[&str],
-    ) -> Result<(Starting, String, Turns), String> {
-        let (starting, output) = self.spawn_agent(HarnessKind::Omp, cwd, extra)?;
+        extra_env: &[(String, String)],
+    ) -> Result<(Starting, String, Option<String>, Turns), String> {
+        let (starting, output) = self.spawn_agent(HarnessKind::Omp, cwd, extra, extra_env)?;
         let peer = Arc::clone(&starting.peer);
         let (ready_tx, ready) = oneshot::channel();
         peer.pending
@@ -2245,6 +2330,11 @@ impl AcpHub {
             .as_str()
             .ok_or_else(|| peer.with_stderr("omp get_state returned no sessionId".into()))?
             .to_owned();
+        let session_file = state["sessionFile"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let listed = peer
             .command(
                 json!({ "type": "get_available_commands" }),
@@ -2262,17 +2352,20 @@ impl AcpHub {
             output: None,
         };
         turns.read_state(&state);
-        Ok((starting, raw_id, Turns::Omp(turns)))
+        Ok((starting, raw_id, session_file, Turns::Omp(turns)))
     }
 
     /// Records a session and the agent that hosts it. When the session is
     /// hosted already, that agent stays and the one just started is ended.
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
         full_id: String,
         raw_id: String,
         harness: HarnessKind,
         cwd: String,
+        orchestrator: bool,
+        session_file: Option<String>,
         turns: Turns,
         mut starting: Starting,
     ) -> bool {
@@ -2290,6 +2383,8 @@ impl AcpHub {
                 raw_id,
                 harness,
                 cwd,
+                orchestrator,
+                session_file,
                 created_at,
                 partial: String::new(),
                 partial_dirty: false,
@@ -2976,6 +3071,7 @@ impl AcpHub {
                     cwd: s.cwd.clone(),
                     working: false,
                     supports_steering: false,
+                    orchestrator: s.orchestrator,
                     queued: Vec::new(),
                     model: None,
                     thinking: None,
