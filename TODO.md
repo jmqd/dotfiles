@@ -43,3 +43,10 @@
 - [ ] Consider a small smoke-test path for the `/review` extension beyond the current unit tests.
 - [ ] Get deeply familiar with ast-grep and dylint, then integrate deterministic AST-aware linting and rewrites into daily workflows.
 
+
+## Switchboard
+- [ ] I would like for the Switchboard project view to be a bit more of an LLM-enhanced experience. It actually goes through my open PRs and my open sessions and then tries to compile all of that information into a smaller set of projects. It then summarizes that as a title and a 2- to 3-line simple grug-brained developer explanation description of the project. It will tile those on the project page in Switchboard.
+
+Let's say I have 10 PRs open and 20 sessions open. Maybe there are only 8 projects. It'll tile the 8 projects with a nice LM-summarized title and an LM-summarized description and we can use a small model like Sonnet 5.6 for this.
+
+The idea is that I can click on one of those projects that has a nice name and is easy to understand and then I get a project dashboard. It shows all of the associated PRs and all of the associated sessions and it's all linked so I can click into any of them and jump into those. Maybe also we can have the L generate some diagrams or ASCII stuff or anything that helps visualize it or make it easy to understand. 
