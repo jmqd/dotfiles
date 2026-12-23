@@ -28,11 +28,17 @@ struct World {
 }
 
 /// The model's tasks, as named on the first line of each prompt.
-const MODEL_TASKS: [&str; 13] = [
+const MODEL_TASKS: [&str; 19] = [
     "session-summary",
     "session-objects",
     "project-compile",
     "project-dashboard",
+    "project-diagram-plan",
+    "project-diagram-architecture",
+    "project-diagram-flow",
+    "project-diagram-sequence",
+    "project-diagram-state",
+    "project-diagram-repair",
     "slack-thread",
     "slack-title",
     "watch-compile",
@@ -107,6 +113,15 @@ impl World {
         world.model("session-objects", "{}");
         world.model("project-compile", r#"{"projects": []}"#);
         world.model("project-dashboard", "{}");
+        world.model(
+            "project-diagram-plan",
+            r#"{"complexity": "low", "rationale": "Simple project.", "diagrams": []}"#,
+        );
+        world.model("project-diagram-architecture", "{}");
+        world.model("project-diagram-flow", "{}");
+        world.model("project-diagram-sequence", "{}");
+        world.model("project-diagram-state", "{}");
+        world.model("project-diagram-repair", "{}");
         world.model("slack-thread", r#"{"slackThread": false}"#);
         world.model("slack-title", r#"{"title": null}"#);
         world.model("watch-compile", "{}");
@@ -9120,7 +9135,7 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
         "s1",
         "Build project dashboard",
         &[
-            user("u1", "Wire project summaries and ASCII diagrams"),
+            user("u1", "Wire project summaries and interactive SVG diagrams"),
             says("a1", "Implementing dashboard API."),
         ],
     );
@@ -9131,7 +9146,15 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     );
     world.model(
         "project-dashboard",
-        r#"{"overview": "Turns open PRs and sessions into simple project tiles.\n\nClick a tile to see links and diagrams.", "nextAction": "Wire the project health strip into the UI.", "statusPoints": ["Session s1 wiring the dashboard endpoint"], "risksOrMissed": ["Remember to add mobile responsive tests"], "diagrams": [{"title": "Pipeline", "caption": "Two-stage project flow", "content": "+----------+     +-----------+\n| Sessions | --> | Dashboard |\n+----------+     +-----------+"}]}"#,
+        r#"{"overview": "Turns open PRs and sessions into simple project tiles.\n\nClick a tile to see links and diagrams.", "nextAction": "Wire the project health strip into the UI.", "statusPoints": ["Session s1 wiring the dashboard endpoint"], "risksOrMissed": ["Remember to add mobile responsive tests"]}"#,
+    );
+    world.model(
+        "project-diagram-plan",
+        r#"{"complexity": "low", "rationale": "One pipeline flow clarifies the two-stage dashboard build.", "diagrams": [{"kind": "flow", "title": "Pipeline", "question": "How sessions become a dashboard?", "direction": "LR", "focus": "session s1 to dashboard view", "entities": ["s1"]}]}"#,
+    );
+    world.model(
+        "project-diagram-flow",
+        r#"{"title": "Pipeline", "caption": "Two-stage project flow", "spec": {"kind": "flow", "direction": "LR", "nodes": [{"id": "sessions", "label": "Sessions", "kind": "session", "status": "active", "entity": "s1"}, {"id": "dash", "label": "Dashboard", "kind": "module", "status": "changed"}], "edges": [{"from": "sessions", "to": "dash", "label": "compiles", "tone": "accent"}]}}"#,
     );
 
     let server = world.serve();
@@ -9151,10 +9174,11 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
         .to_owned();
 
     // Stage 2 is lazy: opening the server alone has not called
-    // project-dashboard yet.
+    // project-dashboard or project-diagram-plan yet.
     assert_eq!(world.asked("project-dashboard"), 0);
+    assert_eq!(world.asked("project-diagram-plan"), 0);
 
-    // First GET generates & caches the dashboard using the project model.
+    // First GET generates & caches the dashboard + planned diagram.
     let (st1, raw1) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
     assert_eq!(st1, 200, "{raw1}");
     let body1: Value = serde_json::from_str(&raw1).unwrap();
@@ -9169,21 +9193,36 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
         body1["dashboard"]["risksOrMissed"],
         json!(["Remember to add mobile responsive tests"])
     );
+    assert_eq!(body1["dashboard"]["diagramPlan"]["complexity"], "low");
     assert_eq!(body1["dashboard"]["diagrams"][0]["title"], "Pipeline");
+    assert_eq!(body1["dashboard"]["diagrams"][0]["spec"]["kind"], "flow");
+    assert_eq!(
+        body1["dashboard"]["diagrams"][0]["spec"]["nodes"][0]["entityUri"],
+        "session:s1"
+    );
     assert_eq!(world.asked("project-dashboard"), 1);
+    assert_eq!(world.asked("project-diagram-plan"), 1);
+    assert_eq!(world.asked("project-diagram-flow"), 1);
 
-    // Second GET returns the cached dashboard without calling the model again.
+    // Second GET returns the cached dashboard without calling any model again.
     let (st2, raw2) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
     assert_eq!(st2, 200, "{raw2}");
     let body2: Value = serde_json::from_str(&raw2).unwrap();
     assert_eq!(body2["state"], "ready");
     assert_eq!(body2["cached"], true);
+    assert_eq!(body2["dashboard"]["diagrams"][0]["title"], "Pipeline");
     assert_eq!(world.asked("project-dashboard"), 1);
+    assert_eq!(world.asked("project-diagram-plan"), 1);
+    assert_eq!(world.asked("project-diagram-flow"), 1);
 
     // POST /dashboard/refresh forces a fresh generation and replaces the cache.
     world.model(
         "project-dashboard",
-        r#"{"overview": "Refreshed overview.", "statusPoints": ["All checks green"], "diagrams": []}"#,
+        r#"{"overview": "Refreshed overview.", "statusPoints": ["All checks green"]}"#,
+    );
+    world.model(
+        "project-diagram-plan",
+        r#"{"complexity": "low", "rationale": "Prose is sufficient now.", "diagrams": []}"#,
     );
     let (st3, body3) = post(
         &server,
@@ -9194,7 +9233,9 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     assert_eq!(body3["state"], "ready");
     assert_eq!(body3["cached"], false);
     assert_eq!(body3["dashboard"]["overview"], "Refreshed overview.");
+    assert_eq!(body3["dashboard"].get("diagrams"), None);
     assert_eq!(world.asked("project-dashboard"), 2);
+    assert_eq!(world.asked("project-diagram-plan"), 2);
 
     // Subsequent GET sees the refreshed cached dashboard.
     let (_, raw4) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
@@ -9209,6 +9250,173 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     assert_eq!(st5, 200);
     let _ = server.wait_for(|_| world.asked("project-compile") > before_compile);
     assert_eq!(world.asked("project-compile"), before_compile + 1);
+}
+
+#[test]
+fn project_dashboard_diagram_workflow_builds_three_archetypes_and_repairs_invalid_spec() {
+    let world = World::new();
+    let repo_a = world.path("repo-a");
+    let repo_b = world.path("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    world.session_with_header(
+        "s1",
+        "Lease probe daemon fix",
+        json!({ "cwd": repo_a }),
+        &[
+            user(
+                "u1",
+                "Fix moved worktree lease race for https://github.com/acme/widgets/pull/12",
+            ),
+            says("a1", "Updated discover.rs and engine.rs."),
+        ],
+    );
+    world.session_with_header(
+        "s2",
+        "Stacked protocol tests",
+        json!({ "cwd": repo_b }),
+        &[
+            user(
+                "u1",
+                "Stack protocol retry tests on https://github.com/acme/protocol/pull/13",
+            ),
+            says("a1", "Added state machine coverage."),
+        ],
+    );
+    world.hold(&["s1", "s2"]);
+    let big_desc = "Detailed architectural context explaining daemon discovery, lease lock handoff, and cross-repo protocol retries. ".repeat(14);
+    world.github(json!({
+        "data": {
+            "authored": {
+                "nodes": [
+                    {
+                        "__typename": "PullRequest",
+                        "number": 12,
+                        "title": "Fix moved worktree lease race",
+                        "bodyText": big_desc,
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/widgets/pull/12",
+                        "headRefName": "feat/lease-base",
+                        "baseRefName": "main",
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                        "author": { "login": "jmq" }
+                    },
+                    {
+                        "__typename": "PullRequest",
+                        "number": 13,
+                        "title": "Add stacked protocol retry tests",
+                        "bodyText": "Stacked on feat/lease-base to verify recovery transitions.",
+                        "prState": "OPEN",
+                        "isDraft": false,
+                        "url": "https://github.com/acme/protocol/pull/13",
+                        "headRefName": "feat/lease-stack",
+                        "baseRefName": "feat/lease-base",
+                        "repository": { "nameWithOwner": "acme/protocol" },
+                        "author": { "login": "jmq" }
+                    }
+                ]
+            },
+            "reviewRequested": { "nodes": [] }
+        }
+    }));
+    world.model(
+        "project-compile",
+        r#"{"projects": [{"title": "Lease Recovery Stack", "summary": "Fixes worktree lease races across daemon and protocol repos with two stacked PRs.", "sessions": ["s1", "s2"], "prs": ["p1", "p2"]}]}"#,
+    );
+    world.model(
+        "project-dashboard",
+        r#"{"overview": "Coordinates lease recovery across widgets and protocol repositories.", "nextAction": "Merge #12 before #13.", "statusPoints": ["Two stacked PRs active"]}"#,
+    );
+    world.model(
+        "project-diagram-plan",
+        r#"{
+            "complexity": "high",
+            "rationale": "Cross-repo stacked PRs with a race condition warrant architecture, sequence, and state views.",
+            "diagrams": [
+                {"kind": "architecture", "title": "System Boundaries", "question": "Which repos and modules interact?", "direction": "LR", "focus": "widgets daemon and protocol tests", "entities": ["p1", "p2"]},
+                {"kind": "sequence", "title": "Worktree Rename Race", "question": "Where does the lease race occur?", "focus": "worktree rename vs lease probe", "entities": ["s1"]},
+                {"kind": "state", "title": "Lease Lifecycle", "question": "How does a lease recover?", "focus": "held -> lost -> recovered", "entities": ["s2"]}
+            ]
+        }"#,
+    );
+    world.model(
+        "project-diagram-architecture",
+        r#"{"title": "System Boundaries", "caption": "Two repos linked via stacked PRs", "spec": {"kind": "architecture", "direction": "LR", "groups": [{"id": "g1", "label": "acme/widgets", "members": ["probe", "pr12"]}, {"id": "g2", "label": "acme/protocol", "members": ["pr13"]}], "nodes": [{"id": "probe", "label": "Lease Probe", "subtitle": "src/discover.rs", "kind": "module", "status": "changed", "entity": "s1"}, {"id": "pr12", "label": "PR #12 Base", "kind": "pr", "status": "warn", "entity": "p1"}, {"id": "pr13", "label": "PR #13 Stack", "kind": "pr", "status": "active", "entity": "p2"}], "edges": [{"from": "probe", "to": "pr12", "label": "ships in"}, {"from": "pr12", "to": "pr13", "label": "base for", "tone": "accent"}]}}"#,
+    );
+    // Deliberately emit a dangling participant ID so Stage 2 invokes bounded
+    // repair.
+    world.model(
+        "project-diagram-sequence",
+        r#"{"title": "Worktree Rename Race", "spec": {"kind": "sequence", "participants": [{"id": "wt", "label": "Worktree"}], "steps": [{"from": "wt", "to": "ghost", "label": "broken"}]}}"#,
+    );
+    world.model(
+        "project-diagram-repair",
+        r#"{"title": "Worktree Rename Race", "caption": "Rename races lease check", "spec": {"kind": "sequence", "participants": [{"id": "wt", "label": "Worktree", "kind": "file", "entity": "s1"}, {"id": "probe", "label": "Lease Probe", "kind": "module", "status": "changed"}], "steps": [{"from": "wt", "to": "wt", "label": "rename dir", "kind": "self"}, {"from": "probe", "to": "wt", "label": "probe lease", "kind": "sync", "tone": "bad"}, {"from": "wt", "to": "probe", "label": "re-read succeeds", "kind": "reply", "tone": "ok"}], "phases": [{"label": "Race window", "fromStep": 1, "toStep": 2, "kind": "critical"}]}}"#,
+    );
+    world.model(
+        "project-diagram-state",
+        r#"{"title": "Lease Lifecycle", "caption": "Recovery transitions", "spec": {"kind": "state", "states": [{"id": "held", "label": "Held", "kind": "initial", "status": "ok"}, {"id": "lost", "label": "Lost", "kind": "error", "status": "bad"}, {"id": "recovered", "label": "Recovered", "kind": "terminal", "status": "ok", "entity": "s2"}], "transitions": [{"from": "held", "to": "lost", "label": "rename race", "style": "error"}, {"from": "lost", "to": "recovered", "label": "re-probe", "style": "recovery"}]}}"#,
+    );
+
+    let server = world.serve();
+    let graph = server.wait_for(|g| {
+        g["projects"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "Lease Recovery Stack"))
+    });
+    let proj_id = graph["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Lease Recovery Stack")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, raw) = server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
+    assert_eq!(st, 200, "{raw}");
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["state"], "ready");
+    assert_eq!(body["dashboard"]["diagramPlan"]["complexity"], "high");
+    let diagrams = body["dashboard"]["diagrams"].as_array().unwrap();
+    assert_eq!(diagrams.len(), 3);
+    // Planner order is preserved even though synthesis ran in parallel.
+    assert_eq!(diagrams[0]["spec"]["kind"], "architecture");
+    assert_eq!(diagrams[1]["spec"]["kind"], "sequence");
+    assert_eq!(diagrams[2]["spec"]["kind"], "state");
+    // Entity aliases resolved to real Switchboard URIs.
+    assert_eq!(diagrams[0]["spec"]["nodes"][0]["entityUri"], "session:s1");
+    assert!(
+        diagrams[0]["spec"]["nodes"][1]["entityUri"]
+            .as_str()
+            .unwrap()
+            .starts_with("object:")
+    );
+    assert_eq!(
+        diagrams[1]["spec"]["participants"][0]["entityUri"],
+        "session:s1"
+    );
+    assert_eq!(diagrams[2]["spec"]["states"][2]["entityUri"], "session:s2");
+    // Repair ran exactly once for the invalid sequence reply.
+    assert_eq!(world.asked("project-diagram-repair"), 1);
+
+    // Cached read serves all 3 diagrams without re-invoking any model call.
+    let (st_cached, raw_cached) =
+        server.request("GET", &format!("/api/projects/{proj_id}/dashboard"), &[]);
+    assert_eq!(st_cached, 200, "{raw_cached}");
+    let cached_body: Value = serde_json::from_str(&raw_cached).unwrap();
+    assert_eq!(cached_body["cached"], true);
+    assert_eq!(
+        cached_body["dashboard"]["diagrams"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(world.asked("project-diagram-plan"), 1);
+    assert_eq!(world.asked("project-diagram-repair"), 1);
 }
 
 #[test]

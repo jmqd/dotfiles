@@ -9,6 +9,7 @@ mod bridge;
 mod command_probe;
 mod control;
 mod conversation;
+mod diagram;
 mod discover;
 mod engine;
 mod github;

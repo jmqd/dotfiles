@@ -36,6 +36,7 @@ use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::bridge::{Action, Bridge, CommandError};
 use crate::command_probe::{CommandProbe, ProbeError};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
+use crate::diagram::{self, DiagramPlanSummary, EntityAliasTable, ProjectDiagram};
 use crate::engine::{ProjectPhase, SessionView, Snapshot, StateView};
 use crate::github::Resolution;
 use crate::harness::{self, ControlMode, HarnessKind};
@@ -2104,8 +2105,14 @@ async fn ask_model_within(
     }
 }
 
-/// How long a project dashboard generation may take before returning failure.
+/// How long a project dashboard brief call may take before returning failure.
 const DASHBOARD_WAIT: Duration = Duration::from_secs(60);
+/// How long Stage 1 diagram planning may take before skipping diagrams.
+const DIAGRAM_PLAN_WAIT: Duration = Duration::from_secs(45);
+/// How long each parallel Stage 2 diagram synthesis call may take.
+const DIAGRAM_MAKE_WAIT: Duration = Duration::from_secs(60);
+/// How long a bounded single-shot diagram repair call may take.
+const DIAGRAM_REPAIR_WAIT: Duration = Duration::from_secs(45);
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -2193,7 +2200,7 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         return failure(StatusCode::NOT_FOUND, "unknown project");
     };
 
-    let Some(runner) = shared.project_runner.as_deref() else {
+    let Some(runner) = shared.project_runner.as_ref() else {
         return Json(ProjectDashboardResponse::Off).into_response();
     };
 
@@ -2278,8 +2285,10 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         }
     }
 
+    digest_parts.extend(project.objects.iter().cloned());
+
     let part_refs: Vec<&str> = digest_parts.iter().map(String::as_str).collect();
-    let digest = llm::digest(&runner.model, "project-dashboard-v2", &part_refs);
+    let digest = llm::digest(&runner.model, "project-dashboard-v3", &part_refs);
 
     let lock = shared.dashboards.lock_for(id);
     let _guard = lock.lock().await;
@@ -2306,7 +2315,7 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
             .await
             .is_ok()
             && let Ok(Some(stored)) = rx.await
-            && let Some(dashboard) = llm::project_dashboard(&stored)
+            && let Some(dashboard) = llm::stored_project_dashboard(&stored)
         {
             shared.dashboards.keep(digest.clone(), dashboard.clone());
             return Json(ProjectDashboardResponse::Ready {
@@ -2413,10 +2422,14 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
             }
         })
         .collect();
-    let other_objects: Vec<&str> = project
+    let other_object_details: Vec<&crate::engine::ObjectDetail> = project
         .objects
         .iter()
-        .filter_map(|oid| snapshot.details.get(oid).map(|d| d.view.label.as_str()))
+        .filter_map(|oid| snapshot.details.get(oid))
+        .collect();
+    let other_objects: Vec<&str> = other_object_details
+        .iter()
+        .map(|d| d.view.label.as_str())
         .collect();
     let overlaps: Vec<String> = snapshot
         .graph
@@ -2437,12 +2450,52 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
             format!("{a} <-> {b} ({})", reasons.join(", "))
         })
         .collect();
-    let merged_prs: Vec<&str> = project
+    let merged_pr_details: Vec<&crate::engine::ObjectDetail> = project
         .merged_prs
         .iter()
-        .filter_map(|oid| snapshot.details.get(oid).map(|d| d.view.label.as_str()))
+        .filter_map(|oid| snapshot.details.get(oid))
         .collect();
-    let prompt = llm::project_dashboard_prompt(&ProjectDashboardInput {
+    let merged_prs: Vec<&str> = merged_pr_details
+        .iter()
+        .map(|d| d.view.label.as_str())
+        .collect();
+
+    // Build trusted alias -> Switchboard URI map matching prompt indices.
+    let mut aliases = EntityAliasTable::default();
+
+    for (idx, s) in member_sessions.iter().enumerate() {
+        aliases.insert(
+            format!("s{}", idx + 1),
+            format!("session:{}", s.id),
+            &s.title,
+        );
+    }
+
+    for (idx, pr) in member_prs.iter().enumerate() {
+        aliases.insert(
+            format!("p{}", idx + 1),
+            format!("object:{}", pr.view.id),
+            &pr.view.label,
+        );
+    }
+
+    for (idx, pr) in merged_pr_details.iter().enumerate() {
+        aliases.insert(
+            format!("m{}", idx + 1),
+            format!("object:{}", pr.view.id),
+            &pr.view.label,
+        );
+    }
+
+    for (idx, obj) in other_object_details.iter().enumerate() {
+        aliases.insert(
+            format!("o{}", idx + 1),
+            format!("object:{}", obj.view.id),
+            &obj.view.label,
+        );
+    }
+
+    let dashboard_input = ProjectDashboardInput {
         name: &project.name,
         summary: project.summary.as_deref(),
         phase: project_phase_words(project.phase),
@@ -2453,36 +2506,129 @@ async fn project_dashboard_load(shared: &AppState, id: &str, force_refresh: bool
         merged_prs,
         other_objects,
         overlaps,
-    });
+    };
 
-    let raw_reply = match ask_model_within(runner, &prompt, DASHBOARD_WAIT).await {
+    let complexity = diagram::assess_complexity(&dashboard_input);
+    let brief_prompt = llm::project_dashboard_prompt(&dashboard_input);
+    let plan_prompt = diagram::diagram_plan_prompt(&dashboard_input, &aliases, &complexity);
+
+    // Stage 1: run the prose brief and diagram director concurrently.
+    let (brief_reply, plan_reply) = tokio::join!(
+        ask_model_within(runner, &brief_prompt, DASHBOARD_WAIT),
+        ask_model_within(runner, &plan_prompt, DIAGRAM_PLAN_WAIT),
+    );
+
+    let raw_brief = match brief_reply {
         Ok(reply) => reply,
         Err(why) => return Json(ProjectDashboardResponse::Failed { why }).into_response(),
     };
 
-    let Some(dashboard) = llm::project_dashboard(&raw_reply) else {
+    let Some(mut dashboard) = llm::project_dashboard(&raw_brief) else {
         return Json(ProjectDashboardResponse::Failed {
             why: "the model's reply was not a project dashboard".to_owned(),
         })
         .into_response();
     };
 
-    shared.dashboards.keep(digest.clone(), dashboard.clone());
-    let (tx, rx) = oneshot::channel();
-
-    if shared
-        .jobs
-        .send(EngineRequest::PutModelReply {
-            digest: digest.clone(),
-            task: "project-dashboard",
-            body: raw_reply,
-            reply: tx,
-        })
-        .await
-        .is_ok()
-        && let Ok(Err(err)) = rx.await
+    // Stage 2: synthesize planned diagrams (0..=3) in parallel with bounded
+    // single-shot repair on structural validation errors.
+    if let Ok(raw_plan) = plan_reply
+        && let Some(plan) = diagram::parse_diagram_plan(&raw_plan, &complexity, &aliases)
     {
-        eprintln!("cannot store project dashboard reply: {err}");
+        dashboard.diagram_plan = Some(DiagramPlanSummary {
+            complexity: plan.complexity,
+            rationale: plan.rationale.clone(),
+        });
+
+        let mut jobs: JoinSet<(usize, Option<ProjectDiagram>)> = JoinSet::new();
+
+        for (idx, item) in plan.diagrams.iter().enumerate() {
+            let siblings: Vec<&str> = plan
+                .diagrams
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != idx)
+                .map(|(_, other)| other.title.as_str())
+                .collect();
+            let make_prompt =
+                diagram::diagram_make_prompt(&dashboard_input, &aliases, item, &siblings);
+            let item_owned = item.clone();
+            let aliases_owned = aliases.clone();
+            let task_runner = Arc::clone(runner);
+
+            jobs.spawn(async move {
+                let Ok(raw) = ask_model_within(&task_runner, &make_prompt, DIAGRAM_MAKE_WAIT).await
+                else {
+                    return (idx, None);
+                };
+
+                match diagram::parse_diagram(
+                    &raw,
+                    item_owned.kind,
+                    &item_owned.title,
+                    Some(&item_owned.question),
+                    &aliases_owned,
+                ) {
+                    Ok(valid) => (idx, Some(valid)),
+                    Err(issues) => {
+                        let repair_prompt = diagram::diagram_repair_prompt(
+                            &item_owned,
+                            &raw,
+                            &issues,
+                            &aliases_owned,
+                        );
+                        let repaired =
+                            ask_model_within(&task_runner, &repair_prompt, DIAGRAM_REPAIR_WAIT)
+                                .await
+                                .ok()
+                                .and_then(|fixed| {
+                                    diagram::parse_diagram(
+                                        &fixed,
+                                        item_owned.kind,
+                                        &item_owned.title,
+                                        Some(&item_owned.question),
+                                        &aliases_owned,
+                                    )
+                                    .ok()
+                                });
+
+                        (idx, repaired)
+                    }
+                }
+            });
+        }
+
+        let mut built: Vec<(usize, ProjectDiagram)> = Vec::new();
+
+        while let Some(res) = jobs.join_next().await {
+            if let Ok((idx, Some(diag))) = res {
+                built.push((idx, diag));
+            }
+        }
+
+        built.sort_by_key(|(idx, _)| *idx);
+        dashboard.diagrams = built.into_iter().map(|(_, d)| d).collect();
+    }
+
+    shared.dashboards.keep(digest.clone(), dashboard.clone());
+
+    if let Ok(serialized) = serde_json::to_string(&dashboard) {
+        let (tx, rx) = oneshot::channel();
+
+        if shared
+            .jobs
+            .send(EngineRequest::PutModelReply {
+                digest: digest.clone(),
+                task: "project-dashboard",
+                body: serialized,
+                reply: tx,
+            })
+            .await
+            .is_ok()
+            && let Ok(Err(err)) = rx.await
+        {
+            eprintln!("cannot store project dashboard reply: {err}");
+        }
     }
 
     Json(ProjectDashboardResponse::Ready {
