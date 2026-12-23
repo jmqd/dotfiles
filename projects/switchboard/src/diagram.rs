@@ -930,8 +930,6 @@ pub fn parse_diagram_plan(
     #[serde(rename_all = "camelCase")]
     struct RawPlan {
         #[serde(default)]
-        complexity: Option<ComplexityTier>,
-        #[serde(default)]
         rationale: Option<String>,
         #[serde(default)]
         diagrams: Vec<RawItem>,
@@ -988,7 +986,7 @@ pub fn parse_diagram_plan(
         });
     }
 
-    let tier = raw.complexity.unwrap_or(complexity.tier);
+    let tier = complexity.tier;
     let rationale = raw
         .rationale
         .as_deref()

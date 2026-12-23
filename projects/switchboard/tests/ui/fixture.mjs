@@ -134,7 +134,12 @@ function tidyChangelog() {
 
 /** [id, title, worktree folder, entries]; the two rail sessions share a worktree. */
 const SESSIONS = [
-  [OPENED, "LEASE: Keep moved sessions held by their owner", "widgets-lease", leaseHeld()],
+  [
+    "ci-flakes",
+    "CI: Decide whether flaky integration tests are quarantined or retried automatically on the merge queue",
+    "widgets-ci",
+    ciFlakes(),
+  ],
   [
     "rail-rework",
     "UI: Rework the workspace rail so long session titles, PR chips, CI badges and overlap warnings stay readable at narrow widths",
@@ -147,14 +152,10 @@ const SESSIONS = [
     "widgets-rail",
     railFollowup(),
   ],
-  [
-    "ci-flakes",
-    "CI: Decide whether flaky integration tests are quarantined or retried automatically on the merge queue",
-    "widgets-ci",
-    ciFlakes(),
-  ],
   ["flake-bump", "Bump the flake inputs", "widgets", flakeBump()],
   ["tidy-changelog", "Tidy the changelog", "widgets", tidyChangelog()],
+  // Written last so its timestamp is newest and `lease-held` sorts as s1.
+  [OPENED, "LEASE: Keep moved sessions held by their owner", "widgets-lease", leaseHeld()],
 ];
 
 function checks(state, failing) {
@@ -191,18 +192,19 @@ function thread(n, path, line, body) {
   };
 }
 
-function pr(repo, n, title, { draft = false, ci, review = null, branch, threads = [], failing = [] }) {
+function pr(repo, n, title, { draft = false, ci, review = null, branch, base = "main", body = "", threads = [], failing = [] }) {
   return {
     __typename: "PullRequest",
     number: n,
     title,
+    bodyText: body,
     prState: "OPEN",
     isDraft: draft,
     url: `https://github.com/${repo}/pull/${n}`,
     createdAt: "2026-12-01T09:00:00Z",
     updatedAt: "2026-12-01T12:00:00Z",
     headRefName: branch,
-    baseRefName: "main",
+    baseRefName: base,
     reviewDecision: review,
     mergeStateStatus: ci === "FAILURE" ? "BLOCKED" : "CLEAN",
     repository: { nameWithOwner: repo },
@@ -218,13 +220,14 @@ function github() {
     ci: "FAILURE",
     review: "CHANGES_REQUESTED",
     branch: "widgets-lease",
+    body: "Resolves the race window where moving a git worktree causes `src/discover.rs` to observe ENOENT on the old owner sidecar and drop a live session from the dashboard. Updates `src/engine.rs` to keep Unknown liveness distinct from Live and adds lease recovery fixtures covering rename timing.",
     failing: ["integration (merge_group)", "clippy"],
     threads: [
       thread(12, "src/discover.rs", 291, "This still races the rename; take the lease after the move."),
       thread(12, "src/engine.rs", 2836, "Unknown should not count as live here."),
     ],
   });
-  const t13 = pr(REPO, 13, "Rework the workspace rail rows for narrow widths", { draft: true, ci: "PENDING", branch: "widgets-rail" });
+  const t13 = pr(REPO, 13, "Rework the workspace rail rows for narrow widths", { draft: true, ci: "PENDING", branch: "widgets-rail", base: "widgets-lease" });
   const t14 = pr(REPO, 14, "Place the hover card above the composer", { ci: "SUCCESS", review: "APPROVED", branch: "widgets-rail-cards" });
   const review = [
     pr("acme/gadgets", 21, "Stream gadget telemetry over a single multiplexed connection instead of one socket per gadget", {
@@ -295,6 +298,164 @@ function writeSession(root, [id, title, worktree, entries]) {
   writeFileSync(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
 }
 
+function modelReplies() {
+  return {
+    "project-compile": {
+      projects: [
+        {
+          title: "Lease Lock Recovery",
+          summary: "Fixes worktree move lease races so moved sessions stay held. PR #12 is open with failing CI, PR #13 stacks on it, and session s1 is waiting for approval.",
+          status: "needsYou",
+          nextStep: "Approve command in lease session and fix PR #12 CI",
+          sessions: ["s1", "s3"],
+          prs: ["p1", "p2"],
+        },
+        {
+          title: "Workspace Rail & Overlays",
+          summary: "Follow-up on hover card positioning with approved PR #14.",
+          status: "readyToShip",
+          nextStep: "Merge approved PR #14",
+          sessions: ["s4"],
+          prs: ["p3"],
+        },
+        {
+          title: "Merge Queue CI Flakes",
+          summary: "Deciding whether to quarantine or retry flaky integration tests.",
+          status: "needsYou",
+          nextStep: "Answer quarantine vs retry question",
+          sessions: ["s2"],
+          prs: [],
+        },
+        {
+          title: "Flake Input Bump",
+          summary: "Updated nixpkgs flake input cleanly.",
+          status: "likelyDone",
+          nextStep: "Close finished session",
+          sessions: ["s5"],
+          prs: [],
+        },
+      ],
+    },
+    "project-dashboard": {
+      overview:
+        "Fixes a race condition where moving a git worktree causes Switchboard's lease probe to lose track of live sessions.\n\nPR #12 updates `src/discover.rs` and `src/engine.rs` to re-probe owner sidecars after a rename; session `lease-held` is paused on a bash approval to rerun tests.",
+      nextAction: "Approve the pending test rerun in the lease session and fix the two failing CI checks on PR #12.",
+      statusPoints: [
+        "PR #12 open on `widgets-lease` with 2 unresolved review threads and failing CI (`clippy`, `integration`)",
+        "Session `lease-held` waiting on tool approval with 2 dirty files and 2 commits ahead",
+      ],
+      risksOrMissed: [
+        "Reviewer flagged that `Unknown` liveness should not count as live in `src/engine.rs:2836`",
+      ],
+    },
+    "project-diagram-plan": {
+      complexity: "high",
+      rationale: "Architecture maps the daemon modules & PRs, sequence pinpoints the rename race window, and state tracks lease recovery.",
+      diagrams: [
+        {
+          kind: "architecture",
+          title: "Lease Discovery Boundaries",
+          question: "Which modules, worktree files, and PRs participate in lease recovery?",
+          direction: "LR",
+          focus: "discover probe, engine liveness, PR #12, issue #7, and active session",
+          entities: ["s1", "p1", "o1"],
+        },
+        {
+          kind: "sequence",
+          title: "Worktree Rename Race",
+          question: "Why did moving a worktree drop a live session before PR #12?",
+          focus: "worktree rename vs lease probe vs owner sidecar",
+          entities: ["s1", "p1"],
+        },
+        {
+          kind: "state",
+          title: "Session Lease Lifecycle",
+          question: "How does a session recover from a moved worktree without falsely counting Unknown as live?",
+          focus: "held, rename race, re-probe, lost, and closed states",
+          entities: ["s1"],
+        },
+      ],
+    },
+    "project-diagram-architecture": {
+      title: "Lease Discovery Boundaries",
+      caption: "PR #12 patches discover.rs & engine.rs to resolve moved worktree sidecars",
+      spec: {
+        kind: "architecture",
+        direction: "LR",
+        groups: [
+          { id: "g-work", label: "Worktree & Tracking", tone: "neutral", members: ["issue7", "sess1"] },
+          { id: "g-daemon", label: "Switchboard Daemon", tone: "changed", members: ["discover", "engine", "store"] },
+          { id: "g-ship", label: "Delivery", tone: "warn", members: ["pr12"] },
+        ],
+        nodes: [
+          { id: "issue7", label: "Issue #7 Report", subtitle: "Moved sessions drop", kind: "event", status: "warn", note: "Original bug report for worktree moves", entity: "o1" },
+          { id: "sess1", label: "Lease Session", subtitle: "widgets-lease · waiting", kind: "session", status: "active", note: "Paused on bash tool approval for lease fixtures", entity: "s1" },
+          { id: "discover", label: "Lease Probe", subtitle: "src/discover.rs", kind: "module", status: "changed", note: "Acquires lease sidecar check after rename completes" },
+          { id: "engine", label: "Liveness Engine", subtitle: "src/engine.rs", kind: "service", status: "changed", note: "Keeps Unknown distinct from Live per review comment" },
+          { id: "store", label: "Turso Store", subtitle: "switchboard.db", kind: "store", status: "neutral", note: "Persists session facts and cached model replies" },
+          { id: "pr12", label: "PR #12 Fix Lease", subtitle: "CI failing · 2 threads", kind: "pr", status: "bad", note: "Failing clippy and integration (merge_group)", entity: "p1" },
+        ],
+        edges: [
+          { from: "issue7", to: "sess1", label: "reproduces", style: "dashed", tone: "warn" },
+          { from: "sess1", to: "discover", label: "edits", style: "solid", tone: "accent" },
+          { from: "discover", to: "engine", label: "liveness state", style: "emphasis", tone: "accent" },
+          { from: "engine", to: "store", label: "snapshots", style: "solid", tone: "neutral" },
+          { from: "engine", to: "pr12", label: "ships in", style: "solid", tone: "bad" },
+        ],
+      },
+    },
+    "project-diagram-sequence": {
+      title: "Worktree Rename Race",
+      caption: "Re-probing after rename closes the ENOENT race window",
+      spec: {
+        kind: "sequence",
+        participants: [
+          { id: "wt", label: "Worktree", subtitle: "widgets-lease", kind: "file", status: "active", entity: "s1" },
+          { id: "probe", label: "Lease Probe", subtitle: "src/discover.rs", kind: "module", status: "changed" },
+          { id: "omp", label: "omp Lease", subtitle: "session-owners", kind: "external", status: "neutral" },
+          { id: "eng", label: "Engine", subtitle: "src/engine.rs", kind: "service", status: "changed", entity: "p1" },
+        ],
+        steps: [
+          { from: "wt", to: "wt", label: "rename worktree directory", kind: "self", tone: "warn", note: "Directory moves while session keeps PID" },
+          { from: "probe", to: "wt", label: "read sidecar at old path", kind: "sync", tone: "bad", note: "Old path raced rename" },
+          { from: "wt", to: "probe", label: "ENOENT", kind: "reply", tone: "bad" },
+          { from: "probe", to: "omp", label: "query live lease by session id", kind: "sync", tone: "accent", note: "PR #12 resolves by canonical session ID" },
+          { from: "omp", to: "probe", label: "held (owner pid alive)", kind: "reply", tone: "ok" },
+          { from: "probe", to: "eng", label: "report Live on new path", kind: "async", tone: "ok" },
+        ],
+        phases: [
+          { label: "Race window (pre-fix)", fromStep: 1, toStep: 3, kind: "critical" },
+          { label: "PR #12 recovery", fromStep: 4, toStep: 6, kind: "alt" },
+        ],
+        notes: [
+          { over: ["probe", "omp"], afterStep: 3, text: "Take the lease check after rename resolves to avoid dropping live sessions", tone: "warn" },
+        ],
+      },
+    },
+    "project-diagram-state": {
+      title: "Session Lease Lifecycle",
+      caption: "Explicit Unknown state prevents misclassifying probe failures as live",
+      spec: {
+        kind: "state",
+        states: [
+          { id: "held", label: "Live (Held)", subtitle: "owner pid verified", kind: "initial", status: "ok", entity: "s1" },
+          { id: "moved", label: "Re-probing", subtitle: "path changed", kind: "normal", status: "active", note: "Queries omp lease by session id" },
+          { id: "unknown", label: "Unknown", subtitle: "probe failed", kind: "error", status: "warn", note: "Never promoted to Live" },
+          { id: "closed", label: "Not Live", subtitle: "lease released", kind: "terminal", status: "done" },
+        ],
+        transitions: [
+          { from: "held", to: "held", label: "heartbeat", style: "normal" },
+          { from: "held", to: "moved", label: "worktree moved", style: "normal" },
+          { from: "moved", to: "held", label: "lease found", style: "recovery" },
+          { from: "moved", to: "unknown", label: "probe error", style: "error" },
+          { from: "unknown", to: "held", label: "next poll ok", style: "recovery" },
+          { from: "held", to: "closed", label: "session exit", style: "normal" },
+        ],
+      },
+    },
+  };
+}
+
 export function writeWorld(root) {
   for (const dir of ["agent/sessions/-widgets", "archive", "home", "bin", ...WORKTREES.map((w) => `proj/${w}`)]) {
     mkdirSync(join(root, dir), { recursive: true });
@@ -302,7 +463,18 @@ export function writeWorld(root) {
   for (const session of SESSIONS) writeSession(root, session);
   writeFileSync(join(root, "lease.json"), JSON.stringify({ held: HELD, unknown: [] }));
   writeFileSync(join(root, "gh.json"), JSON.stringify(github()));
-  program(root, "omp", `case "$*" in\n*lease*) exec cat '${join(root, "lease.json")}' ;;\nesac\nexit 3\n`);
+  const replies = modelReplies();
+  for (const [task, payload] of Object.entries(replies)) {
+    writeFileSync(join(root, `model-${task}.json`), JSON.stringify(payload));
+  }
+  const ompCases = Object.keys(replies)
+    .map((task) => `*'Task: ${task}'*) exec cat '${join(root, `model-${task}.json`)}' ;;`)
+    .join("\n");
+  program(
+    root,
+    "omp",
+    `case "$*" in\n*lease*) exec cat '${join(root, "lease.json")}' ;;\nesac\nprompt=$(cat)\ncase "$prompt" in\n${ompCases}\n*) printf '{}\\n' ;;\nesac\n`,
+  );
   program(root, "gh", `case "$*" in\n*graphql*) exec cat '${join(root, "gh.json")}' ;;\nesac\nexit 1\n`);
   program(root, "git", gitStub(root));
   // Everything else the daemon may run fails, so the page shows what it

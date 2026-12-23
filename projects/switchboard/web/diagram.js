@@ -28,32 +28,40 @@ const NODE_KIND_BADGE = {
 const DIAGRAM_MARGIN = 28;
 
 /** Estimates rendered pixel width of `text` at `fontPx` without a DOM. */
-function measureDiagramText(text, fontPx = 12.5, bold = false) {
+function measureDiagramText(text, fontPx = 12.5, bold = false, mono = false) {
   const str = String(text ?? "");
+  if (mono) {
+    let units = 0;
+    for (const ch of str) {
+      const cp = ch.codePointAt(0) ?? 0;
+      units += cp > 0x2e80 ? 1.05 : 0.63;
+    }
+    return units * fontPx * (bold ? 1.04 : 1.0);
+  }
   let units = 0;
   for (const ch of str) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp > 0x2e80) units += 1.0;
-    else if ("ilI1tfjr.,:;|!'`".includes(ch)) units += 0.34;
-    else if ("sczvxky-/()[] ".includes(ch)) units += 0.48;
+    else if ("ilI1tfjr.,:;|!'`".includes(ch)) units += 0.36;
+    else if ("sczvxky-/()[] ".includes(ch)) units += 0.5;
     else if ("mwMWGOQDHNU@%#".includes(ch)) units += 0.78;
-    else units += 0.57;
+    else units += 0.58;
   }
   return units * fontPx * (bold ? 1.06 : 1.0);
 }
 
 /** Word-wraps `text` into at most `maxLines` lines fitting within `maxWidthPx`. */
-function wrapDiagramLines(text, maxWidthPx, fontPx = 12.5, bold = false, maxLines = 2) {
+function wrapDiagramLines(text, maxWidthPx, fontPx = 12.5, bold = false, maxLines = 2, mono = false) {
   const clean = String(text ?? "").replace(/\s+/g, " ").trim();
   if (!clean) return [];
-  if (measureDiagramText(clean, fontPx, bold) <= maxWidthPx || maxLines <= 1) {
-    return [truncateDiagramText(clean, maxWidthPx, fontPx, bold)];
+  if (measureDiagramText(clean, fontPx, bold, mono) <= maxWidthPx || maxLines <= 1) {
+    return [truncateDiagramText(clean, maxWidthPx, fontPx, bold, mono)];
   }
 
   // Split on spaces, and allow breaking long path tokens after `/` or `-`.
   const tokens = [];
   for (const word of clean.split(" ")) {
-    if (measureDiagramText(word, fontPx, bold) <= maxWidthPx) {
+    if (measureDiagramText(word, fontPx, bold, mono) <= maxWidthPx) {
       tokens.push({ text: word, join: " " });
       continue;
     }
@@ -72,30 +80,30 @@ function wrapDiagramLines(text, maxWidthPx, fontPx = 12.5, bold = false, maxLine
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     const candidate = current ? `${current}${tok.join}${tok.text}` : tok.text;
-    if (!current || measureDiagramText(candidate, fontPx, bold) <= maxWidthPx) {
+    if (!current || measureDiagramText(candidate, fontPx, bold, mono) <= maxWidthPx) {
       current = candidate;
       continue;
     }
     if (lines.length + 1 >= maxLines) {
       const rest = [current, ...tokens.slice(i).map((t) => `${t.join}${t.text}`)].join("").trim();
-      lines.push(truncateDiagramText(rest, maxWidthPx, fontPx, bold));
+      lines.push(truncateDiagramText(rest, maxWidthPx, fontPx, bold, mono));
       return lines;
     }
     lines.push(current.trim());
     current = tok.text;
   }
-  if (current) lines.push(truncateDiagramText(current.trim(), maxWidthPx, fontPx, bold));
+  if (current) lines.push(truncateDiagramText(current.trim(), maxWidthPx, fontPx, bold, mono));
   return lines;
 }
 
-function truncateDiagramText(text, maxWidthPx, fontPx, bold) {
-  if (measureDiagramText(text, fontPx, bold) <= maxWidthPx) return text;
+function truncateDiagramText(text, maxWidthPx, fontPx, bold, mono = false) {
+  if (measureDiagramText(text, fontPx, bold, mono) <= maxWidthPx) return text;
   const chars = Array.from(text);
-  const ellipsisW = measureDiagramText("…", fontPx, bold);
+  const ellipsisW = measureDiagramText("…", fontPx, bold, mono);
   let out = "";
   for (const ch of chars) {
     const next = out + ch;
-    if (measureDiagramText(next, fontPx, bold) + ellipsisW > maxWidthPx) break;
+    if (measureDiagramText(next, fontPx, bold, mono) + ellipsisW > maxWidthPx) break;
     out = next;
   }
   return `${out.trimEnd() || chars[0] || ""}…`;
@@ -171,16 +179,16 @@ function resolveLabelCollisions(labelBoxes, obstacleRects) {
 function measureGraphNode(node) {
   const isDecision = node.kind === "decision";
   const badge = NODE_KIND_BADGE[node.kind] ?? "NODE";
-  const maxInnerW = isDecision ? 166 : 186;
-  const titleLines = wrapDiagramLines(node.label, maxInnerW, 12.5, true, 2);
-  const subLines = node.subtitle ? wrapDiagramLines(node.subtitle, maxInnerW, 10.5, false, 2) : [];
+  const maxInnerW = isDecision ? 168 : 192;
+  const titleLines = wrapDiagramLines(node.label, maxInnerW, 12.5, true, 2, false);
+  const subLines = node.subtitle ? wrapDiagramLines(node.subtitle, maxInnerW, 10.5, false, 2, true) : [];
 
-  const titleW = titleLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 12.5, true)), 0);
-  const subW = subLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 10.5, false)), 0);
-  const topMetaW = measureDiagramText(badge, 9.5, true) + (node.entityUri ? 44 : 26);
+  const titleW = titleLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 12.5, true, false)), 0);
+  const subW = subLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 10.5, false, true)), 0);
+  const topMetaW = measureDiagramText(badge, 9.5, true, false) + (node.entityUri ? 44 : 26);
 
   const padX = isDecision ? 26 : 16;
-  const w = Math.max(152, Math.min(244, Math.ceil(Math.max(titleW, subW, topMetaW) + padX * 2 + 8)));
+  const w = Math.max(156, Math.min(252, Math.ceil(Math.max(titleW, subW, topMetaW) + padX * 2 + 8)));
   const topH = 18;
   const titleH = Math.max(1, titleLines.length) * 16;
   const subH = subLines.length > 0 ? 4 + subLines.length * 13.5 : 0;
@@ -556,21 +564,67 @@ function layoutGraphDiagram(spec) {
       mainCursor += rMain + (rankGapAfter[r] ?? 100);
     }
   } else {
-    // Mode B: Multi-rank swimlane tracks. Every group owns a strictly disjoint
-    // perpendicular band, so nested/multi-layer container boxes never overlap.
-    const tracks = rawGroups.map((g) => ({
-      group: g,
-      nodes: g.members.map((id) => nodeById.get(id).node),
-    }));
+    // Mode B: Multi-rank swimlanes with disjoint-interval packing. Groups whose
+    // [minRank, maxRank] spans do not intersect share the same horizontal/vertical
+    // lane (avoiding wasted diagonal staircases) while strictly preserving zero
+    // node or group overlap.
+    const rawTracks = rawGroups.map((g, order) => {
+      const members = g.members.map((id) => nodeById.get(id).node);
+      const minR = Math.min(...members.map((n) => n.rank));
+      const maxR = Math.max(...members.map((n) => n.rank));
+      return { group: g, nodes: members, minR, maxR, order };
+    });
     const ungrouped = nodes.filter((n) => !n.groupId);
     if (ungrouped.length > 0) {
-      tracks.push({ group: null, nodes: ungrouped });
+      rawTracks.push({
+        group: null,
+        nodes: ungrouped,
+        minR: Math.min(...ungrouped.map((n) => n.rank)),
+        maxR: Math.max(...ungrouped.map((n) => n.rank)),
+        order: rawTracks.length,
+      });
     }
 
-    // Main-axis rank spans shared across all tracks.
+    // Pack non-overlapping rank intervals onto shared lanes cleanly.
+    const sortedTracks = [...rawTracks].sort((a, b) => a.minR - b.minR || a.order - b.order);
+    const lanes = [];
+    for (const track of sortedTracks) {
+      let targetLane = lanes.find((lane) =>
+        lane.items.every((other) => track.maxR < other.minR || track.minR > other.maxR),
+      );
+      if (!targetLane) {
+        targetLane = { items: [] };
+        lanes.push(targetLane);
+      }
+      targetLane.items.push(track);
+    }
+
+    // Guarantee enough main-axis room between consecutive groups sharing a lane
+    // (two GROUP_PADs plus clear breathing space and TB group header if needed).
+    const minInterGroupGap = isLR ? 2 * GROUP_PAD + 44 : 2 * GROUP_PAD + GROUP_HEAD + 36;
+    for (const lane of lanes) {
+      lane.items.sort((a, b) => a.minR - b.minR);
+      for (let i = 0; i + 1 < lane.items.length; i += 1) {
+        const boundaryRank = lane.items[i].maxR;
+        if (boundaryRank < rankCount - 1) {
+          rankGapAfter[boundaryRank] = Math.max(rankGapAfter[boundaryRank] ?? 104, minInterGroupGap);
+        }
+      }
+    }
+
+    // Main-axis rank spans shared across all lanes, widened when a single-rank
+    // group's title label is wider than its member nodes.
     const rankMainSize = Array(rankCount).fill(0);
     for (const n of nodes) {
       rankMainSize[n.rank] = Math.max(rankMainSize[n.rank], isLR ? n.w : n.h);
+    }
+    if (isLR) {
+      for (const track of rawTracks) {
+        if (track.group && track.minR === track.maxR) {
+          const minLabelW = measureDiagramText(track.group.label, 11, true) + 20;
+          rankMainSize[track.minR] = Math.max(rankMainSize[track.minR], minLabelW);
+        }
+      }
     }
     const rankStart = Array(rankCount).fill(0);
     let mainCursor = 0;
@@ -580,81 +634,91 @@ function layoutGraphDiagram(spec) {
     }
 
     let crossCursor = 0;
-    for (const track of tracks) {
-      const byRank = Array.from({ length: rankCount }, () => []);
-      for (const n of track.nodes) byRank[n.rank].push(n);
+    for (const lane of lanes) {
+      const trackMetrics = lane.items.map((track) => {
+        const byRank = Array.from({ length: rankCount }, () => []);
+        for (const n of track.nodes) byRank[n.rank].push(n);
+        let maxCellCross = 0;
+        for (let r = 0; r < rankCount; r += 1) {
+          const cell = byRank[r];
+          if (cell.length === 0) continue;
+          const span =
+            cell.reduce((sum, n) => sum + (isLR ? n.h : n.w), 0) +
+            Math.max(0, cell.length - 1) * NODE_GAP;
+          maxCellCross = Math.max(maxCellCross, span);
+        }
+        const trackPadHead = track.group ? (isLR ? GROUP_HEAD : 0) : 0;
+        const trackPadCross = track.group ? 2 * GROUP_PAD : 0;
+        const labelMinCross =
+          track.group && !isLR ? measureDiagramText(track.group.label, 11, true) + 32 : 0;
+        const trackCross = Math.max(maxCellCross, labelMinCross) + trackPadCross + trackPadHead;
+        return { track, byRank, trackPadHead, trackPadCross, trackCross };
+      });
 
-      let maxCellCross = 0;
-      for (let r = 0; r < rankCount; r += 1) {
-        const cell = byRank[r];
-        if (cell.length === 0) continue;
-        const span =
-          cell.reduce((sum, n) => sum + (isLR ? n.h : n.w), 0) +
-          Math.max(0, cell.length - 1) * NODE_GAP;
-        maxCellCross = Math.max(maxCellCross, span);
-      }
+      const laneCross = Math.max(...trackMetrics.map((m) => m.trackCross));
 
-      const trackPadHead = track.group ? (isLR ? GROUP_HEAD : 0) : 0;
-      const trackPadCross = track.group ? 2 * GROUP_PAD : 0;
-      const labelMinCross =
-        track.group && !isLR ? measureDiagramText(track.group.label, 11, true) + 32 : 0;
-      const trackCross = Math.max(maxCellCross, labelMinCross) + trackPadCross + trackPadHead;
+      for (const m of trackMetrics) {
+        const { track, byRank, trackPadHead, trackPadCross, trackCross } = m;
+        const itemCrossStart = crossCursor + (laneCross - trackCross) / 2;
+        let minMain = Infinity;
+        let maxMain = -Infinity;
 
-      let minMain = Infinity;
-      let maxMain = -Infinity;
-      for (let r = 0; r < rankCount; r += 1) {
-        const cell = byRank[r];
-        if (cell.length === 0) continue;
-        const span =
-          cell.reduce((sum, n) => sum + (isLR ? n.h : n.w), 0) +
-          Math.max(0, cell.length - 1) * NODE_GAP;
-        const innerStart = crossCursor + (track.group ? GROUP_PAD + trackPadHead : 0);
-        const innerAvail = trackCross - trackPadCross - trackPadHead;
-        let c = innerStart + (innerAvail - span) / 2;
-        for (const n of cell) {
+        for (let r = 0; r < rankCount; r += 1) {
+          const cell = byRank[r];
+          if (cell.length === 0) continue;
+          const span =
+            cell.reduce((sum, n) => sum + (isLR ? n.h : n.w), 0) +
+            Math.max(0, cell.length - 1) * NODE_GAP;
+          const innerStart = itemCrossStart + (track.group ? GROUP_PAD + trackPadHead : 0);
+          const innerAvail = trackCross - trackPadCross - trackPadHead;
+          let c = innerStart + (innerAvail - span) / 2;
+          for (const n of cell) {
+            if (isLR) {
+              n.x = rankStart[r] + (rankMainSize[r] - n.w) / 2;
+              n.y = c;
+              minMain = Math.min(minMain, n.x);
+              maxMain = Math.max(maxMain, n.x + n.w);
+              c += n.h + NODE_GAP;
+            } else {
+              n.x = c;
+              n.y = rankStart[r] + (rankMainSize[r] - n.h) / 2;
+              minMain = Math.min(minMain, n.y);
+              maxMain = Math.max(maxMain, n.y + n.h);
+              c += n.w + NODE_GAP;
+            }
+          }
+        }
+
+        if (track.group && minMain < Infinity) {
           if (isLR) {
-            n.x = rankStart[r] + (rankMainSize[r] - n.w) / 2;
-            n.y = c;
-            minMain = Math.min(minMain, n.x);
-            maxMain = Math.max(maxMain, n.x + n.w);
-            c += n.h + NODE_GAP;
+            const boxX = rankStart[track.minR] - GROUP_PAD;
+            const boxRight = rankStart[track.maxR] + rankMainSize[track.maxR] + GROUP_PAD;
+            placedGroups.push({
+              id: track.group.id,
+              label: track.group.label,
+              tone: track.group.tone,
+              x: boxX,
+              y: itemCrossStart,
+              w: boxRight - boxX,
+              h: trackCross,
+            });
           } else {
-            n.x = c;
-            n.y = rankStart[r] + (rankMainSize[r] - n.h) / 2;
-            minMain = Math.min(minMain, n.y);
-            maxMain = Math.max(maxMain, n.y + n.h);
-            c += n.w + NODE_GAP;
+            const boxY = rankStart[track.minR] - GROUP_PAD - GROUP_HEAD;
+            const boxBottom = rankStart[track.maxR] + rankMainSize[track.maxR] + GROUP_PAD;
+            placedGroups.push({
+              id: track.group.id,
+              label: track.group.label,
+              tone: track.group.tone,
+              x: itemCrossStart,
+              y: boxY,
+              w: trackCross,
+              h: boxBottom - boxY,
+            });
           }
         }
       }
 
-      if (track.group && minMain < Infinity) {
-        if (isLR) {
-          const minW = measureDiagramText(track.group.label, 11, true) + 36;
-          const boxW = Math.max(maxMain - minMain + 2 * GROUP_PAD, minW);
-          placedGroups.push({
-            id: track.group.id,
-            label: track.group.label,
-            tone: track.group.tone,
-            x: minMain - GROUP_PAD,
-            y: crossCursor,
-            w: boxW,
-            h: trackCross,
-          });
-        } else {
-          placedGroups.push({
-            id: track.group.id,
-            label: track.group.label,
-            tone: track.group.tone,
-            x: crossCursor,
-            y: minMain - GROUP_PAD - GROUP_HEAD,
-            w: trackCross,
-            h: maxMain - minMain + 2 * GROUP_PAD + GROUP_HEAD,
-          });
-        }
-      }
-
-      crossCursor += trackCross + GROUP_GAP;
+      crossCursor += laneCross + GROUP_GAP;
     }
   }
 
@@ -962,14 +1026,14 @@ function layoutSequenceDiagram(spec) {
   const rawParticipants = spec.participants ?? [];
   const participants = rawParticipants.map((p, index) => {
     const badge = NODE_KIND_BADGE[p.kind] ?? "ACTOR";
-    const titleLines = wrapDiagramLines(p.label, 154, 12.5, true, 2);
-    const subLines = p.subtitle ? wrapDiagramLines(p.subtitle, 158, 10.5, false, 1) : [];
+    const titleLines = wrapDiagramLines(p.label, 160, 12.5, true, 2, false);
+    const subLines = p.subtitle ? wrapDiagramLines(p.subtitle, 164, 10.5, false, 1, true) : [];
     const textW = Math.max(
-      titleLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 12.5, true)), 0),
-      subLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 10.5, false)), 0),
-      measureDiagramText(badge, 9.5, true) + (p.entityUri ? 38 : 22),
+      titleLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 12.5, true, false)), 0),
+      subLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 10.5, false, true)), 0),
+      measureDiagramText(badge, 9.5, true, false) + (p.entityUri ? 38 : 22),
     );
-    const w = Math.max(134, Math.min(198, Math.ceil(textW + 30)));
+    const w = Math.max(140, Math.min(208, Math.ceil(textW + 30)));
     const h = Math.max(48, 10 + 16 + titleLines.length * 15 + (subLines.length ? 15 : 0) + 8);
     return {
       id: p.id,
@@ -1192,7 +1256,7 @@ function layoutSequenceDiagram(spec) {
     const bottom = (stepBottomY.get(s2) ?? top + 40) + 8;
     const tagPrefix = ph.kind && ph.kind !== "phase" ? `${ph.kind}: ` : "";
     const tagText = `${tagPrefix}${ph.label}`;
-    const tagW = Math.ceil(measureDiagramText(tagText, 10.5, true) + 18);
+    const tagW = Math.ceil(measureDiagramText(tagText, 10.5, true) + 16);
     return {
       index: idx,
       label: ph.label,
@@ -1232,13 +1296,13 @@ function layoutSequenceDiagram(spec) {
  */
 function layoutStateDiagram(spec) {
   const states = (spec.states ?? []).map((st, order) => {
-    const titleLines = wrapDiagramLines(st.label, 168, 12.5, true, 2);
-    const subLines = st.subtitle ? wrapDiagramLines(st.subtitle, 174, 10.5, false, 2) : [];
+    const titleLines = wrapDiagramLines(st.label, 170, 12.5, true, 2, false);
+    const subLines = st.subtitle ? wrapDiagramLines(st.subtitle, 176, 10.5, false, 2, true) : [];
     const textW = Math.max(
-      titleLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 12.5, true)), 0),
-      subLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 10.5, false)), 0),
+      titleLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 12.5, true, false)), 0),
+      subLines.reduce((m, l) => Math.max(m, measureDiagramText(l, 10.5, false, true)), 0),
     );
-    const w = Math.max(138, Math.min(220, Math.ceil(textW + 40 + (st.entityUri ? 16 : 0))));
+    const w = Math.max(144, Math.min(228, Math.ceil(textW + 42 + (st.entityUri ? 16 : 0))));
     const h = Math.max(52, Math.ceil(14 + titleLines.length * 16 + (subLines.length ? 4 + subLines.length * 13.5 : 0) + 14));
     return {
       id: st.id,

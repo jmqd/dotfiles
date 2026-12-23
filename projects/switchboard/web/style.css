@@ -2590,11 +2590,14 @@ button.grey-pill:focus-visible,
   gap: 8px;
   min-width: 0;
 }
-.project-diagram-head h3 {
+.project-diagram-head h3,
+.detail-section .project-diagram-head h3 {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 650;
   letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--fg);
 }
 .dg-kind-pill {
   display: inline-flex;
