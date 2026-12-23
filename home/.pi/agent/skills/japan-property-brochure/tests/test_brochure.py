@@ -24,6 +24,7 @@ import draft  # noqa: E402
 import imagesize  # noqa: E402
 import ingest  # noqa: E402
 import maps  # noqa: E402
+import net  # noqa: E402
 import photos  # noqa: E402
 import render  # noqa: E402
 from net import Disallowed, FetchFailed  # noqa: E402
@@ -369,6 +370,73 @@ class AskingRobotsTxtBeforeReadingTheListing(FolderCase):
 
     def test_a_page_on_another_host_is_not_covered_by_the_robots_txt_on_file(self) -> None:
         self.assertEqual(self.verdicts(404, "", "https://other.example/listing/1")[0], 1)
+
+    def test_non_http_and_scheme_mismatch_urls_are_refused(self) -> None:
+        self.assertEqual(self.verdicts(404, "", "file://portal.example/etc/passwd")[0], 1)
+        self.assertEqual(self.verdicts(404, "", "http://portal.example/chukoikkodate/tokyo/nc_20645338/")[0], 1)
+        self.assertEqual(self.verdicts(404, "", "javascript://portal.example/%0aalert(1)")[0], 1)
+        write_json(self.folder.robots, {"origin": "https://portal.example", "status": 404, "text": ""})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["allowed", "--", str(self.folder.path), LISTING_URL, "-not-an-option"])
+        self.assertEqual(code, 1)
+        self.assertEqual([line.split(" ")[0] for line in out.getvalue().splitlines()], ["allow", "DISALLOW"])
+
+
+class SecurityHardening(FolderCase):
+    def setUp(self) -> None:
+        super().setUp()
+        write_json(self.folder.listing, {"url": LISTING_URL, "pairs": [{"label": "価格", "value": "4億8800万円"}], "photos": []})
+        ok = {"status": "ok", "width": 1000, "height": 750, "category": "", "errors": []}
+        write_json(self.folder.photos, {"photos": [dict(ok, id="p001", file="photos/p001.jpg"), dict(ok, id="p002", file="photos/p002.jpg")]})
+
+    def test_style_footer_cannot_break_out_of_style_tag_or_css_string(self) -> None:
+        data = content(short_name='House </style><script>alert(1)</script>\r\f"x')
+        write_json(self.folder.content, data)
+        html_doc = render.render(render.check(self.folder))
+        self.assertEqual(html_doc.lower().count("</style>"), 1)
+        self.assertNotIn("<script>", html_doc)
+        style_block = html_doc.split("<style>", 1)[1].split("</style>", 1)[0]
+        self.assertNotIn("\r", style_block)
+        self.assertNotIn("\f", style_block)
+        self.assertNotIn("<", style_block)
+
+    def test_non_http_source_url_is_rejected(self) -> None:
+        data = content()
+        data["source"]["url"] = "javascript:alert(1)"
+        write_json(self.folder.content, data)
+        with self.assertRaisesRegex(BrochureError, "http:// or https://"):
+            render.check(self.folder)
+
+    def test_fetcher_rejects_non_http_and_non_public_targets_and_redirects(self) -> None:
+        import urllib.request
+
+        for bad in (
+            "file:///etc/passwd",
+            "ftp://example.com/a.jpg",
+            "data:text/plain,hi",
+            "http://127.0.0.1:8788/api/graph",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.91:8123/",
+            "http://100.125.227.125/omp/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost/test",
+            "https://jordans-macbook-pro-1.taild6d9b.ts.net/omp/",
+        ):
+            with self.subTest(bad):
+                with self.assertRaises(Disallowed):
+                    net.validate_public_http_url(bad)
+
+        fetcher = net.Fetcher(delay_seconds=0)
+        handler_types = tuple(type(h) for h in fetcher._opener.handlers)
+        for forbidden in (urllib.request.FileHandler, urllib.request.FTPHandler, urllib.request.DataHandler):
+            self.assertNotIn(forbidden, handler_types)
+        redirect_handler = next(h for h in fetcher._opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler))
+        req = urllib.request.Request("https://93.184.216.34/photo.jpg")
+        for target in ("http://127.0.0.1:8788/", "file:///etc/passwd"):
+            with self.assertRaises(Disallowed):
+                redirect_handler.redirect_request(req, None, 302, "Found", {}, target)
 
 
 class PlacingTheMapOnTheGround(unittest.TestCase):

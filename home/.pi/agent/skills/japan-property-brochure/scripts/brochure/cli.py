@@ -148,9 +148,13 @@ def _cmd_allowed(args: argparse.Namespace) -> int:
     folder = _folder(args)
     saved = folder.require(folder.robots, "the capture step saves the listing site's robots.txt there before it reads the listing")
     state, detail = robots_state(int(saved["status"]), saved.get("text") or "")
+    saved_origin = urlsplit(saved["origin"])
     refused = 0
     for url in args.urls:
-        if urlsplit(url).netloc != urlsplit(saved["origin"]).netloc:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            reason = "only http:// and https:// URLs are allowed"
+        elif (parts.scheme, parts.netloc) != (saved_origin.scheme, saved_origin.netloc):
             reason = "the robots.txt on file is for %s" % saved["origin"]
         elif state == "closed":
             reason = detail

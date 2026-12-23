@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import unicodedata
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from store import BrochureError, Folder, read_json
 
@@ -93,7 +94,21 @@ def _e(value: Any) -> str:
 
 
 def _css_string(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\f", " ")
+        .replace("<", "\\3c ")
+    )
+
+
+def _is_http_url(value: Any) -> bool:
+    if not isinstance(value, str) or any(ch.isspace() or ord(ch) < 0x20 for ch in value):
+        return False
+    parts = urlsplit(value)
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 def _strings(node: Any, path: str = "") -> Iterator[Tuple[str, str]]:
@@ -153,6 +168,8 @@ def check(folder: Folder) -> Checked:
     for key in ("site", "url", "translated_on"):
         if not source.get(key):
             errors.append("'source.%s' is required" % key)
+    if source.get("url") and not _is_http_url(source["url"]):
+        errors.append("'source.url' must be an http:// or https:// URL")
     facts = content.get("key_facts")
     if not isinstance(facts, list) or not 3 <= len(facts) <= 9:
         errors.append("'key_facts' needs 3 to 9 entries of {label, value, note}")
@@ -381,9 +398,11 @@ def render(checked: Checked) -> str:
     if source.get("next_update"):
         dates.append("Next scheduled update: %s." % source["next_update"])
     dates.append("Translated %s from the Japanese listing; photos, plans and listing text are the listing's own." % source["translated_on"])
+    source_url = source["url"]
+    source_link = '<a href="%s">%s</a>' % (_e(source_url), _e(source_url)) if _is_http_url(source_url) else _e(source_url)
     cover = (
         '<header class="cover"><p class="eyebrow">%s</p><h1>%s</h1>%s%s%s<div class="facts">%s</div>%s'
-        '<p class="source">Source: <a href="%s">%s</a><br>%s</p></header>'
+        '<p class="source">Source: %s<br>%s</p></header>'
     ) % (
         _e(content["eyebrow"]),
         _e(content["title"]),
@@ -392,8 +411,7 @@ def render(checked: Checked) -> str:
         hero,
         facts,
         "<p>%s</p>" % _e(content["summary"]) if content.get("summary") else "",
-        _e(source["url"]),
-        _e(source["url"]),
+        source_link,
         _e(" ".join(dates)),
     )
     body = "".join(_section(checked, s) for s in content["sections"])
