@@ -290,9 +290,8 @@ console errors.
 | Detectors miss an unusual setup | Medium | `unknown` as its own standing |
 | Model cost grows | Low | One call for each new diff, only when a page opens |
 
-The working tree holds uncommitted prompt edits in `llm.rs`, `diagram.rs`,
-`engine.rs` and eight other Switchboard files, apparently from an idle
-session. Land those before stage 1.
+Another session was rewording Switchboard's prompts and messages while this
+was written, across most files in `src/`. Let it finish before stage 1.
 
 Undo: stages 1 to 3 add files and read-only views, so a revert removes them.
 Stage 4 adds fields to stored override records, which must stay optional so
