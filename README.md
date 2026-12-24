@@ -411,129 +411,129 @@ before the extension loaded need a reload. For `file://` pages, enable
 
 ## Switchboard
 
-[`projects/switchboard`](projects/switchboard) serves a local page at
-<http://switchboard.localhost:8788> that lists every open omp session with
-the pull requests, issues, commits, and Slack threads it touches. Chrome and
-Firefox resolve `*.localhost` to loopback without setup. The design is in
-[`plans/switchboard.md`](plans/switchboard.md).
+[`projects/switchboard`](projects/switchboard) serves a local web interface at
+<http://switchboard.localhost:8788> for open coding-agent sessions and the
+pull requests, issues, commits, worktrees, and Slack threads they touch.
+Chrome and Firefox resolve `*.localhost` to loopback without extra setup.
+See [`plans/switchboard.md`](plans/switchboard.md) for the design.
 
-A session is open when a running omp holds its ownership lease
-(`omp session lease`). The daemon reads session transcripts under
-`~/.omp/agent/sessions` and never writes there. It grades each link by its
-evidence: `created` (`gh pr create`), `branch` (the pull request of the
-branch checked out in the session's directory), `acted` (`gh pr merge`, a
-comment), `pasted` (a URL you typed), `viewed` (`gh pr view`, `pr://`), or
-`mentioned` (the URL only appears in output). `acted` records the attempt: a
-merge that GitHub refused still counts. It looks up titles and states with
-`gh` for links graded `viewed` or stronger.
+An omp session is open while a running omp process holds its ownership lease
+(`omp session lease`). The daemon reads transcripts under
+`~/.omp/agent/sessions` (as well as Claude Code, Antigravity, Gemini, and
+Codex transcripts) without modifying them. It grades each link to an external
+object by evidence strength: `created` (`gh pr create`), `branch` (the pull
+request for the checked-out branch), `acted` (`gh pr merge`, a comment, or a
+review), `pasted` (a URL typed in a user message), `viewed` (`gh pr view`,
+`pr://`), or `mentioned` (a URL appearing only in output). `acted` records
+the attempt, even if GitHub rejected it. The daemon queries `gh` for titles
+and status on links graded `viewed` or stronger.
 
-The page has a rail on the left and a workspace of one or two slots beside
-it. The rail lists what needs you, overlaps between sessions, the
-workstreams sessions fall into, and the open sessions; a slot shows a
-session's conversation and details, or an object. `Board` lays the
-workstreams out as cards and `Topology` draws sessions and objects as a
-graph. Keys are modal, in the manner of vi: `?` lists them, `SPC` opens the
-leader menu, and `services.switchboard.keymap` picks `hjkl` or `ijkl`. Two
-sessions are related when they link the same object, work on the same
-non-trunk branch, wrote at least three of the same files making up 30% of the
-smaller session's writes, or one continues the other. Housekeeping files such
-as `README.md`, `flake.nix`, and lock files do not count. Sessions closed
-within the last 7 days load in a fold-down below the open ones.
+The interface provides a Home search view, a Projects overview with
+per-project dashboards, a Workspace view, and a Graph view. Workspace pairs
+a left sidebar (`Inbox`, `Sessions`, `PRs`, `Reviews`, and `Objects`) with
+one or two detail slots showing a session's conversation, details, or
+review queue, or an object's metadata. Navigation uses Vi-style modal keys:
+`?` lists bindings, `SPC` opens the leader menu, and
+`services.switchboard.keymap` selects `hjkl` or `ijkl`. Two sessions are
+related when they link the same object, share a non-trunk branch, write at
+least three common files covering at least 30% of the smaller session's
+writes (excluding housekeeping files such as `README.md`, `flake.nix`, and
+lock files), or share session lineage. Sessions closed within the last 7
+days appear in a collapsible History section below the open sessions.
 
-A model, reached through `omp -p` with no tools, fills four gaps. It names
-sessions omp has not titled and summarizes those whose recap predates the
-latest prompt. It groups open sessions into named initiatives. Of the objects
-a session links, it picks the ones the session is about, so a row, a header
-and a workstream show the pull request being worked on, not every one that
-was looked up; the rest stay listed under Details. It infers Slack
-threads: a title for a pasted link from the message around it, and a thread
-with no link from chat text pasted into a prompt. A name, a group or a
-thread it produced is marked `inferred` on the page, and a reply of the
-wrong shape is dropped rather than guessed at. Replies are stored, so a
-question is asked again only when its inputs change. The default is Opus
-5.6 at low reasoning
-(`services.switchboard.model`; `null` or `--no-llm` turns model use off).
-The Slack rules are untested against real threads.
+Switchboard uses headless model calls (`omp -p` with no tools) for four
+background tasks: naming untitled sessions and updating stale summaries,
+compiling open sessions and pull requests into named projects, selecting
+each session's primary objects (while keeping secondary links under Details),
+and inferring Slack thread titles or unlinked pasted threads. Model-generated
+names, groups, and threads are marked `inferred`. Malformed model responses
+are discarded, and valid responses are cached in the database so a prompt
+runs again only when its inputs change. The default model is Opus 5.6 at low
+reasoning (`services.switchboard.model`; set `null` or pass `--no-llm` to
+disable model calls). Slack inference rules are untested against real Slack
+threads.
 
-Click an object for its metadata, the GitHub record, and the transcript text
-that named it. Click a session for its conversation: your messages, the
-assistant's text, and its tool calls folded to one line each. Type under it
-to answer the session; **Stop** ends the turn under way. A message sent
-during a turn waits for the turn to end. Text appears as the session writes
-it.
+Select an object to inspect its metadata, GitHub status, and transcript
+sightings. Select a session to read its conversation: user messages,
+assistant replies, and tool calls collapsed to one line each. Use the reply
+box below the conversation to send a message, or click **Stop** to cancel an
+active turn. Messages sent during an active turn queue until the turn ends,
+and assistant output streams as the session writes it.
 
-Answering needs the session's cooperation. Home Manager installs an omp
-extension (`~/.omp/agent/extensions/switchboard`) that connects each
-interactive session to the daemon over a private Unix socket. A session
-started before the extension was installed has no connection until it
-restarts (`omp --resume <id>`); `/switchboard` in a session shows whether it
-is connected. A reply to an unconnected session that is open in a terminal
-does not reach that terminal, because omp gives a session one owner. The
-daemon forks the session, sends the reply to the fork, and marks the
-terminal's copy superseded. A closed session, and one started from the
-page, runs under the daemon: omp in its RPC mode (`omp --mode rpc`), the
-others over ACP (`agy acp`, `gemini --acp`). Claude Code, Antigravity,
-Gemini and Codex sessions are listed and read from their own transcripts.
-Driving a Claude session needs the `claude-code-acp` adapter
-(`services.switchboard.claudeAcpBin`), which nothing here installs.
+Sending messages to a live interactive omp session requires the Switchboard
+omp extension (`~/.omp/agent/extensions/switchboard`), which Home Manager
+installs and connects to the daemon over a private Unix socket. Sessions
+started before the extension was installed must restart (`omp --resume <id>`)
+to connect; run `/switchboard` inside a session to check its connection.
+Because omp allows only one owner per session, replying to an unconnected
+terminal session forks it under the daemon and marks the terminal copy as
+superseded. Closed sessions and sessions started from Switchboard run under
+the daemon directly: omp via RPC (`omp --mode rpc`), and other harnesses via
+ACP (`agy acp`, `gemini --acp`). Claude Code, Antigravity, Gemini, and Codex
+sessions are read from their transcripts; controlling Claude Code sessions
+requires `claude-code-acp` (`services.switchboard.claudeAcpBin`), which this
+repository does not install.
 
-Typing `/` in the reply box lists the session's slash commands, and the
-magic words in an omp session's draft (`ultrathink`, `workflowz`, the ones
-in [`MAGIC_WORDS.md`](home/.omp/MAGIC_WORDS.md)) show below it. A session
-the daemon runs takes any command omp offers. A session in a terminal is
-different: omp's extension API sends text without running commands, so
-Switchboard carries out `/compact [focus]`, `/model <provider/id | @role>`,
-`/effort <level>`, `/plan` and `/goal <objective | pause | resume | drop>`
-itself, also under omp's aliases such as `/models`. Switchboard refuses any
-other command the session knows, and the forms only the terminal offers (a
-bare `/model` picker, `/compact soft`), offering to paste them into the
-terminal's composer, where Enter runs them. When it cannot read omp's command
-list, it refuses every `/word` this way. omp's terminal-only commands such as
-`/settings` are not in its list and reach the model as plain text.
+Typing `/` in the reply box lists available slash commands, and recognized
+omp magic words in the draft (`ultrathink`, `workflowz`, and others in
+[`MAGIC_WORDS.md`](home/.omp/MAGIC_WORDS.md)) appear below the composer.
+Daemon-hosted omp sessions accept any command omp supports. For terminal
+sessions, omp's extension API sends messages without expanding commands, so
+Switchboard handles `/compact [focus]`, `/model <provider/id | @role>`,
+`/effort <level>`, `/plan`, and `/goal <objective | pause | resume | drop>`
+directly (including aliases such as `/models`). Other known commands and
+terminal-only forms (such as bare `/model` or `/compact soft`) are rejected
+with an option to paste them into the terminal composer so you can press
+Enter there. If the daemon cannot read omp's command list, it treats every
+`/word` as terminal-only. TUI-only commands such as `/settings` do not appear
+in omp's command list and are sent to the model as plain text.
 
-The page can read transcripts and type into agents, so it requires a
-sign-in. `switchboard open` opens it signed in: in a Chromium app window
-where one is installed, otherwise in the default browser. On macOS
-`switchboard-desktop` is a window of its own, with a count of waiting
-sessions in the menu bar. To sign in a browser you opened yourself:
+Because Switchboard reads transcripts and sends input to agents, every API
+request requires authentication. `switchboard open` signs you in
+automatically, opening a Chromium app window if available or the default
+browser otherwise. On macOS, `switchboard-desktop` provides a standalone
+window with a menu-bar count of waiting sessions. To sign in from an
+existing browser:
 
 ```sh
 open "$(switchboard login-url)"   # xdg-open on Linux
 ```
 
-The cookie lasts a year. `login-url` prints the token, and the command above
-puts it among the arguments of `open` for a moment, where other users of the
-machine can read it; `switchboard open` hands over a ticket that works once
-instead. The token lives in the state directory, readable only by you. The
-server listens on loopback only and refuses requests with a foreign `Host`
-or a cross-site `Sec-Fetch-Site`. Do not proxy it to another host.
+The session cookie lasts one year. `login-url` prints the token directly,
+which briefly exposes it in process arguments when passed to `open`;
+`switchboard open` avoids this by issuing a single-use login ticket instead.
+The token is stored in the state directory with owner-only permissions. The
+server listens only on loopback and rejects requests with a foreign `Host`
+header or a cross-site `Sec-Fetch-Site` header. Do not proxy it to another
+host.
 
 ```sh
-# Print the graph as JSON once. While the daemon runs, this asks the daemon.
+# Print the graph as JSON. Queries the running daemon when available.
 switchboard dump
-switchboard dump --history   # recent closed sessions
-# Without a daemon it reads the sessions itself; --no-llm keeps it from
-# asking the model what the state directory holds no answer for.
+switchboard dump --history   # include recent closed sessions
+# Without a running daemon, scans sessions directly; --no-llm skips model calls.
 switchboard dump --no-llm
-# The same over HTTP.
+# Fetch the same graph over HTTP.
 curl -s -H "Authorization: Bearer $(switchboard login-url | sed 's/.*#token=//')" http://switchboard.localhost:8788/api/graph
-# Pin a link to a session, answer it, or stop its turn; see `switchboard act --help`.
+# Pin a link, send a prompt, or cancel a turn; see `switchboard act --help`.
 switchboard act pin <session-id> https://github.com/owner/repo/pull/1
 ```
 
-Home Manager runs `switchboard serve` at login when `services.switchboard.enable`
-is set; it defaults to `jmq.packageSets.customCli.enable`. State lives in a
+Home Manager starts `switchboard serve` at login when
+`services.switchboard.enable` is enabled (it defaults to
+`jmq.packageSets.customCli.enable`). State is stored in a
 [Turso](https://github.com/tursodatabase/turso) database under
-`~/.local/state/switchboard`; moving that directory away costs a rescan and a
-new sign-in. The database cleans itself once a day: it drops rows unused for
-30 days plus the history window, and everything stored about a session whose
-file was deleted.
-Turso lets one process open the file at a time, so `switchboard dump` and
-`switchboard act` ask the daemon while it runs. On macOS the log is
-`~/Library/Logs/switchboard.log`, which launchd does not rotate.
+`~/.local/state/switchboard`; removing that directory forces a full rescan
+and a new sign-in. Once a day, the daemon prunes rows unused for 30 days
+beyond the history window and deletes cached data for removed session files.
+Because Turso allows only one process to open the database at a time,
+`switchboard dump` and `switchboard act` query the running daemon when it is
+active. On macOS, logs go to `~/Library/Logs/switchboard.log` (not rotated
+by launchd).
 
 Run the tests with
-`cargo test --manifest-path projects/switchboard/Cargo.toml --locked` and
+`cargo test --manifest-path projects/switchboard/Cargo.toml --locked`,
+`node --test projects/switchboard/tests/*.test.ts`, and
 `node --test projects/switchboard/extension/index.test.ts`.
 
 ## Thermal logging
