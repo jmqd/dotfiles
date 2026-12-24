@@ -155,7 +155,7 @@ impl Entry {
                     .map(|changed| count(changed.files, "file"));
                 let size: Vec<String> = commits.into_iter().chain(files).collect();
                 parts.push(if size.is_empty() {
-                    "commits to read".to_owned()
+                    "commits to review".to_owned()
                 } else {
                     size.join(", ")
                 });

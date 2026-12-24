@@ -1438,7 +1438,7 @@ fn classify_project_phase(
     if let Some(pr) = ready_prs.first() {
         let tag = short_pr_ref(pr);
         let reason = if ready_prs.len() == 1 {
-            format!("{tag} approved & green")
+            format!("{tag} approved · CI passing")
         } else {
             format!("{} PRs ready to merge", ready_prs.len())
         };
@@ -1497,7 +1497,7 @@ fn classify_project_phase(
             };
             return (
                 ProjectPhase::LikelyDone,
-                Some("Idle & clean · looks finished".to_owned()),
+                Some("Idle and clean · likely finished".to_owned()),
                 Some(format!("Review and close idle {sess_noun}")),
             );
         }
@@ -1592,8 +1592,8 @@ fn classify_project_phase(
     if status_hint == Some(ProjectPhase::Stalled) {
         return (
             ProjectPhase::Stalled,
-            Some("Idle · may be stalled".to_owned()),
-            Some("Check next step or close out".to_owned()),
+            Some("Idle · possibly stalled".to_owned()),
+            Some("Check status or close out".to_owned()),
         );
     }
 

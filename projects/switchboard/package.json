@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "license": "MIT",
   "type": "module",
-  "description": "Connects a live Oh My Pi session to the switchboard page",
+  "description": "Connects a live Oh My Pi session to the Switchboard daemon",
   "omp": {
     "extensions": ["./extension/index.ts"]
   },

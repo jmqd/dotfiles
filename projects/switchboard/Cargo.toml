@@ -3,7 +3,7 @@ name = "switchboard"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Local page that maps live omp sessions to the PRs, issues and threads they touch"
+description = "Local web interface mapping live coding-agent sessions to their PRs, issues, commits, and threads"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }

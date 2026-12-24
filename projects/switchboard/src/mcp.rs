@@ -124,7 +124,7 @@ fn handle_initialize(params: &Value) -> Value {
             "name": SERVER_NAME,
             "version": SERVER_VERSION,
         },
-        "instructions": "Switchboard server exposing live sessions, PRs, projects, UI point context, durable summary/status overrides, validated interactive diagrams, durable suggestions, watches, reviews, and direct session/graph control.",
+        "instructions": "Switchboard MCP server providing read and write access to live sessions, pull requests, projects, UI focus context, durable overrides, interactive diagrams, suggestions, watches, reviews, and session controls.",
     })
 }
 
@@ -963,31 +963,31 @@ fn resource_definitions() -> Value {
         {
             "uri": "switchboard://graph",
             "name": "Switchboard Graph Overview",
-            "description": "Compact live Switchboard workspace: projects, sessions, PRs, overlaps, inbox, catch-up, suggestions, overrides, and watches.",
+            "description": "Compact snapshot of the Switchboard workspace: projects, sessions, PRs, overlaps, inbox, catch-up items, suggestions, overrides, and watches.",
             "mimeType": "application/json",
         },
         {
             "uri": "switchboard://context",
-            "name": "Active UI Point & Screen Context",
-            "description": "Latest screen, hovered/pointed entity, open stage tab, marked entities, and highlighted text captured from Switchboard.",
+            "name": "Active UI Context",
+            "description": "Latest UI view, focused or hovered entity, open tab, marked entities, and selected text captured from Switchboard.",
             "mimeType": "application/json",
         },
         {
             "uri": "switchboard://projects",
             "name": "Switchboard Projects",
-            "description": "Compiled and durable projects with operational phase, summary, next step, and session/PR membership.",
+            "description": "Compiled and pinned projects with operational phase, summary, next step, and session/PR membership.",
             "mimeType": "application/json",
         },
         {
             "uri": "switchboard://suggestions",
             "name": "Switchboard Suggestions",
-            "description": "Durable recommendations and executable suggestions across Switchboard.",
+            "description": "Durable suggestions and executable actions in Switchboard.",
             "mimeType": "application/json",
         },
         {
             "uri": "switchboard://overrides",
-            "name": "Switchboard Curated Overrides",
-            "description": "Durable entity and project dashboard/diagram overrides.",
+            "name": "Switchboard Overrides",
+            "description": "Durable overrides for entities, project dashboards, and diagrams.",
             "mimeType": "application/json",
         },
     ])
@@ -1028,7 +1028,7 @@ fn tool_definitions() -> Value {
     Value::Array(vec![
         tool_def(
             "context_get",
-            "Return the user's current Switchboard UI screen, point entity, hover entity, open stage tab, marked entities, and highlighted text.",
+            "Return the current Switchboard UI view, focused entity, hovered entity, open tab, marked entities, and selected text.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_def(
@@ -1118,7 +1118,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "entity_override_set",
-            "Durably override title, topic, shortSummary, summary, project status (`phase`, `phaseReason`, `nextStep`, `hue`), or note on any Switchboard entity URI (`session:*`, `project:*`, `object:*`, `workstream:*`). Updates UI immediately via SSE.",
+            "Set durable overrides for title, topic, shortSummary, summary, project status (`phase`, `phaseReason`, `nextStep`, `hue`), or note on an entity URI (`session:*`, `project:*`, `object:*`, `workstream:*`). Updates the UI immediately over SSE.",
             json!({
                 "type": "object",
                 "required": ["uri"],
@@ -1156,7 +1156,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "project_dashboard_get",
-            "Fetch a project's cached/overridden dashboard brief and diagrams. Pass `generate: true` to run Stage 2 LLM generation on a cache miss.",
+            "Fetch a project's cached or overridden dashboard summary and diagrams. Pass `generate: true` to generate them on a cache miss.",
             json!({
                 "type": "object",
                 "required": ["projectId"],
@@ -1168,7 +1168,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "project_dashboard_update",
-            "Patch a project's dashboard brief (`overview`, `nextAction`, `statusPoints`, `risksOrMissed`) or pass `clearAll: true` to clear all dashboard/diagram overrides. Updates open Project Dashboards immediately via SSE.",
+            "Update a project's dashboard summary (`overview`, `nextAction`, `statusPoints`, `risksOrMissed`), or pass `clearAll: true` to clear all dashboard and diagram overrides. Updates open dashboards immediately over SSE.",
             json!({
                 "type": "object",
                 "required": ["projectId"],
@@ -1188,7 +1188,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "diagram_upsert",
-            "Create or replace a validated interactive diagram on a project dashboard. `diagram` must have `title`, optional `caption`/`question`, and `spec` with `kind` in `architecture|flow|sequence|state`. Nodes/participants/states may bind clickable `entity` URIs (`session:...`, `object:...`, `project:...`, or aliases `s1`, `p1`).",
+            "Create or replace a validated interactive diagram on a project dashboard. `diagram` requires `title`, optional `caption` and `question`, and `spec` with `kind` set to `architecture`, `flow`, `sequence`, or `state`. Nodes, participants, and states may bind clickable `entity` URIs (`session:...`, `object:...`, `project:...`) or aliases (`s1`, `p1`).",
             json!({
                 "type": "object",
                 "required": ["projectId", "diagram"],
@@ -1215,7 +1215,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "diagram_regenerate",
-            "Regenerate a project's dashboard brief and diagrams with the project model (by default clearing dashboard overrides first).",
+            "Regenerate a project's dashboard summary and diagrams with the project model (clearing dashboard overrides first by default).",
             json!({
                 "type": "object",
                 "required": ["projectId"],
@@ -1252,7 +1252,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "suggestion_create",
-            "Create a durable recommendation/suggestion surfaced in Switchboard, optionally anchored to `targetUri` and carrying an executable `DaemonAction` JSON payload (`action` + `actionLabel`).",
+            "Create a durable suggestion in Switchboard, optionally linked to `targetUri` and carrying an executable `DaemonAction` JSON payload (`action` and `actionLabel`).",
             json!({
                 "type": "object",
                 "required": ["title"],
@@ -1337,7 +1337,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "session_spawn",
-            "Spawn a fresh hosted agent session (`omp`, `claude`, `gemini`, `agy`). Supply `branch` + `sourceCwd` to create a sibling git worktree first.",
+            "Start a new hosted agent session (`omp`, `claude`, `gemini`, or `agy`). Pass `branch` and `sourceCwd` to create a sibling git worktree first.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1369,7 +1369,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "graph_curate",
-            "Mutate graph relationships & triage: link/unlink nodes, pin/unpin objects, mute/unmute overlaps, mark/unmark superseded sessions, or mark inbox/catch-up triage items.",
+            "Update graph links and triage state: link or unlink nodes, pin or unpin objects, mute or unmute overlaps, mark or unmark superseded sessions, or mark triage items.",
             json!({
                 "type": "object",
                 "required": ["operation"],
@@ -1384,7 +1384,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "workstream_manage",
-            "Create/update/delete durable projects and workstreams, or move sessions between workstreams.",
+            "Create, update, or delete durable projects and workstreams, or move sessions between workstreams.",
             json!({
                 "type": "object",
                 "required": ["operation"],
@@ -1399,7 +1399,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "watch_manage",
-            "List, create, update, pause, resume, check, or delete agent-native event watches.",
+            "List, create, update, pause, resume, check, or delete event watches.",
             json!({
                 "type": "object",
                 "required": ["operation"],
@@ -1411,7 +1411,7 @@ fn tool_definitions() -> Value {
         ),
         tool_def(
             "review_act",
-            "Record a trueflow block verdict (`mark`), request a leverage reading (`leverageRead`), or answer a leverage flag (`leverageAnswer`).",
+            "Record a trueflow block verdict (`mark`), request a model review (`leverageRead`), or answer a flagged decision (`leverageAnswer`).",
             json!({
                 "type": "object",
                 "required": ["operation", "session"],

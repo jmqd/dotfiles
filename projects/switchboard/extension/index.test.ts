@@ -572,7 +572,7 @@ test("plan, goal and compaction controls reach omp, and its refusals reach the p
   host.compactOutcome = "unstarted";
   assert.equal(
     (await control({ kind: "compact" })).error,
-    "omp did not start the compaction: there may be nothing to compact, or one is already running; the terminal says why",
+    "omp did not start compaction; there may be nothing to compact, or compaction is already running (check the terminal for details)",
   );
   host.compactOutcome = { refusal: "Compaction already in progress" };
   assert.equal((await control({ kind: "compact" })).error, "Compaction already in progress");

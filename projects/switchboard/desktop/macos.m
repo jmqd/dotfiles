@@ -101,7 +101,7 @@ static NSString *readToken(NSString *stateDir) {
     self.awaitingDaemon = YES;
     self.loadedPort = 0;
     self.loadedToken = nil;
-    [self showOfflineMessage:(port == 0 ? @"Daemon is not running." : @"No daemon token yet.")
+    [self showOfflineMessage:(port == 0 ? @"Switchboard daemon is not running." : @"Daemon token is not available yet.")
                         port:port];
     return;
   }
@@ -244,9 +244,9 @@ static NSString *readToken(NSString *stateDir) {
            "padding:1px 5px;border-radius:4px;border:1px solid var(--border);"
            "background:var(--btn);color:var(--fg);}"
            "</style>"
-           "<body><h2>Switchboard is not answering</h2>"
+           "<body><h2>Switchboard is not responding</h2>"
            "<p>%@</p>"
-           "<p>The dashboard loads by itself once the daemon is up.</p>"
+           "<p>The dashboard loads automatically once the daemon starts.</p>"
            "<div class=\"actions\"><a class=\"btn\" href=\"about:retry\">Retry</a>"
            "<span>or press <kbd>&#8984;R</kbd></span></div></body>",
           detail];

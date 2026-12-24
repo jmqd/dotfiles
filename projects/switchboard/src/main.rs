@@ -78,10 +78,11 @@ struct Cli {
 
 #[derive(Args)]
 struct Common {
-    /// Directory for the database [env: SWITCHBOARD_STATE_DIR, default: $XDG_STATE_HOME/switchboard]
+    /// State directory for the database and daemon files [env:
+    /// SWITCHBOARD_STATE_DIR, default: $XDG_STATE_HOME/switchboard]
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
-    /// omp agent directory holding `sessions/`; repeatable
+    /// omp agent directory containing `sessions/`; repeatable
     /// [default: ~/.omp/agent and every ~/.omp/profiles/*/agent]
     #[arg(
         long,
@@ -90,7 +91,7 @@ struct Common {
         hide_short_help = true
     )]
     agent_dir: Vec<PathBuf>,
-    /// Agent directory whose sessions have no ownership lease; repeatable
+    /// Archive agent directory without ownership leases; repeatable
     /// [default: ~/.pi/agent]
     #[arg(
         long,
@@ -99,7 +100,8 @@ struct Common {
         hide_short_help = true
     )]
     archive_dir: Vec<PathBuf>,
-    /// Claude Code directory holding `projects/`; repeatable [default: ~/.claude]
+    /// Claude Code directory containing `projects/`; repeatable [default:
+    /// ~/.claude]
     #[arg(
         long,
         global = true,
@@ -107,7 +109,7 @@ struct Common {
         hide_short_help = true
     )]
     claude_dir: Vec<PathBuf>,
-    /// Antigravity CLI directory holding `brain/`; repeatable
+    /// Antigravity CLI directory containing `brain/`; repeatable
     /// [default: ~/.gemini/antigravity-cli]
     #[arg(
         long,
@@ -116,7 +118,7 @@ struct Common {
         hide_short_help = true
     )]
     agy_dir: Vec<PathBuf>,
-    /// Gemini CLI directory holding `tmp/`; repeatable [default: ~/.gemini]
+    /// Gemini CLI directory containing `tmp/`; repeatable [default: ~/.gemini]
     #[arg(
         long,
         global = true,
@@ -124,7 +126,7 @@ struct Common {
         hide_short_help = true
     )]
     gemini_dir: Vec<PathBuf>,
-    /// Codex directory holding `sessions/`; repeatable [default: ~/.codex]
+    /// Codex directory containing `sessions/`; repeatable [default: ~/.codex]
     #[arg(
         long,
         global = true,
@@ -132,7 +134,7 @@ struct Common {
         hide_short_help = true
     )]
     codex_dir: Vec<PathBuf>,
-    /// The omp executable, asked which sessions are open
+    /// Path to the omp executable (used for session leases and model calls)
     #[arg(
         long,
         global = true,
@@ -141,7 +143,7 @@ struct Common {
         hide_short_help = true
     )]
     omp_bin: PathBuf,
-    /// The Antigravity CLI executable (`agy acp`)
+    /// Path to the Antigravity CLI executable (`agy acp`)
     #[arg(
         long,
         global = true,
@@ -150,7 +152,7 @@ struct Common {
         hide_short_help = true
     )]
     agy_bin: PathBuf,
-    /// The Gemini CLI executable (`gemini --acp`)
+    /// Path to the Gemini CLI executable (`gemini --acp`)
     #[arg(
         long,
         global = true,
@@ -159,7 +161,7 @@ struct Common {
         hide_short_help = true
     )]
     gemini_bin: PathBuf,
-    /// The Claude Code executable, asked which sessions are open
+    /// Path to the Claude Code executable (used to list open sessions)
     #[arg(
         long,
         global = true,
@@ -168,7 +170,7 @@ struct Common {
         hide_short_help = true
     )]
     claude_bin: PathBuf,
-    /// The Claude ACP adapter executable
+    /// Path to the Claude ACP adapter executable
     #[arg(
         long,
         global = true,
@@ -177,7 +179,7 @@ struct Common {
         hide_short_help = true
     )]
     claude_acp_bin: PathBuf,
-    /// `lsof`, asked which lock and rollout files are open
+    /// Path to `lsof` (used to inspect open lock and rollout files)
     #[arg(
         long,
         global = true,
@@ -186,7 +188,7 @@ struct Common {
         hide_short_help = true
     )]
     lsof_bin: PathBuf,
-    /// The GitHub CLI, asked for titles and states
+    /// Path to the GitHub CLI (used for PR and issue metadata)
     #[arg(
         long,
         global = true,
@@ -195,7 +197,8 @@ struct Common {
         hide_short_help = true
     )]
     gh_bin: PathBuf,
-    /// The git executable, used for worktree status, diffs, and commit reviews
+    /// Path to the git executable (used for worktree status, diffs, and
+    /// reviews)
     #[arg(
         long,
         global = true,
@@ -204,7 +207,8 @@ struct Common {
         hide_short_help = true
     )]
     git_bin: PathBuf,
-    /// trueflow, asked which blocks of a session's work have no approval
+    /// Path to trueflow (used to list unapproved review blocks and record
+    /// verdicts)
     #[arg(
         long,
         global = true,
@@ -225,7 +229,7 @@ struct Common {
         hide_short_help = true
     )]
     editor_bin: PathBuf,
-    /// Do not look objects up on GitHub
+    /// Disable GitHub API lookups
     #[arg(
         long,
         global = true,
@@ -236,10 +240,11 @@ struct Common {
     // Stored rows are kept for the history window and a month more. The bound
     // keeps that sum inside what a timestamp can hold: past it the cutoff
     // wrapped around and the daily cleaning removed every row.
-    /// Days the history list reaches back, at most 36500
+    /// Number of days to include in closed session history (max 36500)
     #[arg(long, global = true, default_value_t = 7, value_parser = clap::value_parser!(u64).range(..=36_500), help_heading = "Discovery", hide_short_help = true)]
     history_days: u64,
-    /// Model that writes summaries, picks main objects and infers Slack threads
+    /// Model used for session summaries, primary objects, and Slack thread
+    /// inference
     #[arg(
         long,
         global = true,
@@ -248,7 +253,7 @@ struct Common {
         hide_short_help = true
     )]
     model: String,
-    /// Model that compiles sessions and PRs into projects and writes project
+    /// Model used to group sessions and PRs into projects and write project
     /// dashboards
     #[arg(
         long,
@@ -258,7 +263,7 @@ struct Common {
         hide_short_help = true
     )]
     project_model: String,
-    /// Model that suggests what to type into a box; the one --model names when left out
+    /// Model used for interactive review suggestions (defaults to --model)
     #[arg(
         long,
         global = true,
@@ -266,8 +271,8 @@ struct Common {
         hide_short_help = true
     )]
     suggest_model: Option<String>,
-    /// Harness hosting the dedicated Switchboard orchestrator session (`omp`,
-    /// `claude`, `gemini`, `agy`)
+    /// Harness hosting the Switchboard orchestrator session (`omp`, `claude`,
+    /// `gemini`, `agy`)
     #[arg(
         long,
         global = true,
@@ -276,7 +281,7 @@ struct Common {
         hide_short_help = true
     )]
     orchestrator_harness: String,
-    /// Optional model override for the dedicated orchestrator session
+    /// Optional model override for the orchestrator session
     #[arg(
         long,
         global = true,
@@ -284,8 +289,7 @@ struct Common {
         hide_short_help = true
     )]
     orchestrator_model: Option<String>,
-    /// Optional additional workspace directory added to the orchestrator
-    /// session
+    /// Optional extra workspace directory added to the orchestrator session
     #[arg(
         long,
         global = true,
@@ -293,7 +297,7 @@ struct Common {
         hide_short_help = true
     )]
     orchestrator_cwd: Option<PathBuf>,
-    /// Do not call the model
+    /// Disable all model calls
     #[arg(
         long,
         global = true,
@@ -301,9 +305,9 @@ struct Common {
         hide_short_help = true
     )]
     no_llm: bool,
-    /// Model that reads a session's commits for the decisions a human should
-    /// judge; repeatable. Each reads alone, and the first that answers merges
-    /// what they return. Without one, nothing is read
+    /// Model used to review session commits for high-impact decisions;
+    /// repeatable. Each model reviews independently, and the first responder
+    /// merges the reports. Omit to disable model reviews
     #[arg(
         long = "review-model",
         global = true,
@@ -311,7 +315,7 @@ struct Common {
         hide_short_help = true
     )]
     review_models: Vec<String>,
-    /// The brief every reader is given
+    /// Review brief passed to each review model
     /// [default: ~/.omp/agent/skills/leverage-review/brief.md]
     #[arg(
         long,
@@ -320,7 +324,8 @@ struct Common {
         hide_short_help = true
     )]
     review_brief: Option<PathBuf>,
-    /// Read a session's own branch once it has gone quiet, without being asked
+    /// Automatically run model reviews on a session's branch after it becomes
+    /// idle
     #[arg(
         long,
         global = true,
@@ -328,7 +333,7 @@ struct Common {
         hide_short_help = true
     )]
     review_auto: bool,
-    /// Do not look at open sessions' commits for work that waits to be read
+    /// Disable background review-queue scans of open sessions
     #[arg(
         long,
         global = true,
@@ -367,57 +372,59 @@ struct Common {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the page on loopback until stopped.
+    /// Serve the web interface on loopback until stopped.
     Serve {
         #[arg(long, default_value_t = 8788)]
         port: u16,
-        /// Seconds between looks at the session files
+        /// Interval in seconds between session directory scans
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
         poll_seconds: u64,
     },
-    /// Print the graph as JSON once.
+    /// Print the current graph as JSON once.
     Dump {
-        /// Only this session (id or unique prefix) and its objects.
+        /// Limit output to one session (ID or unique prefix) and its linked
+        /// objects.
         #[arg(long)]
         session: Option<String>,
-        /// Print recent sessions that are not open instead of the open ones.
+        /// Print recent closed sessions instead of open sessions.
         #[arg(long)]
         history: bool,
     },
-    /// Print the address that signs a browser in to the page.
+    /// Print the sign-in URL for a browser.
     LoginUrl {
         /// Port the daemon serves on [default: running daemon port or 8788]
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Open Switchboard, signed in, in a dedicated app window (or browser).
+    /// Open Switchboard, signed in, in an app window or browser.
     Open {
         /// Port the daemon serves on [default: running daemon port or 8788]
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Run a session, curation or host action through the daemon.
+    /// Run a session, graph, or host action through the daemon.
     Act {
         #[command(subcommand)]
         action: ActCommand,
     },
-    /// Schedule, list, pause, resume, or remove agent-native event watches.
+    /// Schedule, list, pause, resume, or remove event watches.
     Watch {
         #[command(subcommand)]
         action: WatchCommand,
     },
-    /// Run Switchboard as a stdio Model Context Protocol (MCP) server for any
-    /// LLM client.
+    /// Run Switchboard as a stdio Model Context Protocol (MCP) server.
     Mcp,
 }
 
 #[derive(Subcommand)]
 enum WatchCommand {
-    /// Schedule a free-flow watch condition + follow-up reaction for a session.
+    /// Schedule a plain-English watch condition and follow-up action for a
+    /// session.
     Add {
-        /// Free-flow natural-language description of the watch condition and follow-up action.
+        /// Plain-English description of the watch condition and follow-up
+        /// action.
         text: String,
-        /// Target session id that receives the follow-up prompt when triggered.
+        /// Target session ID that receives the follow-up prompt when triggered.
         #[arg(long)]
         session: String,
         /// Keep watching across subsequent transitions instead of firing once.
@@ -427,13 +434,13 @@ enum WatchCommand {
         #[arg(long)]
         evaluate_now: bool,
     },
-    /// List scheduled watches and recent fired reactions.
+    /// List scheduled watches and recent triggered actions.
     List,
     /// Pause an active watch.
     Pause { id: String },
     /// Resume a paused or triggered watch.
     Resume { id: String },
-    /// Re-poll and evaluate a watch immediately.
+    /// Poll state and evaluate a watch immediately.
     Check { id: String },
     /// Delete a watch.
     Rm { id: String },
@@ -441,7 +448,7 @@ enum WatchCommand {
 
 #[derive(Subcommand)]
 enum ActCommand {
-    /// Pin a PR, issue, commit, Slack thread or URL to a session.
+    /// Pin a PR, issue, commit, Slack thread, or URL to a session.
     Pin {
         session: String,
         target: String,
@@ -483,7 +490,7 @@ enum ActCommand {
     },
     /// Abort the active turn of an open session.
     Abort { session: String },
-    /// Spawn a new ACP-hosted session (`omp`, `agy`, `gemini` or `claude`).
+    /// Start a new hosted session (`omp`, `agy`, `gemini`, or `claude`).
     Spawn {
         #[arg(long, default_value = "omp")]
         harness: String,
@@ -494,7 +501,7 @@ enum ActCommand {
         #[arg(long)]
         workstream: Option<String>,
     },
-    /// Create a sibling git worktree on `branch` and spawn an ACP session inside it.
+    /// Create a sibling git worktree on `branch` and start a session in it.
     SpawnWorktree {
         branch: String,
         #[arg(long, default_value = "")]
@@ -508,13 +515,13 @@ enum ActCommand {
         #[arg(long)]
         workstream: Option<String>,
     },
-    /// Resume a closed session under Switchboard's ACP client.
+    /// Resume a closed session under Switchboard.
     Resume {
         session: String,
         #[arg(long)]
         cwd: Option<String>,
     },
-    /// Fork a session into a new ACP-hosted session.
+    /// Fork a session into a new hosted session.
     Fork {
         session: String,
         #[arg(long)]
@@ -522,15 +529,15 @@ enum ActCommand {
         #[arg(long)]
         prompt: Option<String>,
     },
-    /// Close an ACP-hosted session.
+    /// Close a hosted session.
     CloseSession { session: String },
-    /// Answer a pending ACP permission request.
+    /// Answer a pending permission request.
     Approve {
         session: String,
         request_id: String,
         option_id: String,
     },
-    /// Run a graph-aware prompt transform pipeline on `draft`.
+    /// Run a prompt transform pipeline on `draft`.
     Transform {
         draft: String,
         #[arg(long)]
@@ -538,7 +545,7 @@ enum ActCommand {
         #[arg(long)]
         pipeline: Option<String>,
     },
-    /// Create a bidirectional link between any two graph nodes (URIs or URLs).
+    /// Create a bidirectional link between two graph nodes (URIs or URLs).
     Link {
         a: String,
         b: String,
@@ -547,7 +554,7 @@ enum ActCommand {
     },
     /// Remove a manual link between two graph nodes.
     Unlink { a: String, b: String },
-    /// Set or update durable summary, title, or status overrides on an entity
+    /// Set or update durable title, summary, or status overrides on an entity
     /// URI.
     Override {
         uri: String,
@@ -568,7 +575,7 @@ enum ActCommand {
     },
     /// Clear durable overrides on an entity URI.
     ClearOverride { uri: String },
-    /// Create a durable Switchboard suggestion/recommendation.
+    /// Create a durable Switchboard suggestion.
     Suggest {
         title: String,
         #[arg(long)]

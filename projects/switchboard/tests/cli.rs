@@ -2395,7 +2395,7 @@ fn the_model_compiles_sessions_into_named_projects_and_relations() {
     let server = world.serve();
     let (_, drawing) = server.request("GET", "/graph.svg", &[]);
     assert_eq!(drawing.matches(r#"class="rel""#).count(), 1);
-    assert!(drawing.contains("Related: same project, Lease work (inferred)"));
+    assert!(drawing.contains("Related: same project: Lease work (inferred)"));
     assert!(!drawing.contains(r#"data-other="b1""#));
 }
 

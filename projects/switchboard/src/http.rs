@@ -803,7 +803,7 @@ async fn redeem(State(shared): State<Arc<AppState>>, Path(ticket): Path<String>)
     if !Ticket::redeem(&shared.state_dir, &ticket) {
         return (
             StatusCode::FORBIDDEN,
-            "This sign-in address was already used or has run out. Run `switchboard open` again.\n",
+            "This sign-in link was already used or has expired. Run `switchboard open` again.\n",
         )
             .into_response();
     }
@@ -1321,7 +1321,7 @@ async fn prompt(
     if body.text.trim().is_empty() || body.text.chars().count() > PROMPT_CHARS {
         return failure(
             StatusCode::BAD_REQUEST,
-            "a message holds 1 to 32000 characters",
+            "message must be 1 to 32000 characters",
         );
     }
 
@@ -1785,13 +1785,13 @@ impl Undelivered {
         match self {
             Undelivered::Refused(_, why) => why.clone(),
             Undelivered::Unanswered => {
-                "the session did not answer; it may or may not have acted".to_owned()
+                "the session did not respond; delivery status is unknown".to_owned()
             }
             Undelivered::TerminalOnly(only) if only.known => {
                 format!("/{} runs only in the session's terminal", only.command)
             }
             Undelivered::TerminalOnly(only) => format!(
-                "omp could not say which commands it has, so /{} may be one only the session's terminal can run",
+                "omp could not list its commands, so /{} may run only in the session's terminal",
                 only.command
             ),
         }
@@ -3071,7 +3071,7 @@ async fn review_plan(
     if words.is_empty() || words.chars().count() > intent::WORDS_CHARS {
         return failure(
             StatusCode::BAD_REQUEST,
-            "an intent holds 1 to 1000 characters",
+            "review request must be 1 to 1000 characters",
         );
     }
     let Some(runner) = shared.runner.as_deref() else {
@@ -3418,7 +3418,7 @@ async fn leverage_answer(
         );
     };
     let Some(flag) = record.flags().get(said.flag) else {
-        return failure(StatusCode::BAD_REQUEST, "the reading has no such flag");
+        return failure(StatusCode::BAD_REQUEST, "reading has no flag at that index");
     };
     let worktree = record.subject.worktree.as_str();
     let theirs = view.worktree.as_ref().map(|theirs| theirs.path.as_str());
@@ -3727,7 +3727,7 @@ async fn orchestrator_prompt(
     if typed.is_empty() || typed.chars().count() > PROMPT_CHARS {
         return failure(
             StatusCode::BAD_REQUEST,
-            "a message holds 1 to 32000 characters",
+            "message must be 1 to 32000 characters",
         );
     }
 

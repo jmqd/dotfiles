@@ -97,7 +97,7 @@ function listed(text: string): string {
 /** Text the daemon sent in a control: `what` names it in the error. */
 function required(value: unknown, what: string): string {
   if (typeof value !== "string" || !value.trim() || value.length > MAX_PROMPT) {
-    throw new Error(`${what} holds 1 to ${MAX_PROMPT} characters`);
+    throw new Error(`${what} must be 1 to ${MAX_PROMPT} characters`);
   }
   return value;
 }
@@ -286,7 +286,7 @@ export default function switchboard(pi: ExtensionAPI): void {
       }
       if (message.action === "prompt") {
         if (typeof message.text !== "string" || !message.text.trim() || message.text.length > MAX_PROMPT) {
-          throw new Error(`A message holds 1 to ${MAX_PROMPT} characters`);
+          throw new Error(`Message must be 1 to ${MAX_PROMPT} characters`);
         }
         if (typeof message.promptId !== "string" || !taken.includes(message.promptId)) {
           const mode = message.deliverAs === "steer" || message.deliverAs === "aside"
@@ -362,7 +362,7 @@ export default function switchboard(pi: ExtensionAPI): void {
           ]);
           if (first === "ended") {
             throw new Error(
-              "omp did not start the compaction: there may be nothing to compact, or one is already running; the terminal says why",
+              "omp did not start compaction; there may be nothing to compact, or compaction is already running (check the terminal for details)",
             );
           }
           compaction.catch(report);
@@ -461,7 +461,7 @@ export default function switchboard(pi: ExtensionAPI): void {
         if (socket !== client) return;
         socket = undefined;
         nextConnect = Date.now() + 5000;
-        if (!lastError) lastError = "the switchboard daemon hung up; reconnecting";
+        if (!lastError) lastError = "Switchboard daemon disconnected; reconnecting";
       });
     } catch (error) { report(error); }
   }
@@ -590,13 +590,13 @@ export default function switchboard(pi: ExtensionAPI): void {
     ctx = undefined;
   });
   pi.registerCommand("switchboard", {
-    description: "Show whether this session can be answered from the switchboard page",
+    description: "Show whether this session is connected to Switchboard",
     handler: async (_args, context) => {
       const connected = socket?.readyState === "open";
       context.ui.notify(
-        stopped ? "This session is not shared with switchboard"
-          : connected ? "Connected: the switchboard page can type into this session"
-          : `Not connected to switchboard: ${lastError}`,
+        stopped ? "This session is not connected to Switchboard"
+          : connected ? "Connected: Switchboard can send messages to this session"
+          : `Not connected to Switchboard: ${lastError}`,
         connected ? "info" : "warning",
       );
     },
@@ -617,7 +617,7 @@ export default function switchboard(pi: ExtensionAPI): void {
         return;
       }
       if (socket?.readyState !== "open") {
-        context.ui.notify(`Not connected to switchboard: ${lastError}`, "warning");
+        context.ui.notify(`Not connected to Switchboard: ${lastError}`, "warning");
         return;
       }
       if (!safeWrite(socket, JSON.stringify({ type: "pin", target }) + "\n")) {

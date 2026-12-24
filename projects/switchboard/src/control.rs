@@ -118,14 +118,14 @@ pub enum Control {
     },
 }
 
-/// `text` trimmed, when it holds 1 to `max` characters.
+/// Returns `text` trimmed if it is 1 to `max` characters.
 fn required(field: &str, text: &str, max: usize) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Err(format!("a {field} is required"));
+        return Err(format!("{field} is required"));
     }
     if text.chars().count() > max {
-        return Err(format!("the {field} holds at most {max} characters"));
+        return Err(format!("{field} must be at most {max} characters"));
     }
     Ok(text.to_owned())
 }
@@ -148,11 +148,11 @@ impl Control {
     /// Pasted text goes as given: the user sends it from the terminal.
     pub fn paste(text: &str) -> Result<Control, String> {
         if text.trim().is_empty() {
-            return Err("a text is required".into());
+            return Err("text is required".into());
         }
 
         if text.chars().count() > MAX_PASTE {
-            return Err(format!("the text holds at most {MAX_PASTE} characters"));
+            return Err(format!("text must be at most {MAX_PASTE} characters"));
         }
 
         Ok(Control::Paste {
@@ -223,7 +223,7 @@ impl TryFrom<RawControl> for Control {
             "compact" => Control::compact(raw.instructions.as_deref()),
             "setModel" => Control::set_model(&text(&raw.model)),
             "setThinking" => Ok(Control::SetThinking {
-                level: raw.level.ok_or("a thinking level is required")?,
+                level: raw.level.ok_or("thinking level is required")?,
             }),
             "mode" => Ok(Control::Mode(
                 match (raw.mode.as_deref(), raw.op.as_deref()) {
@@ -472,7 +472,7 @@ const TYPED: [Typed; 5] = [
     },
     Typed {
         name: "goal",
-        description: "Start, pause, resume or drop a goal",
+        description: "Start, pause, resume, or drop a goal",
         hint: Some("<objective> | set <objective> | pause | resume | drop"),
     },
 ];
@@ -533,12 +533,13 @@ pub fn typed_control(name: &str, args: &str, plan_active: bool) -> Option<TypedO
         "effort" => match ThinkingLevel::parse(args) {
             Some(level) => TypedOutcome::Control(Control::SetThinking { level }),
             None => TypedOutcome::Malformed(format!(
-                "name a level: /effort {}",
+                "specify a level: /effort {}",
                 ThinkingLevel::choices()
             )),
         },
         "plan" if !args.is_empty() => TypedOutcome::Malformed(
-            "/plan takes no text here: toggle plan mode, then send the message".to_owned(),
+            "/plan takes no arguments here; toggle plan mode first, then send your message"
+                .to_owned(),
         ),
         "plan" if plan_active => TypedOutcome::Control(Control::Mode(ModeChange::PlanExit)),
         "plan" => TypedOutcome::Control(Control::Mode(ModeChange::PlanEnter)),
@@ -549,7 +550,7 @@ pub fn typed_control(name: &str, args: &str, plan_active: bool) -> Option<TypedO
             ("resume", "") => TypedOutcome::Control(Control::Mode(ModeChange::GoalResume)),
             ("drop", "") => TypedOutcome::Control(Control::Mode(ModeChange::GoalDrop)),
             ("pause" | "resume" | "drop", _) => {
-                TypedOutcome::Malformed(format!("/goal {first} takes nothing after it"))
+                TypedOutcome::Malformed(format!("/goal {first} takes no arguments"))
             }
             _ => parsed(ModeChange::goal(args).map(Control::Mode)),
         },

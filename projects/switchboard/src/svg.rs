@@ -95,11 +95,11 @@ fn state_class(state: StateView) -> &'static str {
 /// (CSS class, what the link means) for an edge kind.
 fn kind_words(kind: EdgeKind) -> (&'static str, &'static str) {
     match kind {
-        EdgeKind::Mentioned => ("mentioned", "mentioned in the session's output"),
-        EdgeKind::Viewed => ("viewed", "looked at by the session"),
+        EdgeKind::Mentioned => ("mentioned", "mentioned in session output"),
+        EdgeKind::Viewed => ("viewed", "viewed by the session"),
         EdgeKind::Pasted => ("pasted", "pasted by you"),
-        EdgeKind::Acted => ("acted", "changed by the session"),
-        EdgeKind::Branch => ("branch", "the pull request of the session's branch"),
+        EdgeKind::Acted => ("acted", "modified by the session"),
+        EdgeKind::Branch => ("branch", "pull request for the session's branch"),
         EdgeKind::Created => ("created", "created by the session"),
         EdgeKind::Pinned => ("pinned", "pinned to the session"),
     }
@@ -124,10 +124,10 @@ fn reasons_text(session: &SessionView, other: &str, labels: &BTreeMap<&str, &str
         parts.push(match reason {
             Reason::Lineage {
                 relation: Relation::Parent,
-            } => "continues it".to_owned(),
+            } => "continues session".to_owned(),
             Reason::Lineage {
                 relation: Relation::Child,
-            } => "continued by it".to_owned(),
+            } => "continued by session".to_owned(),
             Reason::SharedObject { object } => {
                 format!(
                     "both link {}",
@@ -136,7 +136,7 @@ fn reasons_text(session: &SessionView, other: &str, labels: &BTreeMap<&str, &str
             }
             Reason::SameBranch { branch } => format!("same branch {branch}"),
             Reason::FileOverlap { shared, .. } => format!("{shared} files in common"),
-            Reason::Project { name } => format!("same project, {name} (inferred)"),
+            Reason::Project { name } => format!("same project: {name} (inferred)"),
         });
     }
     parts.join("; ")
@@ -288,7 +288,7 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
         .collect();
 
     let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="group" aria-label="Open sessions by folder, and the objects they link">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="group" aria-label="Open sessions by folder and their linked objects">"#
     );
     if sessions.is_empty() {
         svg.push_str(&format!(
@@ -309,7 +309,7 @@ pub fn render(graph: &Graph, filter: &Filter<'_>) -> String {
     ));
     if objects.is_empty() {
         svg.push_str(&format!(
-            r#"<text class="empty" x="{}" y="{}" text-anchor="middle">No links this strong; widen “Links shown” to see weaker ones</text>"#,
+            r#"<text class="empty" x="{}" y="{}" text-anchor="middle">No links at this strength. Widen “Links shown” to include weaker links.</text>"#,
             OBJECT_X + OBJECT_W / 2.0,
             top + sessions_height / 2.0
         ));
