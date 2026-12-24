@@ -112,7 +112,7 @@ fn classify_artifact(path: &Path) -> Option<ArtifactKind> {
     }
 }
 
-fn display_path(path: &Path, home: &Path) -> String {
+pub(crate) fn display_path(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
         Ok(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
         Ok(inside) => format!("~/{}", inside.display()),
@@ -122,7 +122,7 @@ fn display_path(path: &Path, home: &Path) -> String {
 
 /// Opens `path` without following a final symlink or blocking on FIFOs, then
 /// confirms the opened descriptor refers to a regular file.
-fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let file = {
         let fd = rustix::fs::open(

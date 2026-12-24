@@ -1087,6 +1087,7 @@ async function bootApp(options: {
     "finder.js",
     "graph.js",
     "diagram.js",
+    "project-map.js",
     "textbox.js",
     "keys.js",
     "app.js",
@@ -4171,4 +4172,62 @@ test("interactive project diagrams support multi-archetype rendering, zoom, hove
   assert.equal(app.getState().view, "workspace");
   assert.equal(app.getState().slot.target.type, "session");
   assert.equal(app.getState().slot.target.id, "s1");
+});
+
+test("the quest map shows each step, opens details by click, and says when a plan cannot be read", async () => {
+  const steps = [
+    { state: "done", text: "Build `parser`", backing: { label: "landed", why: "Finished in 97abc416" } },
+    { state: "now", text: "Draw the page", doneWhen: "it fits a phone", notes: [] },
+    { state: "ahead", text: "Ship", waitsOn: "a review" },
+  ];
+  const project = {
+    id: "plan-1",
+    name: "Widget parser",
+    durable: false,
+    inferred: false,
+    sessions: [],
+    prs: [],
+    objects: [],
+    repositories: ["acme/turso"],
+    attention: 0,
+    questMap: { source: "plan", path: "/w/plans/parser.md", displayPath: "~/w/plans/parser.md", root: "/w", steps },
+  };
+  const graph = sampleGraph({ projects: [project] });
+  const app = await bootApp({
+    hash: "#project=plan-1",
+    fetchImpl: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url === "/api/graph" ? graph : url === "/api/config" ? { harnesses: [] } : {}),
+    }),
+  });
+  const dash = () => app.doc.getElementById("projects-dash-view")!;
+  const buttons = () => dash().querySelectorAll(".quest-step");
+
+  assert.equal(buttons().length, 3);
+  assert.match(dash().querySelector(".quest-map")!.textContent, /1 of 3/);
+  assert.equal(buttons()[1].getAttribute("aria-current"), "step");
+  assert.match(dash().querySelector(".quest-detail")!.textContent, /it fits a phone/);
+
+  buttons()[0].click();
+  assert.equal(buttons()[0].getAttribute("aria-pressed"), "true");
+  assert.match(dash().querySelector(".quest-detail")!.textContent, /Landed.*Finished in 97abc416/);
+  assert.equal(dash().querySelector(".quest-plan"), null, "a planned project needs no plan");
+
+  // A graph that arrives while a step is open leaves it open.
+  project.attention = 1;
+  vm.runInContext("renderProjectsView()", app.page);
+  assert.match(dash().querySelector(".quest-detail")!.textContent, /Finished in 97abc416/);
+
+  project.questMap = {
+    source: "unreadable",
+    path: "/w/plans/parser.md",
+    displayPath: "~/w/plans/parser.md",
+    line: 12,
+    why: "`[~]` is not a mark",
+  } as never;
+  app.getState().graph.projects = [project];
+  vm.runInContext("renderProjectsView()", app.page);
+  assert.equal(buttons().length, 0);
+  assert.match(dash().querySelector(".quest-unreadable")!.textContent, /Line 12: \[~\] is not a mark/);
 });

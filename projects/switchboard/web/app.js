@@ -225,6 +225,8 @@ const state = {
   // ranked for them, and which hit is selected.
   home: { query: "", scopes: [], hits: [], index: 0 },
   projectModel: null,
+  /** Where a plan for a repository the user does not own is written. */
+  plansDir: "",
   activeProjectId: null,
   projectsPhase: "all", // "all" | "needsYou" | "readyToShip" | "stalled" | "likelyDone" | "inFlight"
   projectsFilter: "",
@@ -11410,7 +11412,7 @@ function projectPrimaryCwd(project, graph) {
   }
   const repoSet = new Set(project.repositories ?? []);
   const fallbackWt = (graph.worktrees ?? []).find((w) => w.repository && repoSet.has(w.repository));
-  return fallbackWt?.path ?? null;
+  return fallbackWt?.path ?? project.questMap?.root ?? null;
 }
 
 function projectDashboardStamp(project, graph) {
@@ -13326,6 +13328,7 @@ function renderProjectDashboard(container, project, graph) {
     projectSuggestions,
     projectOverlaps.map(overlapId),
     projectArtifacts.map((a) => a.id),
+    project.questMap ?? null,
     primaryAction?.label ?? null,
     focusGraphSignature(graph, focusUri, preLayout),
     state.graphDepth,
@@ -13655,6 +13658,15 @@ function renderProjectDashboard(container, project, graph) {
         { class: "project-health-bar", "aria-label": "Code and review health" },
         healthItems,
       ),
+    renderQuestMap(project, {
+      artifacts: graph.artifacts ?? [],
+      onPlan: () =>
+        newSession({
+          cwd: primaryCwd ?? "",
+          prompt: questPlanPrompt(project, memberPrs, state.plansDir),
+          autoLinkUri: focusUri,
+        }),
+    }),
     heroNodes.length > 0 && el("section", { class: "project-dash-hero", "aria-label": "Project summary" }, heroNodes),
     projectSuggestions.length > 0 &&
       el(
@@ -14035,6 +14047,7 @@ async function loadConfig() {
     if (Array.isArray(cfg.pipelines) && cfg.pipelines.length > 0) state.pipelines = cfg.pipelines;
     if (Array.isArray(cfg.harnesses)) state.harnesses = cfg.harnesses;
     state.projectModel = typeof cfg.projectModel === "string" ? cfg.projectModel : null;
+    state.plansDir = typeof cfg.plansDir === "string" ? cfg.plansDir : "";
     if (cfg.orchestrator && typeof cfg.orchestrator === "object") {
       state.orchestrator.status = cfg.orchestrator;
       state.orchestrator.lastRunning = Boolean(cfg.orchestrator.running);

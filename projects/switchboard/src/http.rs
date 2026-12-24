@@ -285,6 +285,8 @@ pub struct AppState {
     /// Asked which commits are a session's and what in them needs review.
     pub git_bin: std::path::PathBuf,
     pub trueflow_bin: std::path::PathBuf,
+    /// Where a plan for someone else's repository is written.
+    pub plans_dir: std::path::PathBuf,
     pub runner: Option<Arc<crate::llm::LlmRunner>>,
     /// The model that compiles projects and writes per-project dashboards.
     pub project_runner: Option<Arc<crate::llm::LlmRunner>>,
@@ -570,6 +572,15 @@ pub fn router(shared: Arc<AppState>) -> Router {
             }),
         )
         .route(
+            "/project-map.js",
+            get(|| {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/project-map.js"),
+                )
+            }),
+        )
+        .route(
             "/textbox.js",
             get(|| {
                 asset(
@@ -683,7 +694,7 @@ const FAVICON_SVG: &str = concat!(
 
 /// Paths served without signing in: the page itself, its static assets and
 /// favicons, and the request that signs in.
-const PUBLIC: [&str; 15] = [
+const PUBLIC: [&str; 16] = [
     "/",
     "/markdown.js",
     "/review.js",
@@ -692,6 +703,7 @@ const PUBLIC: [&str; 15] = [
     "/entities.js",
     "/graph.js",
     "/diagram.js",
+    "/project-map.js",
     "/textbox.js",
     "/keys.js",
     "/app.js",
@@ -3510,6 +3522,7 @@ async fn ui_config(State(shared): State<Arc<AppState>>) -> Response {
         "allowedUrlSchemes": ["https", "slack"],
         "harnesses": shared.acp.startable(),
         "projectModel": shared.project_runner.as_ref().map(|r| r.model.as_str()),
+        "plansDir": shared.plans_dir.display().to_string(),
         "orchestrator": shared.orchestrator.status(&shared.acp),
     }))
     .into_response()

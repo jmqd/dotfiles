@@ -1,6 +1,6 @@
 # Switchboard Project Map Plan
 
-Status: **Design agreed 2026-12-24. Stage 1 is in progress.**
+Status: **Design agreed 2026-12-24. Stage 1 is built.**
 
 This extends the Project Dashboard described in
 [`switchboard.md`](switchboard.md), Phase 11. The code is in
@@ -28,7 +28,7 @@ carry one small diagram. A separate Diagrams section keeps the overview.
 ## Quest map
 
 - [x] Agree on this design
-- [/] Quest maps: file format, skill, parser, and page section
+- [x] Quest maps: file format, skill, parser, and page section
 - [ ] Card queries and card diagrams, starting with the change profile
 - [ ] Verification: the inventory, unguarded risks, and what to add
 - [ ] Decisions and deployment cards
@@ -194,24 +194,26 @@ does:
   | Marked done | The step is `[x]`, and nothing more |
   | Landed | The work is in the branch's history, or its pull request merged |
   | Checked | Landed, and the check named under `Checked by:` was seen to pass |
+  | Not backed | It names a commit the branch does not hold, or a pull request that closed unmerged |
+  | Not confirmed | Git or GitHub could not say |
 
 - **The commit comes from git, not from the file.** A commit cannot contain its
   own hash, so an agent that ticks a step in the commit that finishes it has no
   hash to write. Switchboard finds the commit that turned the step to `[x]`,
   and counts it as landed when it also changed files other than the plan. It
-  follows the line with `git log -L`. `git blame` names the last commit to
+  reads the plan's history once, parses every version, and follows each step
+  through rewording and reordering. `git blame` would name the last commit to
   touch the line, which is the wrong one once a step is reworded.
 - **A named commit or pull request overrides that.** Use one when the tick came
   later than the work, when one commit ticked several old steps, or when the
-  plan is outside a repository and has no history. A name that does not
-  resolve shows as an error, not as landed.
+  plan is outside a repository and has no history. The weakest name decides.
 - A list that does not parse shows its line number and the reason.
 - The code calls these *steps*. `phase` already means operational status.
 
 **The plan anchors the project.** A project with an unfinished plan stays
 listed when it has no session and no open pull request. A compiled project
-joins a plan when a session wrote the file, or when the file links one of its
-pull requests. `refs::find` already reads those links.
+joins a plan when a session wrote the file, or when a step names one of its
+pull requests. Projects that join the same plan become one.
 
 **A project with no plan gets a short map from facts alone:** written, checks
 green, reviewed, merged. A `Plan this` button starts a session with the skill.

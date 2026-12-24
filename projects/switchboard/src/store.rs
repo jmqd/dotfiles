@@ -18,7 +18,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use turso::transaction::TransactionBehavior;
@@ -33,7 +33,7 @@ use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 10] = [
+const MIGRATIONS: [&str; 11] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -192,6 +192,14 @@ CREATE TABLE orchestrator_sessions (
     active          INTEGER NOT NULL DEFAULT 0,
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
+);
+",
+    // Where unfinished plans are, so that one is still listed when no session
+    // is open in its repository. The files hold everything else.
+    "
+CREATE TABLE plan_files (
+    path       TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
 );
 ",
 ];
@@ -996,6 +1004,53 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(removed > 0)
+    }
+
+    /// The paths of the unfinished plans last seen.
+    pub async fn plan_files(&self) -> Result<Vec<String>, Error> {
+        let mut rows = self.conn.query("SELECT path FROM plan_files", ()).await?;
+        let mut out = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            out.push(row.get(0)?);
+        }
+
+        Ok(out)
+    }
+
+    pub async fn update_plan_files(
+        &mut self,
+        remember: &[PathBuf],
+        forget: &[PathBuf],
+        now: i64,
+    ) -> Result<(), Error> {
+        if remember.is_empty() && forget.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        // A path that is not UTF-8 is found again while a session is open in
+        // its repository, and not after.
+        for path in remember.iter().filter_map(|path| path.to_str()) {
+            tx.execute(
+                "INSERT INTO plan_files (path, created_at) VALUES (?1, ?2)
+                 ON CONFLICT (path) DO NOTHING",
+                (path, now),
+            )
+            .await?;
+        }
+
+        for path in forget.iter().filter_map(|path| path.to_str()) {
+            tx.execute("DELETE FROM plan_files WHERE path = ?1", (path,))
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn durable_workstreams(&self) -> Result<Vec<DurableWorkstream>, Error> {

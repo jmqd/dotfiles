@@ -1811,6 +1811,7 @@ pub(crate) fn build_project_view(
         phase,
         phase_reason,
         next_step,
+        quest_map: None,
         sessions: sessions.iter().map(|s| s.id.clone()).collect(),
         prs: prs.iter().map(|p| p.view.id.clone()).collect(),
         merged_prs,

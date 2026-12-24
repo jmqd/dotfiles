@@ -87,6 +87,10 @@ let
     cfg.review.brief
   ]
   ++ lib.optional (!cfg.review.queue) "--no-review-queue"
+  ++ lib.optionals (cfg.plansDir != null) [
+    "--plans-dir"
+    cfg.plansDir
+  ]
   ++ [
     "serve"
     "--port"
@@ -332,6 +336,17 @@ in
           Switchboard uses `~/.omp/agent/skills/leverage-review/brief.md`.
         '';
       };
+    };
+    plansDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/home/me/notes/plans";
+      description = ''
+        Directory for plans of repositories you do not own, kept outside every
+        repository so they are never published. When null, Switchboard uses
+        `$STATE_DIR/plans`. Plans of your own repositories are read from each
+        repository's `plans/` directory.
+      '';
     };
     ghBin = lib.mkOption {
       type = lib.types.str;

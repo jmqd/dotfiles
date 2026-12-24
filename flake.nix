@@ -584,6 +584,7 @@
                     "projects/switchboard/web/finder.js"
                     "projects/switchboard/web/graph.js"
                     "projects/switchboard/web/diagram.js"
+                    "projects/switchboard/web/project-map.js"
                     "projects/switchboard/web/textbox.js"
                     "projects/switchboard/web/keys.js"
                     "projects/switchboard/web/app.js"
@@ -594,6 +595,7 @@
                     "projects/switchboard/tests/finder.test.ts"
                     "projects/switchboard/tests/graph.test.ts"
                     "projects/switchboard/tests/diagram.test.ts"
+                    "projects/switchboard/tests/project-map.test.ts"
                     "projects/switchboard/tests/textbox.test.ts"
                     "projects/switchboard/tests/keys.test.ts"
                     "projects/switchboard/tests/app.test.ts"
@@ -606,6 +608,7 @@
                   projects/switchboard/tests/finder.test.ts \
                   projects/switchboard/tests/graph.test.ts \
                   projects/switchboard/tests/diagram.test.ts \
+                  projects/switchboard/tests/project-map.test.ts \
                   projects/switchboard/tests/textbox.test.ts \
                   projects/switchboard/tests/keys.test.ts \
                   projects/switchboard/tests/app.test.ts

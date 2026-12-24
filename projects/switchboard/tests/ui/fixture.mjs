@@ -17,6 +17,32 @@ export const OPENED = "lease-held";
 /** Sessions omp reports as open; the rest are history. */
 const HELD = [OPENED, "rail-rework", "rail-followup", "ci-flakes", "flake-bump"];
 
+/** The plan of the lease project, before and after the commit that finished its second step. */
+const plan = (steps) => `# Lease lock recovery
+
+## Goal
+
+A session stays on the page when its worktree moves.
+
+## Quest map
+
+${steps}`;
+const PLAN_BEFORE = plan(`- [x] Agree on what a moved session is
+- [/] Reproduce the lost lease in a test
+- [ ] Look the lease up by session, not by path (#12)
+`);
+const PLAN_AFTER = plan(`- [x] Agree on what a moved session is
+- [x] Reproduce the lost lease in a test
+- [/] Look the lease up by session, not by path (#12)
+  - Done when: \`lease::moved_session_is_held\` passes on the merge queue.
+  - Checked by: \`cargo test lease\`
+  - Waits on: an answer about \`Unknown\` liveness.
+- [/] Keep the rail readable while sessions move (#13)
+- [ ] Clear the stale fixtures
+- [ ] Ship it to every machine
+`);
+const FINISHED = "4f1c0de9a7b35d2e8c6f0a1b2c3d4e5f60718293";
+
 /** Worktree folders under proj/, each on a branch named after it. */
 const WORKTREES = ["widgets", "widgets-lease", "widgets-rail", "widgets-ci"];
 
@@ -273,6 +299,10 @@ dir=$2
 shift 2
 case "$*" in
 "rev-parse --show-toplevel") printf '%s\\n' "$dir" ;;
+"rev-parse --path-format=absolute"*) printf '%s\\n' "\${dir%/plans}" '${join(proj, "widgets/.git")}' ${FINISHED} ;;
+"log -1 "*) printf '${FINISHED}\\n' ;;
+*" log --follow "*) exec cat '${join(root, "plan.log")}' ;;
+"diff-tree "*) printf 'plans/lease.md\\0src/discover.rs\\0' ;;
 "remote get-url origin") printf 'git@github.com:Acme/Widgets.git\\n' ;;
 "rev-parse --abbrev-ref HEAD") printf '%s\\n' "\${dir##*/}" ;;
 "worktree list --porcelain") printf '${list}' ;;
@@ -461,6 +491,14 @@ export function writeWorld(root) {
     mkdirSync(join(root, dir), { recursive: true });
   }
   for (const session of SESSIONS) writeSession(root, session);
+  mkdirSync(join(root, "proj/widgets-lease/plans"));
+  writeFileSync(join(root, "proj/widgets-lease/plans/lease.md"), PLAN_AFTER);
+  // What git prints for a commit that changed the plan, with the whole file as context.
+  const lines = (mark, text) => text.replace(/^/gm, mark).slice(0, -1);
+  writeFileSync(
+    join(root, "plan.log"),
+    `\0${FINISHED}\n\ndiff --git a/plans/lease.md b/plans/lease.md\n--- a/plans/lease.md\n+++ b/plans/lease.md\n@@ -1 +1 @@\n${lines("-", PLAN_BEFORE)}${lines("+", PLAN_AFTER)}`,
+  );
   writeFileSync(join(root, "lease.json"), JSON.stringify({ held: HELD, unknown: [] }));
   writeFileSync(join(root, "gh.json"), JSON.stringify(github()));
   const replies = modelReplies();

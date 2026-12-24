@@ -2514,6 +2514,130 @@ button.grey-pill:focus-visible,
   letter-spacing: 0.03em;
   color: var(--warn-text);
 }
+.quest-map {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.quest-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.quest-head h3 { margin: 0; }
+.quest-count { font-weight: 650; font-variant-numeric: tabular-nums; }
+.quest-path { font-size: 11.5px; overflow-wrap: anywhere; }
+.quest-plan { margin-left: auto; }
+.quest-track {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+.quest-track li { min-width: 0; position: relative; }
+/* The path between one node and the next. */
+.quest-track li + li::before {
+  content: "";
+  position: absolute;
+  top: 18px;
+  left: calc(-50% + 15px);
+  right: calc(50% + 15px);
+  border-top: 2px dashed var(--border-strong);
+}
+.quest-track li:has(> .is-done) + li:has(> .is-done)::before,
+.quest-track li:has(> .is-done) + li:has(> .is-now)::before {
+  border-top: 2px solid var(--muted);
+}
+.quest-step {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: center;
+  cursor: pointer;
+}
+.quest-step:hover { background: var(--surface-alt); }
+.quest-step[aria-pressed="true"] { border-color: var(--border-strong); background: var(--surface-alt); }
+.quest-node {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 700;
+}
+.quest-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.quest-word { font-size: 11px; color: var(--muted); }
+.quest-step.is-done { color: var(--muted); }
+.quest-step.is-done .quest-node { border-color: var(--muted); background: var(--muted); color: var(--surface); }
+.quest-step.is-now { font-weight: 700; }
+.quest-step.is-now .quest-node {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.quest-step.is-now .quest-word { color: var(--accent); }
+.quest-step.is-unknown .quest-node { border-style: dotted; }
+.quest-track.is-long { grid-auto-flow: row; }
+.quest-track.is-long .quest-step {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 6px;
+  text-align: left;
+}
+.quest-track.is-long .quest-node { align-self: center; }
+.quest-track.is-long .quest-text { flex: 1; }
+.quest-track.is-long .quest-word { flex: none; }
+.quest-track.is-long li + li::before { display: none; }
+.quest-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 11px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.quest-detail p { margin: 0; }
+.quest-detail-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.quest-backing { font-size: 11.5px; font-weight: 650; color: var(--muted); }
+.quest-backing.tone-ok { color: var(--ok-text); }
+.quest-backing.tone-warn { color: var(--warn-text); }
+.quest-backing.tone-bad { color: var(--bad-text); }
+.quest-facts { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.quest-facts > div { display: flex; gap: 8px; }
+.quest-facts dt { flex: none; width: 78px; color: var(--muted); }
+.quest-facts dd { margin: 0; min-width: 0; }
+.quest-unreadable { margin: 0; color: var(--bad-text); }
 .project-dash-hero {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -3309,6 +3433,18 @@ button.grey-pill:focus-visible,
   .catchup-columns.cols-2 { grid-template-columns: minmax(0, 1fr); }
   .projects-grid { grid-template-columns: minmax(0, 1fr); }
   .project-dash-columns { grid-template-columns: minmax(0, 1fr); }
+  .quest-track { grid-auto-flow: row; }
+  .quest-step {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 10px;
+    padding: 4px 6px;
+    text-align: left;
+  }
+  .quest-node { align-self: center; }
+  .quest-text { flex: 1; }
+  .quest-word { flex: none; }
+  .quest-track li + li::before { display: none; }
   .projects-head-controls { max-width: none; }
   .orch-dock[data-orch-mode="drawer"] {
     top: auto;

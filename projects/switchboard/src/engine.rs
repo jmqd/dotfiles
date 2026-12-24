@@ -20,6 +20,7 @@ use crate::github::{self, CiState, RecordKind, Resolution, ReviewDecision, State
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
 use crate::keymap::KeymapConfig;
 use crate::object::{EdgeKind, KindHint, ObjectAnchor, ObjectKey, hex, label};
+use crate::plan::{QuestMapView, Shelf};
 use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, SessionInput};
 use crate::review::{self, Writer};
 use crate::review_queue::{self, ReviewQueue};
@@ -44,6 +45,8 @@ use crate::worktree::{self, Worktree, WorktreeNodeView, WorktreeView};
 pub struct Config {
     pub roots: Vec<Root>,
     pub state_dir: PathBuf,
+    /// Plans kept outside every repository.
+    pub plans_dir: PathBuf,
     pub omp: PathBuf,
     pub agy: PathBuf,
     pub gemini: PathBuf,
@@ -509,6 +512,9 @@ pub struct ProjectView {
     pub phase_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_step: Option<String>,
+    /// The steps of the project's plan, or of its pull requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quest_map: Option<QuestMapView>,
     pub sessions: Vec<String>,
     pub prs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -953,6 +959,7 @@ pub struct Engine {
     /// lookups.
     resolution_ids: HashMap<String, ObjectKey>,
     worktrees: worktree::Cache,
+    plans: Shelf,
     /// Branch each session was last seen on, by session id.
     branches: HashMap<String, String>,
     /// Pull request of each (repository, branch), and when it was looked up.
@@ -1078,6 +1085,12 @@ impl Engine {
             crate::llm::write_config(&cfg.state_dir)?;
         }
         let reviews = ReviewQueue::new(cfg.reviews.clone());
+        let remembered = store.plan_files().await?;
+        let plans = Shelf::new(
+            cfg.plans_dir.clone(),
+            cfg.home.clone(),
+            remembered.into_iter().map(PathBuf::from).collect(),
+        );
         let mut engine = Engine {
             cfg,
             store,
@@ -1086,6 +1099,7 @@ impl Engine {
             resolutions: HashMap::new(),
             resolution_ids: HashMap::new(),
             worktrees: worktree::Cache::default(),
+            plans,
             branches: HashMap::new(),
             branch_prs: HashMap::new(),
             pr_discovery_at: None,
@@ -3105,6 +3119,38 @@ impl Engine {
             .retain(|path, _| paths.contains(path.as_path()));
     }
 
+    /// Reads the plans in the open sessions' working trees again, and stores
+    /// where the unfinished ones are.
+    async fn refresh_plans(
+        &mut self,
+        participants: &[&DiscoveredSession],
+        assembled: &[MergedSession],
+    ) -> Result<(), store::Error> {
+        let roots: BTreeSet<PathBuf> = assembled
+            .iter()
+            .filter_map(|parts| parts.worktree.as_ref())
+            .map(|worktree| PathBuf::from(&worktree.root))
+            .collect();
+        let written: Vec<(String, Vec<PathBuf>)> = participants
+            .iter()
+            .zip(assembled)
+            .map(|(session, parts)| {
+                (
+                    session.head.header.id.clone(),
+                    parts.files.iter().map(PathBuf::from).collect(),
+                )
+            })
+            .collect();
+        let changes = self
+            .plans
+            .refresh(&self.cfg.git, &mut self.worktrees, roots, written)
+            .await;
+
+        self.store
+            .update_plan_files(&changes.remember, &changes.forget, unix_seconds())
+            .await
+    }
+
     /// Scans `participants`, relates them, and renders those marked in `shown`.
     async fn build(
         &mut self,
@@ -3153,6 +3199,11 @@ impl Engine {
                 );
             }
         }
+
+        if thinking == LlmPolicy::Ask && mode == RefreshMode::Full {
+            self.refresh_plans(participants, &assembled).await?;
+        }
+
         let inferences = self.infer_slack(participants, shown, &mut assembled, thinking);
         // An object a session keeps naming may be what it is about, so it is
         // looked up beside the ones the session links strongly.
@@ -3194,6 +3245,7 @@ impl Engine {
         let discover_prs = thinking == LlmPolicy::Ask;
 
         if discover_prs {
+            wanted.extend(self.plans.threads().cloned());
             // Ensure active watches targeting discovered or manually linked PRs
             // (and forced `evaluate_now` invalidations) are actually polled.
             let has_untargeted_pr_watch = self.watches.values().any(|w| {
@@ -3679,6 +3731,9 @@ impl Engine {
             }
 
             out.extend(compiled);
+            let mut out = self.plans.anchor(out, &view_by_id, &project_ctx, |key| {
+                self.resolutions.get(key).map(|(_, resolution)| resolution)
+            });
 
             for proj in &mut out {
                 if let Some(ov) = self.entity_overrides.get(&format!("project:{}", proj.id)) {
@@ -7220,6 +7275,7 @@ mod tests {
         let cfg = Config {
             roots: Vec::new(),
             state_dir: dir.path().to_path_buf(),
+            plans_dir: dir.path().join("plans"),
             omp: PathBuf::from("omp"),
             agy: PathBuf::from("agy"),
             gemini: PathBuf::from("gemini"),

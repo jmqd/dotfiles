@@ -10180,3 +10180,424 @@ done
     assert_eq!(sw_body["status"]["sessionId"], first_sid);
     assert_eq!(sw_body["status"]["threads"].as_array().unwrap().len(), 2);
 }
+
+/// A real git repository at the sessions' working directory, whose `origin`
+/// is acme/widgets.
+struct Repository<'a> {
+    world: &'a World,
+    root: PathBuf,
+}
+
+impl World {
+    fn repository(&self) -> Repository<'_> {
+        let found = Command::new("which").arg("git").output().unwrap();
+        let git = String::from_utf8(found.stdout).unwrap().trim().to_owned();
+        self.program(
+            "git",
+            &format!("#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE\nexec '{git}' \"$@\"\n"),
+        );
+        let repository = Repository {
+            world: self,
+            root: self.path("proj"),
+        };
+        repository.git(&["init", "--quiet", "-b", "main"]);
+        repository.git(&["remote", "add", "origin", "git@github.com:acme/widgets.git"]);
+
+        repository
+    }
+}
+
+impl Repository<'_> {
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new(self.world.path("bin/git"))
+            .args(["-c", "commit.gpgSign=false"])
+            .args(args)
+            .current_dir(&self.root)
+            .env("HOME", self.world.path("."))
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// Writes each file, commits them, and returns the commit.
+    fn commit(&self, files: &[(&str, &str)]) -> String {
+        for (path, text) in files {
+            self.write(path, text);
+        }
+
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "-m", "change"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+/// A pull request of acme/widgets as GitHub returns it.
+fn widgets_pull(number: u64, state: &str, extra: Value) -> Value {
+    let mut pull = json!({
+        "__typename": "PullRequest",
+        "number": number,
+        "title": format!("Change {number}"),
+        "bodyText": "",
+        "prState": state,
+        "isDraft": false,
+        "url": format!("https://github.com/acme/widgets/pull/{number}"),
+        "createdAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-02T00:00:00Z",
+        "headRefName": format!("change-{number}"),
+        "baseRefName": "main",
+        "repository": { "nameWithOwner": "acme/widgets" },
+        "author": { "login": "jmq" }
+    });
+
+    for (name, value) in extra.as_object().unwrap() {
+        pull[name] = value.clone();
+    }
+
+    pull
+}
+
+/// The project whose quest map comes from the plan file named `file`.
+fn planned<'a>(graph: &'a Value, file: &str) -> &'a Value {
+    let found: Vec<&Value> = graph["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|project| {
+            project["questMap"]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(file))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one project for {file}: {graph}");
+    found[0]
+}
+
+/// The label and the reason behind the tick of the step that starts with
+/// `text`.
+fn backing<'a>(project: &'a Value, text: &str) -> (&'a str, &'a str) {
+    let step = project["questMap"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["text"].as_str().unwrap().starts_with(text))
+        .unwrap_or_else(|| panic!("no step {text}: {project}"));
+
+    (
+        step["backing"]["label"].as_str().unwrap(),
+        step["backing"]["why"].as_str().unwrap(),
+    )
+}
+
+#[test]
+fn a_quest_map_says_what_backs_each_tick() {
+    let world = World::new();
+    let repository = world.repository();
+    let plan = |steps: &str| format!("# Widget parser\n\n## Quest map\n\n{steps}");
+    repository.commit(&[(
+        "plans/parser.md",
+        &plan("- [ ] Agree on the design\n- [/] Build parser\n- [ ] Draw the page\n"),
+    )]);
+    let worked = repository.commit(&[
+        ("src/parser.rs", "fn parse() {}\n"),
+        (
+            "plans/parser.md",
+            &plan("- [ ] Agree on the design\n- [x] Build parser\n- [/] Draw the page\n"),
+        ),
+    ]);
+    let ticked = repository.commit(&[(
+        "plans/parser.md",
+        &plan("- [x] Agree on the design\n- [x] Build parser\n- [/] Draw the page\n"),
+    )]);
+    // Rewording a finished step and moving it do not make it finished anew.
+    repository.commit(&[(
+        "plans/parser.md",
+        &plan("- [x] Build the plan parser\n- [x] Agree on the design\n- [/] Draw the page\n"),
+    )]);
+    let short = &worked[..8];
+    repository.write(
+        "plans/parser.md",
+        &plan(&format!(
+            "- [x] Build the plan parser\n- [x] Agree on the design\n- [x] Draw the page\n\
+             - [x] Name a commit (`{short}`)\n- [x] Name no commit of ours (`1234567`)\n\
+             - [x] Merge (#77)\n- [x] Still open (#78)\n- [x] Given up (#79)\n\
+             - [x] Close the issue (#80)\n- [x] Never looked up (#81)\n- [ ] Ship\n"
+        )),
+    );
+    world.session(
+        "s1",
+        "Parser",
+        &[
+            user("u1", "build it"),
+            writes("a1", "c1", "plans/parser.md"),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.github(json!({ "data": { "r0": {
+        "t77": widgets_pull(77, "MERGED", json!({})),
+        "t78": widgets_pull(78, "OPEN", json!({})),
+        "t79": widgets_pull(79, "CLOSED", json!({})),
+        "t80": {
+            "__typename": "Issue", "number": 80, "title": "Bug", "issueState": "CLOSED",
+            "url": "https://github.com/acme/widgets/issues/80",
+            "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-02T00:00:00Z",
+            "author": { "login": "jmq" }
+        }
+    } } }));
+
+    let graph = world.dump();
+    let project = planned(&graph, "plans/parser.md");
+    let backed = |text: &str| backing(project, text);
+
+    let (label, why) = backed("Build the plan parser");
+    assert_eq!(label, "landed");
+    assert!(why.contains(&worked[..8]), "{why}");
+    let (label, why) = backed("Agree on the design");
+    assert_eq!(label, "marked");
+    assert!(why.contains(&ticked[..8]), "{why}");
+    assert_eq!(backed("Draw the page").0, "marked");
+    assert_eq!(backed("Name a commit").0, "landed");
+    assert_eq!(backed("Name no commit of ours").0, "broken");
+    assert_eq!(backed("Merge").0, "landed");
+    assert_eq!(backed("Still open").0, "marked");
+    assert_eq!(backed("Given up").0, "broken");
+    // A closed issue proves nothing, so the tick itself is weighed.
+    assert_eq!(backed("Close the issue").0, "marked");
+    assert_eq!(backed("Never looked up").0, "unknown");
+
+    let last = project["questMap"]["steps"].as_array().unwrap().last();
+    assert_eq!(last.unwrap()["state"], "ahead");
+    assert_eq!(last.unwrap().get("backing"), None);
+}
+
+#[test]
+fn a_plan_keeps_its_project_through_renames_and_closed_sessions() {
+    let world = World::new();
+    let repository = world.repository();
+    let plan = |steps: &str| {
+        format!(
+            "# Widget parser\n\n## Goal\n\nRead every widget\nfrom one file.\n\n\
+             ## Quest map\n\n{steps}\n## Notes\n\n- [ ] not a step\n"
+        )
+    };
+    repository.commit(&[(
+        "plans/parser.md",
+        &plan("- [x] Build parser\n- [/] Draw the page\n  - Waits on: a phone.\n- [ ] Ship\n"),
+    )]);
+    world.session(
+        "s1",
+        "Parser",
+        &[
+            user("u1", "build it"),
+            writes("a1", "c1", "plans/parser.md"),
+        ],
+    );
+    world.hold(&["s1"]);
+    let compiled = |title: &str| {
+        json!({"projects": [{"title": title, "summary": "Builds it.", "sessions": ["s1"], "prs": []}]})
+            .to_string()
+    };
+    world.model("project-compile", &compiled("Parser work"));
+    let first = world.dump();
+    let before = planned(&first, "parser.md");
+    assert_eq!(before["name"], "Widget parser");
+    assert_eq!(before["sessions"], json!(["s1"]));
+    assert_eq!(before["summary"], "Builds it.");
+
+    world.model("project-compile", &compiled("Something else entirely"));
+    let second = world.dump();
+    assert_eq!(planned(&second, "parser.md")["id"], before["id"]);
+
+    // No session is open in the repository, and the plan is still found.
+    world.hold(&[]);
+    let resting = world.dump();
+    let project = planned(&resting, "parser.md");
+    assert_eq!(project["id"], before["id"]);
+    assert_eq!(project["phase"], "stalled");
+    assert_eq!(project["nextStep"], "Continue: Draw the page");
+    assert_eq!(project["summary"], "Read every widget from one file.");
+    let steps = project["questMap"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert_eq!(steps[1]["waitsOn"], "a phone.");
+
+    // A finished plan is a project only while someone works on it.
+    repository.commit(&[(
+        "plans/parser.md",
+        &plan("- [x] Build parser\n- [x] Draw the page\n- [x] Ship\n"),
+    )]);
+    assert_eq!(world.dump().get("projects"), None);
+    world.hold(&["s1"]);
+    let done = world.dump();
+    assert_eq!(planned(&done, "parser.md")["sessions"], json!(["s1"]));
+}
+
+#[test]
+fn a_plan_gathers_the_pull_requests_its_steps_name_and_no_other_plan_does() {
+    let world = World::new();
+    let repository = world.repository();
+    repository.commit(&[
+        (
+            "plans/first.md",
+            "# First\n\n## Quest map\n\n- [/] One (#10)\n- [ ] Two (https://github.com/acme/widgets/pull/11)\n",
+        ),
+        (
+            "plans/second.md",
+            "# Second\n\n## Quest map\n\n- [ ] Also one (#10)\n",
+        ),
+    ]);
+    // A second working tree holds a copy of both, and adds no project.
+    let copy = world.path("copy");
+    let copy_path = copy.to_str().unwrap();
+    repository.git(&["worktree", "add", "--quiet", "--detach", copy_path]);
+    world.session("s1", "Unrelated", &[user("u1", "hi")]);
+    world.session_with_header(
+        "s2",
+        "Also unrelated",
+        json!({ "cwd": copy }),
+        &[user("u1", "hi")],
+    );
+    world.hold(&["s1", "s2"]);
+    world.github(json!({ "data": { "authored": { "nodes": [
+        widgets_pull(10, "OPEN", json!({})),
+        widgets_pull(11, "OPEN", json!({})),
+        widgets_pull(12, "OPEN", json!({})),
+    ] } } }));
+
+    let graph = world.dump();
+    let first = planned(&graph, "first.md");
+    assert_eq!(first["prs"].as_array().unwrap().len(), 2, "{first}");
+    let second = planned(&graph, "second.md");
+    assert_eq!(second["prs"], json!([]));
+    assert_eq!(second["phase"], "stalled");
+    let mut held: Vec<&str> = graph["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|project| project["prs"].as_array().unwrap())
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    held.sort_unstable();
+    let total = held.len();
+    held.dedup();
+    assert_eq!((held.len(), total), (3, 3), "each is in one project");
+}
+
+#[test]
+fn a_quest_map_that_cannot_be_read_names_the_line() {
+    let world = World::new();
+    let repository = world.repository();
+    repository.commit(&[(
+        "plans/parser.md",
+        "# Widget parser\n\n```markdown\n## Quest map\n\n- [?] an example\n```\n\n\
+         ## Quest map\n\n- [x] Build parser\n- [~] Draw the page\n",
+    )]);
+    world.session("s1", "Parser", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+
+    let graph = world.dump();
+    let map = &planned(&graph, "parser.md")["questMap"];
+    assert_eq!(map["source"], "unreadable");
+    assert_eq!(map["line"], 12);
+    assert!(map["why"].as_str().unwrap().contains("[~]"), "{map}");
+}
+
+#[test]
+fn a_private_plan_is_backed_by_pull_requests_alone() {
+    let world = World::new();
+    fs::create_dir_all(world.path("private")).unwrap();
+    fs::write(
+        world.path("private/upstream.md"),
+        "# Upstream fix\n\n## Quest map\n\n- [x] Land it (acme/widgets#77)\n\
+         - [x] Agree on it\n- [x] Prove it (`abc1234`)\n- [ ] Announce\n",
+    )
+    .unwrap();
+    world.github(json!({ "data": { "r0": {
+        "t77": widgets_pull(77, "MERGED", json!({}))
+    } } }));
+
+    let private = world.path("private");
+    let graph = world.dump_with(&["--plans-dir", private.to_str().unwrap()]);
+    let project = planned(&graph, "upstream.md");
+    assert_eq!(backing(project, "Land it").0, "landed");
+    assert_eq!(backing(project, "Agree on it").0, "marked");
+    assert_eq!(backing(project, "Prove it").0, "unknown");
+}
+
+#[test]
+fn a_project_without_a_plan_maps_what_github_reports_of_its_pull_requests() {
+    let world = World::new();
+    let checks = |state: &str| json!({ "nodes": [{ "commit": { "statusCheckRollup": { "state": state } } }] });
+    world.github(json!({ "data": { "authored": { "nodes": [
+        widgets_pull(10, "OPEN", json!({
+            "commits": checks("FAILURE"), "reviewDecision": "APPROVED"
+        })),
+        widgets_pull(11, "OPEN", json!({})),
+    ] } } }));
+
+    let graph = world.dump();
+    let states = |number: u64| -> Vec<(String, String)> {
+        let object = graph["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| {
+                object["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("#{number}"))
+            })
+            .unwrap();
+        let project = graph["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|project| project["prs"].as_array().unwrap().contains(&object["id"]))
+            .unwrap();
+        assert_eq!(project["questMap"]["source"], "pullRequests");
+
+        project["questMap"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| {
+                let word = |name: &str| step[name].as_str().unwrap().to_owned();
+                (word("text"), word("state"))
+            })
+            .collect()
+    };
+    let expect = |pairs: [(&str, &str); 4]| pairs.map(|(a, b)| (a.to_owned(), b.to_owned()));
+    assert_eq!(
+        states(10),
+        expect([
+            ("Written", "done"),
+            ("Checks green", "now"),
+            ("Reviewed", "done"),
+            ("Merged", "ahead"),
+        ])
+    );
+    // No checks and no review reported is not the same as none passed.
+    assert_eq!(
+        states(11),
+        expect([
+            ("Written", "done"),
+            ("Checks green", "unknown"),
+            ("Reviewed", "unknown"),
+            ("Merged", "now"),
+        ])
+    );
+}

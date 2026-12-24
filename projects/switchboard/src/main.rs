@@ -22,6 +22,7 @@ mod llm;
 mod mcp;
 mod object;
 mod orchestrator;
+mod plan;
 mod refs;
 mod relate;
 mod review;
@@ -229,6 +230,15 @@ struct Common {
         hide_short_help = true
     )]
     editor_bin: PathBuf,
+    /// Directory for plans of repositories you do not own
+    /// [default: <state-dir>/plans]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Discovery",
+        hide_short_help = true
+    )]
+    plans_dir: Option<PathBuf>,
     /// Disable GitHub API lookups
     #[arg(
         long,
@@ -701,6 +711,7 @@ fn config(common: Common) -> Result<Config, String> {
     });
     Ok(Config {
         roots,
+        plans_dir: common.plans_dir.unwrap_or_else(|| state_dir.join("plans")),
         state_dir,
         omp: common.omp_bin,
         agy: common.agy_bin,
@@ -1999,6 +2010,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
     let editor_bin = cfg.editor.clone();
     let git_bin = cfg.git.clone();
     let trueflow_bin = cfg.trueflow.clone();
+    let plans_dir = cfg.plans_dir.clone();
     let keymap = cfg.keymap.clone();
     let transforms = cfg.transforms.clone();
     let orchestrator_cfg = OrchestratorConfig {
@@ -2073,6 +2085,7 @@ async fn serve(cfg: Config, port: u16, poll: Duration) -> Result<(), String> {
         editor_bin,
         git_bin,
         trueflow_bin,
+        plans_dir,
         runner: runner.clone(),
         project_runner: project_runner.clone(),
         suggester,

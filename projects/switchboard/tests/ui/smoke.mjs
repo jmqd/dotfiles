@@ -180,6 +180,35 @@ async function home(page, size) {
   checkErrors(where);
 }
 
+/** The quest map fits its card, and a step opens by keyboard. */
+async function questMap(page, where) {
+  const map = page.locator("#projects-dash-view .quest-map");
+  await map.scrollIntoViewIfNeeded();
+  const steps = map.locator(".quest-step");
+  const metrics = await map.evaluate((section) => {
+    const card = section.getBoundingClientRect();
+    const boxes = [...section.querySelectorAll(".quest-step, .quest-detail")].map((node) => node.getBoundingClientRect());
+    return {
+      inside: boxes.every((box) => box.left >= card.left && box.right <= card.right + 1 && box.width > 40),
+      scrolls: section.scrollWidth > section.clientWidth + 1,
+      words: [...section.querySelectorAll(".quest-word")].map((node) => node.textContent),
+    };
+  });
+  check(where, "quest map steps stay inside their card", metrics.inside && !metrics.scrolls, JSON.stringify(metrics));
+  check(
+    where,
+    "quest map labels finished, current and later steps",
+    JSON.stringify(metrics.words) ===
+      JSON.stringify(["Not confirmed", "Landed", "You are here", "You are here", "Ahead", "Ahead"]),
+    metrics.words.join(", "),
+  );
+  await steps.nth(1).focus();
+  await page.keyboard.press("Enter");
+  const detail = await map.locator(".quest-detail").innerText();
+  check(where, "Enter opens a step's details", detail.includes("Finished in 4f1c0de9"), detail);
+  await steps.nth(2).click();
+}
+
 async function projects(page, size) {
   const gridWhere = `${size.width}x${size.height} projects grid`;
   await page.locator("#home-categories .home-tile", { hasText: "Projects" }).click();
@@ -196,6 +225,16 @@ async function projects(page, size) {
   await page.locator("#projects-dash-view .project-health-bar").waitFor();
   await page.locator("#projects-dash-view .project-diagram-card svg.dg-svg").first().waitFor();
   await checkNoPageScroll(page, dashWhere);
+  await questMap(page, dashWhere);
+  await shoot(page, "quest-map", size);
+
+  if (size.width === 800) {
+    const phone = { width: 390, height: 844 };
+    await page.setViewportSize(phone);
+    await questMap(page, "390x844 project dashboard");
+    await shoot(page, "quest-map", phone);
+    await page.setViewportSize(size);
+  }
 
   const diagMetrics = await page.evaluate(() => {
     const cards = [...document.querySelectorAll("#projects-dash-view .project-diagram-card")];
