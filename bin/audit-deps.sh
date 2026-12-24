@@ -335,8 +335,12 @@ govulncheck_notion_cli() {
 run_cargo_audits() {
 	local gws_src="$1" trueflow_src="$2"
 	cargo_audit_lock "pkgs/flow" "pkgs/flow/Cargo.lock"
+	cargo_audit_lock "projects/agent-feedback" "projects/agent-feedback/Cargo.lock"
+	cargo_audit_lock "projects/houserules" "projects/houserules/Cargo.lock"
 	cargo_audit_lock "projects/omp-phone" "projects/omp-phone/Cargo.lock"
+	cargo_audit_lock "projects/slack-cache" "projects/slack-cache/Cargo.lock"
 	cargo_audit_lock "projects/spotify-export" "projects/spotify-export/Cargo.lock"
+	cargo_audit_lock "projects/switchboard" "projects/switchboard/Cargo.lock"
 	cargo_audit_lock \
 		"googleworkspace/cli" \
 		"$gws_src/Cargo.lock" \
