@@ -2,21 +2,23 @@
 
 Status: **Proposed 2026-12-21. Nothing here is built, and Rex is not installed.**
 
-This adds one way to reach a session to the design in
-[`switchboard.md`](switchboard.md). The code is in
+This plan adds Rex terminal tab delivery to the design in
+[`switchboard.md`](switchboard.md). The code lives in
 [`projects/switchboard`](../projects/switchboard).
 
 ## Goal
 
-Let the page send a message to an agent that runs in a Rex terminal tab, for
-any harness that has lifecycle hooks, without an ACP adapter for that harness.
+Allow Switchboard to send messages to an agent running inside a Rex terminal
+tab for any harness with lifecycle hooks, without requiring an ACP adapter.
 
-Switchboard types into a tab only when the harness has reported that its turn
-ended. It calls a message delivered only when the harness has reported that it
-took that message. Every other case is refused or reported as unknown.
+Switchboard sends input into a tab only after the harness reports that its
+previous turn ended. It marks a message delivered only after the harness
+reports accepting that message. Every other case is refused or reported with
+an unknown outcome.
 
-The transcript readers stay the only source of the graph. omp sessions keep
-the extension bridge, which answers each command and can steer.
+Transcript readers remain the sole source of the session graph. omp sessions
+continue to use the extension bridge, which confirms each command and supports
+steering.
 
 ## Current State
 
@@ -24,41 +26,43 @@ Checked on this machine on 2026-12-21.
 
 - `ControlMode` (`src/harness.rs`) has five modes. A session open in a
   terminal without the omp extension is `ExternalLiveTui`. `deliver_prompt`
-  (`src/http.rs`) can only continue it in an ACP fork, or refuse.
-- Claude Code sessions cannot be answered at all. The ACP path needs
+  (`src/http.rs`) can only continue it in an ACP fork or refuse.
+- Claude Code sessions cannot be answered at all. The ACP path requires
   `claude-code-acp`, which `home-module.nix` does not install and which is not
-  on this machine.
-- Installed: Claude Code 2.1.346, Gemini CLI 0.73.0, Antigravity CLI 1.5.30,
-  omp 19.8.6. The Codex CLI is not installed.
-- Rex is not installed: no `rex` on `PATH` and no app in `/Applications`.
-  Everything this plan says about Rex comes from its documentation and has
-  not been run. Stage 1 runs it.
-- No harness has a hook configured. `~/.claude/settings.json` and
-  `~/.gemini/settings.json` are plain files that the harness rewrites; Home
-  Manager does not own them. `~/.gemini/config/hooks.json`, which Antigravity
-  reads, does not exist.
-- `DaemonAction::FocusTerminal` exists and the daemon refuses it.
+  present on this machine.
+- Installed versions: Claude Code 2.1.346, Gemini CLI 0.73.0, Antigravity CLI
+  1.5.30, and omp 19.8.6. The Codex CLI is not installed.
+- Rex is not installed: `rex` is not on `PATH` and no app exists in
+  `/Applications`. Everything this plan states about Rex comes from its
+  documentation and has not been verified locally. Stage 1 validates these
+  assumptions.
+- No harness has hooks configured yet. `~/.claude/settings.json` and
+  `~/.gemini/settings.json` are plain files rewritten by each harness; Home
+  Manager does not manage them. `~/.gemini/config/hooks.json` (read by
+  Antigravity) does not exist.
+- `DaemonAction::FocusTerminal` exists in the enum, and the daemon currently
+  returns `501` for it.
 
 ## What Rex and the Harnesses Provide
 
-Rex, from its documentation:
+Rex capabilities from its documentation:
 
-- Every terminal gets `REX_BLOCK`, the ID of its own block, and `REX_SERVER`
-  [2]. A block is one pane of a tab.
-- `rex send --submit -b BLOCK` pastes the text on its stdin and presses Enter
-  as one piece of input [1].
-- A terminal block has the methods `process` (its child and foreground
-  processes) and `modes` (each terminal mode, on or off), called with
-  `rex block call` [3].
-- `rex block focus`, `rex send-key`, `rex run --json` and `rex events --json`
-  cover focus, key presses, new tabs and block lifecycle [1][4].
-- The Program Status Protocol (OSC 7501) carries the states this plan needs:
-  idle, working, blocked [5]. Whether an installed harness emits it is not
-  known. A Claude Code hook cannot emit it: hooks run without a controlling
-  terminal, and their `terminalSequence` output accepts only OSC 0, 1, 2, 9,
-  99 and 777 [6].
+- Each terminal receives `REX_BLOCK` (its block ID) and `REX_SERVER` [2]. A
+  block represents one pane inside a tab.
+- `rex send --submit -b BLOCK` pastes stdin text and presses Enter as a single
+  input action [1].
+- Each terminal block exposes `process` (child and foreground processes) and
+  `modes` (active terminal modes), queried with `rex block call` [3].
+- `rex block focus`, `rex send-key`, `rex run --json`, and `rex events --json`
+  provide focus, key presses, new tabs, and block lifecycle events [1][4].
+- The Program Status Protocol (OSC 7501) carries the exact states needed here
+  (`idle`, `working`, `blocked`) [5], but it is not yet known whether any
+  installed harness emits it. Claude Code hooks cannot emit OSC 7501 directly:
+  they run without a controlling terminal, and their `terminalSequence` output
+  accepts only OSC 0, 1, 2, 9, 99, and 777 [6].
 
-Harness hooks. Each passes JSON with the session ID on stdin [6][7][8]:
+Harness lifecycle hooks. Each hook passes JSON containing the session ID on
+stdin [6][7][8]:
 
 | Report | Claude Code | Gemini CLI | Antigravity CLI |
 | --- | --- | --- | --- |
@@ -69,76 +73,77 @@ Harness hooks. Each passes JSON with the session ID on stdin [6][7][8]:
 | `turnEnded` | `Stop`, `StopFailure`, `Interrupt` | `AfterAgent` | `Stop` |
 | `sessionEnded` | `SessionEnd` | `SessionEnd`, best effort | none |
 
-Claude Code's `Notification` hook is left out. Its permission notice fires
-about six seconds after the prompt appears, so it can arrive after the turn
-has ended and mark an idle session as blocked.
+Claude Code's `Notification` hook is excluded. Its permission notification
+fires about six seconds after the prompt appears, so it can arrive after the
+turn ends and falsely mark an idle session as blocked.
 
 ## Architecture and Decisions
 
-How one message travels:
+Message delivery flow:
 
-1. A harness runs in a Rex tab. At each lifecycle event its hook runs
+1. A harness runs inside a Rex tab. On each lifecycle event, its hook invokes
    `switchboard hook report <harness>`.
-2. The reporter turns the harness's event into one report, writes it to the
-   state directory, and sends it to the daemon.
-3. The daemon keeps, for each session, the tab it runs in and whether it is
-   idle, working or blocked.
-4. The page sends a message. The daemon checks the send gate, then runs
-   `rex send --submit` for that tab.
-5. The harness takes the message and fires its turn-start hook. That report
-   carries a digest of the prompt. The daemon matches it and answers the page.
+2. The reporter translates the harness event into a normalized report, writes
+   it to the state directory, and sends it to the daemon.
+3. For each session, the daemon tracks its Rex block and readiness state
+   (`idle`, `working`, or `blocked`).
+4. When the web UI sends a message, the daemon verifies the send gate and then
+   runs `rex send --submit` against that block.
+5. The harness accepts the message and fires its turn-start hook, reporting a
+   digest of the prompt. The daemon matches the digest and replies to the UI.
 
 Decisions:
 
-1. **A new control mode, `TabAttached`**, ranked after `BridgeAttached` and
-   before `ExternalLiveTui`. A session has it while a report links it to a Rex
-   tab. A link ends in three ways only: a `sessionEnded` report, another
-   session reporting from its block, or the session's liveness turning
-   `notLive`, which means the harness exited without saying so. A refused or
-   failed send never ends a link. `ControlMode::classify` takes the
-   attachment as one enum, not a fifth `bool`.
-2. **Hooks report to Switchboard, not through Rex.** A report must name the
-   harness's session, which Rex does not know, and a hook cannot write to the
-   terminal. If harnesses come to emit OSC 7501 themselves, Rex's
-   `terminal.program_status_changed` event can replace the readiness part of a
-   report. The link and the acknowledgement still need the hook.
-3. **The reporter is a subcommand of the `switchboard` binary.** It and the
-   daemon share `src/hooks.rs`, the only place that knows a harness's event
-   names. It always exits 0 and prints nothing, and gives the daemon 200 ms,
-   so a stopped daemon never slows or blocks an agent.
-4. **Reports use a second socket, `hooks.sock`** (mode 0600), not
-   `extension.sock`. A connection to `extension.sock` speaks for one session
-   for as long as it stays open. A report is one frame from a process that
-   then exits.
-5. **Each report also replaces the session's file in `tab-reports/`**,
-   atomically, before it goes to the socket. The daemon reads the directory
-   once, at start. The alternative is to treat every tab as unknown after a
-   restart and refuse to send until its next report. That needs no files, but
-   an idle tab reports nothing until someone uses it, and the daemon restarts
-   at each Home Manager switch that rebuilds it. A restored link still has to
-   pass the whole send gate. The reporter is the only writer of a session's
-   file. The daemon removes a file only when its session has left the history
+1. **Add `ControlMode::TabAttached`**, ranked below `BridgeAttached` and above
+   `ExternalLiveTui`. A session stays `TabAttached` while a report binds it to
+   a Rex block. A binding ends in only three ways: a `sessionEnded` report,
+   another session reporting from the same block, or session liveness becoming
+   `notLive` (meaning the harness exited without emitting `sessionEnded`). A
+   refused or failed send never drops the binding. `ControlMode::classify`
+   takes attachment state as a single enum rather than a fifth `bool`.
+2. **Hooks report to Switchboard directly, not through Rex.** Reports must
+   carry the harness session ID, which Rex does not know, and hooks cannot
+   write directly to the terminal. If harnesses later emit OSC 7501 natively,
+   Rex's `terminal.program_status_changed` event can replace readiness
+   tracking, while session linking and delivery acknowledgement still require
+   hooks.
+3. **Implement the reporter as a `switchboard` subcommand.** It shares
+   `src/hooks.rs` with the daemon as the single source of truth for harness
+   event names. The reporter always exits 0 with no output and applies a
+   200 ms daemon timeout so a stopped daemon never delays or blocks an agent.
+4. **Use a dedicated Unix socket, `hooks.sock`** (mode 0600), separate from
+   `extension.sock`. Connections to `extension.sock` stay open for the life of
+   a session, whereas a hook reporter sends one frame and exits.
+5. **Persist each report atomically to `tab-reports/`** before sending it over
+   the socket. The daemon loads that directory once at startup. The
+   alternative (treating all tabs as unknown after a restart until the next
+   hook fires) avoids files, but idle tabs emit nothing and Home Manager
+   restarts the daemon on every rebuild. Restored links still pass the full
+   send gate before sending. Only the reporter writes session report files;
+   the daemon deletes a file only when the session ages out of the history
    window.
-6. **The daemon types only through the send gate below**, and only for a
-   session the caller names. No request names a block.
-7. **Delivered means the harness said so.** The daemon never infers delivery
-   from `rex send` returning, and never sends a message twice by itself.
-8. **Hook entries come from the Nix store where the harness can load them
-   from there.** `services.switchboard.tabHooks` lists the harnesses.
-   - Claude Code takes a settings source on its command line, `--settings`
-     [6]. `pkgs/claude-code` already wraps `claude`; the wrapper adds the flag
-     with a hooks file from the store. Nothing under `~/.claude` changes.
+6. **Send input only through the send gate below**, addressed strictly by
+   session ID. No API endpoint accepts a raw Rex block ID.
+7. **Require explicit harness confirmation for delivery.** The daemon never
+   treats a zero exit code from `rex send` as proof of delivery and never
+   retries a send automatically.
+8. **Load hook definitions from the Nix store wherever the harness supports
+   it.** `services.switchboard.tabHooks` selects the enabled harnesses.
+   - Claude Code accepts `--settings` on the command line [6].
+     `pkgs/claude-code` already wraps `claude`, so the wrapper can pass a
+     store-backed hooks file without modifying `~/.claude`.
    - Gemini CLI loads hooks from installed extensions, and Antigravity CLI
-     from installed plugins [7][8]. Home Manager links one in for each.
-   - Where Stage 1 finds that a harness cannot do this, a merge command,
-     `switchboard hook install`, adds the entries to the harness's own file,
-     as `rex skill setup` does [9]. It leaves every other entry, replaces the
-     file atomically, and changes nothing when its entries are current.
-9. **Rex is reached through its CLI, in `src/rex.rs` alone**, run with a
-   timeout by `src/run.rs` like `gh` and `git`. `--rex-bin` and
-   `services.switchboard.rexBin` name it. Every call names its block with
-   `-b` and the full block ID: without `-b`, `rex` acts on the focused block
-   [1]. There is no trait: there is one terminal.
+     loads hooks from installed plugins [7][8]. Home Manager links one for
+     each.
+   - If Stage 1 shows that a harness cannot load store-backed hooks, a merge
+     command (`switchboard hook install`) will update that harness's config
+     file atomically (like `rex skill setup` [9]), preserving unrelated
+     entries and acting as a no-op when already current.
+9. **Isolate all Rex CLI calls in `src/rex.rs`**, invoked with timeouts via
+   `src/run.rs` like `gh` and `git`, configured by `--rex-bin` and
+   `services.switchboard.rexBin`. Every call passes `-b` with the full block
+   ID because omitting `-b` targets the currently focused block [1]. No
+   terminal abstraction trait is needed for a single terminal implementation.
 
 ### Reports
 
@@ -150,261 +155,268 @@ One JSON line:
  "at":1797850000123}
 ```
 
-- `session` is the harness's own session ID. The daemon adds the prefix.
-- `block` and `server` are `REX_BLOCK` and `REX_SERVER` from the hook's
-  environment. Without `REX_BLOCK` the reporter does nothing.
-- `pid` is the reporter's parent, which must be the harness. Claude Code
-  entries use the exec form (`args`), which starts the reporter without a
-  shell [6]. Gemini and Antigravity run a command through `sh`, so their
-  entries start with `exec`.
-- `promptDigest` is on `turnStarted` only: SHA-256 of the prompt after the
-  harness's paste markers are removed and trailing whitespace is trimmed. No
-  prompt text is reported or stored.
-- `at` is the reporter's clock in milliseconds. The daemon ignores a report
-  older than the last one it applied for that session. Of two reports with
-  the same `at`, the one that closes the gate wins: working or blocked over
-  idle.
-- `blocked` adds `kind`: `permission` or `question`.
+- `session` is the harness-native session ID; the daemon prepends the harness
+  prefix.
+- `block` and `server` come from `REX_BLOCK` and `REX_SERVER` in the hook
+  environment. If `REX_BLOCK` is unset, the reporter exits immediately.
+- `pid` is the reporter's parent PID, which must be the harness process.
+  Claude Code hooks use the exec form (`args`) without a shell [6]. Gemini and
+  Antigravity run commands via `sh`, so their hook commands begin with `exec`.
+- `promptDigest` appears only on `turnStarted`: SHA-256 of the prompt after
+  stripping harness paste markers and trimming trailing whitespace. No prompt
+  text is transmitted or stored.
+- `at` is the reporter's timestamp in milliseconds. The daemon ignores reports
+  older than the last applied report for that session. When two reports share
+  the same `at`, the stricter state wins (`working` or `blocked` overrides
+  `idle`).
+- `blocked` includes `kind`: `permission` or `question`.
 
-How the daemon applies a report:
+How the daemon updates state from a report:
 
-- `sessionStarted` and `turnEnded` make the session idle. `turnStarted` and
-  `progressed` make it working. `blocked` makes it blocked. `sessionEnded`
-  removes the link.
-- A payload the reporter cannot read gives it no session ID. It sends
-  `unreadable` with only `block`, `server`, `pid` and `at`, and the daemon
-  makes the session linked to that block working. An unreadable event closes
-  the gate and never opens it.
-- A report from another block or `pid` replaces the session's link: it was
-  resumed in another tab.
-- A block holds one session. A report for another session in the same block
-  removes the earlier link. This covers `/clear`, `/resume`, and Antigravity,
-  which has no end event.
+- `sessionStarted` and `turnEnded` set readiness to `idle`. `turnStarted` and
+  `progressed` set readiness to `working`. `blocked` sets readiness to
+  `blocked`. `sessionEnded` removes the tab link.
+- If the reporter cannot parse a hook payload, it lacks a session ID and sends
+  `unreadable` with only `block`, `server`, `pid`, and `at`. The daemon sets
+  any session linked to that block to `working`. An unreadable event can close
+  the send gate but never opens it.
+- A report arriving from a different block or `pid` replaces the session's
+  link (for example, after resuming the session in another tab).
+- Each block holds at most one session. A report for a new session in the same
+  block removes the previous link, covering `/clear`, `/resume`, and
+  Antigravity (which lacks a `sessionEnded` hook).
 
-For a `TabAttached` session, activity comes from readiness: blocked is
-`waitingOnUser`. The transcript tail lags and cannot show a permission prompt.
-Liveness keeps its present sources.
+For `TabAttached` sessions, activity reflects hook readiness (`blocked` maps
+to `waitingOnUser`) because transcripts lag and do not record pending
+permission prompts. Liveness keeps its existing sources.
 
 ### The Send Gate
 
-All of these must hold when a message is sent, checked in this order:
+Before sending a message, the daemon checks five conditions in order:
 
-1. The session has a link, and the link's server is the local Rex server.
-2. Its readiness is idle.
-3. Its transcript does not show a turn under way. The transcript can close the
-   gate and never opens it; it covers a hook that failed to run.
-4. The message does not start with a character the harness's composer treats
-   as a command: `/` or `!`. Stage 1 settles the list for each harness.
-5. Rex says the block is open, the foreground process of its terminal is the
-   link's `pid`, and bracketed paste is on.
+1. The session has an active tab link on the local Rex server.
+2. Readiness is `idle`.
+3. The transcript does not show a turn in progress. Transcript state can close
+   the gate (covering a missed hook) but never opens it.
+4. The message does not begin with a composer command prefix such as `/` or
+   `!`. Stage 1 establishes the exact character set per harness.
+5. Rex confirms that the block is open, its foreground process PID matches the
+   linked `pid`, and bracketed paste mode is enabled.
 
-The foreground check stops text from reaching a shell after the harness has
-exited: a shell would run it as a command. The bracketed-paste check stops
-text from reaching a harness that runs without its interface, such as
-`claude -p` inside a script, which goes idle just before it exits.
+The foreground PID check prevents sending input to a shell after the harness
+exits, where the shell would execute the text as a command. The
+bracketed-paste check prevents sending input to non-interactive invocations
+such as `claude -p` inside a script, which briefly become idle before exiting.
 
-The daemon then records the message ID and its digest, runs
-`rex send --submit -b <block>` with the text on stdin (other users can read
-arguments), and waits 10 s for a `turnStarted` report with that digest. One
-message is in flight for a tab at a time.
+Once all five checks pass, the daemon records the message ID and prompt
+digest, runs `rex send --submit -b <block>` with the message on stdin (avoiding
+exposure in process arguments), and waits up to 10 s for a matching
+`turnStarted` report. Only one message may be in flight per tab at a time.
 
-| Case | Typed? | Answer to the page |
+| Case | Sent to tab? | Response to UI |
 | --- | --- | --- |
-| No link, or one to another server | No | Handled as `ExternalLiveTui` is today |
-| Working or blocked, by report or transcript | No | 409, with which it is |
-| Starts with `/` or `!` | No | 409 `terminalOnly` |
-| Check 5 fails | No | 409, with the part that failed; the link is kept |
-| `rex send` fails | No | 502, with Rex's error |
-| `rex send` times out | Unknown | 504 |
-| Sent, and a matching report arrives | Yes | 204 |
-| Sent, and none arrives in 10 s | Unknown | 504 |
+| No link, or linked to another server | No | Existing `ExternalLiveTui` behavior |
+| Working or blocked (by report or transcript) | No | `409`, stating whether working or blocked |
+| Starts with `/` or `!` | No | `409` `terminalOnly` |
+| Check 5 fails | No | `409`, naming the failed check; link is kept |
+| `rex send` exits non-zero | No | `502`, with Rex error text |
+| `rex send` times out | Unknown | `504` |
+| Sent, matching `turnStarted` arrives | Yes | `204` |
+| Sent, no matching report within 10 s | Unknown | `504` |
 
-A send to a session that has a link never forks or resumes it over ACP. A
-passing fault in check 5 would otherwise fork the session and mark the tab's
-copy superseded.
+A send to a linked session never forks or resumes it over ACP; otherwise, a
+transient check 5 failure would fork the session and mark the live tab
+superseded.
 
-A resend under the same message ID answers 204 without typing when the
-matching report arrived late. Otherwise it passes the gate like a new message.
-The daemon keeps the last 64 message IDs for a session in memory, as the
-extension does.
+Retrying with the same message ID returns `204` without re-sending if the
+matching report arrived late; otherwise it runs through the gate as a new
+attempt. The daemon remembers the last 64 message IDs per session in memory,
+matching the omp extension.
 
-### What the Mode Does Not Carry
+### Unsupported Capabilities
 
-- **Steering and asides** are refused. A follow-up sent during a turn is
-  refused until Stage 5 and held after it.
-- **Controls** (model, thinking level, modes) are refused, as `control.rs`
-  lets a transport refuse them.
-- **Slash commands** get `terminalOnly`. From Stage 4 the page's offer to
-  paste one pastes it into the tab without Enter and focuses the tab.
-- **Permission prompts** are not answered from the page. The session shows as
-  waiting, with an action that focuses its tab.
+- **Steering and asides** are refused. Follow-ups sent during an active turn
+  are refused until Stage 5, after which they are queued in the daemon.
+- **Session controls** (model, thinking level, modes) are refused via
+  `control.rs`.
+- **Slash commands** return `terminalOnly`. Starting in Stage 4, the UI's
+  paste action pastes the command into the tab without pressing Enter and
+  focuses the tab.
+- **Permission prompts** cannot be answered from the UI. The session displays
+  as waiting with an action to focus its Rex tab.
 
 ## Implementation Stages
 
-Each stage ends with the checks under Acceptance and Verification that it
-makes possible, and a commit.
+Each stage finishes with the relevant checks under Acceptance and Verification
+and a local commit.
 
-### 1. Install Rex and settle the unknowns
+### 1. Install Rex and verify assumptions
 
-No Switchboard code. Install Rex for Mac, record its version and where `rex`
-lives, and record the result of each check in a Findings section of this
-file. A failed check has the consequence in its row; the gate is not loosened
-to pass it.
+No Switchboard code changes. Install Rex for Mac, record its version and
+binary path, and document every result in a Findings section of this plan.
+Failing a check triggers the consequence in its row; the send gate is never
+weakened to work around a failure.
 
 | Check | Passes when | If it fails |
 | --- | --- | --- |
-| Hook environment, in each harness | The hook sees `REX_BLOCK`, also under Claude Code's `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, and the reporter's parent is the harness | That harness is unsupported |
-| Hooks from the store | `claude --settings <file>` fires the file's hooks beside the user's own; a linked Gemini extension and a linked Antigravity plugin fire theirs | Build `switchboard hook install` for that harness |
-| Rex restore | After Rex restores a Claude Code tab, its hooks still report | Record the limit: a restored tab has no link until Claude Code is restarted by hand |
-| Foreground process and paste mode | For each harness idle, working and at a permission prompt, `process` gives the reporter's parent as the foreground `pid` and `modes` shows bracketed paste on. For `claude -p` and for a shell prompt, one of the two differs | That harness is unsupported |
-| Addressing a block | From outside Rex, `rex send -b <full ID>` types into that block. With a closed block's ID it exits non-zero and types nowhere | Resolve the block's Rex session with `target.resolve` first. If a closed ID still types somewhere, stop: the mode is not safe |
-| One paste, one prompt | A one-line, a multi-line and a 30 KB message each start one turn, and the digest of the hook's text equals the digest of the text sent | Fix the normalization or cap the size. A harness that splits lines into turns is unsupported |
-| Composer commands | Every first character that changes what Enter does is found, among `/`, `!`, `#` and `@path` | None: the result is the refused list of check 4 |
-| Picker and draft | With a picker open, and with a draft in the composer, a sent message produces no report with its digest | The acknowledgement is wrong. Fix it before Stage 3 |
-| Composer at turn end | A message sent while the turn-end hook still runs becomes the next turn | Stage 5 holds no follow-ups for that harness |
-| After a permission answer | Granting, denying, and denying with feedback are each followed by a `progressed` or `turnEnded` event | Map the event that does follow, or record the stale state as a limit |
-| Interrupts | Esc during a turn fires a `turnEnded` event in Gemini CLI and Antigravity CLI. Antigravity's `invocationNum` is 0 once in each turn, and its composer is ready after a `Stop` with `fullyIdle: false` | That harness is unsupported |
-| Focus | `rex block focus` brings Rex for Mac to the tab | Use a client action with Remote Control, or Stage 4 pastes without focusing |
-| Reporter cost | One report takes under 20 ms at the 95th percentile | Build the reporter as a small second binary |
+| Hook environment, in each harness | The hook sees `REX_BLOCK` (including under Claude Code's `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`), and the reporter's parent PID is the harness | Mark that harness unsupported |
+| Hooks from the Nix store | `claude --settings <file>` fires store hooks alongside user hooks; linked Gemini extensions and Antigravity plugins fire theirs | Implement `switchboard hook install` for that harness |
+| Rex session restore | After Rex restores a Claude Code tab, its hooks continue reporting | Document the limit: restored tabs have no link until Claude Code restarts manually |
+| Foreground process and paste mode | When a harness is idle, working, or at a permission prompt, `process` reports the reporter's parent PID as foreground and `modes` shows bracketed paste enabled; `claude -p` and a shell prompt differ on at least one | Mark that harness unsupported |
+| Block addressing | From outside Rex, `rex send -b <full ID>` types into that block; passing a closed block ID exits non-zero without typing anywhere | Resolve the Rex session with `target.resolve` first; if a closed ID still sends input anywhere, stop: tab mode is unsafe |
+| Single paste per prompt | Single-line, multi-line, and 30 KB messages each trigger one turn, and the hook's prompt digest matches the sent text | Fix normalization or cap message size; harnesses that split lines into multiple turns are unsupported |
+| Composer command prefixes | Identify every leading character that changes Enter behavior among `/`, `!`, `#`, and `@path` | Use the discovered characters as the refusal list in check 4 |
+| Open picker and existing draft | Sending while a picker is open or a draft sits in the composer produces no matching prompt digest | Delivery acknowledgement is flawed; fix before Stage 3 |
+| Composer readiness at turn end | A message sent while the turn-end hook is still executing starts the next turn | Disable Stage 5 queued follow-ups for that harness |
+| Events after permission response | Granting, denying, and denying with feedback each emit `progressed` or `turnEnded` | Map the actual follow-up event, or document stale `blocked` state as a limit |
+| Interrupt handling | Pressing Esc during a turn fires `turnEnded` in Gemini CLI and Antigravity CLI; Antigravity's `invocationNum` is 0 once per turn and its composer accepts input after `Stop` with `fullyIdle: false` | Mark that harness unsupported |
+| Tab focus | `rex block focus` focuses the target tab in Rex for Mac | Use a Remote Control client action, or have Stage 4 paste without focusing |
+| Reporter latency | Single report latency stays under 20 ms at p95 | Split the reporter into a small standalone binary |
 
-Also record whether any harness emits OSC 7501, which shows as a record from
-the terminal's `program_status` method. It changes nothing in these stages.
+Also check whether any harness emits OSC 7501 via the terminal's
+`program_status` method. This observation does not alter Stages 2–6.
 
 ### 2. Report hook state
 
-- `switchboard hook report <harness>`, `hooks.sock`, `tab-reports/`, and the
-  daemon's table of links and readiness (`src/hooks.rs`).
-- `services.switchboard.tabHooks` and the hook sources of decision 8.
-  `switchboard hook install`, `status` and `remove` are built only for a
-  harness that Stage 1 found needs them.
-- `ControlMode::TabAttached` and activity from readiness. `deliver_prompt`
-  still treats the session as `ExternalLiveTui`: nothing is typed yet.
+- Implement `switchboard hook report <harness>`, `hooks.sock`, `tab-reports/`,
+  and the daemon's link and readiness table (`src/hooks.rs`).
+- Add `services.switchboard.tabHooks` and the hook sources from Decision 8.
+  Implement `switchboard hook install`, `status`, and `remove` only for
+  harnesses that Stage 1 found require config merging.
+- Add `ControlMode::TabAttached` and hook-backed activity state.
+  `deliver_prompt` still falls back to `ExternalLiveTui` so nothing is typed
+  yet.
 
 ### 3. Send between turns
 
-- `src/rex.rs`: `process`, `modes` and `send`, and `--rex-bin`.
-- The send gate, the acknowledgement, and the outcomes above, as a branch of
-  `deliver_prompt` between the bridge and the ACP paths.
-- `scripts/tab-smoke.sh`, beside `ui-smoke.sh`: drives a real Rex and a real
-  Claude Code through the acceptance cases, reading the tab with
+- Implement `src/rex.rs` (`process`, `modes`, `send`) and `--rex-bin`.
+- Add the send gate, digest acknowledgement, and outcome mapping as a branch
+  in `deliver_prompt` between the bridge and ACP paths.
+- Add `scripts/tab-smoke.sh` beside `ui-smoke.sh` to drive a real Rex and
+  Claude Code instance through the acceptance cases, verifying tab state with
   `rex capture`.
 
 ### 4. Focus the tab and paste commands
 
-- `FocusTerminal` takes a session, not a `tty`, and focuses its block.
-- The omp extension adds `REX_BLOCK` to its `hello` frame, so omp tabs focus
-  too.
-- A `terminalOnly` message is pasted without Enter (`rex send` without
-  `--submit`) and its tab is focused.
+- Change `FocusTerminal` to take a session ID (rather than a `tty`) and focus
+  its Rex block.
+- Include `REX_BLOCK` in the omp extension's `hello` frame so omp tabs also
+  support focus.
+- Paste `terminalOnly` messages without Enter (`rex send` without `--submit`)
+  and focus the tab.
 
-### 5. Hold follow-ups, and abort
+### 5. Queue follow-ups and support abort
 
-- A follow-up sent while the session works waits in the daemon and is sent at
-  the next `turnEnded`, through the gate, as `acp.rs` does for agents that
-  cannot steer. The page shows it as queued. Abort drops what waits.
-- Abort while working or blocked sends the harness's interrupt key with
-  `rex send-key`, and is done when `turnEnded` arrives. Abort while idle is
+- Queue follow-ups sent during an active turn in the daemon and send them
+  through the gate on the next `turnEnded` report, matching `acp.rs` for
+  non-steering agents. Display queued items in the UI; abort clears the queue.
+- While working or blocked, abort sends the harness interrupt key via
+  `rex send-key` and completes when `turnEnded` arrives. Abort while idle is
   refused.
-- Do this stage only after Stage 3 has run for a week with no message typed
-  into the wrong state. It is the first time the daemon types with no person
-  choosing the moment, and watches use it.
+- Start this stage only after Stage 3 runs for one week without misrouted
+  input. This is the first stage where the daemon sends terminal input without
+  direct user timing, and watches rely on it.
 
-### 6. Start and resume in tabs
+### 6. Start and resume sessions in tabs
 
-- `rex run --json --focus=false` starts the harness, or its
-  `resume_command`, in a new tab. The daemon waits 30 s for a report from
-  that block, then sends the first message through the gate.
-- `spawn`, `resume` and `spawn-worktree` use it for a harness with tab hooks
-  and no ACP adapter, which today is Claude Code. Whether it replaces ACP for
-  the others is an open question below.
+- Run `rex run --json --focus=false` to start a harness (or its
+  `resume_command`) in a new tab, wait up to 30 s for its initial hook report,
+  and deliver the first message through the send gate.
+- Use this path for `spawn`, `resume`, and `spawn-worktree` on harnesses that
+  have tab hooks but no ACP adapter (currently Claude Code). Whether tabs
+  replace ACP for other harnesses remains an open question below.
 
 ## Acceptance and Verification
 
-With a real Rex and Claude Code (`scripts/tab-smoke.sh`):
+Against real Rex and Claude Code instances (`scripts/tab-smoke.sh`):
 
-- A message sent to an idle tab appears there as a user turn, and the page
-  gets 204.
-- A message sent while the agent works, or while a permission prompt is open,
-  is refused, and `rex capture` shows the tab unchanged.
-- After `/exit`, a message is refused and the shell's screen is unchanged.
-- A tab running `claude -p` never becomes `TabAttached`, or is refused at
+- A message sent to an idle tab appears as a user turn and returns `204`.
+- A message sent while the agent is working or showing a permission prompt is
+  refused, and `rex capture` confirms the tab is unchanged.
+- After `/exit`, a send is refused and the shell prompt remains unchanged.
+- A tab running `claude -p` never enters `TabAttached` or is rejected by
   check 5.
-- After the daemon restarts, an idle tab takes a message with nothing done in
-  it first.
-- With the daemon stopped, the reporter exits 0 within 250 ms and the agent's
-  turn is not delayed. With `rex` missing, sessions show as `ExternalLiveTui`
-  and the rest of the page works.
-- `hyperfine` puts one report under 20 ms at the 95th percentile.
+- After a daemon restart, an idle tab accepts a message without manual
+  interaction in that tab first.
+- When the daemon is stopped, the reporter exits 0 within 250 ms without
+  delaying the agent. When `rex` is missing, sessions remain
+  `ExternalLiveTui` and the rest of Switchboard works normally.
+- `hyperfine` confirms single-report p95 latency under 20 ms.
 
-In `tests/cli.rs`, with a stand-in `rex` under `bin/` like the stand-in `omp`:
+In `tests/cli.rs`, using a stub `rex` under `bin/` like the stub `omp`:
 
-- Each row of the outcomes table, driven through the HTTP API and the
-  reporter. A refused send to a linked session starts no ACP fork.
-- A report file read at start gives the same link and readiness as the same
-  report received on the socket.
-- If `hook install` is built, a seeded property test: twice equals once, it
-  keeps every entry it did not write, and `hook remove` after it restores the
-  file's content.
-- Seeded property test: over any sequence of reports, a session passes
-  check 2 only when its last report is `sessionStarted` or `turnEnded`.
+- Exercise every row of the outcomes table through the HTTP API and reporter,
+  verifying that a refused send to a linked session never spawns an ACP fork.
+- Verify that a report loaded from `tab-reports/` at startup produces the same
+  link and readiness as a report received over `hooks.sock`.
+- If `hook install` is built, add a seeded property test verifying idempotence
+  (running twice equals running once), preservation of unrelated entries, and
+  clean restoration via `hook remove`.
+- Add a seeded property test verifying that across any report sequence, a
+  session passes check 2 if and only if its latest applied report is
+  `sessionStarted` or `turnEnded`.
 
-Then the repository's full check for the project.
+Finish with the repository's full check suite for Switchboard.
 
 ## Security
 
-- The daemon gains the ability to type into terminals. It types only the text
-  of a message a caller sent to a session, only into the block that session's
-  own hook named, and only after Rex confirms what runs there.
-- `hooks.sock` and `tab-reports/` are mode 0600 and 0700. As with
-  `extension.sock`, any process of the user can claim to be a session. A
-  false claim can at worst route a message to another of the user's
-  interactive terminals in bracketed-paste mode whose foreground process the
-  claimant named.
-- A watch delivers a model-written prompt into its target session. In this
-  mode that prompt is typed into a terminal, behind the same gate.
-- Reports and report files hold IDs, a digest and times. They hold no
-  transcript or prompt text.
+- The daemon gains the ability to type into terminals. It types only user or
+  watch messages targeted at a specific session, only into the block reported
+  by that session's hook, and only after Rex confirms the block's foreground
+  process and bracketed-paste mode.
+- `hooks.sock` (mode 0600) and `tab-reports/` (mode 0700) restrict access to
+  the current user. As with `extension.sock`, any process owned by the user
+  can claim a session ID; a spoofed claim could at worst direct a message to
+  another interactive terminal of the same user in bracketed-paste mode whose
+  foreground PID the claimant named.
+- Watches send model-generated prompts into target sessions; in tab mode those
+  prompts pass through the same send gate.
+- Hook reports and persisted report files contain only IDs, SHA-256 digests,
+  and timestamps, never transcript or prompt text.
 
 ## Limits and Risks
 
-- **What no hook reports.** A picker the user opened in the tab, or a draft
-  left in the composer, is invisible. A message sent then goes into the picker
-  or is joined to the draft. The digest will not match, so the page says the
-  outcome is unknown; it does not say delivered.
-- **The gap between check 5 and the send** is a few milliseconds, in which
-  the harness can exit.
-- **Another Stop hook that continues the turn** leaves a session idle in the
-  table while it works, until its next tool call. None is configured today.
-- **A stale blocked state.** No documented event reports the moment a
-  permission is granted. A session shows as waiting until the approved tool
-  finishes. Stage 1 checks what follows each answer.
-- **Antigravity** reports no permission prompt and no session end, and no
-  start when a conversation is resumed. Its sessions never show as waiting
-  from hooks, and a resumed one is linked at its first turn.
-- **Rex is new.** It opened to everyone on 2026-12-03 [10]. Its CLI may
-  change; all use of it sits in `src/rex.rs`, and the daemon logs
-  `rex version` at start.
-- **Hook formats change.** A renamed or missing event leaves a session
-  working or unlinked, which refuses messages. It cannot open the gate.
+- **Unreported terminal state.** Hooks do not report an open interactive
+  picker or an unsubmitted draft in the composer. Input sent in that state
+  lands in the picker or appends to the draft; the prompt digest will not
+  match, so Switchboard reports an unknown outcome rather than delivered.
+- **Race window between check 5 and send.** A few milliseconds separate the
+  Rex state check from `rex send`, during which the harness could exit.
+- **Chained Stop hooks.** Another `Stop` hook that continues a turn would
+  leave the session marked `idle` until its next tool call. No such hook is
+  configured today.
+- **Stale blocked state.** No documented hook fires the instant a permission
+  prompt is approved, so a session remains marked `waiting` until the approved
+  tool finishes. Stage 1 measures actual post-approval events.
+- **Antigravity hook gaps.** Antigravity lacks permission, session-end, and
+  resume-start hooks, so its sessions never show hook-based `waiting` state
+  and resumed conversations link only on their first turn.
+- **Rex CLI stability.** Rex launched publicly on 2026-12-03 [10] and its CLI
+  may evolve. All Rex invocations are isolated in `src/rex.rs`, and the daemon
+  logs `rex version` at startup.
+- **Hook schema drift.** Renamed or missing hook events leave sessions marked
+  `working` or unlinked, failing closed by refusing messages rather than
+  opening the send gate.
 
 ## Out of Scope
 
-- Retiring `acp.rs`. Decide after Stage 6, from use.
-- Answering a permission prompt from the page through a `PermissionRequest`
-  hook's decision. It needs no ACP, but that hook runs when Claude Code is
-  about to ask [6], so the terminal's own prompt would wait on the page.
-- Reading the terminal's screen for state (`rex capture`).
-- Following `rex events` to drop links sooner than liveness does.
-- Rex servers on other machines, and other terminals.
-- Codex, until its CLI is installed. It needs one column in the report table.
+- Retiring `acp.rs` (evaluate after using Stage 6).
+- Answering permission prompts from the UI via a `PermissionRequest` hook
+  response; that hook executes before Claude Code renders its prompt [6],
+  which would block the terminal prompt on the web UI.
+- Scraping terminal screen contents (`rex capture`) to infer session state.
+- Subscribing to `rex events` to drop links faster than liveness polling.
+- Remote Rex servers or terminals other than Rex.
+- Codex CLI support until Codex is installed (adds one column to the hook
+  mapping table).
 
 ## Open Questions
 
-1. **Where do new tabs go (Stage 6)?** Recommended: one Rex session for each
-   repository, named after it, and one tab for each agent.
-2. **Do tabs replace ACP for sessions the page starts?** Recommended: keep ACP
-   for omp, Gemini and Antigravity until Stage 6 has been used for a week,
-   then decide with Out of Scope item 1.
+1. **Where should new tabs open in Stage 6?** Recommended: one Rex session per
+   repository (named after the repo) with one tab per agent.
+2. **Should Rex tabs replace ACP for sessions started from Switchboard?**
+   Recommended: keep ACP for omp, Gemini, and Antigravity until Stage 6 has
+   one week of real use, then decide together with Out of Scope item 1.
 
 ## References
 

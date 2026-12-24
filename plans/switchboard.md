@@ -8,124 +8,131 @@ specifies v0.2.
 
 ## Goal
 
-Show every open omp session on this machine as one web page: what each session
-is, which pull requests, issues, commits, and Slack threads it relates to, and
-which sessions relate to each other. Every related object carries a label of
-at most 50 characters, links to its source when it has one, and opens to its
-full metadata and original data.
+Display every open omp session on this machine in a single web interface:
+what each session is doing, which pull requests, issues, commits, and Slack
+threads it touches, and how sessions relate to one another. Every related
+object has a label of at most 50 characters, links to its source when
+available, and opens to its full metadata and source evidence.
 
 ## Shape
 
-`switchboard` is a Rust daemon. It reads session state from disk, never writes
-to it, and serves an embedded page at `http://switchboard.localhost:8788`. It
-calls `omp -p` for the few judgments that need a model. Home Manager installs
-it from a Nix derivation and starts it at login. A small omp extension in each
-session runs inside omp rather than the daemon: it is the only way to type
-into a running session.
+`switchboard` is a Rust daemon. It reads session transcripts from disk without
+modifying them and serves an embedded web interface at
+`http://switchboard.localhost:8788`. It calls `omp -p` for background tasks
+that require a model. Home Manager installs it from a Nix derivation and
+starts it at login. A small omp extension runs inside each interactive omp
+session because that is the only way to send input into a running terminal
+session.
 
 Reasons for a daemon, in order of weight:
 
 1. **Every input is already on disk and documented.** Session JSONL, the title
-   slot, idle recaps, the ownership lease, and terminal breadcrumbs are
-   specified in omp's `session.md`. A reader needs no cooperation from running
-   sessions, so it covers sessions that started before it was installed.
-2. **A web page needs one owning process.** An extension runs once per session,
-   so no session can own the port.
-3. **A skill is the wrong tool.** It would spend a full agent turn to rebuild
-   the graph on each refresh. A skill can still consume the graph through
+   slot, idle recaps, ownership leases, and terminal breadcrumbs are specified
+   in omp's `session.md`. Reading from disk requires no cooperation from
+   running sessions, so it covers sessions started before Switchboard was
+   installed.
+2. **A web interface requires one owning process.** An extension runs once per
+   session, so no single session can own the HTTP port.
+3. **A skill is the wrong tool.** A skill would consume a full agent turn to
+   rebuild the graph on each refresh. Skills can still query the graph through
    `switchboard dump` or the HTTP API.
 
-It is separate from `omp-phone`: that daemon knows only connected live
-sessions and is reached from other devices behind WebAuthn. Switchboard
-indexes every session from disk, calls GitHub, and stays on loopback.
+Switchboard is separate from `omp-phone`. `omp-phone` tracks only connected
+live sessions and serves other devices behind WebAuthn. Switchboard indexes
+every session from disk, queries GitHub, and binds only to loopback.
 
 ## Decisions
 
 Settled with the user on 2026-12-04.
 
-1. **Slack threads are inferred** from a permalink or from pasted Slack
-   content. There is no Slack API resolver. Any object whose identity or title
-   a model produced carries `inferred: true`, and the page marks it.
+1. **Slack threads are inferred** from permalinks or pasted Slack text. There
+   is no Slack API resolver. Any object whose identity or title was generated
+   by a model carries `inferred: true` and is marked in the UI.
 2. **Every related object has a label of at most 50 characters** and opens to
-   a detail view with all metadata and the original data.
-3. **The graph shows live sessions only.** Sessions from the last 7 days sit in
-   a fold-down that loads when opened.
-4. **Model calls use Opus 5.5 at low reasoning.**
+   a detail view with full metadata and source evidence.
+3. **The main graph shows live sessions only.** Sessions closed within the
+   last 7 days appear in a collapsible History section loaded on demand.
+4. **Model calls use Opus 5.5 at low reasoning** (updated to Opus 5.6 in later
+   phases).
 5. **The legacy `~/.pi` archive is indexed** as a second session root.
-6. **The name is `switchboard`**, served at `switchboard.localhost`.
-7. **The graph is two columns of SVG drawn by the server**, with no JavaScript
-   library and no zoom.
-8. **State lives in a local Turso database.**
-9. **The daemon starts at login** through Home Manager.
-10. **A session opens to its conversation and can be answered from the
-    page** (2026-12-04). This needs the extension and a sign-in. A button
-    that focuses the session's WezTerm pane was considered and dropped.
+6. **The service is named `switchboard`** and served at
+   `switchboard.localhost`.
+7. **The v0.1 graph is server-rendered two-column SVG**, with no JavaScript
+   graph library and no zoom.
+8. **State is stored in a local Turso database.**
+9. **Home Manager starts the daemon at login.**
+10. **Sessions open to their conversation and accept replies from the web UI**
+    (2026-12-04). This requires the omp extension and sign-in authentication. A
+    button to focus the session's WezTerm pane was considered and dropped.
 
 ## Findings that shape the design
 
 Measured on this machine on 2026-12-04 against omp 19.1.0.
 
-- **Liveness is one cheap call.** `omp session lease --json -- <id>...` reports
-  which sessions a running omp owns without claiming them. All 270 top-level
-  ids took 71 ms and returned five held. One held session was last written
-  more than two days earlier, so a modification-time cutoff would hide live
-  sessions. The daemon must not `flock` the sidecar files in
-  `~/.omp/run/session-owners` itself: holding the lock makes a concurrent omp
-  writer fork its session.
-- **A held session cannot be joined, only forked.** A second omp process that
-  resumes a held session over ACP (`session/resume` or `session/load`) gets no
-  error. At its first write omp moves it to a new session file with
-  `parentSession` set and keeps answering to the old id; the held file is
-  untouched. `session/fork` of a held session returns the id of the fork it
-  writes to. Forking a 23 MB session that was open in a terminal also left a
-  first copy that no process holds.
-- **omp already names and summarizes.** Current files start with a fixed
-  256-byte title slot, and each idle recap is in the transcript as a
-  `model_usage` entry with purpose `recap`. The daemon therefore never opens
-  omp's `history.db`.
-- **URL text alone is a poor relationship signal.** In the 120 newest sessions,
-  206 distinct (session, PR or issue) pairs exist; 186 appear only in tool
-  output, and two sessions carry 34 and 102 references. Provenance must grade
-  every edge.
-- **`gh` calls carry intent.** The created PR's URL appears in the *result* of
-  `gh pr create`, so the extractor pairs each call with its result.
-- **No Slack permalink or pasted Slack thread exists in these sessions.** The
-  Slack rules are untested against real input.
-- **Lineage headers are rare.** None of the 120 newest headers carries
-  `parentSession`.
-- **Related sessions share files, but not by Jaccard.** Pairs working in one
-  area shared 8 to 13 written files: 35 to 40% of the smaller session's
-  writes, but at most 17% of the union, because one session is usually much
-  larger.
-- **Subagents do real work.** 2,012 nested subagent transcripts sit under 270
-  top-level sessions. Their references belong to the root session.
+- **Liveness checks are fast.** `omp session lease --json -- <id>...` reports
+  which sessions a running omp process owns without claiming them. Checking
+  all 270 top-level IDs took 71 ms and returned five held sessions. One held
+  session had not been written to for more than two days, so a
+  modification-time cutoff would miss live sessions. The daemon must not call
+  `flock` on the sidecar files in `~/.omp/run/session-owners`, because holding
+  that lock causes a concurrent omp writer to fork its session.
+- **A held session cannot be joined, only forked.** If a second omp process
+  resumes a held session over ACP (`session/resume` or `session/load`), it
+  receives no error. On its first write, omp moves it to a new session file
+  with `parentSession` set while continuing to answer under the old ID; the
+  held file remains untouched. Calling `session/fork` on a held session
+  returns the ID of the new fork. Forking a 23 MB session open in a terminal
+  also left an unheld copy behind.
+- **omp already stores titles and recaps in transcripts.** Current files begin
+  with a fixed 256-byte title slot, and each idle recap appears in the
+  transcript as a `model_usage` entry with purpose `recap`. The daemon
+  therefore never opens omp's `history.db`.
+- **URL text alone is a weak relationship signal.** Across the 120 newest
+  sessions, there were 206 distinct (session, PR or issue) pairs; 186 appeared
+  only in tool output, and two sessions contained 34 and 102 references.
+  Provenance must grade every link.
+- **`gh` calls carry intent.** The URL of a created PR appears in the *result*
+  of `gh pr create`, so the extractor pairs each tool call with its result.
+- **No Slack permalink or pasted Slack thread existed in these sessions.**
+  Slack inference rules remain untested against real input.
+- **Lineage headers are rare.** None of the 120 newest session headers
+  included `parentSession`.
+- **Related sessions share files, but Jaccard similarity misses them.** Pairs
+  working in the same area shared 8 to 13 written files: 35 to 40% of the
+  smaller session's writes, but at most 17% of the union, because one session
+  is typically much larger.
+- **Subagents do substantial work.** 2,012 nested subagent transcripts sat
+  under 270 top-level sessions. Their references are attributed to the root
+  session.
 - **`pi` on this machine is omp.** The `pi` binary is a symlink to `omp`, so a
   session started as `pi` is an omp session with a lease.
-  `~/.pi/agent/sessions` is a legacy archive: 85 files, none written since
-  June, with the same v3 entry shapes and no title slot, recaps, or lease.
-- **Headless model calls work and leave no trace.** `omp -p --no-session
-  --no-tools --no-extensions --no-skills --no-rules --no-context-files
-  --no-title --model anthropic/claude-opus-5-5:low` with the prompt on stdin
-  creates no session file. A summary took about 7 s.
-- **omp's advisor reads headless calls too.** With `advisor.enabled` in the
-  user's omp settings, a second model reads each `omp -p` turn before the
-  process ends, and its notes can start a second turn. For one question
-  that was 3 s or more of waiting and a second model call. No flag turns it
-  off, so the daemon passes `--config` with a settings overlay that does
-  (`omp-model.yml` in the state directory). A review suggestion then took
-  2.9 s where it had taken 6.6 s.
-- **A smaller model suggests sooner, and some of its replies break.**
-  Measured on 2026-12-06 through the daemon, with the advisor off, on a
-  sandbox repository of six changed files and five sessions.
-  `anthropic/claude-opus-5-5:low` suggested in 2.9 s (median of 5) and
-  `anthropic/claude-haiku-5-5:off` in 2.1 s. 3 of Haiku's 111 replies were
-  not JSON, so nothing was suggested, against none of Opus's 19. Read
-  by hand, 3 of Haiku's 57 suggestions had a plan that differed from their
-  words, against 1 of Opus's 30. With thinking on, Haiku was no quicker:
-  3.4 s for 5.5 at `low`, about 14 s for 4.5 at `minimal`. So suggestions are
-  asked of the main model (`--model`) unless `suggestModel` names another.
-- **Turso locks its file per process.** One switchboard process owns a state
-  directory at a time.
+  `~/.pi/agent/sessions` is a legacy archive of 85 files (none modified since
+  June) with the same v3 entry shapes but no title slot, recaps, or lease.
+- **Headless model calls leave no session artifacts.** Running `omp -p
+  --no-session --no-tools --no-extensions --no-skills --no-rules
+  --no-context-files --no-title --model anthropic/claude-opus-5-5:low` with
+  the prompt on stdin creates no session file. One summary call took about
+  7 s.
+- **omp's advisor also runs on headless calls.** When `advisor.enabled` is set
+  in the user's omp config, a second model reviews each `omp -p` turn before
+  the process exits, and its notes can trigger a second turn. That added at
+  least 3 s of latency and a second model call per request. Because no CLI
+  flag disables the advisor, the daemon passes `--config` with an overlay file
+  (`omp-model.yml` in the state directory) that turns it off. Review
+  suggestions dropped from 6.6 s to 2.9 s.
+- **Smaller models suggest faster but fail formatting more often.** Measured
+  on 2026-12-06 through the daemon with the advisor disabled, on a sandbox
+  repository with six changed files and five sessions:
+  `anthropic/claude-opus-5-5:low` responded in 2.9 s (median of 5) and
+  `anthropic/claude-haiku-5-5:off` in 2.1 s. Three of Haiku's 111 replies were
+  not valid JSON (producing no suggestions), compared to 0 of Opus's 19. In
+  manual review, 3 of Haiku's 57 suggestions had a plan that contradicted
+  their description, compared to 1 of Opus's 30. With thinking enabled, Haiku
+  was no faster: 3.4 s for 5.5 at `low`, and about 14 s for 4.5 at `minimal`.
+  Suggestions therefore default to the main model (`--model`) unless
+  `suggestModel` overrides it.
+- **Turso locks its database file per process.** Only one switchboard process
+  can open a state directory directly at a time.
 
 ## Architecture
 
@@ -149,432 +156,440 @@ Measured on this machine on 2026-12-04 against omp 19.1.0.
 ```
 
 One task owns the engine and the database. It rebuilds the graph every 5 s and
-after each model reply, and swaps the result in for the HTTP handlers. Nothing
-under `~/.omp` or `~/.pi` is ever written.
+after each model response, then publishes the updated snapshot to the HTTP
+handlers. The daemon never writes under `~/.omp` or `~/.pi`.
 
 ### Scope
 
 - **Graph.** Live sessions only.
-- **History.** Sessions that are not live and were modified in the last 7 days
-  (`--history-days`). Built when the page opens the fold-down. It asks the
-  model nothing; it uses replies already stored.
+- **History.** Non-live sessions modified within the last 7 days
+  (`--history-days`). Loaded on demand when the UI opens History. History
+  never triggers model calls; it reuses cached replies.
 - **Roots.** `~/.omp/agent`, each `~/.omp/profiles/*/agent`, and the legacy
-  `~/.pi/agent`. The pi archive has no lease, so its sessions can appear only
-  in history, and none is recent enough today.
+  `~/.pi/agent`. The legacy pi archive has no leases, so its sessions appear
+  only in History (and none are currently within the 7-day window).
 
 ### Transcript scan
 
-Each transcript is read incrementally. The cursor stores device, inode, byte
-offset, and a hash of the 4 KiB before the offset; a mismatch means the file
-was rewritten and triggers a full rescan. A line without its newline is left
-for the next scan. Unknown entry types are skipped. A header `version` above 3
-marks the session unsupported: it is listed by title with no extracted facts.
-Facts are stored per transcript with a rules version, so a change to the
-extraction rules rescans everything once.
+Each transcript is scanned incrementally. The stored cursor records device,
+inode, byte offset, and a hash of the 4 KiB preceding the offset; a mismatch
+indicates a rewrite and triggers a full rescan. An incomplete trailing line
+(without a newline) waits for the next scan. Unknown entry types are skipped.
+A header `version` above 3 marks the session unsupported: it appears by title
+with no extracted facts. Extracted facts are versioned by extraction rules so
+a rule change triggers a one-time rescan.
 
-Subagent transcripts under the session's artifact directory are scanned too
-and attributed to the session. Advisor transcripts are not.
+Subagent transcripts under the session's artifact directory are also scanned
+and attributed to the parent session. Advisor transcripts are excluded.
 
 ### Objects
 
-An object's identity is one of:
+An object has one of two identity types:
 
-- **Anchored**: taken from a URL or a command result. GitHub keys are
-  `owner/repo#number` (GitHub redirects between `/pull/N` and `/issues/N`, so
-  one key covers both until looked up) and `owner/repo@sha`. A Slack key is
-  workspace, channel, and thread timestamp.
-- **Inferred**: a Slack thread known only from pasted text. It has a
-  fingerprint and no URL.
+- **Anchored**: derived from a URL or command output. GitHub keys use
+  `owner/repo#number` (because GitHub redirects between `/pull/N` and
+  `/issues/N`, one key covers both until resolved) and `owner/repo@sha`. Slack
+  keys use workspace, channel, and thread timestamp.
+- **Inferred**: a Slack thread identified only from pasted text. It has a
+  content fingerprint and no URL.
 
-An object's title comes from the source system (GitHub, through `gh`), from the
-model, or from the key alone, such as `owner/repo#412` or
-`Slack C0123ABCD · 12 Mar 10:42`. `inferred` is true when the model produced
-the identity or the title, and the detail view says which. The model never
-produces a URL, an anchored key, or a merge.
+An object's title comes from the source system (GitHub via `gh`), from a
+model, or from the raw key (such as `owner/repo#412` or
+`Slack C0123ABCD · 12 Mar 10:42`). `inferred` is true whenever a model
+produced the identity or title, and the detail view specifies which. A model
+never generates a URL, an anchored key, or an object merge.
 
-A GitHub comment or review anchor and a Slack reply are evidence on the edge to
-their parent, not nodes; the edge keeps the anchor URLs.
+GitHub comment or review anchors and Slack replies are stored as evidence on
+the edge to their parent object rather than as separate nodes; the edge
+preserves the anchor URLs.
 
-GitHub lookups run only for objects linked at `viewed` strength or more. Open
-objects are looked up again after 10 minutes, settled ones after a day.
+GitHub lookups run only for objects linked at `viewed` strength or stronger.
+Open objects refresh after 10 minutes; closed or merged objects refresh after
+one day.
 
 ### Edges from a session to an object
 
-Strongest first:
+Ordered from strongest to weakest:
 
 | Kind | Evidence |
 | --- | --- |
 | `created` | Result of `gh pr create` or `gh issue create` |
-| `branch` | The PR whose head is the branch checked out in the session's directory, when it is open or changed after the session began (branch names are reused) |
-| `acted` | `gh pr merge`, `close`, `comment`, `review`, `edit`, or a `gh api` call that sends a body |
+| `branch` | The PR whose head matches the checked-out branch in the session directory, if it is open or updated after the session started (branch names can be reused) |
+| `acted` | `gh pr merge`, `close`, `comment`, `review`, `edit`, or a `gh api` call that sends a request body |
 | `pasted` | A URL or pasted thread text in a user message |
 | `viewed` | `gh pr view`, `diff`, `checks`; a `pr://` or `issue://` read |
 | `mentioned` | The URL appears anywhere else |
 
-Rules for `gh` commands, each drawn from a command seen in real sessions:
+Rules for parsing `gh` commands, derived from real session transcripts:
 
-- The target is the first argument that is not a flag or a flag's value, when
-  it is a number or a URL. Switches such as `--squash` take no value; any
-  unknown long flag is assumed to take one, so `--limit 5` never invents a
-  target.
-- A command with no such target (a branch name, a shell variable, or no
-  argument) takes the first PR or issue URL of its result.
-- A successful call that runs `gh pr create` creates every PR its result
-  prints for the first time. A loop can open several, and a PR the transcript
-  already knew was not created by it.
-- A failed `gh pr create` that prints an existing PR is graded `viewed`.
-- A script handed to `sh -c` is read as commands; text quoted for any other
-  program is not.
-- `acted` records the attempt. The result of one command inside a script
-  cannot be told apart, so a refused merge still counts.
-- A number 0 names nothing; `pr://0` appeared in a real session.
+- The target is the first non-flag argument that is a number or URL. Boolean
+  flags such as `--squash` take no value; any unknown long flag is assumed to
+  take a value so `--limit 5` is not mistaken for a PR number.
+- A command without a numeric or URL target (for example, a branch name, shell
+  variable, or omitted argument) takes the first PR or issue URL from its
+  result.
+- A successful call containing `gh pr create` grades every newly printed PR
+  URL as `created`. Loops can open multiple PRs, while PRs already present in
+  the transcript are not treated as newly created.
+- A failed `gh pr create` that prints an existing PR URL is graded `viewed`.
+- Scripts passed to `sh -c` are parsed as commands; text quoted for other
+  programs is not.
+- `acted` records the attempt. Because individual command exit codes inside a
+  compound script cannot always be separated, a rejected merge still counts as
+  `acted`.
+- Issue or PR number 0 is ignored (`pr://0` appeared in a real session).
 
-A user message in a subagent transcript is the parent agent's task text, so
-its references are `mentioned`, not `pasted`. Each edge keeps a count and up
-to 20 sightings per transcript: entry id, byte offset, time, and the matched
-text. `mentioned` edges are hidden by default and never relate two sessions.
+Because a user message in a subagent transcript is the parent agent's task
+prompt, references inside it are graded `mentioned` rather than `pasted`. Each
+edge records a hit count and up to 20 sightings per transcript (entry ID, byte
+offset, timestamp, and matched text). `mentioned` edges are hidden by default
+and never relate two sessions.
 
-Evidence says what a session touched, not what it is for: a session that
-works on one pull request looks many others up. So each edge also says
-whether the session is about the object (`main`). A pinned object always is.
-For the rest the model picks (see Model use) among the edges of kind
-`viewed` or stronger and up to six objects the session only mentions, each
-at least three times and in the repository it works in. An agent that works
-on a pull request through git never touches it with `gh`, so the session
-only names it; what it names from other repositories is reading matter.
-Before the model's first pick, and when its reply is unusable, the objects
-with the strongest kind of evidence are main, most touched first, at most
-three, and a `mentioned` object never is. While the model is asked again
-because the links changed, its last pick stands for the objects still
-offered, so the tags do not jump to the evidence and back. A session with
-no known repository is offered no mentions. Only main objects show as a
-session's tags and in its workstream. Every edge stays under Details, in
-the topology and in the relations between sessions.
+Evidence strength shows how a session touched an object, not whether the
+session is primarily about that object: a session implementing one pull
+request often inspects several others. Each edge therefore includes a `main`
+flag indicating primary focus. Pinned objects are always primary. For other
+objects, the model chooses primary objects (see Model use) from edges graded
+`viewed` or stronger, plus up to six `mentioned` objects that appear at least
+three times in the session's own repository. Agents working on a PR purely
+through git never invoke `gh`, so they only mention the PR; mentions from
+other repositories are treated as reference material. Before the first model
+selection (or if the reply is invalid), Switchboard marks up to three objects
+with the strongest evidence as primary (breaking ties by hit count) and never
+promotes `mentioned` objects. While a re-query runs after links change, the
+previous selection remains active for still-present objects so tags do not
+flicker. Sessions without a known repository receive no `mentioned`
+candidates. Only primary objects appear as session tags and in workstream
+summaries; all edges remain visible under Details, in the topology graph, and
+in session relations.
 
-Over the last 70 days of real sessions these rules gave 48 `created`, 7
+Across 70 days of real transcripts, these rules produced 48 `created`, 7
 `acted`, 8 `viewed`, 3 `pasted`, and 572 `mentioned` edges across 165
-sessions, and related 57 of those sessions to at least one other.
+sessions, linking 57 sessions to at least one other session.
 
 ### Relations between sessions
 
 | Kind | Rule |
 | --- | --- |
-| `lineage` | `parentSession` or `continuationOf` in the header names the other session |
-| `sharedObject` | Both link one object at `viewed` strength or more |
-| `sameBranch` | Same repository and branch, other than `main`, `master`, or a detached `HEAD` |
-| `fileOverlap` | At least three written files in common, making up at least 30% of the smaller session's writes. Housekeeping files (`README.md`, `flake.nix`, manifests, lock files) do not count: on real sessions they alone made up 40% of the file-overlap pairs |
-| `initiative` | The model put both in one named group |
+| `lineage` | `parentSession` or `continuationOf` in the header references the other session |
+| `sharedObject` | Both sessions link the same object at `viewed` strength or stronger |
+| `sameBranch` | Same repository and branch, excluding `main`, `master`, and detached `HEAD` |
+| `fileOverlap` | At least three written files in common covering at least 30% of the smaller session's writes. Housekeeping files (`README.md`, `flake.nix`, manifests, lock files) are excluded; on real sessions they caused 40% of overlap pairs |
+| `initiative` | The model grouped both sessions into the same named initiative |
 
-The branch is sampled with `git rev-parse --abbrev-ref HEAD` while a session is
-live and remembered afterwards.
+The branch is sampled with `git rev-parse --abbrev-ref HEAD` while a session
+is live and cached afterward.
 
 ### Liveness and activity
 
-Liveness is `live` (lease held), `notLive` (lease queried and not held), or
-`unknown` (the root has no lease, or the query failed; the page then says
-why). The daemon never infers an open session from a modification time.
+Liveness is `live` (lease held), `notLive` (lease checked and not held), or
+`unknown` (the root has no lease mechanism, or the lease query failed, in
+which case the UI displays the error). The daemon never infers liveness from
+file modification time.
 
-Activity comes from the transcript tail, with no model:
+Activity is derived directly from the transcript tail without a model:
 
-- `waitingOnUser`: an unresolved `tool_approval_requested`, or an `ask` tool
-  call with no result.
-- `working`: the tail is a user message, a tool result, or a tool call with no
-  result.
-- `idle`: the tail is an assistant message that stopped or was aborted.
-- `closed` or `interrupted` for a session that is not live, by its
-  `session_exit` record and whether the tail was mid-turn.
+- `waitingOnUser`: an unresolved `tool_approval_requested` entry, or an `ask`
+  tool call with no result.
+- `working`: the tail ends with a user message, a tool result, or an
+  unfinished tool call.
+- `idle`: the tail ends with a completed or aborted assistant message.
+- `closed` or `interrupted`: for non-live sessions, determined from the
+  `session_exit` record and whether the tail stopped mid-turn.
 
 ### Original data
 
-The database stores where each sighting lives, not its text. The detail view
-reads the transcript when asked: an excerpt of at most 4 KiB around the match,
-or the whole entry up to 256 KiB. An entry that a transcript rewrite removed
-answers `410` with `evidenceUnavailable`; the object and its edge remain. For
-an inferred Slack thread, the original data is the pasted message.
+The database stores sighting locations rather than transcript text. On demand,
+the detail view reads the transcript and returns either a 4 KiB excerpt around
+the match or the full entry up to 256 KiB. If a transcript rewrite removed the
+entry, the endpoint returns `410` (`evidenceUnavailable`) while keeping the
+object and edge. For an inferred Slack thread, the original data is the pasted
+user message.
 
 ### Stored state
 
-In v0.1 the database was a cache of four tables; every row could be made
-again. Later phases add tables, such as `pinned_edges`, `muted_overlaps` and
-`watches`, that hold what the user decided and cannot be made again.
+In v0.1 the database was a four-table cache that could be regenerated
+completely. Later phases add user-authored state tables (`pinned_edges`,
+`muted_overlaps`, `watches`) that cannot be regenerated.
 
-| Table | Key | Holds |
+| Table | Key | Stores |
 |---|---|---|
-| `transcripts` | file path | facts extracted from one transcript, with the rules version |
-| `objects` | object identity | the GitHub record, or why there is none |
-| `branches` | session id | the branch a session was last seen on |
-| `model_replies` | question digest | the model's raw reply, and the task it answers |
+| `transcripts` | file path | extracted transcript facts and extraction rules version |
+| `objects` | object identity | cached GitHub record or lookup failure reason |
+| `branches` | session ID | last observed branch for the session |
+| `model_replies` | question digest | raw model response and task identifier |
 
-Each row carries what cleaning needs, in Unix seconds: `created_at`,
-`refreshed_at` (when its content was last written; `fetched_at` on objects)
-and `used_at` (when a build last needed it, written at most once a day).
-Transcripts and model replies also carry the `session_id` they belong to; a
-reply that concerns several sessions has none, and an object has none
-because many sessions link it. Rows from before these columns have no
-`created_at` and count as used at the upgrade.
+Each row tracks pruning timestamps in Unix seconds: `created_at`,
+`refreshed_at` (last content update; `fetched_at` on `objects`), and `used_at`
+(last build that read the row, updated at most once per day). `transcripts`
+and `model_replies` also store `session_id` when scoped to a single session;
+multi-session replies and shared `objects` leave it null. Rows created before
+these columns existed have a null `created_at` and are marked used on upgrade.
 
-Once a day, and on the first refresh after a start, the daemon removes:
+Once a day, and on the first refresh after startup, the daemon prunes:
 
-- any row no build has used for 30 days plus the history window;
-- the facts of a transcript whose file is no longer found;
-- the branch and the model replies of a deleted session, so what the model
-  wrote about a session is deleted with it.
+- rows unused for 30 days beyond the history window;
+- transcript rows whose underlying file no longer exists;
+- branch rows and model replies belonging to deleted sessions, so derived
+  model text is removed with its session.
 
-A session counts as deleted on evidence only: a transcript the daemon had
-scanned for it is not found, and the session is not among those listed. Not
-being listed is not enough, because a directory that cannot be read lists
-nothing, and a file that cannot be examined is not taken as gone. A deleted
-session with no such evidence, for example one whose rows predate the
-`session_id` column, ages out with the unused rows.
+A session is treated as deleted only with positive evidence: a previously
+scanned transcript file is missing on disk and the session is absent from the
+discovered set. Mere absence from discovery is insufficient because an
+unreadable directory returns an empty listing, and stat errors are not treated
+as deletions. Legacy rows without a `session_id` age out via the unused-row
+TTL.
 
 ### Model use
 
-A build never waits for the model. It uses the replies already stored and
-records the questions it still wants answered; at most two run at a time, and
-the reply triggers a rebuild.
+Graph builds never block on model calls. Each build uses cached replies and
+queues unanswered prompts; at most two model calls run concurrently, and each
+completed reply triggers a rebuild.
 
-- **Name.** An omp title is kept verbatim. The model names only untitled
-  sessions.
-- **Summary.** A recap written after the latest user message is used as it is.
-  Otherwise the model writes a summary from the title, the first prompt, the
-  last five prompts, the latest assistant text, and the labels of strongly
-  linked objects.
-- **Initiatives.** One question takes every live session and the previous
-  grouping, and returns named groups of two or more.
-- **Main objects.** For a session with two or more objects to choose from,
-  which of them it is about: at most three, or none. The question lists up
-  to twelve objects with kind, title, state, evidence and count, beside the
-  session's title, first prompt and last five prompts. Each object has a
-  name (`o1`, `o2`) and the reply picks by name: asked for numbers, the model
-  answered with the numbers of the pull requests. Its digest holds the first
-  prompt and each object's key and evidence, so it is asked again when the
-  links change and not at each prompt. On two real sessions the replies
-  named the two pull requests one session was rebasing, both only
-  `mentioned`, and the three of the stack the other was writing, leaving out
-  four it had looked up.
-- **Slack title.** For a linked thread, from the user message around the link.
-- **Slack thread.** For a user message with at least two lines that carry a
-  time of day, whether it holds a pasted thread, and if so its title,
-  participants, channel, and line range.
+- **Name.** Existing omp titles are preserved verbatim. The model titles only
+  untitled sessions.
+- **Summary.** An idle recap newer than the latest user message is used as is.
+  Otherwise, the model writes a summary from the title, first prompt, last
+  five prompts, latest assistant text, and strongly linked object labels.
+- **Initiatives.** A single prompt takes all live sessions and the previous
+  grouping and returns named groups of two or more sessions.
+- **Main objects.** For any session with two or more candidate objects, the
+  model selects up to three primary objects (or none). The prompt lists up to
+  twelve candidates with kind, title, state, evidence, and hit count alongside
+  the session's title, first prompt, and last five prompts. Candidates use
+  short IDs (`o1`, `o2`) rather than bare indices because numeric prompts
+  caused models to return PR numbers instead. The cache digest includes the
+  first prompt and each candidate's key and evidence, so it re-runs when links
+  change rather than on every turn. On two real sessions, the model selected
+  the two `mentioned` PRs one session was rebasing and the three PRs in the
+  stack the other was writing, while excluding four PRs it had only inspected.
+- **Slack title.** Inferred for a linked Slack thread from the surrounding
+  user message.
+- **Slack thread.** For user messages containing at least two timestamped
+  lines, the model checks whether the message contains a pasted thread and, if
+  so, extracts its title, participants, channel, and line range.
 
 Rules:
 
-- Each question has a digest of the model and the inputs that decide it. A
-  reply is stored under the digest whatever it says, so a question is asked
-  again only when its inputs change.
-- Each reply is parsed into a typed value. A reply that does not parse, names
-  an unknown session, assigns a session twice, picks an object that was not
-  offered, or gives a line range outside the message is no answer: the
-  session stays unnamed or ungrouped, its main objects are the ones with the
-  strongest evidence, and no object is created.
-- A call that fails outright is not stored; model use pauses for five minutes.
-- A paste in the same message as exactly one Slack link describes that linked
-  thread and creates no second object.
-- Two pastes are one thread when they share three identifying lines or half of
-  all their identifying lines. Lines are normalized; those under 20 characters
-  identify nothing unless the paste has no longer ones.
+- Every prompt is keyed by a digest of the model identifier and its deciding
+  inputs. Replies are cached under that digest regardless of validity so the
+  same prompt does not repeat until inputs change.
+- Every reply is parsed into a typed structure. Replies that fail parsing,
+  reference unknown sessions, assign a session twice, select unoffered
+  objects, or return out-of-bounds line ranges are discarded: the session
+  stays untitled or ungrouped, primary objects fall back to strongest
+  evidence, and no inferred object is created.
+- Transport or execution failures are not cached; instead, model calls pause
+  for five minutes.
+- A pasted thread in the same message as a single Slack URL attaches to that
+  linked thread instead of creating a duplicate object.
+- Two pasted threads merge into one when they share at least three identifying
+  lines or half of all identifying lines. Lines are normalized, and lines
+  shorter than 20 characters are ignored unless the paste contains no longer
+  lines.
 
 ### Web page
 
-Static assets are embedded in the binary. The page reads as a hierarchy: the
-repository or folder a session runs in, the session, and the objects it
-links.
+Static assets are embedded in the binary. The v0.1 page organizes sessions
+hierarchically: repository or folder, session, and linked objects.
 
-- **Map.** The server draws it as SVG. Each repository, or folder outside
-  one, is a box titled with the repository, the folder, and the branch. Its
-  sessions are rows that say what the session is doing and its terminal.
-  Objects are on the right, ordered by the mean position of the sessions that
-  link them. Link colour and dash show the kind; arcs on the left join related
-  sessions, including members of one initiative, which can sit in different
-  folders. A legend above the map names the dots and the lines.
-- **Detail panel.** Always shows the selection, or else the first open
-  session: its summary, where it runs, its linked objects under plain
-  headings, and its related sessions. Mentions stay folded.
-- **Words.** The page says "looked at", "changed" and "you pasted" for the
-  `viewed`, `acted` and `pasted` kinds, and the filter reads "Links shown".
-- **Narrow screens.** Below 900 px the map is hidden and the sessions are
-  cards under folder headings. The history fold-down always uses cards.
-- **Conversation.** A session opens to its conversation, with a reply box
-  under it. The details are a second tab, and "Only this session" hides the
-  map. On a narrow screen, opening a session scrolls to it.
+- **Map.** The server renders an SVG map. Each repository (or standalone
+  folder) is a box titled with the repository, folder, and branch. Sessions
+  appear as rows showing activity status and terminal. Objects appear on the
+  right, ordered by the mean vertical position of their linked sessions. Edge
+  color and dash style indicate evidence kind; arcs on the left connect
+  related sessions, including cross-folder initiatives. A legend above the map
+  explains the status dots and edge styles.
+- **Detail panel.** Shows the selected item, or the first open session by
+  default: summary, working directory, linked objects grouped under plain
+  headings, and related sessions. `mentioned` links start collapsed.
+- **Labels.** The UI displays "looked at", "changed", and "you pasted" for
+  `viewed`, `acted`, and `pasted` links, and labels the filter "Links shown".
+- **Narrow screens.** Below 900 px, the SVG map is hidden and sessions render
+  as cards grouped by folder. History always renders as cards.
+- **Conversation.** Selecting a session opens its conversation with a reply
+  box below it. Details move to a second tab, and "Only this session" hides
+  the map. On narrow viewports, opening a session scrolls to the conversation.
 
-About 1000 lines of plain JavaScript add selection, the two filters, the
-history fold-down, the conversation, and live refresh over server-sent
-events. The first version showed a bare diagram above a second list of the
-same sessions, with no headings, legend or grouping, and was hard to read.
+About 1,000 lines of plain JavaScript handle selection, filters, History,
+conversations, and live updates via server-sent events. An earlier prototype
+rendered an unlabeled diagram above a duplicate session list and was difficult
+to scan.
 
 ### Conversation and replies
 
-- **Reading.** `GET /api/sessions/{id}/conversation` reads the transcript
-  from its end and follows parent ids from the conversation's last entry, so
-  abandoned branches are left out and a long session costs only the turns
-  asked for. The last entry is not always the last line: omp appends the
-  record of a side model call (a title, a task label) to the entry that
-  started the call, which may be turns back. In 150 recent transcripts the
-  last line pointed at a stale end 141 times, in 59 files; the reader
-  therefore skips a `model_usage` record that does not extend the end.
-  An assistant turn is everything up to the next user message; its latest
-  60 steps are sent, tool calls with the start of their output. Thinking is
-  left out. Works for every session, open or not.
-- **Memory.** The reader indexes the transcript backwards a megabyte at a
-  time, keeping only each entry's id, parent and role, and parses in full
-  only the entries on the path it returns; an entry over 8 MiB is shown by
-  its size. Measured on 2026-12-11 on a fresh daemon, reading a 20 MB
-  transcript through to its start (an unknown `before`): one read raised
-  the daemon's peak from 13 MB to 69 MB before and from 11 MB to 15 MB
-  after; 32 at once peaked at 859 MB before and 47 MB after, with the same
-  pages returned. At most four transcript reads run at once, since a read
-  the page has given up on still runs to its end, and the page aborts its
-  request when another session is opened. Every transcript line, agent
-  frame and subprocess output has a length limit (32 MiB, 64 MiB and
-  64 MiB).
-- **Replying.** omp has no way to put a message into a running session from
-  outside. The extension connects each interactive session to a Unix socket
-  in the state directory and speaks JSON lines: `hello {session, working,
-  model, thinking, modes}`, `catalog {commands, magicWords}`,
-  `partial {text}`, `changed`, and `result` one way; `command` (prompt,
-  abort, or a control: see Phase 10) and `ping` the other. A message sent
-  during a turn is queued as a follow-up.
-- **Outcomes.** The daemon waits 10 s for the session's answer: 204 done,
-  409 no terminal connected and nothing sent, 502 the session refused and
-  why, 504 unknown. Unknown covers a command that was sent and never
-  answered, whether time ran out or the terminal's connection closed: the
-  session may have acted. The daemon never resends. The page says the
-  outcome is unknown, as it does when its own request to the daemon fails,
-  and may send again: each message carries an id the page made, a resend of
-  the same text reuses it, and the extension takes a message under one id
-  only once (it remembers the last 64, until its omp exits).
-- **Live text.** omp writes a message to the transcript when it is complete.
-  Text in progress comes from the extension (the last 8000 characters, four
-  times a second) and is shown below the turns until the finished message
-  is read.
-- **Limits.** A session started before the extension was installed can be
-  read but not answered until it restarts. A session with no message yet has
-  no transcript and is not listed.
+- **Reading.** `GET /api/sessions/{id}/conversation` scans the transcript
+  backward and follows parent IDs from the final entry so abandoned branches
+  are excluded and long sessions only parse requested turns. Because omp
+  appends side-call `model_usage` records (such as titles or task labels) to
+  the entry that triggered them, the last line does not always extend the
+  active tip: across 150 recent transcripts, the last line pointed to an older
+  entry 141 times in 59 files. The reader therefore skips `model_usage`
+  records that do not advance the tip. An assistant turn spans everything up
+  to the next user message; the API returns its latest 60 steps (with
+  truncated tool outputs) and omits thinking blocks. This works for both live
+  and closed sessions.
+- **Memory.** The reader indexes backward in 1 MiB chunks, storing only each
+  entry's ID, parent ID, and role, and parses full JSON only for entries on
+  the returned path; entries over 8 MiB display their byte size instead.
+  Measured on 2026-12-11 on a fresh daemon scanning a 20 MB transcript to its
+  start (using an unknown `before` cursor): one request raised peak RSS from
+  13 MB to 69 MB before this change, versus 11 MB to 15 MB after; 32
+  concurrent requests peaked at 859 MB before versus 47 MB after with
+  identical output. At most four transcript reads execute concurrently because
+  canceled HTTP reads still finish scanning on disk, and the browser aborts
+  in-flight requests when switching sessions. Transcript lines, agent frames,
+  and subprocess outputs are capped at 32 MiB, 64 MiB, and 64 MiB
+  respectively.
+- **Replying.** omp has no external API for injecting messages into a running
+  terminal session. The extension connects each interactive session to a Unix
+  socket in the state directory and exchanges newline-delimited JSON: `hello
+  {session, working, model, thinking, modes}`, `catalog {commands,
+  magicWords}`, `partial {text}`, `changed`, and `result` from extension to
+  daemon; `command` (prompt, abort, or a control; see Phase 10) and `ping`
+  from daemon to extension. Messages sent during an active turn queue as
+  follow-ups.
+- **Outcomes.** The daemon waits up to 10 s for the session's response: `204`
+  delivered, `409` no connected terminal (nothing sent), `502` refused by the
+  session (with reason), `504` outcome unknown. Unknown covers any sent
+  command that never returned an acknowledgement due to timeout or socket
+  disconnect; the session may still have executed it. The daemon never retries
+  automatically. The UI reports the unknown outcome (including client-side
+  request failures) and allows manual retry: each message carries a
+  client-generated ID reused on retry, and the extension deduplicates against
+  the last 64 IDs for the lifetime of the omp process.
+- **Live text.** omp writes messages to the transcript only when complete.
+  In-progress output streams from the extension (the last 8,000 characters,
+  four times per second) and displays below the committed turns until the
+  transcript catches up.
+- **Limits.** Sessions started before the extension was installed can be read
+  but cannot receive messages until restarted. Sessions with no messages yet
+  have no transcript file and are not listed.
 
 ### Interfaces
 
 - `switchboard serve [--port] [--poll-seconds]`.
 - `switchboard dump [--session <id>] [--history]`: print the graph as JSON
-  once. It asks the model's open questions before printing.
-- `switchboard login-url [--port]`: print the address that signs a browser
-  in.
-- Flags for the state directory, session roots, history window, model, and the
-  `omp`, `gh`, and `git` binaries, plus `--no-llm` and `--no-network`.
-- `services.switchboard` in Home Manager: `enable`, `package`, `port`,
-  `model`, `ompBin`, `ghBin`, `gitBin`. Enabling it also installs the
-  extension at `~/.omp/agent/extensions/switchboard`.
+  once, completing pending model calls before printing.
+- `switchboard login-url [--port]`: print the browser sign-in URL.
+- CLI flags configure the state directory, session roots, history window,
+  model, and paths to `omp`, `gh`, and `git`, plus `--no-llm` and
+  `--no-network`.
+- `services.switchboard` in Home Manager exposes `enable`, `package`, `port`,
+  `model`, `ompBin`, `ghBin`, and `gitBin`, and installs the omp extension at
+  `~/.omp/agent/extensions/switchboard`.
 - The extension reads `SWITCHBOARD_STATE_DIR` (default
-  `$XDG_STATE_HOME/switchboard`), skips a session when
-  `SWITCHBOARD_DISABLED=1`, and adds `/switchboard` to show its connection.
+  `$XDG_STATE_HOME/switchboard`), disables itself when
+  `SWITCHBOARD_DISABLED=1`, and registers `/switchboard` to report connection
+  status.
 
 ## Security
 
 - Session transcripts are untrusted input. Most model calls run with
-  `--no-tools`, so injected text can at worst corrupt a label or fabricate an
-  object that is marked inferred. Two go further: leverage readers run with
-  tools that read the repository, and a watch delivers a model-written prompt
-  into its target session. The page inserts model output and excerpts as text,
-  the SVG is escaped by the server, and links come only from the extractor.
-- The page returns transcript text, which can hold secrets, and can type into
-  sessions that run tools without asking. Being a process on this machine is
-  therefore not enough: every request but the page, its static files and the
-  sign-in request must show a 256-bit token kept in the state directory
-  (mode 0600).
-  `switchboard login-url` prints an address with the token in its fragment;
-  the page trades it for an `HttpOnly`, `SameSite=Strict` cookie named after
-  the port, and removes it from the address. A bearer header also works.
-- `switchboard open` hands the token to nobody, because what a browser is
-  started with shows among its arguments, which every user of the machine can
-  read while the window is open. It writes a ticket (mode 0600) that works
-  once, for two minutes. A Chromium `--app` window is started with a mode-0600
-  page that leads to `/login/<ticket>`; the system opener gets that address
-  itself. The daemon answers a ticket with the cookie and a page that moves
-  on to the dashboard, then removes the ticket and the page. It does not
-  redirect: a browser follows a redirect as part of a visit begun elsewhere
-  and leaves a `SameSite=Strict` cookie out.
-- The server binds loopback only, refuses a request whose `Host` is not its
-  own (DNS rebinding) or whose `Sec-Fetch-Site` is neither `same-origin` nor
-  `none`, and sends no CORS headers and a `default-src 'self'` content
-  security policy. A request that changes anything must also come from this
-  origin: `Sec-Fetch-Site: none` and a foreign `Origin` are refused. The one
-  exception is a `GET` of `/login/<ticket>`, which arrives from the local
-  page or the opener and is its own proof.
-- It listens on `127.0.0.1` and `::1`. Some browsers try `::1` first for
-  `switchboard.localhost` and would send the cookie, or a ticket, to whoever
-  listens there, so the daemon never serves a port that someone else holds
-  on `::1`: it does not start on a port it was asked for, and picks again
-  when the system picked the port. A machine without `::1` is served on
-  `127.0.0.1` alone. The cookie and the bearer header of `act` and the
-  desktop wrapper still go to whoever holds the port while the daemon is
-  down; a Unix socket for those two and a cookie that lasts one run would
-  close that, and are not built.
-- The extension socket is mode 0600, so only the user's own processes can
-  claim to be a session. A claim is a session id; the daemon sends a command
-  only to the connection that claimed that id, and the extension refuses a
-  command for a session its terminal no longer shows.
-- The database holds titles, summaries, lookup records, model replies, file
-  paths, and line hashes, but no transcript text. A directory it creates is
-  mode 0700, and its files are mode 0600.
-- `gh` reads its token from the keyring; the daemon never sees it.
-- Remote access is out of scope. A loopback token is not enough for it: any
-  exposure through Tailscale Serve needs the omp-phone pattern (WebAuthn and
-  a private-tailnet check).
+  `--no-tools`, limiting prompt injection to corrupting a label or creating an
+  object marked `inferred`. Two features have broader reach: leverage review
+  models run with read-only repository tools, and watches can send
+  model-generated follow-up prompts into a target session. The UI inserts
+  model text and excerpts as plain text nodes, the server escapes all SVG
+  output, and clickable URLs come solely from deterministic extractors.
+- Because the daemon exposes transcript contents (which may contain secrets)
+  and can send input to tool-using agents, local machine access alone is not
+  sufficient authorization. Every endpoint except the static UI shell and
+  login exchange requires a 256-bit bearer token stored in the state directory
+  (mode 0600). `switchboard login-url` prints a URL with the token in its
+  fragment; the page exchanges it for an `HttpOnly`, `SameSite=Strict` cookie
+  scoped to the port and strips the fragment from the address bar.
+  `Authorization: Bearer` headers are also accepted.
+- `switchboard open` never places the long-lived token in browser command-line
+  arguments (which other local users can inspect via `ps`). Instead, it writes
+  a single-use login ticket (mode 0600, valid for two minutes). For Chromium
+  `--app` windows, it opens a mode-0600 HTML launcher pointing to
+  `/login/<ticket>`; for system openers, it passes the ticket URL directly.
+  The daemon redeems the ticket, sets the cookie, returns an HTML page that
+  navigates to the dashboard, and deletes the ticket and launcher file. It
+  avoids an HTTP redirect because browsers treat cross-context redirects as
+  external navigations and omit `SameSite=Strict` cookies.
+- The server binds only to loopback, rejects requests with an unexpected
+  `Host` header (blocking DNS rebinding) or a `Sec-Fetch-Site` other than
+  `same-origin` or `none`, emits no CORS headers, and sets a
+  `default-src 'self'` Content-Security-Policy. State-changing requests also
+  require a same-origin context, rejecting `Sec-Fetch-Site: none` and foreign
+  `Origin` headers. The sole exception is `GET /login/<ticket>`, where the
+  unpredictable single-use ticket authenticates the request.
+- The server binds both `127.0.0.1` and `::1`. Because browsers often prefer
+  `::1` for `switchboard.localhost` and would send cookies or tickets to
+  another listener there, startup fails if `::1` is already bound on the
+  requested port (or retries with another ephemeral port when port 0 is
+  requested). On hosts without IPv6 loopback, it binds `127.0.0.1` alone.
+  Note that while the daemon is stopped, another local listener on that port
+  could still receive the persistent cookie or bearer headers from `act` and
+  `switchboard-desktop`; a Unix socket for CLI/desktop clients and
+  per-instance cookies would close that gap but are not built.
+- The extension socket uses mode 0600 so only the user's processes can connect
+  and claim a session ID. The daemon routes commands only to the connection
+  that claimed that ID, and the extension rejects commands for any session its
+  terminal is no longer displaying.
+- The database stores titles, summaries, GitHub metadata, model replies, file
+  paths, and line hashes, but never raw transcript text. State directories are
+  created with mode 0700 and state files with mode 0600.
+- `gh` reads its own credentials from the system keyring; the daemon never
+  handles GitHub tokens.
+- Remote access is out of scope. A loopback token is insufficient for remote
+  exposure; serving over Tailscale Serve would require WebAuthn and private
+  tailnet checks like `omp-phone`.
 
 ## Verification
 
-`cargo test` drives `switchboard dump` and the HTTP API against synthetic
-session directories, with `omp`, `gh`, and `git` replaced by stand-ins that
-print fixture files. It covers edge grading, liveness, activity, subagents,
-Slack links, appends and rewrites, unsupported versions, relations, the branch
-edge, history, the drawn graph, object detail and evidence, the request
-guards, sign-in, the conversation, replies through a stand-in extension on
-the real socket, the single-process lock, and every model task with usable,
-unusable, and failing replies. Seeded property tests cover the label limit,
-XML escaping, and the law that incremental scans equal one full scan for any
-split of a transcript into appends. The Nix build runs the same tests. The
-extension has its own tests (`node --test`, a flake check) against a
-stand-in daemon and a stand-in omp host.
+`cargo test` runs `switchboard dump` and HTTP API tests against synthetic
+session directories using stub scripts for `omp`, `gh`, and `git`. Tests cover
+edge grading, liveness, activity, subagents, Slack links, incremental appends
+and rewrites, unsupported transcript versions, session relations, branch
+edges, History, SVG rendering, object details and sightings, HTTP security
+guards, authentication, conversations, replies over the real Unix socket with
+a stub extension, single-process locking, and every model task (valid,
+invalid, and failing responses). Seeded property tests verify the 50-character
+label limit, XML escaping, and equivalence between incremental and full
+transcript scans across arbitrary chunk splits. The Nix package build runs the
+same suite. The omp extension has separate `node --test` tests (also a flake
+check) against a stub daemon and stub omp host.
 
-Checked by hand in a browser against the real sessions: the list, graph,
-panels, filters, history, and related-session navigation, at desktop and phone
-widths, with no console errors. Replies were checked against a real omp
-session with the extension loaded. With the Nix-built binary and the
-packaged extension: a message typed on the page and its answer, the note on
-a session that is not connected, and one message id sent twice arriving
-once. With a development build: the answer streaming in, Stop, sending by
-keyboard alone, the phone width, and the daemon stopping and restarting
-under an open page.
+Manual verification in a browser against real sessions covered the session
+list, graph, detail panels, filters, History, and related-session navigation
+at desktop and mobile widths with zero console errors. Replies were tested
+against a live omp session with the extension loaded. Using the Nix-built
+binary and packaged extension: sending a message and receiving the reply,
+displaying the unconnected-session notice, and deduplicating a retried message
+ID. Using a development build: streaming output, Stop cancellation,
+keyboard-only sending, mobile layout, and daemon restarts under an open tab.
 
 ## Departures from the first plan
 
-- **File overlap** uses the share of the smaller session's writes, with at
-  least three files, instead of a Jaccard index of 0.3. On real sessions the
-  Jaccard rule found no pair at all.
-- **Recaps** come from the transcript, not from `history.db`.
-- **The summary question** leaves the latest assistant text out of its digest,
-  so a summary is written once per user prompt rather than once per turn.
-- **The initiative question** leaves summaries out of its digest for the same
-  reason.
-- **Excerpts** load per sighting through
-  `/api/objects/{id}/sightings/{n}` rather than inside the object response.
-- **An aborted turn** counts as idle.
-- **`dump`** cannot share a state directory with a running daemon.
-- **The graph** is server-drawn SVG rather than Cytoscape.js.
+- **File overlap** uses the fraction of the smaller session's writes (at least
+  three files) rather than a 0.3 Jaccard index, which matched zero pairs on
+  real sessions.
+- **Recaps** are read from transcripts rather than `history.db`.
+- **Summary digests** omit the latest assistant text so summaries regenerate
+  once per user prompt rather than once per assistant turn.
+- **Initiative digests** omit summaries for the same reason.
+- **Sighting excerpts** load on demand via `/api/objects/{id}/sightings/{n}`
+  rather than inline in object responses.
+- **Aborted turns** map to `idle`.
+- **`dump`** cannot open the database directly while the daemon holds the
+  Turso lock (later phases route `dump` through the daemon).
+- **The graph** is server-rendered SVG rather than Cytoscape.js.
 
 ## Risks (v0.1)
 
-- **Slack rules are untested.** No Slack link or paste exists on this machine.
-  The candidate rule, the prompts, and the merge thresholds need real pastes.
-- **Format drift.** The reader depends on omp's session format, pinned at
-  19.1.0 in `pins/omp.json`.
-- **Lease coverage.** Only a session that has written holds a lease. A freshly
-  opened session with no turn is invisible until its first reply.
-- **Model cost.** Bounded by stored replies, the gap-only rule, and the absence
-  of model calls for history. A summary is still one Opus call per user prompt
-  in each session that is mid-turn.
-- **Label width.** The SVG does not measure text, so a label of wide glyphs can
-  overrun its box.
+- **Untested Slack rules.** No Slack links or pastes existed on this machine;
+  candidate detection, prompts, and merge thresholds require real samples.
+- **Transcript format drift.** Parsing depends on omp's transcript schema,
+  pinned at 19.1.0 in `pins/omp.json`.
+- **Lease visibility.** Only sessions that have written to disk hold a lease,
+  so newly opened sessions with no turn are invisible until their first reply.
+- **Model cost.** Bounded by caching, gap-only queries, and skipping History,
+  but mid-turn sessions still issue one Opus summary call per user prompt.
+- **Label width.** Server-rendered SVG estimates width by character count, so
+  wide glyphs can overflow a label box.
 
 ---
 
@@ -677,34 +692,32 @@ therefore separates two planes:
    transcripts and queries native liveness (`omp session lease --json`,
    `claude agents --json`, ACP process table). Covers 100% of machine sessions.
 2. **`SessionDriver` (bidirectional control)**:
-   - **`AcpDriver` (`src/acp.rs`)**: one shared Rust JSON-RPC client driving all
+   - **`AcpDriver` (`src/acp.rs`)**: one shared Rust JSON-RPC client managing
      sessions spawned, forked, or resumed inside Switchboard (`session/new`,
      `resume`, `fork`, `close`, `prompt`, `cancel`, `session/update`, and
      `session/request_permission`). Closed sessions carry
-     `ControlMode::ResumableViaAcp` and wake lazily into ACP when answered from
-     the composer. The daemon first asks omp who holds the session: one that a
-     terminal took since the last look would be resumed into a hidden fork
-     (see Findings). Resumes of one session take turns, and a reply waits
-     out a resume under way: the agent of that resume may hold the session
-     before the daemon lists it as hosted, and would be taken for a terminal.
-     A session open in a terminal without the bridge is answered through
-     `session/fork`: the reply goes to the fork and the terminal's copy is
-     marked superseded. A session takes one
-     `session/prompt` at a time; a second
-     one makes `omp` cancel the turn it is in. A message sent during a turn
-     therefore goes out as `omp`'s `_session/steering` (`steer`, or
-     `_meta.steering.queue: "followUp"`) when `initialize` answered
-     `_meta.steering.supported` beside `agentCapabilities`, and falls back to a
-     prompt when the agent answers `promptRequired`. For other agents the
-     message waits in the daemon and becomes the next turn. Aborting drops
-     what waits.
+     `ControlMode::ResumableViaAcp` and start lazily over ACP when answered
+     from the composer. Before resuming, the daemon checks omp's lease table
+     so a session claimed by a terminal since the last scan is not silently
+     forked (see Findings). Resumes for the same session are serialized, and
+     incoming prompts wait for an in-flight resume because the newly launched
+     agent can acquire the lease before the daemon registers it as hosted.
+     Sessions open in a terminal without the extension bridge are answered via
+     `session/fork`: the reply goes to the fork and the terminal copy is
+     marked superseded. Because a second concurrent `session/prompt` cancels
+     an active `omp` turn, messages sent during a turn use `omp`'s
+     `_session/steering` (`steer`, or `_meta.steering.queue: "followUp"`) when
+     `initialize` advertises `_meta.steering.supported`, falling back to a
+     standard prompt if the agent returns `promptRequired`. For other agents,
+     follow-up messages queue in the daemon for the next turn. Aborting drops
+     queued messages.
    - **`OmpTuiBridge` (`extension.sock`)**: kept and upgraded for live WezTerm
      `omp` sessions, exposing `deliverAs: "steer" | "followUp" | "aside"`,
      queued-message visibility, and approval/`ask` cards. Live external TUIs in
-     other harnesses are readable live and offer 1-click `Fork via ACP` (or
-     `Resume via ACP` once closed).
-   - **Rex tabs (planned)**: typing into a session's Rex tab, gated by the
-     harness's own hooks, is planned in
+     other harnesses remain readable live and offer one-click `Fork via ACP`
+     (or `Resume via ACP` once closed).
+   - **Rex tabs (planned)**: sending input to a session's Rex tab, gated by
+     harness lifecycle hooks, is designed in
      [`switchboard-rex-mode.md`](switchboard-rex-mode.md).
 
 Session IDs carry their harness prefix (`omp:<id>`, `claude:<id>`, `agy:<id>`,
@@ -769,75 +782,73 @@ offers three unforced choices:
 ### Daemon-authoritative actions & Nix packaging
 
 - **`POST /api/actions` & CLI parity**: every consequential action runs in the
-  daemon—ACP/bridge session commands, `PinObject` / `UnpinObject`,
+  daemon: ACP/bridge session commands, `PinObject` / `UnpinObject`,
   `MuteOverlap`, `MarkSuperseded`, `OpenUrl` (`/usr/bin/open` on Darwin,
   `xdg-open` on Linux, strictly allowlisting `https://` and `slack://`),
-  `OpenEditor` (`emacsclient -n +line path`), and `FocusTerminal`, which is
-  named but not built: the daemon answers it with 501. Decision 10 dropped
-  the button that would use it, and the workspace mockup offers one again;
-  build it or remove the action. When `switchboard serve` holds the Turso
-  lock, `switchboard dump` and `switchboard act` route through the daemon
-  using `state_dir/token`.
+  `OpenEditor` (`emacsclient -n +line path`), and `FocusTerminal` (defined in
+  the enum but currently unimplemented, returning `501`; Decision 10 dropped
+  the button, while the workspace mockup included one, so it should either be
+  implemented or removed). When `switchboard serve` holds the Turso lock,
+  `switchboard dump` and `switchboard act` proxy through the daemon using
+  `state_dir/token`.
 - **Incremental window host**:
-  - **Step 1**: `switchboard open` launches a standalone `--app` window, signed
-    in by a one-time ticket (`--class=switchboard` on Linux i3).
-  - **Step 2**: `switchboard-desktop`, its own Nix derivation installed into
-    `home.packages` (`PATH`) by `services.switchboard` alongside `switchboard`.
-    On macOS it is an Objective-C `WKWebView` window with a menu-bar count of
-    waiting sessions; it says when the daemon does not answer and loads the
-    dashboard once it does. On Linux it is a script around `switchboard open`.
-    The global summon hotkey is not built.
+  - **Step 1**: `switchboard open` launches a standalone `--app` window signed
+    in with a one-time ticket (`--class=switchboard` on Linux i3).
+  - **Step 2**: `switchboard-desktop`, packaged as its own Nix derivation and
+    installed into `home.packages` (`PATH`) by `services.switchboard`
+    alongside `switchboard`. On macOS it is an Objective-C `WKWebView` window
+    with a menu-bar count of waiting sessions; it displays a waiting notice
+    when the daemon is offline and loads the dashboard once it responds. On
+    Linux it wraps `switchboard open`. A global summon hotkey is not built.
 
 ### Modal Vi + `SPC`-leader UI & configurable keymaps
 
-- **Keys first**: the page is driven from the keyboard. A new action is a
-  command with a key before it is anything else; a button is optional and
-  at most names that key, and nothing is reached only by pointing or
-  hovering. Not all of the page meets this yet: following the links in the
-  main pane still needs the mouse.
+- **Keyboard first**: every action should be registered as a keyboard command
+  first, with optional buttons showing the binding, so nothing requires a
+  mouse or hover. One gap remains: following inline links inside the main
+  pane still requires a pointer click.
 - **Layout**: persistent left **Triage & Workstream** rail (`Needs You`,
   `Overlaps`, `Workstreams`, `History`) beside a **1- or 2-slot main workspace**
   (wide conversation with a pinned 3-line summary/links/overlap header strip,
   side-by-side session comparison, or full-width Workstream Board / clustered
   SVG topology).
-- **Hover & point detail cards**: mouse hover or pressing `K` in `NORMAL` mode
-  opens a floating detail popover for any session, workstream, or object pill.
+- **Hover & point detail cards**: hovering with the mouse or pressing `K` in
+  `NORMAL` mode opens a floating detail card for any session, workstream, or
+  object pill.
 - **State primitives**: uniform `Entity` index, declarative `CommandRegistry`,
   `slots` with logical `point` per slot, Magit-style foldable `Section` nodes,
-  `marked: Set<EntityUri>`, and keyed DOM patching by `data-uri` (never
+  `marked: Set<EntityUri>`, and keyed DOM patching by `data-uri` (avoiding
   wholesale `replaceChildren` on SSE refreshes).
 - **Modes & configurable keymaps**:
-  - Modes: `NORMAL` (`Esc` from anywhere, including composer, keeping drafts),
-    `INSERT` (typing in any text box), `LEADER` (`SPC` with
-    `which-key` hints: `SPC s s` sessions, `SPC s n` a new session, `SPC p`
-    PRs, `SPC o` objects, `SPC g` group/consolidate/pin, `SPC w` workstreams,
+  - Modes: `NORMAL` (`Esc` from anywhere, including the composer, preserving
+    drafts), `INSERT` (typing in any text box), `LEADER` (`SPC` with
+    `which-key` hints: `SPC s s` sessions, `SPC s n` new session, `SPC p` PRs,
+    `SPC o` objects, `SPC g` group/consolidate/pin, `SPC w` workstreams,
     `SPC TAB` last buffer), and `PICKER` (`Orderless`-style space-separated
     token narrowing with live slot preview).
-  - **Chords (`web/keys.js`)**: a key that only begins chords opens what can
-    follow it: `SPC s` waits, then `s` shows the sessions and `n` starts
-    one. A key can also be bound on its own and begin longer chords. It then
-    runs at once and leaves the menu open on what can follow: `SPC t` shows
-    the watches and offers `w`, a new watch. Any other key closes that menu
-    and is an ordinary key, so nothing waits on a timer to tell the two
-    apart. `SPC s` is not bound that way: `n` would then start a session
-    right after `SPC s` but move to the next review block at any other time.
-  - **One text box (`web/textbox.js`)**: every place where something is
-    typed is the same box, so the keys are the same everywhere: `Enter` does
-    what the box is for, `Ctrl+Enter` its second thing (transform a reply,
-    save long text), `Shift+Enter` a new line, `Esc` leaves. A box can show
-    a suggestion in grey after what is typed (`→` takes it, `↓`/`↑` show the
-    others) and list completions for the word at the caret, such as an
-    `@`-mention (`↓`/`↑` choose, `Enter` or `Tab` takes one, `Esc` closes the
-    list). The reply box keeps a history: `↑` on its first line steps back
-    through the session's earlier prompts as far as its conversation is
-    loaded, `↓` on the last line steps forward and then back to what was
-    typed, and typing ends the stepping. Prompts the transcript holds only
-    cut short are left out, so a recalled prompt is never sent cut. The line
-    under a box names the keys that do something now.
+  - **Chords (`web/keys.js`)**: a pure prefix key waits for its next key and
+    shows available continuations (`SPC s` waits, then `s` opens Sessions and
+    `n` starts a session). A key can also execute an action immediately while
+    keeping follow-up chords open (`SPC t` opens Watches and still offers `w`
+    for a new watch). Any non-matching key dismisses that follow-up menu and
+    runs as a normal key, avoiding timeout heuristics. `SPC s` stays a pure
+    prefix so `n` does not conflict with moving to the next review block.
+  - **Shared text box (`web/textbox.js`)**: all text inputs share one
+    component with uniform keys: `Enter` submits, `Ctrl+Enter` runs the
+    secondary action (transform a reply or submit multiline text),
+    `Shift+Enter` inserts a newline, and `Esc` returns to `NORMAL` mode. A box
+    can display inline ghost-text suggestions (`→` accepts, `↓`/`↑` cycle) and
+    a completion list at the caret such as `@`-mentions (`↓`/`↑` select,
+    `Enter` or `Tab` inserts, `Esc` closes). The reply box keeps prompt
+    history: `↑` on the first line walks backward through loaded session
+    prompts, `↓` on the last line walks forward back to the current draft, and
+    editing exits history mode. Truncated prompts from the transcript are
+    omitted so a recalled prompt is never sent incomplete. A hint line below
+    each box lists active keys.
   - **Built-in default keymap (`hjkl`)**: `h` left/fold, `j` down, `k` up, `l`
     right/unfold, `i` enter `INSERT`, `I` steer/insert at start, `K` hover card,
     `o` / `gx` `OpenUrl` daemon action, `m` mark, `Tab` fold, and `/` filter.
-  - **Configurable keymap**: the daemon serves the active keymap from flags /
+  - **Configurable keymap**: the daemon serves the active keymap from flags or
     config (`--keymap hjkl|ijkl` plus per-binding overrides), exposed as typed
     options in `services.switchboard` (`home-module.nix`).
   - **Dotfiles default (`home/switchboard.nix`)**: sets the `ijkl` preset (`i`
@@ -883,61 +894,58 @@ offers three unforced choices:
      hunk buffer (`/api/worktrees/{id}/diff`) with per-file writer attribution
      and 1-command sibling worktree + ACP spawn (`SPC a w`), plus rendered
      Markdown/data/mockup artifacts (`/api/artifacts/{id}`).
-   - **Explicit agent-native watches & reactions (`SPC t`, `/api/watches`,
-     `switchboard watch`)**: free-flow natural-language watch descriptions
-     compiled into `EventTrigger`s (`Task: watch-compile`), edge-triggered on
-     deterministic entity state fingerprints, evaluated by LLM
-     (`Task: watch-evaluate`), and automatically delivered back as follow-up
-     prompts into the target session.
+   - **Watches and automated reactions (`SPC t`, `/api/watches`,
+     `switchboard watch`)**: natural-language watch descriptions compiled into
+     `EventTrigger`s (`Task: watch-compile`), edge-triggered on deterministic
+     entity state fingerprints, evaluated by LLM (`Task: watch-evaluate`), and
+     delivered automatically as follow-up prompts into the target session.
    - **Durable projects & workstream memory**: persisted `projects`,
      `durable_workstreams` (`active` | `parked` | `done`, `summary`, pinned
      `decisions`), and `workstream_sessions` surviving closed sessions and
      seeding new ACP spawns inside a workstream.
-6. **Phase 6 — Reviews through trueflow, asked for in words**:
-   - **Review tab (`SPC s r`)**: the blocks of a session's commits that have no
-     approval, as `trueflow review --json` lists them, read block by block
-     (`n`/`p`, `a` approve, `x` reject, `c` comment, `e` editor). trueflow
-     keeps every verdict; a rejection or comment also goes as a message to
-     the one session whose edit tools wrote the file, and to no one when
-     that is several sessions or none.
-   - **Intent dialog**: `SPC s r` first asks what to read. The model suggests
-     up to three answers (`Task: review-suggestions`), each with its plan,
-     and reads other words as a plan (`Task: review-plan`). A plan is what
-     `trueflow review` can be told: the session's commits, commits since a
-     revision, uncommitted files or the whole tree; files and folders;
-     kinds of block; a full or a focused pass. The model runs without
-     tools: the daemon checks the plan against the working tree, makes the
-     call, and the tab shows the command that was run
-     (`/api/sessions/{id}/review?plan=`, `/review/plan`,
-     `/review/suggestions`). Suggestions can be asked of a model of their
-     own (`--suggest-model`, `services.switchboard.suggestModel`), since
-     someone waits on them; without it, the main model answers both.
-7. **Phase 7 — Sessions started from the keyboard**:
-   - **New session (`SPC s n`, also `SPC a n`)**: a picker asks which
-     harness runs it, then a dialog asks where it works and what it is told
-     first. `/api/config` lists the harnesses, each with the command that
-     starts its agent and, when that cannot be run, why: a harness whose
-     agent is not installed says so in the picker rather than failing after
-     the dialog. A session that is told nothing opens with the caret in its
-     reply box.
-   - **Before anything is said**: the daemon lists a session from the
-     moment it starts one, and the agent writes nothing down until
-     something is said. Until then its conversation reads as empty.
+6. **Phase 6 — Trueflow reviews with natural-language scope selection**:
+   - **Review tab (`SPC s r`)**: lists unapproved code blocks from a session's
+     commits via `trueflow review --json` for block-by-block review (`n`/`p`,
+     `a` approve, `x` reject, `c` comment, `e` open in editor). trueflow
+     records every verdict; rejections and comments also send feedback to the
+     session whose edit tools modified the file, provided exactly one session
+     wrote it.
+   - **Review scope dialog**: `SPC s r` opens a dialog asking what to review.
+     The model proposes up to three scope suggestions
+     (`Task: review-suggestions`), each paired with a structured plan, and
+     parses custom user input into a plan (`Task: review-plan`). A plan maps
+     directly to `trueflow review` arguments: session commits, commits since a
+     revision, uncommitted files, or the full tree; file/folder paths; block
+     types; and a full or focused pass. The model runs without tools; the
+     daemon validates the plan against the working tree, invokes trueflow, and
+     displays the exact command run (`/api/sessions/{id}/review?plan=`,
+     `/review/plan`, `/review/suggestions`). Suggestions can use a separate
+     model (`--suggest-model`, `services.switchboard.suggestModel`) for lower
+     interactive latency; otherwise the main model handles both tasks.
+7. **Phase 7 — Starting sessions from the keyboard**:
+   - **New session (`SPC s n`, also `SPC a n`)**: opens a harness picker, then
+     a dialog for the working directory and optional initial prompt.
+     `/api/config` reports each harness's command and availability error so
+     missing binaries surface immediately in the picker rather than failing
+     after form submission. Sessions started without an initial prompt open
+     with focus in the reply box.
+   - **Empty new sessions**: the daemon registers newly started sessions
+     immediately, even though the agent writes no transcript until the first
+     message; until then, the conversation renders as empty.
 8. **Phase 8 — Decluttered UX, Direct PR/Review Discovery & Re-Topological Focus Graph (2026-12-06)**:
-   - **Streamlined rail & topbar**: 5 single-row sidebar tabs — `Inbox (SPC n)`,
+   - **Streamlined rail & topbar**: 5 single-row sidebar tabs: `Inbox (SPC n)`,
      `Sessions (SPC s s)` with an inline `[Flat | By Stream]` toggle,
      `PRs (SPC p)` (`Mine | All PRs`), `Reviews (SPC r)` (`review-requested:@me`),
      and `Objects (SPC o)` (Slack threads, Issues, Worktrees, Artifacts, Commits).
-     Removed redundant `Board` view, folded overlaps into `Inbox` + inline
+     Removed the redundant `Board` view, folded overlaps into `Inbox` and inline
      warnings, moved local trueflow session review to `SPC s r`, and added
      bidirectional node linking on `SPC g l`.
    - **Direct GitHub PR discovery**: `github::resolve_batch` batches
      `is:pr is:open author:@me` and `is:pr is:open review-requested:@me` alongside
-     regular object lookups (discovery runs every 3 minutes) so open
-     authored PRs and review requests surface immediately even before any
-     local session mentions them, with `+ Drive in Session` /
-     `+ Review in Session` spawning a backlinked local session on the PR's
-     worktree/branch.
+     regular object lookups (every 3 minutes) so open authored PRs and review
+     requests appear immediately even before any local session mentions them,
+     with `+ Drive in Session` / `+ Review in Session` launching a linked local
+     session on the PR's worktree and branch.
    - **Unified bidirectional graph & re-topological focus view (`web/graph.js`)**:
      `Graph.edges` exposes typed bidirectional relationships across every
      cataloged node (`Session`, `Object`, `Worktree`, `Artifact`, `Workstream`),
@@ -948,135 +956,125 @@ offers three unforced choices:
      execution (right) and 2-hop transitive links (outer); clicking any node
      pivots the graph around it with breadcrumb back-navigation.
    - **Simpler watches & prompt transforms**: multi-step prompt transforms run in
-     a single composed LLM call (preserving the user's draft intact), and watches
-     compile common triggers to deterministic zero-cost `WatchPredicate` checks
+     a single composed LLM call (preserving the original draft), and watches
+     compile common triggers into deterministic zero-cost `WatchPredicate` checks
      while retaining `watch-evaluate` LLM fallback for fuzzy natural-language
      conditions.
-9. **Phase 9 — A review queue, with the decisions that need a human picked out**:
-   - **Work to read (`src/review_queue.rs`)**: for every open session the
-     daemon works out, in the background, what its commits come to: how
-     many commits, files and lines git counts, and the blocks without an
-     approval with their reading time as trueflow lists them. A session
-     with something left is in `graph.reviewQueue`, shown in the Reviews
-     rail tab (`SPC r`) above the PRs that await a review. When trueflow
-     cannot say, the entry carries why and git's sizes alone. A scan is
-     made again when the session's head moves, when a verdict is recorded,
-     and every five minutes while blocks are left; `--no-review-queue`
-     turns scans off.
-   - **Whose work it is**: a session's work is the commits of its own
-     branch, or on a trunk the commits made since it started, which may be
-     any session's (`mixed`). Only work that is a session's own gets an
-     inbox item (`reviewDue`, named by the commit it stands at) and is
-     read without being asked.
-   - **Leverage reading (`src/leverage.rs`)**: each `--review-model`
-     reads the commits alone, in the session's working tree, with tools
-     that read and none that write, under the `leverage-review` skill's
-     `brief.md`, which the daemon reads from disk for every reading
-     (`--review-brief`). The first reader to answer then merges what they
-     returned, without tools, into a typed report: the story of the code
-     bottom first, the calls, the names and shapes with the readers'
-     doubts, and at most seven flags, each with where it is, what was
-     decided, what rests on it, what could be done instead and the one
-     question to answer. A reader that fails is named and the report rests
-     on the rest. A change over 600 KB is not read; narrowing the review
-     narrows what is read.
-   - **When a reading is made**: when asked for (`SPC s l`, again with
-     `SPC s L`), and with `--review-auto` also for a session's own branch
-     once the session has been quiet for three minutes, at most once in
-     half an hour for one branch. One reading runs at a time. Readings are
-     kept by the change they are of (`leverage_readings`), so two sessions
-     on one branch share one.
-   - **Answers**: a flag is answered with the review keys: it stands, it
-     is to change, or a comment. The answer is kept with the reading, and
-     the note of a rejection or a comment goes to the session that wrote
-     the flagged file, as a block's does. A later reading holds what was
-     answered before and the reader that merges is told, so that a flag is
-     not raised twice. A reading that comes to no report does not take the
-     place of one that did.
-   - **Page (`web/leverage.js`)**: a session's Review tab shows the
-     reading above trueflow's blocks, and `n`/`p` move over flags and
-     blocks alike. `SPC s q` opens the next session in the queue.
-10. **Phase 10 — omp's own commands and words from the page (2026-12-10)**:
-   - **Two transports for omp**: a session in a terminal keeps the
-     extension (`extension.sock`); a session the daemon runs moves from
-     `omp acp` to omp's RPC mode (`omp --mode rpc`, `--resume <id>`,
-     `--fork <id>`). ACP stays for agy, gemini and claude. RPC runs the
-     whole prompt pipeline (built-in, extension, file and skill commands,
-     prompt templates, magic words), queues steers and follow-ups itself
-     (every prompt carries `streamingBehavior`, which omp reads only while
-     streaming, so a turn omp starts by itself cannot refuse it), reports
-     its queue (`queue_update`), model and thinking level (`get_state`),
-     and lists its commands (`get_available_commands`,
-     `available_commands_update`). **Stop** is omp's Esc
-     (`abort_and_restore_queue`): what waited is dropped, as for ACP
-     agents. A prompt omp has not acknowledged in time is an unknown
-     outcome (504), and its id stays taken so a resend delivers nothing
-     twice. omp's stderr tail goes into start failures and the log, as do
-     its `notice` errors and `extension_error` frames. Its dialogs become
-     cards: `select` and `confirm` are answered from the page; `input`,
-     `editor`, `form` and `ask` are cancelled at once, since the page
-     cannot render them yet, so a tool that asks fails instead of waiting
-     on nobody.
-   - **One set of controls (`src/control.rs`)**: compact, switch model,
-     set the thinking level, plan mode on or off, goal start/pause/resume/
-     drop, and paste into the terminal's composer
-     (`POST /api/sessions/{id}/control`, with an optional `id` that makes
-     a retry act once). The extension carries them out with `ctx.compact`,
-     `ctx.models.resolve` + `pi.setModel`, `pi.setThinkingLevel`,
-     `ctx.sessionModes.set` and `ctx.ui.pasteToEditor`; RPC with
-     `compact`, `set_model` (`@role` through `get_model_picker`),
-     `set_thinking_level` and `goal`. A compaction in a terminal is
-     answered once omp asks extensions `session_before_compact`, which it
-     does only after its own checks; one that ends before that was refused
-     (nothing to compact, one already running), and the terminal says why,
-     since omp's `ctx.compact()` resolves either way. Over RPC omp's
-     `manual_compaction_start` comes before those checks, so a session the
-     daemon runs is answered when omp says how the compaction ended (the
-     `compact` response or `manual_compaction_end`). Each transport refuses
-     what it cannot carry: plan mode and paste need a terminal, and ACP
-     agents take none.
-   - **Slash commands typed for a terminal session**: the extension API's
-     `pi.sendUserMessage` skips command expansion, so `/compact` would reach
-     the model as text. The daemon reads the message as typed, before
-     `@`-mention expansion, by its name or one of omp's aliases
-     (`/models` is `/model`): `/compact [focus]`, `/model <spec>`,
-     `/effort <level>`, `/plan` and `/goal <objective> | set … | pause |
-     resume | drop` become controls; the forms only the terminal offers
-     (a bare `/model` or `/effort` picker, `/goal show` and `budget`,
-     `/compact <method>`) and any other command the session knows answer
-     409 `terminalOnly`, and the page offers to paste them into the
-     terminal. When omp could not list its commands, every `/word` gets
-     that answer, since it may be a built-in. Anything else, including a
-     message that starts with a path such as `/etc/hosts`, is a message.
-     A session the daemon runs gets a command it knows as typed, since
-     mention context appended to it would become its arguments. omp runs
-     such a command itself and reports only on a side channel
-     (`command_output`, with no request id), so for an omp session the
-     commands Switchboard carries out go as controls, whose outcome omp
-     answers, and the latest output of the rest shows under the
-     conversation (`commandOutput` in the `acp` event).
-     `POST /api/sessions/{id}/prompt` goes the same way as a reply from
-     the page, except that it never forks a session a terminal holds.
-   - **The command list (`GET /api/sessions/{id}/commands`)**: for a
-     terminal session, Switchboard's own commands, then omp's for the
-     session's directory (a short `omp --mode rpc --no-session
-     --no-extensions`, asked once per directory every five minutes and
-     each directory on its own, `src/catalog.rs`), then the extension's
-     `pi.getCommands()`; for a session the daemon runs, its agent's list.
-     Each says who runs it: the agent, Switchboard, or only the terminal.
-     The page asks for it only once a draft starts with `/`.
+9. **Phase 9 — Review queue and leverage reviews**:
+   - **Background review queue (`src/review_queue.rs`)**: for every open
+     session, the daemon computes commit counts, file and line totals via git,
+     and unapproved block counts with estimated reading time via trueflow.
+     Sessions with pending review work populate `graph.reviewQueue`, displayed
+     in the Reviews tab (`SPC r`) above pending GitHub PR reviews. When
+     trueflow cannot run, the entry records the reason alongside git's diff
+     counts. Scans re-run when HEAD moves, when a verdict is saved, and every
+     five minutes while unapproved blocks remain; `--no-review-queue` disables
+     background scanning.
+   - **Change ownership**: a session's review scope covers commits on its own
+     branch, or on a trunk branch all commits since the session started
+     (marked `mixed` because multiple sessions may contribute). Only work
+     owned by a single session creates a `reviewDue` inbox item (keyed by HEAD
+     commit) or triggers automatic leverage reviews.
+   - **Leverage reviews (`src/leverage.rs`)**: each configured
+     `--review-model` inspects the commits independently in the session's
+     working tree using read-only tools and the review brief from
+     `--review-brief` (default `~/.omp/agent/skills/leverage-review/brief.md`,
+     read from disk per run). The first model to complete merges all reports
+     without tools into a typed output: bottom-up code walkthrough, call
+     graph, notable names and data shapes with model doubts, and up to seven
+     decision flags (location, decision made, downstream impact, alternatives,
+     and the specific question for the reviewer). Failed review models are
+     listed explicitly while the report uses the remaining outputs. Diffs over
+     600 KB are skipped; narrowing the review scope narrows the diff passed to
+     the models.
+   - **Triggers and caching**: leverage reviews run on demand (`SPC s l`, or
+     `SPC s L` to rerun), and with `--review-auto` also run automatically on a
+     session's branch after three minutes of inactivity (at most once every 30
+     minutes per branch). Only one leverage review runs at a time. Reports are
+     cached by diff key in `leverage_readings`, so two sessions on the same
+     branch share one report.
+   - **Flag verdicts**: reviewers respond to flags with the standard review
+     keys (accept, reject, or comment). Responses are stored with the report,
+     and rejections or comments are forwarded to the session that edited the
+     flagged file. Subsequent reviews receive prior verdicts during the merge
+     step so resolved flags are not raised again. A failed review never
+     overwrites an earlier valid report.
+   - **Review UI (`web/leverage.js`)**: displays the leverage report above
+     trueflow blocks in the Review tab, with `n`/`p` stepping across both
+     flags and blocks. `SPC s q` jumps to the next session in the review queue.
+10. **Phase 10 — omp commands and magic words in the web UI (2026-12-10)**:
+   - **Two transports for omp**: terminal sessions keep the extension bridge
+     (`extension.sock`), while daemon-hosted sessions switch from `omp acp` to
+     omp RPC mode (`omp --mode rpc`, `--resume <id>`, `--fork <id>`). ACP
+     remains in use for agy, gemini, and claude. RPC runs omp's full prompt
+     pipeline (built-in, extension, file, and skill commands, prompt
+     templates, and magic words), handles steer and follow-up queuing natively
+     (every prompt passes `streamingBehavior`, which omp evaluates only while
+     streaming), reports queue state (`queue_update`), model and thinking
+     level (`get_state`), and lists commands (`get_available_commands`,
+     `available_commands_update`). **Stop** sends `abort_and_restore_queue`,
+     clearing queued items just as ACP does. Unacknowledged prompts time out
+     with `504` (outcome unknown) while retaining the request ID to prevent
+     duplicate delivery on retry. omp's stderr tail, `notice` errors, and
+     `extension_error` frames surface in startup errors and logs. Interactive
+     `select` and `confirm` dialogs render as UI cards; `input`, `editor`,
+     `form`, and `ask` dialogs cancel immediately because the UI does not
+     render them yet, failing the calling tool instead of hanging.
+   - **Unified session controls (`src/control.rs`)**: compact, switch model,
+     set thinking level, toggle plan mode, manage goals (start, pause, resume,
+     drop), and paste into the terminal composer
+     (`POST /api/sessions/{id}/control`, with an optional idempotency `id`).
+     The extension executes these via `ctx.compact`, `ctx.models.resolve` +
+     `pi.setModel`, `pi.setThinkingLevel`, `ctx.sessionModes.set`, and
+     `ctx.ui.pasteToEditor`; RPC uses `compact`, `set_model` (`@role` via
+     `get_model_picker`), `set_thinking_level`, and `goal`. Terminal
+     compaction confirms once omp fires `session_before_compact` (after
+     preconditions pass); earlier completion indicates omp rejected it (for
+     example, nothing to compact or compaction already running), because
+     `ctx.compact()` resolves in both cases. Over RPC,
+     `manual_compaction_start` precedes precondition checks, so the daemon
+     waits for the `compact` response or `manual_compaction_end`. Each
+     transport rejects unsupported controls: plan mode and paste require a
+     terminal, and ACP agents reject all controls.
+   - **Slash commands for terminal sessions**: because `pi.sendUserMessage`
+     skips command expansion, `/compact` would otherwise reach the model as
+     plain text. Before `@`-mention expansion, the daemon parses leading
+     commands and omp aliases (such as `/models` for `/model`): `/compact
+     [focus]`, `/model <spec>`, `/effort <level>`, `/plan`, and `/goal
+     <objective> | set … | pause | resume | drop` translate into controls.
+     Terminal-only forms (bare `/model` or `/effort` pickers, `/goal show` or
+     `budget`, `/compact <method>`) and all other known commands return `409
+     terminalOnly`, prompting the UI to offer pasting them into the terminal
+     composer. If omp's command list is unavailable, every `/word` returns
+     `terminalOnly`. Non-command inputs, including file paths such as
+     `/etc/hosts`, are sent as regular messages. Daemon-hosted sessions
+     receive known commands verbatim without appended mention context. Because
+     omp emits command output asynchronously on `command_output` without a
+     request ID, Switchboard routes supported commands through typed controls
+     and displays the latest output of other commands below the conversation
+     (`commandOutput` in the `acp` event). `POST /api/sessions/{id}/prompt`
+     follows the same dispatch path as web replies except that it never forks
+     a terminal-held session.
+   - **Command list (`GET /api/sessions/{id}/commands`)**: for terminal
+     sessions, combines Switchboard's handled commands, omp's commands for the
+     working directory (probed via `omp --mode rpc --no-session
+     --no-extensions`, cached per directory for five minutes in
+     `src/catalog.rs`), and extension commands from `pi.getCommands()`. For
+     daemon-hosted sessions, returns the agent's own command list. Each entry
+     indicates whether the agent, Switchboard, or only the terminal handles
+     it. The UI fetches the list lazily when a draft starts with `/`.
    - **Magic words (`GET /api/magic-words`)**: the magic-words extension
-     publishes its list (omp's built-in words and the custom ones, with
-     their hues) on omp's event bus (`magic-words:catalog`, answered again
-     on `magic-words:request`, so either extension may load first). The
-     Switchboard extension passes it to the daemon in its `catalog` frame
-     (kept under 192 KiB; the daemon ignores frame types it does not
-     know), and the page draws the words an omp session's draft holds, as
-     omp matches them.
-   - **Limits**: omp's TUI-only built-ins (`/settings`, `/tree`, …) are not
-     in RPC's list, so typed on the page for a terminal session they reach
-     the model as text. Closing that gap needs omp to let an extension
-     submit text as the composer does; see
+     publishes built-in and custom words with their gradient hues on omp's
+     event bus (`magic-words:catalog`, also re-emitted on
+     `magic-words:request` to avoid load-order races). The Switchboard
+     extension forwards the catalog to the daemon (capped at 192 KiB; unknown
+     frame types are ignored), and the UI highlights matching magic words in
+     omp drafts using omp's boundary rules.
+   - **Limits**: TUI-only omp built-ins (`/settings`, `/tree`, etc.) are
+     absent from RPC's command list and therefore reach the model as plain
+     text when sent to a terminal session from the web UI. Closing this gap
+     requires an upstream omp API to submit text through the composer
+     pipeline; see
      [Upstream: submitting input from an extension](#upstream-submitting-input-from-an-extension).
 11. **Phase 11 — LLM-compiled Projects view & per-project dashboards (2026-12-23)**:
    - **Unified project compilation (`Task: project-compile`)**: replaces the
@@ -1085,18 +1083,18 @@ offers three unforced choices:
      linked by live sessions, leaving unlinked `review-requested:@me` PRs in
      Reviews). Runs on `--project-model` / `services.switchboard.projectModel`
      (default `anthropic/claude-sonnet-5-6:low`), enriched with clipped GitHub
-     PR `bodyText`, producing plain titles and 2–3 line "grug-brained"
-     developer explanations with stable IDs preserved via `sameAs`. Falls back
-     deterministically when `--no-llm` is set, while waiting, or for any
-     omitted items. Multi-session compiled projects continue to feed session
-     relations (`Reason::Project`) and inferred workstreams.
+     PR `bodyText`, producing plain titles and concise 2–3 line developer
+     summaries with stable IDs preserved via `sameAs`. Falls back
+     deterministically when `--no-llm` is set, while model calls are pending,
+     or for any omitted items. Multi-session compiled projects continue to feed
+     session relations (`Reason::Project`) and inferred workstreams.
    - **Top-level Projects view & Project Dashboard (`SPC v p`, `#projects`,
-     `#project=<id>`)**: clicking the Home `Projects` tile or `Projects` in the
+     `#project=<id>`)**: selecting the Home `Projects` tile or `Projects` in the
      topbar opens a responsive filterable tile grid with keyboard navigation
-     and on-demand `Recompile` (`POST /api/projects/refresh`). Clicking a tile
-     opens a dedicated Project Dashboard showing clickable associated PR cards,
-     associated session cards, overlaps, related issues/threads/artifacts, and
-     Switchboard's interactive focus SVG graph centered on `project:<id>`.
+     and on-demand `Recompile` (`POST /api/projects/refresh`). Selecting a tile
+     opens a Project Dashboard showing clickable associated PR cards, session
+     cards, overlaps, related issues/threads/artifacts, and Switchboard's
+     interactive focus SVG graph centered on `project:<id>`.
    - **Lazy Stage 2 dashboard brief & complexity-aware interactive SVG diagram
      workflow (`Task: project-dashboard`, `project-diagram-plan`,
      `project-diagram-{architecture,flow,sequence,state}`,
@@ -1106,7 +1104,7 @@ offers three unforced choices:
      under a `project-dashboard-v3` content digest, with
      `POST /api/projects/{id}/dashboard/refresh` to regenerate). Rust scores
      project complexity deterministically (`Low` / `Medium` / `High`, capping
-     diagrams at `0..=3`), runs the prose brief and diagram director in
+     diagrams at `0..=3`), runs the prose brief and diagram planner in
      parallel, synthesizes up to 3 complementary typed diagrams
      (`architecture`, `flow`, `sequence`, `state`) concurrently with trusted
      entity-alias grounding (`s1`/`p1`/`m1`/`o1` -> `session:...`/`object:...`)
@@ -1125,9 +1123,9 @@ offers three unforced choices:
        ever overriding trusted safety checks (dirty files, unpushed commits,
        open PRs, active work, or unreviewed blocks).
      - The Projects grid shows status filter pills and a collapsible
-       three-column **Now & Catch-Up** panel (`Graph.catchUp`: Unblock &
-       Quick Wins, Ready to Close Out with clean-tree safety checks and
-       one-click ACP close-out, and Things Missed) backed by persistent
+       three-column **Summary & Catch-Up** panel (`Graph.catchUp`: Unblock &
+       Ready to Merge, Ready to Close with clean-tree safety checks and
+       one-click ACP close-out, and Needs Follow-Up) backed by persistent
        `triage_states` dismissals (`catchup:*`).
      - Each Project Dashboard surfaces a deterministic **Primary Next Action
        CTA** (answer waiting session, resolve overlap, answer flagged review
@@ -1138,28 +1136,29 @@ offers three unforced choices:
 
 ### Upstream: submitting input from an extension
 
-Switchboard can type into a terminal session only through
+Switchboard can send input to a terminal session only through
 `pi.sendUserMessage`, which bypasses slash commands and prompt templates
-(`omp://extensions.md`, "submits text/images without slash-command or
-prompt-template expansion"). The proposal to omp, not yet filed:
+(`omp://extensions.md`: "submits text/images without slash-command or
+prompt-template expansion"). Draft upstream proposal for omp (not yet filed):
 
 ```markdown
-## Let an extension submit input through the composer's pipeline
+## Let extensions submit input through the composer pipeline
 
 `pi.sendUserMessage(content, { deliverAs })` skips slash-command and
-prompt-template expansion, so a bridge that relays what a user typed
-elsewhere (a web page, a phone) cannot run `/compact`, `/model`, a file
-command or a skill: the text reaches the model verbatim.
+prompt-template expansion, so a bridge relaying input from a web UI or phone
+cannot invoke `/compact`, `/model`, file commands, or skills: the text reaches
+the model verbatim.
 
-Proposal: an `ExtensionAPI` method that submits text exactly as Enter in
-the composer does, built-in commands included, for example
-`pi.submitInput(text, { deliverAs })`, resolving with what happened:
-`{ kind: "command", name }` when a command consumed it (no turn), or
-`{ kind: "prompt" }` when it was sent or queued. TUI-only built-ins that
-open a picker would open it in the terminal, as typing them does.
+Proposal: add an `ExtensionAPI` method that submits text through the same
+pipeline as pressing Enter in the composer, including built-in commands, for
+example `pi.submitInput(text, { deliverAs })`, resolving to
+`{ kind: "command", name }` when a command handled it (without starting a
+turn) or `{ kind: "prompt" }` when it was sent or queued. TUI-only built-ins
+that open an interactive picker would open it in the terminal, matching
+direct keyboard entry.
 
-Today the only workarounds are re-implementing commands one by one with
-`ctx.compact`, `pi.setModel`, `ctx.sessionModes`, or pasting into the
+Currently the only workarounds are reimplementing commands individually with
+`ctx.compact`, `pi.setModel`, and `ctx.sessionModes`, or pasting into the
 composer with `ctx.ui.pasteToEditor` and asking the user to press Enter.
 ```
 
@@ -1167,15 +1166,15 @@ composer with `ctx.ui.pasteToEditor` and asking the user to press Enter.
 ## Completed follow-ups
 
 - [x] **Prompt transforms before send**: add a composer button (and a
-  `SPC`-leader command / `Ctrl+Enter`) that runs the draft in the input box through an
-  ordered series of transform actions before anything enters the session
-  context. The user reviews the rewritten draft, then sends, edits, or
-  reverts it. Example transform: "Rewrite this prompt the way an expert in
-  the domain would write it. What am I not asking for that I should?"
-  - Transforms are named, reusable prompt templates; a pipeline chains
-    them in a defined order, each one taking the previous output.
-  - Run transforms out of band (a separate model call), never inside the
-    target session, so the session context only sees the final prompt.
-  - Keep the original draft so the user can diff against it and undo.
-  - Configure transforms and pipelines through `services.switchboard`
+  `SPC`-leader command / `Ctrl+Enter`) that runs the current draft through an
+  ordered series of transform steps before sending anything to the session.
+  The user reviews the rewritten draft, then sends, edits, or reverts it.
+  Example transform: "Rewrite this prompt the way an expert in the domain
+  would write it. What am I not asking for that I should?"
+  - Transforms are named, reusable prompt templates; a pipeline chains them in
+    order, passing each output to the next step.
+  - Transforms run out of band in a separate model call so the target session
+    context sees only the final prompt.
+  - The original draft is preserved for inline diffing and one-click revert.
+  - Transforms and pipelines are configured through `services.switchboard`
     options alongside the keymap settings.
