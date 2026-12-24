@@ -10,7 +10,7 @@
 <body>
 <header id="topbar">
   <div class="brand-group">
-    <h1><button type="button" id="btn-home" class="brand-btn" title="Home: find anything (SPC v h)">switchboard</button></h1>
+    <h1><button type="button" id="btn-home" class="brand-btn" title="Home search (SPC v h)">switchboard</button></h1>
     <span id="mode-pill" class="mode-pill mode-normal" title="Modal input state (Esc returns to NORMAL)">NORMAL</span>
     <span id="mark-pill" class="mark-pill" hidden></span>
   </div>
@@ -19,14 +19,14 @@
     <button type="button" id="btn-view-projects" class="tool-btn" aria-pressed="false" title="Projects overview (SPC v p)">Projects</button>
     <button type="button" id="btn-view-workspace" class="tool-btn" aria-pressed="true" title="Main workspace (SPC v m)">Workspace</button>
     <button type="button" id="btn-view-topology" class="tool-btn" aria-pressed="false" title="Interactive object graph (SPC v g)">Graph</button>
-    <button type="button" id="btn-picker" class="tool-btn" title="Jump to anything (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
-    <button type="button" id="btn-orchestrator" class="tool-btn" title="Switchboard Orchestrator — prompt at point (SPC `)">Orchestrator <kbd>SPC `</kbd></button>
+    <button type="button" id="btn-picker" class="tool-btn" title="Jump to any item (SPC SPC)">Jump <kbd>SPC SPC</kbd></button>
+    <button type="button" id="btn-orchestrator" class="tool-btn" title="Switchboard Orchestrator (SPC `)">Orchestrator <kbd>SPC `</kbd></button>
     <button type="button" id="btn-spawn" class="tool-btn" title="Start a session (SPC s n)">+ Session</button>
     <button type="button" id="btn-help" class="tool-btn" title="Keybindings (?)">?</button>
   </div>
 </header>
 <div id="notice" hidden></div>
-<main id="home" aria-label="Find anything" hidden>
+<main id="home" aria-label="Search workspace" hidden>
   <div class="home-column">
     <div class="home-top">
       <span class="home-brand">switchboard</span>
@@ -61,13 +61,13 @@
       </div>
     </div>
     <div id="projects-phase-bar" class="projects-phase-bar" role="tablist" aria-label="Filter projects by status"></div>
-    <section id="projects-catchup" class="projects-catchup" aria-label="Now and catch-up" hidden></section>
+    <section id="projects-catchup" class="projects-catchup" aria-label="Summary and catch-up" hidden></section>
     <div id="projects-grid-body"></div>
   </div>
   <div id="projects-dash-view" class="projects-shell" hidden></div>
 </main>
 <main id="layout">
-  <nav id="rail" aria-label="Modal workspace sidebar">
+  <nav id="rail" aria-label="Workspace sidebar">
     <div id="rail-modes" role="tablist" aria-label="Sidebar mode">
       <button type="button" class="rail-mode-btn" data-rail-mode="inbox" role="tab" aria-selected="false" title="Triage Inbox (SPC n)">
         <span class="mode-label">Inbox</span>
@@ -120,10 +120,10 @@
               <option value="pinned">only pinned</option>
               <option value="created">+ created</option>
               <option value="branch">+ branch's PR</option>
-              <option value="acted">+ changed</option>
+              <option value="acted">+ modified</option>
               <option value="pasted">+ pasted</option>
-              <option value="viewed" selected>+ looked at</option>
-              <option value="mentioned">everything, even mentions</option>
+              <option value="viewed" selected>+ viewed</option>
+              <option value="mentioned">+ mentioned (all)</option>
             </select>
           </label>
           <label>Folder
@@ -138,12 +138,12 @@
           <li><span class="dot is-idle"></span>idle</li>
           <li class="gap"><span class="line created"></span>pinned / created</li>
           <li><span class="line branch"></span>branch's PR / stack</li>
-          <li><span class="line acted"></span>changed</li>
+          <li><span class="line acted"></span>modified</li>
           <li><span class="line pasted"></span>pasted / Slack</li>
-          <li><span class="line viewed"></span>looked at</li>
+          <li><span class="line viewed"></span>viewed</li>
           <li><span class="line mentioned"></span>mentioned</li>
-          <li title="Global map: sessions that continue each other or share a branch, files or a link. Focused graph: lineage and superseded sessions."><span class="line rel"></span>related sessions</li>
-          <li title="Sessions that collide on a worktree, branch or pull request"><span class="line overlap"></span>overlap</li>
+          <li title="Global map: sessions connected by lineage, shared branch, shared files, or shared links. Focused graph: lineage and superseded sessions."><span class="line rel"></span>related sessions</li>
+          <li title="Sessions editing the same worktree, branch, or pull request"><span class="line overlap"></span>overlap</li>
         </ul>
       </div>
       <div id="graph"></div>

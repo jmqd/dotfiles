@@ -5,13 +5,13 @@
 // Every consequential control, curation and host action routes through the daemon.
 
 const LINKS = {
-  mentioned: { tag: "mentioned", heading: "Only mentioned in output" },
-  viewed: { tag: "viewed", heading: "Looked at by the session" },
+  mentioned: { tag: "mentioned", heading: "Mentioned in output" },
+  viewed: { tag: "viewed", heading: "Viewed by session" },
   pasted: { tag: "pasted", heading: "Pasted by you" },
-  acted: { tag: "changed", heading: "Changed by the session" },
-  branch: { tag: "branch PR", heading: "Pull request of the session's branch" },
-  created: { tag: "created", heading: "Created by the session" },
-  pinned: { tag: "pinned", heading: "Pinned to the session" },
+  acted: { tag: "modified", heading: "Modified by session" },
+  branch: { tag: "branch PR", heading: "Pull request for session branch" },
+  created: { tag: "created", heading: "Created by session" },
+  pinned: { tag: "pinned", heading: "Pinned to session" },
 };
 const ORDER = Object.keys(LINKS);
 
@@ -69,7 +69,7 @@ const COMMAND_TITLES = {
   "nav.top": "First item",
   "nav.bottom": "Last item",
   "entity.open": "Open in main pane",
-  "entity.act": "Act on thing at point",
+  "entity.act": "Actions for focused item",
   "entity.openExternal": "Open URL / editor via daemon",
   "section.toggle": "Fold / unfold section",
   "sidebar.filter": "Filter current sidebar",
@@ -77,44 +77,44 @@ const COMMAND_TITLES = {
   "sidebar.sessions": "Sessions sidebar",
   "sidebar.workstreams": "Sessions grouped by workstream",
   "sidebar.prs": "My Pull Requests sidebar",
-  "sidebar.reviews": "Work to read, and PRs awaiting my review",
+  "sidebar.reviews": "Local reviews and PRs awaiting your review",
   "sidebar.objects": "Objects (Slack, Issues, Worktrees, Artifacts)",
-  "sidebar.watches": "Watches & Reactions sidebar",
-  "sidebar.overlaps": "Overlaps, in the Triage Inbox",
+  "sidebar.watches": "Watches sidebar",
+  "sidebar.overlaps": "Overlaps in Triage Inbox",
   "inbox.snooze": "Snooze inbox item until state changes",
   "mode.insert": "Reply in composer",
   "mode.steer": "Steer active turn",
   "mode.leader": "Open leader key menu",
-  "hover.toggle": "Detail card at point",
+  "hover.toggle": "Toggle detail card",
   "mark.toggle": "Mark / unmark session",
   "mark.clear": "Clear marks",
-  "picker.all": "Jump to anything",
+  "picker.all": "Jump to any item",
   "picker.sessions": "Jump to session",
   "picker.objects": "Jump to PR / issue / Slack",
-  "orchestrator.prompt": "Switchboard orchestrator (prompt at point)",
-  "slot.alternate": "Previous viewed item",
-  "view.home": "Home: find anything",
-  "view.projects": "Projects: compiled project tiles & dashboards",
+  "orchestrator.prompt": "Open Switchboard Orchestrator",
+  "slot.alternate": "Switch to previous item",
+  "view.home": "Home search",
+  "view.projects": "Projects overview",
   "view.workspace": "Main workspace pane",
-  "view.topology": "Interactive object graph",
+  "view.topology": "Object graph",
   "group.consolidate": "Consolidate overlapping sessions",
-  "entity.link": "Link focused object to another object or URL",
+  "entity.link": "Link focused item to another item or URL",
   "group.pin": "Pin PR or URL to session",
   "group.muteOverlap": "Mute intentional overlap",
-  "workstream.new": "Create or curate durable workstream",
+  "workstream.new": "Create or edit workstream",
   "acp.spawn": "New session",
   "acp.spawnWorktree": "New sibling worktree + ACP session",
   "acp.fork": "Fork session via ACP",
   "acp.resume": "Connect session via ACP",
   "acp.abort": "Stop active turn",
-  "watch.add": "Schedule free-flow watch",
+  "watch.add": "Schedule event watch",
   "batch.prompt": "Prompt all marked sessions",
   "batch.moveWorkstream": "Move marked sessions to stream",
   "batch.closeAcp": "Close marked ACP sessions",
   "review.open": "Review session commits via trueflow",
-  "review.leverage": "Have models pick what needs my judgment",
-  "review.leverageAgain": "Have models read the commits again",
-  "review.queue": "Next session with work to read",
+  "review.leverage": "Run model review for high-impact decisions",
+  "review.leverageAgain": "Re-run model review on commits",
+  "review.queue": "Next session waiting for review",
   "review.next": "Next block in review",
   "review.prev": "Previous block in review",
   "review.approve": "Approve block or decision / Inbox allow",
@@ -129,7 +129,7 @@ const LEADER_GROUPS = {
   a: { title: "Agent & Worktree", hint: "Spawn ACP, sibling worktree, fork" },
   m: { title: "Marked Batch", hint: "Batch prompt, move stream, close" },
   v: { title: "Views", hint: "Home, Projects, Workspace, Graph" },
-  s: { title: "Sessions", hint: "List, new session, review, work to read" },
+  s: { title: "Sessions", hint: "List, new session, review, review queue" },
 };
 
 const SLOT_TABS = [
@@ -1499,7 +1499,7 @@ function buildRailModel() {
       items.push({
         key: secKey,
         kind: "section",
-        title: "Fired Reactions",
+        title: "Triggered Actions",
         count: events.length,
         folded,
       });
@@ -1553,7 +1553,7 @@ function buildRailModel() {
         items.push({ key, kind: "section", title, count, folded });
         return !folded;
       };
-      if (due.length > 0 && section("sec:due", "Work to read", due.length)) {
+      if (due.length > 0 && section("sec:due", "Local reviews", due.length)) {
         for (const { entry, session } of due) {
           items.push({
             key: `due:${session.id}`,
@@ -1839,10 +1839,10 @@ function renderRail() {
   if (items.length === 0) {
     container.removeAttribute("aria-activedescendant");
     const emptyMsg = {
-      inbox: state.filterText ? "No matching inbox items." : "Inbox zero — nothing awaiting disposition.",
+      inbox: state.filterText ? "No matching inbox items." : "No items require attention.",
       sessions: state.filterText ? "No matching sessions." : "No open sessions.",
       prs: state.filterText ? "No matching pull requests." : "No pull requests indexed yet.",
-      reviews: state.filterText ? "Nothing matches." : "Nothing waits to be read, and no PR awaits your review.",
+      reviews: state.filterText ? "No matching reviews." : "No local commits or pull requests await review.",
       objects: state.filterText ? "No matching objects." : "No Slack threads, issues, worktrees, or artifacts indexed yet.",
       watches: state.filterText ? "No matching watches." : "No scheduled watches yet.",
     };
@@ -3095,7 +3095,7 @@ function renderTurnNode(session, scope, turn, running, rerender) {
             !full &&
             (alone
               ? expandBtn()
-              : el("p", { class: "muted" }, "Cut short here. The session holds the rest.")),
+              : el("p", { class: "muted" }, "Truncated here. Full text is in the session transcript.")),
         ];
       }
       const nodes = steps.map((call, offset) => renderToolStep(session, turn, call, index + offset, running));
@@ -3486,14 +3486,14 @@ function buildComposerNode() {
   );
   const pipeSelect = el("select", {
     class: "btn transform-select",
-    title: "Out-of-band graph-aware prompt transform pipeline",
+    title: "Prompt transform pipeline",
   });
   const transformBtn = el(
     "button",
     {
       type: "button",
       class: "btn transform-run",
-      title: "Run graph-aware prompt transform preview (Ctrl+Enter)",
+      title: "Rewrite draft with prompt transform (Ctrl+Enter)",
     },
     "Transform",
   );
@@ -3516,7 +3516,7 @@ function buildComposerNode() {
       type: "button",
       class: "btn composer-paste",
       hidden: true,
-      title: "Put this command in the terminal's own composer, where it runs",
+      title: "Paste this command into the terminal composer",
     },
     "Paste into terminal",
   );
@@ -3528,7 +3528,7 @@ function buildComposerNode() {
     if (!sid || !draft || composerTransformBusy.has(sid) || transformBtn.disabled) return;
     composerTransformBusy.add(sid);
     transformBtn.disabled = true;
-    statusEl.textContent = "Transforming draft with graph context…";
+    statusEl.textContent = "Rewriting draft…";
     try {
       const resp = await fetch("/api/transform", {
         method: "POST",
@@ -3546,7 +3546,7 @@ function buildComposerNode() {
       } else {
         const currentDraft = stillShown ? textarea.value : (drafts.get(sid) ?? "");
         if (currentDraft.trim() !== draft) {
-          if (stillShown) statusEl.textContent = "Transform skipped — draft changed while transforming.";
+          if (stillShown) statusEl.textContent = "Transform skipped because the draft changed.";
         } else {
           const prevOriginal = transformHistory.get(sid)?.original ?? draft;
           cacheSet(
@@ -3713,7 +3713,7 @@ function buildComposerNode() {
       if (shown) box.set("");
     }
     if (shown) {
-      statusEl.textContent = "Pasted: it is waiting in the terminal's composer.";
+      statusEl.textContent = "Pasted into the terminal composer.";
       drawComposerAids(form);
     }
   });
@@ -3878,7 +3878,7 @@ function patchComposerNode(form, session, scope) {
       : composerPasteBusy.has(session.id)
         ? "Pasting into the terminal…"
         : composerTransformBusy.has(session.id)
-          ? "Transforming draft with graph context…"
+          ? "Rewriting draft…"
           : "";
     renderTransformPreview(transformBox, revertBtn, session.id);
   }
@@ -3923,11 +3923,11 @@ function patchComposerNode(form, session, scope) {
         : "Read-only harness transcript.";
   } else if (session.controlMode === "externalLiveTui") {
     if (!statusEl.textContent || statusEl.textContent.startsWith("Read-only")) {
-      statusEl.textContent = "Sending continues in Switchboard and supersedes the terminal copy.";
+      statusEl.textContent = "Sending forks this session into Switchboard and marks the terminal copy superseded.";
     }
   } else if (
     statusEl.textContent.startsWith("Read-only") ||
-    statusEl.textContent.startsWith("Sending continues")
+    statusEl.textContent.startsWith("Sending forks")
   ) {
     statusEl.textContent = "";
   }
@@ -3979,8 +3979,8 @@ function askReviewIntent(target) {
   };
   openIntentDialog({
     title: "Review",
-    about: `What do you want to read of “${session.title}”? Enter with nothing typed reads all of its commits.`,
-    placeholder: "All of this session's commits",
+    about: `Specify what to review in “${session.title}”. Press Enter with an empty box to review all commits.`,
+    placeholder: "All commits in this session",
     enter: "review",
     suggest: async (signal) => {
       const response = await fetch(`${base}/suggestions?scope=${target.scope}`, { signal });
@@ -4003,7 +4003,7 @@ function askReviewIntent(target) {
         body: JSON.stringify({ intent: words }),
         signal,
       });
-      if (!response.ok) return `The daemon could not read that (${response.status}).`;
+      if (!response.ok) return `The daemon could not process that request (${response.status}).`;
       const answer = await response.json();
       const why = reviewPlanningText(answer);
       if (why === null) show({ words, plan: answer.plan });
@@ -4155,9 +4155,9 @@ async function askLeverageReading(target, again) {
   const againKeys = leaderKeyCaps("review.leverageAgain");
   const said = {
     waiting: null,
-    reading: ["The readers are at it already.", false],
-    kept: [`These commits were read already.${againKeys ? ` ${againKeys} reads them again.` : ""}`, false],
-    off: ["No model reads here: the daemon was started without --review-model.", true],
+    reading: ["Model review is already running for these commits.", false],
+    kept: [`These commits already have a model review.${againKeys ? ` Press ${againKeys} to re-run.` : ""}`, false],
+    off: ["Model review is disabled. Start the daemon with --review-model to enable it.", true],
   }[res.data.asked];
   if (said) {
     if (said[1]) notifyError(said[0]);
@@ -4306,10 +4306,10 @@ function reviewNodes(current, session, scope) {
     reviewHeadNode(current, session, scope),
     leverageNodes(current, session, scope),
     cards && reviewKeysNode(),
-    flags.length > 0 && el("h3", { class: "review-group" }, "Decisions for you"),
+    flags.length > 0 && el("h3", { class: "review-group" }, "Flagged decisions"),
     flags,
     settled.length > 0 && [
-      el("h3", { class: "review-group" }, "Answered on earlier readings"),
+      el("h3", { class: "review-group" }, "Answered in earlier reviews"),
       el(
         "ul",
         { class: "leverage-settled" },
@@ -4331,15 +4331,14 @@ function reviewNodes(current, session, scope) {
         "p",
         { class: "muted review-onward" },
         el("kbd", {}, onward),
-        ` opens the next session with work to read: ${reviewSessionName(next)}`,
+        ` opens the next session waiting for review: ${reviewSessionName(next)}`,
       ),
   ];
 }
 
 /**
- * The leverage reading of the review on show: where it stands, and the
- * map of the code its flags are read against. Null when there is nothing
- * a model could read.
+ * Renders the model review section for the active session, or returns null
+ * when model review does not apply.
  */
 function leverageNodes(current, session, scope) {
   const reading = current.reading;
@@ -4356,8 +4355,8 @@ function leverageNodes(current, session, scope) {
     el(
       "div",
       { class: "review-scope" },
-      el("strong", {}, "What needs your judgment"),
-      when && el("span", { class: "muted" }, when === "now" ? "read just now" : `read ${when} ago`),
+      el("strong", {}, "Model review"),
+      when && el("span", { class: "muted" }, when === "now" ? "reviewed just now" : `reviewed ${when} ago`),
       status.ask &&
         el(
           "button",
@@ -4367,25 +4366,25 @@ function leverageNodes(current, session, scope) {
             title: keys,
             onclick: () => void askLeverageReading({ type: "session", id: session.id, scope }, again),
           },
-          again ? "Read again" : "Read",
+          again ? "Re-run review" : "Run review",
         ),
     ),
     el(
       "p",
       { class: "muted m0" },
       status.text,
-      keys && [" ", el("kbd", {}, keys), again ? " reads them again." : " has them read."],
+      keys && [" ", el("kbd", {}, keys), again ? " re-runs the review." : " runs the review."],
     ),
     report && leverageMapNodes(report, record.subject.worktree.replace(/\/$/, "")),
   );
 }
 
-/** The map a reading gives: the story of the code bottom first, its names and shapes, and what calls what. */
+/** Renders the code map from a model review report. */
 function leverageMapNodes(report, root) {
   const cited = (place) => place && [" ", editorLink(`${root}/${place.path}`, place.line, leveragePlaceText(place))];
   return [
     report.story.length > 0 && [
-      el("h4", { class: "leverage-part" }, "Story, bottom first"),
+      el("h4", { class: "leverage-part" }, "Architecture layers (bottom up)"),
       el(
         "ol",
         { class: "leverage-story" },
@@ -4410,14 +4409,14 @@ function leverageMapNodes(report, root) {
       ),
     ],
     report.calls.length > 0 && [
-      el("h4", { class: "leverage-part" }, "Calls, from the top down"),
+      el("h4", { class: "leverage-part" }, "Call graph (top down)"),
       el(
         "ul",
         { class: "leverage-calls mono" },
         leverageCallLines(report.calls).map(({ from, to }) => el("li", {}, `${from} → ${to.join(", ")}`)),
       ),
     ],
-    report.leftClosed && el("p", { class: "muted leverage-closed" }, `Left closed: ${report.leftClosed}`),
+    report.leftClosed && el("p", { class: "muted leverage-closed" }, `Out of scope: ${report.leftClosed}`),
   ];
 }
 
@@ -4445,35 +4444,35 @@ function reviewHeadNode(current, session, scope) {
         ),
       );
     }
-    return el("p", { class: "muted" }, "Asking trueflow what needs review…");
+    return el("p", { class: "muted" }, "Loading review blocks from trueflow…");
   }
   const refresh = el(
     "button",
     {
       type: "button",
       class: "btn",
-      title: "Ask trueflow again",
+      title: "Reload review blocks from trueflow",
       onclick: () => void refreshPaneReview(scope, session, true),
     },
     "Refresh",
   );
   const stale = current.failed && el("p", { class: "review-outcome is-bad" }, current.failed);
-  // What was asked for in words, and the key that asks again.
+  // Active review filter and shortcut to change it.
   const again = Object.keys(state.keymap.leader).find((k) => state.keymap.leader[k] === "review.open");
   const asked =
     current.asked &&
     el(
       "p",
       { class: "review-asked m0" },
-      "Asked: ",
+      "Filter: ",
       el("q", {}, current.asked.words),
-      again && el("span", { class: "muted" }, " · ", el("kbd", {}, `SPC ${formatKeyCap(again)}`), " asks again"),
+      again && el("span", { class: "muted" }, " · ", el("kbd", {}, `SPC ${formatKeyCap(again)}`), " to change"),
     );
   if (review.state === "unavailable") {
     return el(
       "div",
       { class: "review-head" },
-      el("div", { class: "review-scope" }, el("strong", {}, "No review to show"), refresh),
+      el("div", { class: "review-scope" }, el("strong", {}, "Review unavailable"), refresh),
       asked,
       el("p", { class: "muted m0" }, reviewUnavailableText(review)),
       stale,
@@ -4481,7 +4480,7 @@ function reviewHeadNode(current, session, scope) {
   }
 
   const covered = review.scope;
-  // A session that has made no commit is told so before any plan is read.
+  // A session with no commits reports that before applying a plan.
   const plan = review.state === "ready" ? review.plan : null;
   const commits = !plan || plan.range.kind === "session" || plan.range.kind === "since";
   const dirty = session.worktree?.dirtyCount ?? 0;
@@ -4489,12 +4488,12 @@ function reviewHeadNode(current, session, scope) {
     dirty > 0 &&
       commits &&
       covered.basis !== "newRepository" &&
-      `${plural(dirty, "uncommitted file")} ${dirty === 1 ? "is" : "are"} not in this review, which covers commits only.`,
+      `${plural(dirty, "uncommitted file")} ${dirty === 1 ? "is" : "are"} excluded from this commit-only review.`,
     scope === "history" &&
       session.branch &&
       covered.branch &&
       session.branch !== covered.branch &&
-      `The folder is on ${covered.branch} now; this session last worked on ${session.branch}.`,
+      `The directory is now on ${covered.branch}; this session last ran on ${session.branch}.`,
   ];
   const head = (summary) =>
     el(
@@ -4512,12 +4511,12 @@ function reviewHeadNode(current, session, scope) {
       asked,
       plan &&
         !reviewPlain(plan) &&
-        el("p", { class: "review-command mono muted m0", title: "What trueflow was told" }, reviewCommand(review.asked)),
+        el("p", { class: "review-command mono muted m0", title: "trueflow command executed" }, reviewCommand(review.asked)),
       el("p", { class: "muted m0" }, summary),
       notes.map((note) => note && el("p", { class: "muted m0" }, note)),
       stale,
     );
-  if (review.state === "noChanges") return head("This session has made no commit since it started.");
+  if (review.state === "noChanges") return head("This session has made no commits since it started.");
   if (current.cards.length === 0) return head(reviewNothingText(review));
   return head(reviewSummaryText(review, current.cards));
 }
@@ -4529,7 +4528,7 @@ function reviewBlockNodes(current, session) {
   const root = review.scope.worktree.replace(/\/$/, "");
   // Told apart wherever the review may hold another session's work, even
   // when a cut queue shows only this session's files.
-  const others = review.plan.range.kind === "session" ? "Also changed since it started" : "Other files";
+  const others = review.plan.range.kind === "session" ? "Other files changed since session start" : "Other files";
   const cards = [];
   let own = null;
   let path = null;
@@ -4606,34 +4605,34 @@ function reviewOwnerNode(owner, sessionId) {
         owner.sessions.map((id, at) => [at > 0 && " and ", link(id)]),
       );
     case "unknown":
-      return el("span", { class: "review-owner" }, "no session's edit tools wrote this");
+      return el("span", { class: "review-owner" }, "not written by any recorded session");
     default:
       throw new Error(`unknown review owner ${owner.kind}`);
   }
 }
 
-/** What the note form says of where a note on a file of `owner` goes. */
+/** Explains where a review note on a file of `owner` will be sent. */
 function reviewNoteHint(owner, session) {
   switch (owner.kind) {
     case "shared":
-      return "The note is recorded. Several sessions edited this file, so you then pick who gets it.";
+      return "Recorded locally. Multiple sessions edited this file, so choose a recipient after saving.";
     case "unknown":
-      return "The note is recorded. No session's edit tools wrote this file, so you then pick who gets it.";
+      return "Recorded locally. No session wrote this file, so choose a recipient after saving.";
     case "session": {
       const own = owner.session === session.id;
       const to = own ? session : listedSession(owner.session)?.session;
       const name = own ? "this session" : reviewSessionName(owner.session);
-      if (!to) return `The note is recorded and sent to ${name}, which wrote this file.`;
-      if (to.supersededBy) return `The note is recorded and sent to the session that continues ${name}.`;
+      if (!to) return `Recorded and sent to ${name}, which edited this file.`;
+      if (to.supersededBy) return `Recorded and sent to the session continuing ${name}.`;
       if (!canDriveSession(to)) {
-        return `The note is only recorded: ${name} cannot be sent messages.`;
+        return `Recorded locally only: ${name} cannot receive messages.`;
       }
       if (to.controlMode === "externalLiveTui") {
-        return `Sending continues ${name} in Switchboard and supersedes its terminal copy.`;
+        return `Sending forks ${name} into Switchboard and marks its terminal copy superseded.`;
       }
       return own
-        ? "The note is recorded and sent to the session."
-        : `The note is recorded and sent to ${name}, which wrote this file.`;
+        ? "Recorded and sent to this session."
+        : `Recorded and sent to ${name}, which edited this file.`;
     }
     default:
       throw new Error(`unknown review owner ${owner.kind}`);
@@ -4780,10 +4779,10 @@ function leverageFlagNode(current, session, card) {
       : el(
           "div",
           { class: "review-actions" },
-          answerButton("approved", "It stands", "ok"),
-          answerButton("rejected", "Change it…", "bad"),
+          answerButton("approved", "Approve", "ok"),
+          answerButton("rejected", "Request change…", "bad"),
           answerButton("comment", "Comment…", ""),
-          busy && el("span", { class: "muted" }, "Keeping…"),
+          busy && el("span", { class: "muted" }, "Saving…"),
         ),
   );
 }
@@ -4840,7 +4839,7 @@ function reviewCardNode(current, session, card, file) {
       ],
     ),
     el("pre", { class: "review-code" }, el("code", {}, block.text)),
-    block.cut && el("p", { class: "muted m0" }, "Cut short here. Open the file to read the rest of the block."),
+    block.cut && el("p", { class: "muted m0" }, "Truncated here. Open the file to read the full block."),
     said &&
       el(
         "div",
@@ -5695,7 +5694,7 @@ function drivePrInSession(detail, data) {
   const refLabel = shortObjectRef(detail) || detail.label;
   let prompt;
   if (detail.reviewRequested && !detail.authored) {
-    prompt = `Review PR ${detail.label}${detail.url ? ` (${detail.url})` : ""} on branch \`${detail.headBranch ?? "HEAD"}\` against \`${detail.baseBranch ?? "main"}\`. Inspect the diff for correctness, edge cases, and test coverage, and summarize concrete review feedback.`;
+    prompt = `Review pull request ${detail.label}${detail.url ? ` (${detail.url})` : ""} on branch \`${detail.headBranch ?? "HEAD"}\` against \`${detail.baseBranch ?? "main"}\`. Check the diff for correctness, edge cases, and test coverage, and list concrete review findings.`;
   } else {
     const focus = [];
     if (detail.ciState === "failure") {
@@ -5713,7 +5712,7 @@ function drivePrInSession(detail, data) {
         `${plural(detail.unresolvedThreads, "unresolved review thread")}${files.length > 0 ? ` (${files.join(", ")})` : ""}`,
       );
     }
-    prompt = `Drive PR ${detail.label}${detail.url ? ` (${detail.url})` : ""} forward to merge.${focus.length > 0 ? ` Focus on: ${focus.join("; ")}.` : ""} Inspect the current branch state, address open items, and verify tests pass.`;
+    prompt = `Prepare pull request ${detail.label}${detail.url ? ` (${detail.url})` : ""} for merge.${focus.length > 0 ? ` Focus on: ${focus.join("; ")}.` : ""} Inspect the branch state, address open items, and verify that tests pass.`;
   }
 
   if (matchedWt) {
@@ -6245,7 +6244,7 @@ async function renderWorktreeInPane(container, target) {
         "div",
         { class: "detail-section" },
         el("h3", {}, `Uncommitted Files (${diff ? countShown(diff.files.length, wt.dirtyCount) : wt.dirtyCount})`),
-        diff?.truncated && el("p", { class: "muted" }, "The diff is too long to show whole; the rest is cut."),
+        diff?.truncated && el("p", { class: "muted" }, "Diff truncated because it exceeds the display limit."),
         !diff
           ? loadFailedNode(diffError ?? "Could not read git diff for this worktree.", () => {
               delete container.dataset.kind;
@@ -6472,7 +6471,7 @@ function renderWatchInPane(container, target) {
             onclick: () =>
               void daemonAction({ type: "updateWatch", id: w.id, evaluateNow: true }),
           },
-          "Check & Evaluate Now",
+          "Evaluate Now",
         ),
         el(
           "button",
@@ -6505,7 +6504,7 @@ function renderWatchInPane(container, target) {
         "div",
         { class: "session-summary-card" },
         el("p", { class: "session-short-summary" }, `Watch: “${w.rawText}”`),
-        el("p", { class: "session-full-summary" }, `Action prompt template: ${w.trigger.promptTemplate}`),
+        el("p", { class: "session-full-summary" }, `Follow-up prompt template: ${w.trigger.promptTemplate}`),
       ),
     ),
     el(
@@ -6514,7 +6513,7 @@ function renderWatchInPane(container, target) {
       el(
         "div",
         { class: "detail-section meta-card" },
-        el("h3", {}, "Compiled EventTrigger"),
+        el("h3", {}, "Watch Trigger"),
         el(
           "dl",
           { class: "kv m0" },
@@ -6537,7 +6536,7 @@ function renderWatchInPane(container, target) {
               ),
             ),
           ],
-          el("dt", {}, "Times Fired"),
+          el("dt", {}, "Times Triggered"),
           el("dd", {}, String(w.fireCount)),
           w.lastReason && [el("dt", {}, "Latest Evaluation"), el("dd", {}, w.lastReason)],
         ),
@@ -6552,9 +6551,9 @@ function renderWatchInPane(container, target) {
       el(
         "div",
         { class: "detail-section" },
-        el("h3", {}, `Fired Reactions (${firedEvents.length})`),
+        el("h3", {}, `Triggered Actions (${firedEvents.length})`),
         firedEvents.length === 0
-          ? el("p", { class: "muted" }, "No reactions fired yet.")
+          ? el("p", { class: "muted" }, "No actions triggered yet.")
           : firedEvents.map((ev) => {
               const failed = ev.deliveryStatus?.startsWith("failed:");
               return el(
@@ -6719,7 +6718,7 @@ async function renderObjectInPane(container, target) {
     if (!sameEntity) {
       fill(
         container,
-        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object backtrace…")),
+        el("div", { class: "slot-body" }, el("p", { class: "muted" }, "Loading object details…")),
       );
     }
     // Replaces even this object's earlier content, which would pass for current.
@@ -6988,7 +6987,7 @@ async function renderObjectInPane(container, target) {
       el(
         "div",
         { class: "detail-section" },
-        el("h3", {}, `Linked & Backtraced Sessions (${detail.sessions.length + extraManualSessions.length})`),
+        el("h3", {}, `Linked Sessions (${detail.sessions.length + extraManualSessions.length})`),
         detail.sessions.length === 0 && extraManualSessions.length === 0
           ? el("p", { class: "muted" }, "No local sessions linked yet — click “+ Drive in Session” or “+ Link…” above.")
           : el(
@@ -8260,7 +8259,7 @@ function openActOnUri(uri) {
       askReviewIntent({ type: "session", id: s.id, scope: entity.scope }),
     );
     if (isLive) {
-      add("w", "Schedule Free-Flow Watch", "Watch PR/CI/sessions & deliver prompt", () =>
+      add("w", "Schedule Event Watch", "Watch PR, CI, or sessions and send a prompt", () =>
         openWatchSheet({ session: s.id }),
       );
     }
@@ -8304,7 +8303,7 @@ function openActOnUri(uri) {
       add(
         "d",
         o.reviewRequested && !o.authored ? "Review PR in New Session" : "Drive PR in New Session",
-        "Spawns backlinked local session",
+        "Starts a linked local session",
         () => drivePrInSession(o, state.graph),
       );
     }
@@ -8408,10 +8407,10 @@ function openActOnUri(uri) {
 
   if (entity.kind === "watch") {
     const w = entity.data;
-    add("Enter", "Inspect Watch & Fired Reactions", w.trigger.condition, () =>
+    add("Enter", "Inspect Watch & Triggered Actions", w.trigger.condition, () =>
       openTarget({ type: "watch", id: w.id, scope: "live" }),
     );
-    add("c", "Check & Evaluate Watch Now", "Re-polls state & runs LLM evaluator", () =>
+    add("c", "Evaluate Watch Now", "Poll state and evaluate the condition", () =>
       void daemonAction({ type: "updateWatch", id: w.id, evaluateNow: true }),
     );
     add("p", w.status === "active" ? "Pause Watch" : "Resume Watch", w.status, () =>
@@ -8532,7 +8531,7 @@ function openIntentDialog({ title, about, placeholder, enter, suggest, run }) {
       busy = true;
       // What is being read stays as it is until it has been.
       box.input.readOnly = true;
-      if (words) box.status("Reading that…");
+      if (words) box.status("Building review plan…");
       let why;
       try {
         why = await run(words, offered.find((one) => one.words === words) ?? null, leaving.signal);
@@ -8551,7 +8550,7 @@ function openIntentDialog({ title, about, placeholder, enter, suggest, run }) {
     () => leaving.abort(),
   );
   box.focus();
-  box.status("Asking the model what you might want…");
+  box.status("Loading suggestions…");
   const told = (note) => {
     if (!leaving.signal.aborted && !busy) box.status(note ?? "");
   };
@@ -8581,7 +8580,7 @@ function buildHandoffBrief(survivor, donors) {
     }
     lines.push("");
   }
-  lines.push("Please review any overlapping changes above and continue from a single clean plan.");
+  lines.push("Review the overlapping changes above and continue from one consolidated plan.");
   return lines.join("\n");
 }
 
@@ -8908,7 +8907,7 @@ function openSpawnSheet(seed) {
     if (starting) return;
     const cwd = cwdBox.value().trim();
     if (!cwd && !wsSelect.value) {
-      status.set("Say where it works: the full path of a directory.", true);
+      status.set("Enter the full path to a working directory.", true);
       cwdBox.focus();
       return;
     }
@@ -8916,7 +8915,7 @@ function openSpawnSheet(seed) {
     starting = true;
     startBtn.disabled = true;
     status.set(`Starting ${seed.harness}…`);
-    // What went wrong is said in the dialog, which covers the page's notice.
+    // Report startup errors inside the dialog so they stay visible.
     const res = await daemonAction(
       {
         type: "acpSpawn",
@@ -8939,7 +8938,7 @@ function openSpawnSheet(seed) {
     }
     starting = false;
     startBtn.disabled = false;
-    status.set(res.error ?? "The daemon did not start it.", true);
+    status.set(res.error ?? "Could not start the session.", true);
   };
   const field = { submit: "start", cancel: "close", onSubmit: spawn };
   const cwdBox = textBox({
@@ -8954,7 +8953,7 @@ function openSpawnSheet(seed) {
     rows: 3,
     label: "First prompt",
     value: seed.prompt ?? "",
-    placeholder: "What it should do first. Leave empty to say it in the session.",
+    placeholder: "Optional first prompt. Leave blank to send a message after opening.",
   });
   openSheet(
     [
@@ -9083,7 +9082,7 @@ function openWatchSheet(seed = {}) {
   let closed = false;
   const sheetTag = `watch:${crypto.randomUUID()}`;
   const status = createSheetStatus();
-  const submitBtn = el("button", { type: "button", class: "btn primary", onclick: () => void schedule() }, "Compile & Schedule Watch");
+  const submitBtn = el("button", { type: "button", class: "btn primary", onclick: () => void schedule() }, "Schedule Watch");
   const schedule = async () => {
     if (busy) return;
     const text = conditionBox.value().trim();
@@ -9122,7 +9121,7 @@ function openWatchSheet(seed = {}) {
     rows: 4,
     label: "Watch condition & follow-up action",
     placeholder:
-      "Describe the condition and follow-up in free-flow natural language, e.g.:\n“When CI finishes on #42, if any check fails or someone requests changes, inspect the failures and push a fix.”",
+      "Describe the condition and follow-up action in plain English, for example:\n“When CI finishes on #42, if any check fails or changes are requested, inspect the failures and push a fix.”",
     value: seed?.text ?? "",
     submit: "schedule",
     cancel: "close",
@@ -9132,11 +9131,11 @@ function openWatchSheet(seed = {}) {
 
   openSheet(
     [
-      el("h3", { class: "m0" }, "Schedule Agent-Native Event Watch"),
+      el("h3", { class: "m0" }, "Schedule Event Watch"),
       el(
         "p",
         { class: "muted m0" },
-        "Switchboard translates your free-flow description into an EventTrigger, evaluates state changes with an LLM, and delivers the follow-up prompt back into the session.",
+        "Switchboard compiles your description into a watch trigger, evaluates matching state changes, and sends the follow-up prompt to the target session.",
       ),
       el("label", { class: "field-group" }, "Target session to prompt when triggered", sessSelect),
       el("label", { class: "field-group" }, "Watch condition & follow-up action", conditionBox.node),
@@ -9182,7 +9181,7 @@ function openWorkstreamSheet(ws = null) {
   let closed = false;
   const sheetTag = `workstream:${crypto.randomUUID()}`;
   const status = createSheetStatus();
-  const saveBtn = el("button", { type: "button", class: "btn primary", onclick: () => void save() }, "Save Durable Stream");
+  const saveBtn = el("button", { type: "button", class: "btn primary", onclick: () => void save() }, "Save Workstream");
   const deleteBtn = ws?.durable
     ? el(
         "button",
@@ -9258,14 +9257,14 @@ function openWorkstreamSheet(ws = null) {
     rows: 4,
     label: "Pinned decisions & invariants (Markdown)",
     value: ws?.decisions ?? "",
-    placeholder: "Pinned architectural decisions & invariants (inherited by new ACP sessions spawned in this stream)…",
+    placeholder: "Pinned architectural decisions and invariants (included in new sessions started in this workstream)…",
     also: { label: "save", run: () => void save() },
     cancel: "close",
   });
 
   openSheet(
     [
-      el("h3", { class: "m0" }, ws ? `Curate Workstream: ${ws.name}` : "Create Durable Workstream"),
+      el("h3", { class: "m0" }, ws ? `Edit Workstream: ${ws.name}` : "Create Workstream"),
       el("label", { class: "field-group" }, "Name", nameBox.node),
       el("label", { class: "field-group" }, "Project", projSelect),
       el("label", { class: "field-group" }, "Lifecycle status", statusSelect),
@@ -9475,7 +9474,7 @@ function helpPlaceKeys() {
       [["↑", "↓", "Ctrl+N", "Ctrl+P", ...ctrlNav], "Choose a match"],
       [["Enter"], "Open it"],
       [["Tab"], "Narrow to what is linked to it"],
-      [["Backspace"], "Widen again, from an empty box"],
+      [["Backspace"], "Remove current scope when box is empty"],
       [["Esc"], "Step back: the text, then a scope, then home"],
     ]],
     ["In the inbox", [[["1", "2", "3"], "Answer a permission request with that option"]]],
@@ -9509,7 +9508,7 @@ function openHelpSheet() {
   openSheet(
     [
       el("h3", { class: "m0" }, `Keyboard Shortcuts (${state.keymap.preset} preset)`),
-      el("p", { class: "muted m0" }, "Esc always returns to NORMAL mode without dropping live streams."),
+      el("p", { class: "muted m0" }, "Esc returns to NORMAL mode without closing live event streams."),
       sections
         .filter(([, rows]) => rows.length > 0)
         .map(([title, rows]) => [
@@ -10237,7 +10236,7 @@ function executeCommand(cmd) {
         state.slot.tab = "review";
         openTarget({ type: "session", id: next, scope: "live" });
       } else {
-        notifyInfo("No other session has work that waits to be read.");
+        notifyInfo("No other session has work waiting for review.");
       }
       break;
     }
@@ -10981,9 +10980,9 @@ function homeScopeName(scope) {
 
 function homePlaceholder() {
   const scope = state.home.scopes.at(-1);
-  if (!scope) return "Find anything: sessions, PRs, projects, docs…";
+  if (!scope) return "Search sessions, PRs, projects, docs…";
   if (scope.category) return `Search ${homeScopeName(scope).toLowerCase()}…`;
-  return "Search what is linked to it…";
+  return "Search linked items…";
 }
 
 /** `label` with what the query matched in it marked. */
@@ -11850,9 +11849,9 @@ function renderCatchUpPanel(container, graph) {
     ...new Set(readyToClose.flatMap((it) => (it.safeToClose ? (it.closeSessionIds ?? []) : []))),
   ];
   const columns = [
-    { id: "quickWins", title: "Unblock & Quick Wins", items: quickWins },
-    { id: "readyToClose", title: "Ready to Close Out", items: readyToClose },
-    { id: "missed", title: "Things Missed", items: missed },
+    { id: "quickWins", title: "Unblock & Ready to Merge", items: quickWins },
+    { id: "readyToClose", title: "Ready to Close", items: readyToClose },
+    { id: "missed", title: "Needs Follow-Up", items: missed },
   ].filter((col) => col.items.length > 0);
 
   fill(
@@ -11863,7 +11862,7 @@ function renderCatchUpPanel(container, graph) {
       el(
         "div",
         { class: "catchup-head-title" },
-        el("h3", {}, "Now & Catch-Up"),
+        el("h3", {}, "Summary & Catch-Up"),
         quickWins.length > 0 && el("span", { class: "badge ok" }, plural(quickWins.length, "quick win")),
         readyToClose.length > 0 && el("span", { class: "phase-pill phase-done" }, `${readyToClose.length} ready to close`),
         missed.length > 0 && el("span", { class: "badge warn" }, `${missed.length} missed`),
@@ -13375,7 +13374,7 @@ function renderProjectDashboard(container, project, graph) {
         el(
           "div",
           { class: "project-dash-risks" },
-          el("div", { class: "project-dash-risks-title" }, "Watch out / potentially missed"),
+          el("div", { class: "project-dash-risks-title" }, "Risks and open items"),
           el(
             "ul",
             { class: "project-status-list" },
@@ -14634,7 +14633,7 @@ function ensureOrchestratorBox() {
     rows: 2,
     over: true,
     label: "Ask Switchboard orchestrator",
-    placeholder: "Tell Switchboard what to update, summarize, diagram, suggest, or orchestrate… (@ to mention)",
+    placeholder: "Ask Switchboard to update summaries, edit diagrams, add suggestions, or control sessions… (@ to mention)",
     submit: "send",
     also: {
       label: "steer",
@@ -15334,8 +15333,8 @@ function renderOrchestratorDock() {
               orch.loading
                 ? "Loading conversation…"
                 : running
-                  ? "Thinking and talking to Switchboard…"
-                  : "Ask the Switchboard orchestrator to update summaries, refine diagrams, change statuses, add suggestions, or coordinate sessions.",
+                  ? "Running orchestrator request…"
+                  : "Ask the orchestrator to update summaries, edit diagrams, change project statuses, add suggestions, or coordinate sessions.",
             )
           : turns.map(renderOrchestratorTurn),
         partial &&

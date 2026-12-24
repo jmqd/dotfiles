@@ -706,7 +706,7 @@ function buildIndexDom(doc: FakeDocument): void {
           "div",
           { id: "global-graph-controls", class: "topology-controls", hidden: true },
           mk("select", { id: "cluster-mode" }, mk("option", { value: "workstream", selected: true }, "workstreams")),
-          mk("select", { id: "strength" }, mk("option", { value: "viewed", selected: true }, "+ looked at")),
+          mk("select", { id: "strength" }, mk("option", { value: "viewed", selected: true }, "+ viewed")),
           mk("select", { id: "folder" }, mk("option", { value: "" }, "all")),
         ),
       ),
@@ -2184,7 +2184,7 @@ test("the reply box completes a session's slash commands, shows its magic words,
   assert.equal(typeof pastes[0].id, "string");
   assert.equal(pastes[1].id, pastes[0].id);
   assert.equal(ta.value, "");
-  assert.match(statusEl.textContent, /waiting in the terminal's composer/);
+  assert.match(statusEl.textContent, /Pasted into the terminal composer/);
   assert.equal(pasteBtn.hidden, true);
 
   // Only omp reads magic words.
@@ -2858,7 +2858,7 @@ test("review verdict retries keep idempotency id, advance cursor durably, expose
   // Benign leverageRead response ("reading") emits info notice, not error alert.
   await vm.runInContext('askLeverageReading({ type: "session", id: "s1", scope: "live" }, false)', app.page);
   const noticeItem = app.doc.querySelector("#notice .notice-item")!;
-  assert.ok(noticeItem && noticeItem.textContent.includes("readers are at it already"));
+  assert.ok(noticeItem && noticeItem.textContent.includes("Model review is already running"));
   assert.equal(noticeItem.classList.contains("is-error"), false);
   assert.equal(noticeItem.getAttribute("role"), "status");
 });
@@ -3614,7 +3614,7 @@ test("project dashboard renders primary CTA, worktree/review health drill-downs,
   const cta = dash.querySelector(".project-primary-cta")!;
   assert.equal(cta.textContent, "Review 3 blocks (~2m)");
   assert.match(dash.textContent, /Review the 3 pending trueflow blocks before opening a PR/);
-  assert.match(dash.textContent, /Watch out \/ potentially missed/);
+  assert.match(dash.textContent, /Risks and open items/);
   assert.match(dash.textContent, /No open PR yet for feat\/wal/);
   assert.match(dash.textContent, /2 dirty files/);
   assert.match(dash.textContent, /#7 merged/);

@@ -122,14 +122,14 @@ function textBoxHints(box) {
   if (box.menu) {
     return [
       ["↓ ↑", "choose"],
-      ["Enter", "take it"],
-      ["Esc", "close the list"],
+      ["Enter", "select"],
+      ["Esc", "close list"],
     ];
   }
   const hints = [];
   if (box.ghost) {
-    hints.push(["→", "take the suggestion"]);
-    if (box.ghost.candidates.length > 1) hints.push(["↓ ↑", "other suggestions"]);
+    hints.push(["→", "accept"]);
+    if (box.ghost.candidates.length > 1) hints.push(["↓ ↑", "more suggestions"]);
   }
   const history = !box.ghost && box.history;
   if (history && (history.earlier || history.later)) {
