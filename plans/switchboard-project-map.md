@@ -1,6 +1,6 @@
 # Switchboard Project Map Plan
 
-Status: **Draft 2026-12-24, for review. Nothing here is built.**
+Status: **Design agreed 2026-12-24. Stage 1 is in progress.**
 
 This extends the Project Dashboard described in
 [`switchboard.md`](switchboard.md), Phase 11. The code is in
@@ -22,14 +22,14 @@ could not establish as unknown:
 | Decisions and unknowns | What is settled, and what is still open? |
 | Deployment | How does it ship, what do we watch, and how do we roll it back? |
 
-Each card is its own small model query with its own cached answer.
+Each card is its own small model query with its own cached answer, and may
+carry one small diagram. A separate Diagrams section keeps the overview.
 
 ## Quest map
 
-- [/] Agree on this design
-  - Done when: the open questions below have answers.
-- [ ] Quest maps: file format, skill, parser, and page section
-- [ ] Card queries, starting with the change profile
+- [x] Agree on this design
+- [/] Quest maps: file format, skill, parser, and page section
+- [ ] Card queries and card diagrams, starting with the change profile
 - [ ] Verification: the inventory, unguarded risks, and what to add
 - [ ] Decisions and deployment cards
 - [ ] Ad hoc evidence from session transcripts
@@ -112,6 +112,10 @@ request and no plan needs three calls, or four with open review threads.
 - Verification takes only the parsed risks from the change profile, and
   Deployment only the reversibility. A new commit that leaves those, the tests
   and the deployment files alone costs one call, not three.
+- Verification's key holds each approach, its standing, and its command or
+  trigger. The last result, the time of a run, and whether the code has changed
+  since stay out of it. Rust shows those live beside the cached answer, so a CI
+  run updates the card and asks nothing.
 - While a card refreshes, its last answer stays, marked with the commit it was
   written for. If the refresh fails, the card says so and keeps that mark.
 
@@ -119,11 +123,49 @@ request and no plan needs three calls, or four with open review threads.
 question is asked once however many pages want it. At most four card calls run
 at a time, across all pages. The current dashboard has no such limit, and one
 key covers its overview and all its diagrams. That key includes each session's
-last three prompts, so one chat message regenerates everything (question 4).
+last three prompts, so one chat message regenerates everything. Stage 2 splits
+them into separate queries on this same path.
 
 **Isolation:** each reply is parsed into its card's type. A reply that does not
 fit fails that card alone. Measured facts still show when the model is off or
 failing.
+
+### Diagrams on cards
+
+A card may carry one small diagram that shows a mechanism the text cannot show
+as fast:
+
+| Card | What it can show | Drawn from |
+|---|---|---|
+| Quest map | The map is itself the picture | The plan, with no model |
+| Change profile | How the bug is triggered, step by step, or what the change can reach | The model |
+| Verification | Each risk joined to the checks that guard it, with unguarded risks standing alone | The card's data, with no model |
+| Verification | How the first check to add would catch its risk | The model |
+| Decisions and unknowns | What each choice leads to, and which steps wait on it | The model |
+| Deployment | The order of shipping, and the last point where a rollback is easy | The model |
+
+**The gate has three parts,** and a card has no diagram unless all three pass:
+
+1. **Rust sets a floor.** The change must have at least Medium complexity or
+   rank. Below that, the card query is not offered a diagram at all.
+2. **The card's own query decides.** Its reply names the question the picture
+   would answer, the kind, and the facts to draw, or `null`. This costs no
+   extra call. The prompt asks for `null` when a sentence would do.
+3. **The drawing must be valid and small:** at most eight nodes or
+   participants, checked by the existing diagram parser with its one repair
+   attempt. A drawing that fails is left out, and the card stands without it.
+
+The guard picture in Verification needs no model and shows whenever there are
+at least two risks.
+
+Drawing is a second query, `project-card-diagram`, so the text appears first.
+It reads only the card's parsed answer and the facts named in step 2, and those
+are its whole key. It reuses the four existing kinds: architecture, flow,
+sequence and state.
+
+**The Diagrams section stays, for the overview.** It answers what the project is
+and how its parts fit. Its planner is told that triggers, coverage, choices and
+rollback belong to the cards, so that no picture appears twice.
 
 ### 1. Quest map
 
@@ -297,7 +339,7 @@ Each stage is useful alone and ends in a commit.
 - Add `src/plan.rs`: parse a plan file into a `QuestMap`, with typed errors
   that carry a line number. `review::Plan` already uses the shorter name.
 - Find plan files in the `plans/` directory of each live worktree and in the
-  private plans directory (question 1).
+  private plans directory.
 - Anchor projects to plans, and derive the short map for the rest.
 - Draw the map in a new `web/project-map.js`. `web/app.js` is already 15,398
   lines.
@@ -318,13 +360,17 @@ finished phase with no session; and two plans that claim one pull request.
   each pull request, and the same from git for work with no pull request.
 - Compute complexity in Rust from named thresholds, and rename the pill.
 - Add the `project-change` and `project-map` queries.
+- Add the diagram gate and `project-card-diagram`, first for the change profile.
+- Move the overview and the overview diagrams onto the same path, each with its
+  own key. Leave chat messages out of the diagrams' key.
 - Let you override any rating, using the existing override records.
 
 **Check:** `tests/cli.rs` counts calls to the model stand-in. A new chat
 message makes none; a new commit asks about the change once; two pages opened
 together ask once; a restart asks nothing; one unusable reply leaves the other
-cards standing. The same change gives the same measurements from GitHub and
-from git.
+cards standing. A Low change never asks for a drawing, and an invalid drawing
+leaves its card intact. The same change gives the same measurements from GitHub
+and from git.
 
 Then you rate ten recent changes before seeing the model's ratings. Use the
 comparison to fix the guide, and to decide whether this card needs a larger
@@ -339,18 +385,21 @@ more than two of the ten ranks.
 - Draw the standing table and the fixed strengths and blind spots.
 - Add the `project-verification` query: a guard for each risk, and what to add.
   Rust rejects a guard that the inventory does not hold.
+- Draw the guard picture from the card's data.
 - Narrow `risksOrMissed` to loose ends, so no warning appears twice.
 
 **Check:** one fixture repository for each approach. Removing the evidence
 lowers the standing, and an unreadable file gives `unknown`, never `none`. A
-new commit that leaves the risks unchanged does not ask this query again.
+new commit that leaves the risks unchanged does not ask this query again. A new
+CI result changes the card without a model call.
 
 ### 4. Decisions and deployment
 
 - Read `## Open questions`, `## Decisions` and `## Deployment` from the plan.
 - Find deployment files: release and deploy workflows, migrations, and Nix
   host and service modules.
-- Add the `project-decisions` and `project-deployment` queries.
+- Add the `project-decisions` and `project-deployment` queries, with their
+  gated diagrams.
 
 **Check:** a change marked as not reversible never shows "revert" as its
 rollback, and a project whose deployment cannot be found says `unknown`.
@@ -387,10 +436,8 @@ console errors.
 | An old answer passes for a current one | Medium | Every card names the commit it was written for |
 | Maps go stale | Medium | Steps are ticked in the commit that finishes them, and a bare tick reads only "marked done" |
 | Detectors miss an unusual setup | Medium | `unknown` as its own standing |
-| Model cost grows | Low | At most five small calls for a page, each asked again only when its own inputs change |
-
-Another session was rewording Switchboard's prompts and messages while this
-was written, across most files in `src/`. Let it finish before stage 1.
+| A diagram looks right and is wrong | Medium | It draws only facts the card names, and its question is printed above it |
+| Model cost grows | Low | At most five small calls for a page and four gated drawings, each asked again only when its own inputs change |
 
 Reversibility: a revert undoes it. The cards are views over files and cached
 answers. Stage 2 adds fields to stored override records, which must stay
@@ -414,19 +461,19 @@ optional so that an older build can still read them.
   with it.
 - **2026-12-24: five cards.** "Purpose" became the Goal at the top of the plan.
   "Cost and effort" was left out, because nothing here could measure it.
+- **2026-12-24: any card may carry one small diagram, behind a gate.** The
+  separate Diagrams section stays for the overview.
+- **2026-12-24: plans for repositories you do not own live in a private
+  directory** outside every repository, set by
+  `services.switchboard.plansDir`. Committing them upstream would expose your
+  notes.
+- **2026-12-24: a project needs a written plan when it has more than one pull
+  request, or its rank is High.** Everything else uses the short map from facts.
+- **2026-12-24: a step may stay at "marked done".** Research and design steps
+  often change nothing but the plan, so they have no work to land.
+- **2026-12-24: the overview and its diagrams become separate cached queries**
+  in stage 2.
 
 ## Open questions
 
-1. **Where do plans live for repositories you do not own?**
-   Recommended: a private directory outside every repository, set by
-   `services.switchboard.plansDir`. Committing them upstream exposes your
-   notes. Stage 1 waits on this.
-2. **When does a project need a written plan?** Recommended: when it has more
-   than one pull request, or its rank is High. Everything else uses the short
-   map from facts. Stage 1 waits on this.
-3. **May a step stay at "marked done"?** Recommended: yes. Research and design
-   steps often change nothing but the plan, so they have no work to land.
-   Stage 1 waits on this.
-4. **Should the existing overview and diagrams become separate cached queries
-   too?** Recommended: yes, in stage 2, on the same path as the cards. Leave
-   chat messages out of the diagrams' key. Stage 2 waits on this.
+None.
