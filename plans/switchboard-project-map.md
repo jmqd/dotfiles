@@ -84,6 +84,7 @@ does:
 - [x] Extract the scene crate (`97abc416`)
 - [/] Wire the advanced panels into web and iOS
   - Done when: both hosts pass the shared snapshot tests.
+  - Checked by: `just app-snapshots`
 - [ ] Cut over and delete Bevy
   - Waits on: a run on a real phone.
 ```
@@ -92,9 +93,24 @@ does:
   `[/]` steps.
 - The page greys out done steps, makes current steps bold, and lists the rest
   in order, with `3 of 7` at the top.
-- **Done needs proof.** A done step names a commit or a pull request.
-  Switchboard checks that the commit is on the branch or that the pull request
-  merged. Otherwise the step reads "done, not confirmed".
+- **A tick is a claim, and the page says how far it is backed:**
+
+  | Label | What is known |
+  |---|---|
+  | Marked done | The step is `[x]`, and nothing more |
+  | Landed | The work is in the branch's history, or its pull request merged |
+  | Checked | Landed, and the check named under `Checked by:` was seen to pass |
+
+- **The commit comes from git, not from the file.** A commit cannot contain its
+  own hash, so an agent that ticks a step in the commit that finishes it has no
+  hash to write. Switchboard finds the commit that turned the step to `[x]`,
+  and counts it as landed when it also changed files other than the plan. It
+  follows the line with `git log -L`. `git blame` names the last commit to
+  touch the line, which is the wrong one once a step is reworded.
+- **A named commit or pull request overrides that.** Use one when the tick came
+  later than the work, when one commit ticked several old steps, or when the
+  plan is outside a repository and has no history. A name that does not
+  resolve shows as an error, not as landed.
 - A list that does not parse shows its line number and the reason.
 - The code calls these *steps*. `phase` already means operational status.
 
@@ -108,7 +124,8 @@ green, reviewed, merged. No model invents steps. A `Plan this` button starts a
 session with the skill.
 
 **A skill, `project-plan`,** teaches every harness the format: how to write a
-map, and to update the step in the commit that finishes it.
+map, to tick a step in the commit that finishes it, and to name a commit or
+pull request only in the cases above.
 
 ### 2. Change profile
 
@@ -223,9 +240,10 @@ Each stage is useful alone and ends in a commit.
 - Convert this file and the `billiards` plan as the first two users.
 
 **Check:** a seeded property test that any input parses or fails with a line
-number and never panics; a round-trip law; and `tests/cli.rs` cases for a
-missing commit, a renamed project, a finished phase with no session, and two
-plans that claim one pull request.
+number and never panics; a round-trip law; and `tests/cli.rs` cases for a step
+ticked with its work, ticked alone, ticked but not committed, and reworded
+after its tick; a named commit that does not exist; a renamed project; a
+finished phase with no session; and two plans that claim one pull request.
 
 ### 2. Change profile, measured
 
@@ -267,6 +285,8 @@ that disagree with yours on more than two of the ten ranks.
 - Mark the evidence out of date when a later commit or edit lands.
 - Report "ran, result unclear" when a pipe or a cut-off output hides the exit
   status.
+- Match passing runs to `Checked by:` lines. CI checks can match from stage 3.
+  Until then no step reads "checked".
 
 **Check:** the incremental-scan law still holds with the new facts, and an
 edit after a passing run makes that run out of date.
@@ -286,7 +306,7 @@ console errors.
 |---|---|---|
 | The page becomes a form nobody reads | High | One-line verdicts, detail by rank, and a trial on `billiards` before stage 2 |
 | A confident wrong rating hides a real risk | High | The ten-change comparison, visible evidence, and overrides |
-| Maps go stale | Medium | Steps are updated in the commit that finishes them, and done needs proof |
+| Maps go stale | Medium | Steps are ticked in the commit that finishes them, and a bare tick reads only "marked done" |
 | Detectors miss an unusual setup | Medium | `unknown` as its own standing |
 | Model cost grows | Low | One call for each new diff, only when a page opens |
 
@@ -317,6 +337,6 @@ that an older build can still read them.
 3. **When does a project need a written plan?** Recommended: when it has more
    than one pull request, or its rank is High. Everything else uses the short
    map from facts. Stage 1 waits on this.
-4. **May a step be marked done without proof?** Recommended: yes, shown as
-   "done, not confirmed". Research and design steps often have no commit.
+4. **May a step stay at "marked done"?** Recommended: yes. Research and design
+   steps often change nothing but the plan, so they have no work to land.
    Stage 1 waits on this.
