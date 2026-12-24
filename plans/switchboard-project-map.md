@@ -11,27 +11,27 @@ This extends the Project Dashboard described in
 Open any project and learn, in one screen, where it stands, how risky it is,
 what proves it works, and what it needs from you.
 
-Done when each project page answers these five questions, and marks every
-answer it could not establish as unknown:
+Done when each project page has these five cards, and marks every answer it
+could not establish as unknown:
 
-| Section | Question |
+| Card | Question |
 |---|---|
 | Quest map | Where are we in the plan, and what comes next? |
-| Change profile | How complex, risky and visible is this change? |
+| Change profile | How complex, risky, visible and reversible is this change? |
 | Verification | What proves it works, how often does that run, and what could we add? |
 | Decisions and unknowns | What is settled, and what is still open? |
-| Landing and recovery | How does it ship, how would we notice a fault, and how do we undo it? |
+| Deployment | How does it ship, what do we watch, and how do we roll it back? |
 
-The first three are the request. The last two are the proposed additions.
+Each card is its own small model query with its own cached answer.
 
 ## Quest map
 
 - [/] Agree on this design
-  - Done when: the four open questions below have answers.
+  - Done when: the open questions below have answers.
 - [ ] Quest maps: file format, skill, parser, and page section
-- [ ] Change profile: measured size and complexity
-- [ ] Verification: the inventory of what exists
-- [ ] Assessment: ratings, unguarded risks, and what to add
+- [ ] Card queries, starting with the change profile
+- [ ] Verification: the inventory, unguarded risks, and what to add
+- [ ] Decisions and deployment cards
 - [ ] Ad hoc evidence from session transcripts
 - [ ] Project tiles and agent access
 
@@ -66,12 +66,64 @@ The page never blends these, and each looks different on it.
 
 | Kind | Examples | Authority | Changes when |
 |---|---|---|---|
-| Intent | Goal, steps, decisions, landing plan | The plan file | You or an agent edits the file |
+| Intent | Goal, steps, decisions, deployment steps | The plan file | You or an agent edits the file |
 | Observed | Diff size, test suites, CI runs, merged commits | Switchboard, from git, GitHub and transcripts | The code or CI changes |
-| Judged | Ratings, risks, what to add | A model, or your override | The diff or the plan changes |
+| Judged | Ratings, risks, what to add | A model, or your override | That card's inputs change |
 
 A fact that could not be read is `unknown`, with the reason. It is never shown
 as absent: "no fuzzing" and "could not look" are different answers.
+
+### Each card is its own query
+
+Rust gathers the facts, and each card asks the model one narrow question about
+them:
+
+| Card | Task | Reads | Skipped when |
+|---|---|---|---|
+| Quest map | `project-map` | Steps and their labels | There is no plan file |
+| Change profile | `project-change` | The clipped diff, measured complexity, and the classification guide | Nothing has changed yet |
+| Verification | `project-verification` | The inventory, and the risks from the change profile with the files each concerns | There is no change profile |
+| Decisions and unknowns | `project-decisions` | Questions and decisions in the plan, open leverage flags, and unresolved review threads | There are none of these |
+| Deployment | `project-deployment` | How the repository deploys, which deployment files the change touches, reversibility from the change profile, and deployment steps in the plan | There is no change profile |
+
+```mermaid
+flowchart LR
+  facts[Facts from git, GitHub and the plan] --> map[Quest map]
+  facts --> change[Change profile]
+  facts --> decisions[Decisions and unknowns]
+  change -->|risks| verification[Verification]
+  change -->|reversibility| deployment[Deployment]
+```
+
+Verification and Deployment wait for the change profile, so that no two cards
+disagree about the risks. The rest run side by side. A project with one pull
+request and no plan needs three calls, or four with open review threads.
+
+**Caching:**
+
+- Each card's key is a digest of the model, the prompt version, and that
+  card's inputs. A new commit re-asks about the change. An edited question in
+  the plan re-asks only Decisions. A new chat message re-asks nothing.
+- Answers are stored in the existing `model_replies` table, one row for each
+  card, so they survive a restart and expire with the rest.
+- The change query is given its previous risks and keeps the ID and wording of
+  any that still hold. Those previous risks stay out of its key, or each
+  answer would make the next question new.
+- Verification takes only the parsed risks from the change profile, and
+  Deployment only the reversibility. A new commit that leaves those, the tests
+  and the deployment files alone costs one call, not three.
+- While a card refreshes, its last answer stays, marked with the commit it was
+  written for. If the refresh fails, the card says so and keeps that mark.
+
+**Limits:** cards load when a page opens, each with its own `Refresh`. One
+question is asked once however many pages want it. At most four card calls run
+at a time, across all pages. The current dashboard has no such limit, and one
+key covers its overview and all its diagrams. That key includes each session's
+last three prompts, so one chat message regenerates everything (question 4).
+
+**Isolation:** each reply is parsed into its card's type. A reply that does not
+fit fails that card alone. Measured facts still show when the model is off or
+failing.
 
 ### 1. Quest map
 
@@ -120,8 +172,10 @@ joins a plan when a session wrote the file, or when the file links one of its
 pull requests. `refs::find` already reads those links.
 
 **A project with no plan gets a short map from facts alone:** written, checks
-green, reviewed, merged. No model invents steps. A `Plan this` button starts a
-session with the skill.
+green, reviewed, merged. A `Plan this` button starts a session with the skill.
+
+**The query writes only the headline:** where the work stands and what to do
+next. It never adds, ticks or reorders a step.
 
 **A skill, `project-plan`,** teaches every harness the format: how to write a
 map, to tick a step in the commit that finishes it, and to name a commit or
@@ -139,6 +193,10 @@ pull request only in the cases above.
     whether the diff touches a schema, a public interface, concurrency or
     `unsafe`.
   - Judged: one sentence on what makes it hard to reason about.
+- **Reversibility** is judged here, because it decides Risk in the guide. It has
+  three levels: a revert undoes it; it needs steps, such as a flag or a
+  migration; or it cannot be undone, such as deleted data or a published
+  format. The last is always High risk.
 - The existing pill is renamed to say what it measures, so that the page never
   shows two meanings of "complexity".
 
@@ -206,20 +264,26 @@ decision gets argued twice when nobody wrote down the reason.
   cheapest way to find out. Open leverage flags appear here too.
 - **Settled:** the choice, the reason, and the date.
 
-Both come from the plan file, under `## Open questions` and `## Decisions`.
+The plan file holds both, under `## Open questions` and `## Decisions`. The
+query orders them by what they block. It may add a question it finds in a
+review thread, marked "suggested" until someone writes it into the plan.
 
-### 5. Landing and recovery
+### 5. Deployment
 
 Verification covers the time before release. This covers the time after.
 
 - **Ship:** what must happen, in what order, and who must act.
-- **Notice:** the signal that would show a fault, and who would see it first.
-- **Undo:** revert, flag, migration, or none. "Cannot be undone" raises Risk to
-  High, as the guide says.
+- **Watch:** the signal that would show a fault, and who would see it first.
+- **Roll back:** the steps, in order. When a revert is enough, this is one line.
+  When the change cannot be undone, it says what to do before shipping
+  instead, such as a backup or a staged release.
+
+For a pull request to a repository you do not deploy, the card is one line:
+"Ships when merged and released."
 
 ### Detail follows rank
 
-Each section opens with a one-line verdict and unfolds for detail. A Low-rank
+Each card opens with a one-line verdict and unfolds for detail. A Low-rank
 project shows five lines. A High-rank project opens with its unguarded risks
 and open questions unfolded.
 
@@ -245,38 +309,51 @@ ticked with its work, ticked alone, ticked but not committed, and reworded
 after its tick; a named commit that does not exist; a renamed project; a
 finished phase with no session; and two plans that claim one pull request.
 
-### 2. Change profile, measured
+### 2. Card queries and the change profile
 
-- Fetch `additions`, `deletions`, `changedFiles` and file paths for each pull
-  request, and the same from git for work with no pull request.
+- Add `src/cards.rs`: one path that builds a card's facts, looks up its key,
+  asks, parses and stores. Serve each card at
+  `/api/projects/{id}/cards/{card}`, with `/refresh` to ask again.
+- Fetch `additions`, `deletions`, `changedFiles`, file paths and the diff for
+  each pull request, and the same from git for work with no pull request.
 - Compute complexity in Rust from named thresholds, and rename the pill.
+- Add the `project-change` and `project-map` queries.
+- Let you override any rating, using the existing override records.
 
-**Check:** the same change gives the same profile from GitHub and from git.
+**Check:** `tests/cli.rs` counts calls to the model stand-in. A new chat
+message makes none; a new commit asks about the change once; two pages opened
+together ask once; a restart asks nothing; one unusable reply leaves the other
+cards standing. The same change gives the same measurements from GitHub and
+from git.
 
-### 3. Verification inventory
+Then you rate ten recent changes before seeing the model's ratings. Use the
+comparison to fix the guide, and to decide whether this card needs a larger
+model than the other four. Do not ship ratings that disagree with yours on
+more than two of the ten ranks.
+
+### 3. Verification
 
 - Detect approaches from manifests, test files, fuzz targets, CI workflows,
   and flake checks. Use the check names already in the GitHub record where no
   checkout exists.
 - Draw the standing table and the fixed strengths and blind spots.
+- Add the `project-verification` query: a guard for each risk, and what to add.
+  Rust rejects a guard that the inventory does not hold.
+- Narrow `risksOrMissed` to loose ends, so no warning appears twice.
 
 **Check:** one fixture repository for each approach. Removing the evidence
-lowers the standing, and an unreadable file gives `unknown`, never `none`.
+lowers the standing, and an unreadable file gives `unknown`, never `none`. A
+new commit that leaves the risks unchanged does not ask this query again.
 
-### 4. Assessment
+### 4. Decisions and deployment
 
-- Add one model task, `project-assess`. It takes the measured facts, the
-  clipped diff and the plan, and returns ratings, risks with their guards,
-  what to add, and landing notes. Rust rejects a risk that names a check the
-  inventory does not hold.
-- Key its cache on commit and plan content, not on session chatter. It runs
-  when a page opens, as the dashboard brief does.
-- Narrow `risksOrMissed` to loose ends, so no warning appears twice.
-- Let you override any rating, using the existing override records.
+- Read `## Open questions`, `## Decisions` and `## Deployment` from the plan.
+- Find deployment files: release and deploy workflows, migrations, and Nix
+  host and service modules.
+- Add the `project-decisions` and `project-deployment` queries.
 
-**Check:** you rate ten recent changes before seeing the model's ratings. Use
-the comparison to choose the model and to fix the guide. Do not ship ratings
-that disagree with yours on more than two of the ten ranks.
+**Check:** a change marked as not reversible never shows "revert" as its
+rollback, and a project whose deployment cannot be found says `unknown`.
 
 ### 5. Ad hoc evidence
 
@@ -294,7 +371,8 @@ edit after a passing run makes that run out of date.
 ### 6. Tiles and agent access
 
 - Add `4 of 7`, rank, and the unguarded count to each project tile.
-- Offer the sections through the MCP server and `switchboard dump`.
+- Tiles show cached answers only, so opening the grid asks nothing.
+- Offer the cards through the MCP server and `switchboard dump`.
 - Describe the format in the README.
 
 **Check:** the UI smoke run at desktop and phone width, by keyboard, with no
@@ -306,16 +384,17 @@ console errors.
 |---|---|---|
 | The page becomes a form nobody reads | High | One-line verdicts, detail by rank, and a trial on `billiards` before stage 2 |
 | A confident wrong rating hides a real risk | High | The ten-change comparison, visible evidence, and overrides |
+| An old answer passes for a current one | Medium | Every card names the commit it was written for |
 | Maps go stale | Medium | Steps are ticked in the commit that finishes them, and a bare tick reads only "marked done" |
 | Detectors miss an unusual setup | Medium | `unknown` as its own standing |
-| Model cost grows | Low | One call for each new diff, only when a page opens |
+| Model cost grows | Low | At most five small calls for a page, each asked again only when its own inputs change |
 
 Another session was rewording Switchboard's prompts and messages while this
 was written, across most files in `src/`. Let it finish before stage 1.
 
-Undo: stages 1 to 3 add files and read-only views, so a revert removes them.
-Stage 4 adds fields to stored override records, which must stay optional so
-that an older build can still read them.
+Reversibility: a revert undoes it. The cards are views over files and cached
+answers. Stage 2 adds fields to stored override records, which must stay
+optional so that an older build can still read them.
 
 ## Out of scope
 
@@ -324,19 +403,30 @@ that an older build can still read them.
 - Time estimates and deadlines.
 - Syncing with Linear, GitHub Projects, or another tracker.
 
+## Decisions
+
+- **2026-12-24: each card is its own cached model query.** A card then fails,
+  refreshes and expires alone, and each prompt stays small. One combined
+  `project-assess` query was the alternative.
+- **2026-12-24: "Deployment" replaces "Landing and recovery".** Recovery was two
+  things. How hard a change is to undo is a property of the change, so it moved
+  to the change profile. The rollback steps are part of deploying, so they stay
+  with it.
+- **2026-12-24: five cards.** "Purpose" became the Goal at the top of the plan.
+  "Cost and effort" was left out, because nothing here could measure it.
+
 ## Open questions
 
 1. **Where do plans live for repositories you do not own?**
    Recommended: a private directory outside every repository, set by
    `services.switchboard.plansDir`. Committing them upstream exposes your
    notes. Stage 1 waits on this.
-2. **Are "Decisions and unknowns" and "Landing and recovery" the right two
-   additions?** Recommended: yes. "Purpose" was considered and became the
-   Goal at the top of the map; "cost and effort" was left out because nothing
-   here could measure it. Stage 4 waits on this.
-3. **When does a project need a written plan?** Recommended: when it has more
+2. **When does a project need a written plan?** Recommended: when it has more
    than one pull request, or its rank is High. Everything else uses the short
    map from facts. Stage 1 waits on this.
-4. **May a step stay at "marked done"?** Recommended: yes. Research and design
+3. **May a step stay at "marked done"?** Recommended: yes. Research and design
    steps often change nothing but the plan, so they have no work to land.
    Stage 1 waits on this.
+4. **Should the existing overview and diagrams become separate cached queries
+   too?** Recommended: yes, in stage 2, on the same path as the cards. Leave
+   chat messages out of the diagrams' key. Stage 2 waits on this.
