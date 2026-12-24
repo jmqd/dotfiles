@@ -146,11 +146,14 @@ as fast:
 
 **The gate has three parts,** and a card has no diagram unless all three pass:
 
-1. **Rust sets a floor.** The change must have at least Medium complexity or
-   rank. Below that, the card query is not offered a diagram at all.
-2. **The card's own query decides.** Its reply names the question the picture
+1. **The card's own query proposes.** Its reply names the question the picture
    would answer, the kind, and the facts to draw, or `null`. This costs no
    extra call. The prompt asks for `null` when a sentence would do.
+2. **Rust sets a floor.** The change must have at least Medium complexity or
+   rank. The rank is known only once the change profile answers, and Decisions
+   runs beside it, so every card may propose. Rust then drops proposals below
+   the floor before anything is drawn. A small fix for a serious bug ranks High,
+   so it keeps its picture of how the bug is triggered.
 3. **The drawing must be valid and small:** at most eight nodes or
    participants, checked by the existing diagram parser with its one repair
    attempt. A drawing that fails is left out, and the card stands without it.
@@ -159,7 +162,7 @@ The guard picture in Verification needs no model and shows whenever there are
 at least two risks.
 
 Drawing is a second query, `project-card-diagram`, so the text appears first.
-It reads only the card's parsed answer and the facts named in step 2, and those
+It reads only the card's parsed answer and the facts named in step 1, and those
 are its whole key. It reuses the four existing kinds: architecture, flow,
 sequence and state.
 
@@ -203,7 +206,10 @@ does:
   and counts it as landed when it also changed files other than the plan. It
   reads the plan's history once, parses every version, and follows each step
   through rewording and reordering. `git blame` would name the last commit to
-  touch the line, which is the wrong one once a step is reworded.
+  touch the line, which is the wrong one once a step is reworded. A tick that a
+  merge brought in is traced down the branch that made it. When git fails, or
+  the map could not be read at the time, the step is "not confirmed", and a
+  failure is asked again at the next refresh.
 - **A named commit or pull request overrides that.** Use one when the tick came
   later than the work, when one commit ticked several old steps, or when the
   plan is outside a repository and has no history. The weakest name decides.
@@ -370,9 +376,9 @@ finished phase with no session; and two plans that claim one pull request.
 **Check:** `tests/cli.rs` counts calls to the model stand-in. A new chat
 message makes none; a new commit asks about the change once; two pages opened
 together ask once; a restart asks nothing; one unusable reply leaves the other
-cards standing. A Low change never asks for a drawing, and an invalid drawing
-leaves its card intact. The same change gives the same measurements from GitHub
-and from git.
+cards standing. A Low change never asks for a drawing, a one-line fix ranked
+High does, and an invalid drawing leaves its card intact. The same change gives
+the same measurements from GitHub and from git.
 
 Then you rate ten recent changes before seeing the model's ratings. Use the
 comparison to fix the guide, and to decide whether this card needs a larger
@@ -441,9 +447,12 @@ console errors.
 | A diagram looks right and is wrong | Medium | It draws only facts the card names, and its question is printed above it |
 | Model cost grows | Low | At most five small calls for a page and four gated drawings, each asked again only when its own inputs change |
 
-Reversibility: a revert undoes it. The cards are views over files and cached
-answers. Stage 2 adds fields to stored override records, which must stay
-optional so that an older build can still read them.
+Reversibility: it needs steps. Stage 1 adds a table, `plan_files`, and an older
+build refuses a database with a newer schema. Going back means stopping the
+daemon and restoring a copy of `switchboard.db`, with its `-wal` file, made
+before the first start of the new build. Everything else is a view over files
+and cached answers. Stage 2 adds fields to stored override records, which must
+stay optional so that an older build of the same schema can still read them.
 
 ## Out of scope
 
