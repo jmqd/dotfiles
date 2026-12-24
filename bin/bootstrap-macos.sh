@@ -50,7 +50,10 @@ install_determinate_nix() {
 	installer_path="$(mktemp "${TMPDIR:-/tmp}/determinate-nix-installer.XXXXXX")"
 
 	echo "Installing Determinate Nix..."
-	curl --proto '=https' --tlsv1.2 -sSf -L "$determinate_installer_url" -o "$installer_path"
+	if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sSf -L "$determinate_installer_url" -o "$installer_path"; then
+		rm -f "$installer_path"
+		return 1
+	fi
 	installer_hash="$(shasum -a 256 "$installer_path" | cut -d ' ' -f 1)"
 
 	cat <<EOF
@@ -69,7 +72,10 @@ EOF
 		exit 0
 	fi
 
-	sh "$installer_path" install --determinate
+	local status=0
+	sh "$installer_path" install --determinate || status=$?
+	rm -f "$installer_path"
+	return "$status"
 }
 
 load_nix_profile() {

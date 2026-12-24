@@ -99,6 +99,11 @@ if grep -Fxq "eval-cores" "$args_log"; then
 	printf 'did not expect eval-cores on upstream Nix\n' >&2
 	exit 1
 fi
+if grep -Fxq "accept-flake-config" "$args_log"; then
+	cat "$args_log" >&2
+	printf 'did not expect accept-flake-config by default\n' >&2
+	exit 1
+fi
 
 # 3. Non-jmq Darwin user selects macos-aarch64-bootstrap with --impure and
 #    passes --option eval-cores 0 on Determinate Nix.
@@ -180,7 +185,30 @@ if [[ $status -ne 73 ]] || ! grep -Fxq "${repo_root}#work-macos-aarch64" "$args_
 	exit 1
 fi
 
-# 6. Invalid automatic profile selection must stop before Home Manager runs.
+# 6. HM_ACCEPT_FLAKE_CONFIG=1 opts back in to accept-flake-config.
+: >"$args_log"
+set +e
+output="$(
+	PATH="$tmp_dir/bin:$PATH" \
+		HM_TEST_ARGS_LOG="$args_log" \
+		HOME="/Users/jmq" \
+		USER="jmq" \
+		HM_USER="" \
+		HM_BOOTSTRAP_USER="" \
+		HM_ACCEPT_FLAKE_CONFIG="1" \
+		bash "$repo_root/bin/hm-switch.sh" 2>&1
+)"
+status=$?
+set -e
+
+if [[ $status -ne 73 ]] || ! grep -Fxq "accept-flake-config" "$args_log"; then
+	printf '%s\n' "$output" >&2
+	cat "$args_log" >&2
+	printf 'expected HM_ACCEPT_FLAKE_CONFIG=1 to pass accept-flake-config\n' >&2
+	exit 1
+fi
+
+# 7. Invalid automatic profile selection must stop before Home Manager runs.
 export test_os=Linux
 for test_arch in x86_64 aarch64; do
 	export test_arch
