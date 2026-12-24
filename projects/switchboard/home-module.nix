@@ -110,11 +110,11 @@ let
 in
 {
   options.services.switchboard = {
-    enable = lib.mkEnableOption "the switchboard page of live omp sessions and their related objects";
+    enable = lib.mkEnableOption "the Switchboard daemon for live agent sessions and related objects";
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.callPackage ./default.nix { };
-      description = "The switchboard package.";
+      description = "The Switchboard package.";
     };
     enableDesktop = lib.mkOption {
       type = lib.types.bool;
@@ -125,46 +125,47 @@ in
       type = lib.types.package;
       default = cfg.package.desktop or (pkgs.callPackage ./desktop { switchboard = cfg.package; });
       defaultText = lib.literalExpression "config.services.switchboard.package.desktop";
-      description = "Dedicated desktop WebView wrapper package placed on PATH.";
+      description = "Desktop WebView wrapper package installed onto PATH.";
     };
     port = lib.mkOption {
       type = lib.types.port;
       default = 8788;
-      description = "Loopback port of http://switchboard.localhost.";
+      description = "Loopback port for http://switchboard.localhost.";
     };
     ompBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/omp";
-      description = "The omp executable, asked which sessions are open and run as the model.";
+      description = "Path to the omp executable used to check session leases and run model calls.";
     };
     agyBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/agy";
-      description = "The Antigravity CLI executable used for ACP sessions.";
+      description = "Path to the Antigravity CLI executable used for ACP sessions.";
     };
     geminiBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/gemini";
-      description = "The Gemini CLI executable used for ACP sessions.";
+      description = "Path to the Gemini CLI executable used for ACP sessions.";
     };
     claudeBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/claude";
-      description = "The Claude Code executable asked which sessions are open.";
+      description = "Path to the Claude Code executable used to list open sessions.";
     };
     claudeAcpBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/claude-code-acp";
       description = ''
-        The ACP adapter for Claude Code, run to resume, fork and start Claude
-        sessions from the page. This module does not install it; without it
-        those actions fail and Claude sessions are read only.
+        Path to the Claude Code ACP adapter used to start, resume, and fork
+        Claude sessions from the web UI. This module does not install the
+        adapter; without it, those actions fail and Claude sessions remain
+        read-only.
       '';
     };
     editorBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/emacsclient";
-      description = "Editor client invoked for local file jumps.";
+      description = "Editor command used to open local files.";
     };
     keymap = lib.mkOption {
       type = lib.types.enum [
@@ -173,8 +174,9 @@ in
       ];
       default = "hjkl";
       description = ''
-        Modal navigation preset. `hjkl` binds `i` to insert; `ijkl` binds
-        `i`/`j`/`k`/`l` to up/left/down/right and `I` (`Shift-I`) to insert.
+        Modal keyboard navigation preset. `hjkl` binds `i` to insert mode;
+        `ijkl` binds `i`/`j`/`k`/`l` to up, left, down, and right, and `I`
+        (`Shift-I`) to insert mode.
       '';
     };
     extraBindings = lib.mkOption {
@@ -217,7 +219,7 @@ in
               };
               steps = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
-                description = "Ordered list of transform step ids run sequentially.";
+                description = "Ordered list of transform step IDs run sequentially.";
               };
             };
           }
@@ -230,17 +232,18 @@ in
       type = lib.types.nullOr lib.types.str;
       default = "anthropic/claude-opus-5-6:low";
       description = ''
-        Model that names and summarizes sessions, picks main objects, and infers
-        Slack threads from pasted text. Null turns all model use off.
+        Model used to name and summarize sessions, pick primary objects, and
+        infer Slack threads from pasted text. Setting this to null disables
+        all model calls.
       '';
     };
     projectModel = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = "anthropic/claude-sonnet-5-6:low";
       description = ''
-        Model that compiles open sessions and pull requests into projects and
-        writes project dashboards. Null falls back to `model`. Not asked when
-        `model` is null.
+        Model used to group open sessions and pull requests into projects and
+        generate project dashboards. Defaults to `model` when null, and is
+        not used when `model` is null.
       '';
     };
     suggestModel = lib.mkOption {
@@ -248,10 +251,10 @@ in
       default = null;
       example = "anthropic/claude-haiku-5-5:off";
       description = ''
-        Model that suggests what to type into a box, such as what to review.
-        Someone is waiting on its answer. Null asks `model`. A smaller model
-        answers sooner, and more often with a reply that cannot be read, so
-        that nothing is suggested that time.
+        Optional model used for interactive suggestions, such as review-scope
+        prompts. Defaults to `model` when null. Smaller models respond faster
+        but fail JSON parsing more often, which omits suggestions for that
+        request.
       '';
     };
     orchestrator = {
@@ -264,8 +267,8 @@ in
         ];
         default = "omp";
         description = ''
-          Agent harness hosting Switchboard's dedicated orchestrator session
-          (`SPC \``). Switchboard exposes itself to this session over MCP
+          Agent harness that runs the Switchboard orchestrator session
+          (`SPC \``). Switchboard exposes its API to this session over MCP
           (`switchboard mcp`).
         '';
       };
@@ -275,15 +278,15 @@ in
         example = "anthropic/claude-opus-5-6:medium";
         description = ''
           Optional model override for the Switchboard orchestrator session.
-          Null uses the harness's configured default model.
+          When null, the session uses the harness default model.
         '';
       };
       cwd = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          Optional extra workspace directory added to the orchestrator session
-          via `--add-dir` alongside its private `$STATE_DIR/orchestrator` dir.
+          Optional extra workspace directory passed to the orchestrator session
+          with `--add-dir`, in addition to `$STATE_DIR/orchestrator`.
         '';
       };
     };
@@ -292,9 +295,9 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Look at open sessions' commits in the background and list the
-          sessions with work that waits to be read. This runs git and
-          trueflow in each session's working tree whenever its head moves.
+          Scan open session commits in the background and list sessions with
+          unreviewed work. This runs git and trueflow in each session's working
+          tree whenever HEAD changes.
         '';
       };
       models = lib.mkOption {
@@ -305,30 +308,28 @@ in
           "antigravity-cli/gemini-4-neon:medium"
         ];
         description = ''
-          Models that read a session's commits and pick the few decisions a
-          human should judge. Each reads alone, with tools that read and
-          none that write, and the first that answers merges what they
-          return. A reading is one model call for each of them and one more
-          to merge. An empty list turns readings off, as a null `model`
-          does.
+          Models used for leverage reviews of session commits. Each model
+          inspects the repository independently with read-only tools, and the
+          first model to finish merges their findings. Each review makes one
+          call per model plus one merge call. An empty list or a null `model`
+          disables leverage reviews.
         '';
       };
       auto = lib.mkOption {
         type = lib.types.bool;
         default = false;
         description = ''
-          Have the models read a session's own branch once the session has
-          been quiet for three minutes, without being asked, and at most
-          once in half an hour for one branch. Without it a reading is made
-          when the page asks for one.
+          Run leverage reviews automatically on a session's branch after three
+          minutes of inactivity, at most once every 30 minutes per branch.
+          When false, leverage reviews run only on demand.
         '';
       };
       brief = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          The brief every reader is given. Null takes the leverage-review
-          skill's, `~/.omp/agent/skills/leverage-review/brief.md`.
+          Path to the review brief passed to each review model. When null,
+          Switchboard uses `~/.omp/agent/skills/leverage-review/brief.md`.
         '';
       };
     };
@@ -336,22 +337,23 @@ in
       type = lib.types.str;
       default = "${profileBin}/gh";
       description = ''
-        The GitHub CLI, asked for titles and states. The profile's copy is the
-        one already signed in.
+        Path to the GitHub CLI executable used to fetch pull request and issue
+        metadata. Defaults to the profile binary, which uses the signed-in
+        credentials.
       '';
     };
     gitBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/git";
-      description = "The git executable, asked for each session's repository.";
+      description = "Path to the git executable used to inspect session repositories and worktrees.";
     };
     trueflowBin = lib.mkOption {
       type = lib.types.str;
       default = "${profileBin}/trueflow";
       description = ''
-        trueflow, asked which blocks of a session's commits have no approval
-        and given the verdicts. This module does not install it; without it
-        the Review tab says trueflow could not be run.
+        Path to the trueflow executable used to list unapproved code blocks and
+        record review verdicts. This module does not install trueflow; without
+        it, the Review tab reports that trueflow could not be run.
       '';
     };
   };
@@ -359,8 +361,7 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ] ++ lib.optional cfg.enableDesktop cfg.desktopPackage;
 
-    # omp loads this in every session. It connects interactive ones to the
-    # daemon, which is what lets the page type into them.
+    # omp loads this extension in every session to connect interactive sessions to the daemon.
     home.file.".omp/agent/extensions/switchboard".source = "${cfg.package}/share/switchboard/extension";
 
     launchd.agents.switchboard = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
@@ -380,7 +381,7 @@ in
     };
 
     systemd.user.services.switchboard = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-      Unit.Description = "switchboard session page";
+      Unit.Description = "Switchboard session daemon";
       Service = {
         ExecStart = "${pkgs.writeShellScript "switchboard-serve" "exec ${lib.escapeShellArgs command}"}";
         Environment = lib.mapAttrsToList (name: value: "${name}=${value}") environment;

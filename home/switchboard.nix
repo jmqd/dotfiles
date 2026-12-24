@@ -2,15 +2,14 @@
 {
   imports = [ ../projects/switchboard/home-module.nix ];
 
-  # A local Rust build, so it follows the switch for locally packaged CLIs.
+  # Local Rust build; follows the customCli package set toggle.
   services.switchboard = {
     enable = lib.mkDefault config.jmq.packageSets.customCli.enable;
     # `ijkl` directional navigation with `Shift-I` (`I`) entering insert mode.
     keymap = "ijkl";
-    # Who reads a session's commits for the decisions that need a human, as
-    # the leverage-review skill does. `SPC s l` on a session's review asks
-    # for a reading. `review.auto = true` would also have a session's own
-    # branch read once it goes quiet: each reading is a call to both.
+    # Models that run leverage reviews on a session's commits (`SPC s l`).
+    # Setting `review.auto = true` also triggers reviews automatically after
+    # idle periods, calling every listed model.
     review.models = [
       "anthropic/claude-opus-5-6:medium"
       "antigravity-cli/gemini-4-neon:medium"
