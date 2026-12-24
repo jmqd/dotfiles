@@ -290,9 +290,13 @@ impl World {
     }
 
     fn serve_with(&self, flags: &[&str]) -> Server {
+        self.serve_polling("3600", flags)
+    }
+
+    fn serve_polling(&self, seconds: &str, flags: &[&str]) -> Server {
         let mut child = self
             .command()
-            .args(["serve", "--port", "0", "--poll-seconds", "3600"])
+            .args(["serve", "--port", "0", "--poll-seconds", seconds])
             .args(flags)
             .stdout(Stdio::piped())
             .spawn()
@@ -10192,9 +10196,15 @@ impl World {
     fn repository(&self) -> Repository<'_> {
         let found = Command::new("which").arg("git").output().unwrap();
         let git = String::from_utf8(found.stdout).unwrap().trim().to_owned();
+        // Fails each command that the file `git-down` names.
         self.program(
             "git",
-            &format!("#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE\nexec '{git}' \"$@\"\n"),
+            &format!(
+                "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE\ndown=$(cat '{}' 2>/dev/null)\n\
+                 case \" $* \" in *\" ${{down:-nothing is down}} \"*) exit 128 ;; esac\n\
+                 exec '{git}' \"$@\"\n",
+                self.path("git-down").display()
+            ),
         );
         let repository = Repository {
             world: self,
@@ -10386,6 +10396,146 @@ fn a_quest_map_says_what_backs_each_tick() {
 }
 
 #[test]
+fn a_tick_that_a_merge_brought_in_belongs_to_the_commit_that_made_it() {
+    let world = World::new();
+    let repository = world.repository();
+    // Lines between the steps keep the two branches from conflicting.
+    let plan = |parser: &str, page: &str, design: &str| {
+        let apart = "  - one\n  - two\n  - three\n";
+
+        format!(
+            "# Widgets\n\n## Quest map\n\n- [{parser}] Build parser\n{apart}\
+             - [{page}] Draw page\n{apart}- [{design}] Agree on design\n{apart}- [ ] Ship\n"
+        )
+    };
+    repository.commit(&[("plans/widgets.md", &plan("/", "/", " "))]);
+    repository.git(&["switch", "--quiet", "-c", "side"]);
+    let page = repository.commit(&[
+        ("src/page.rs", "fn draw() {}\n"),
+        ("plans/widgets.md", &plan("/", "x", " ")),
+    ]);
+    let design = repository.commit(&[("plans/widgets.md", &plan("/", "x", "x"))]);
+    repository.git(&["switch", "--quiet", "main"]);
+    let parser = repository.commit(&[
+        ("src/parser.rs", "fn parse() {}\n"),
+        ("plans/widgets.md", &plan("x", "/", " ")),
+    ]);
+    repository.git(&["merge", "--quiet", "--no-edit", "side"]);
+    world.session("s1", "Widgets", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+
+    let check = |graph: &Value| {
+        let project = planned(graph, "widgets.md");
+
+        for (step, label, commit) in [
+            ("Build parser", "landed", &parser),
+            ("Draw page", "landed", &page),
+            ("Agree on design", "marked", &design),
+        ] {
+            let (found, why) = backing(project, step);
+            assert_eq!(found, label, "{step}: {why}");
+            assert!(why.contains(&commit[..8]), "{step}: {why}");
+        }
+    };
+    check(&world.dump());
+
+    // The same work merged the other way round reads the same.
+    repository.git(&["switch", "--quiet", "side"]);
+    repository.git(&["merge", "--quiet", "--no-edit", &parser]);
+    check(&world.dump());
+}
+
+#[test]
+fn a_tick_made_while_the_map_could_not_be_read_is_not_confirmed() {
+    let world = World::new();
+    let repository = world.repository();
+    let plan = |steps: &str| format!("# Widgets\n\n## Quest map\n\n{steps}");
+    repository.commit(&[(
+        "plans/widgets.md",
+        &plan("- [/] Agree on design\n- [ ] Build parser\n"),
+    )]);
+    let design = repository.commit(&[
+        ("src/design.rs", "// design\n"),
+        (
+            "plans/widgets.md",
+            &plan("- [x] Agree on design\n- [/] Build parser\n"),
+        ),
+    ]);
+    repository.commit(&[
+        ("src/other.rs", "// other\n"),
+        (
+            "plans/widgets.md",
+            &plan("- [x] Agree on design\n- [~] Build parser\n"),
+        ),
+    ]);
+    world.session("s1", "Widgets", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+
+    // The committed map cannot be read, so it does not say what is new.
+    let mended = plan("- [x] Agree on design\n- [x] Build parser\n- [ ] Ship\n");
+    repository.write("plans/widgets.md", &mended);
+    let graph = world.dump();
+    let project = planned(&graph, "widgets.md");
+    assert_eq!(backing(project, "Build parser").0, "unknown");
+
+    repository.commit(&[("plans/widgets.md", &mended)]);
+    let graph = world.dump();
+    let project = planned(&graph, "widgets.md");
+    assert_eq!(backing(project, "Build parser").0, "unknown");
+    // A step that was done on both sides of the gap is still traced.
+    let (label, why) = backing(project, "Agree on design");
+    assert_eq!(label, "landed");
+    assert!(why.contains(&design[..8]), "{why}");
+}
+
+#[test]
+fn a_git_failure_is_not_confirmed_and_is_asked_again() {
+    let world = World::new();
+    let repository = world.repository();
+    repository.commit(&[(
+        "plans/widgets.md",
+        "# Widgets\n\n## Quest map\n\n- [ ] Build parser\n",
+    )]);
+    let built = repository.commit(&[
+        ("src/parser.rs", "fn parse() {}\n"),
+        (
+            "plans/widgets.md",
+            "# Widgets\n\n## Quest map\n\n- [x] Build parser\n- [ ] Ship\n",
+        ),
+    ]);
+    repository.commit(&[(
+        "plans/widgets.md",
+        &format!(
+            "# Widgets\n\n## Quest map\n\n- [x] Build parser\n- [x] Name it (`{}`)\n- [ ] Ship\n",
+            &built[..8]
+        ),
+    )]);
+    world.session("s1", "Widgets", &[user("u1", "hi")]);
+    world.hold(&["s1"]);
+    let labels = |graph: &Value| {
+        let project = planned(graph, "widgets.md");
+        ["Build parser", "Name it"].map(|step| backing(project, step).0.to_owned())
+    };
+
+    for (down, expected) in [
+        ("log", ["unknown", "landed"]),
+        ("diff-tree", ["unknown", "landed"]),
+        ("merge-base", ["landed", "unknown"]),
+        ("--verify", ["landed", "unknown"]),
+    ] {
+        fs::write(world.path("git-down"), down).unwrap();
+        assert_eq!(labels(&world.dump()), expected, "{down} is down");
+    }
+
+    // Nothing in the repository changes when git comes back.
+    fs::write(world.path("git-down"), "log").unwrap();
+    let server = world.serve_polling("1", &[]);
+    assert_eq!(labels(&server.get("/api/graph")), ["unknown", "landed"]);
+    fs::write(world.path("git-down"), "").unwrap();
+    server.wait_for(|graph| labels(graph) == ["landed", "landed"]);
+}
+
+#[test]
 fn a_plan_keeps_its_project_through_renames_and_closed_sessions() {
     let world = World::new();
     let repository = world.repository();
@@ -10519,6 +10669,7 @@ fn a_quest_map_that_cannot_be_read_names_the_line() {
 #[test]
 fn a_private_plan_is_backed_by_pull_requests_alone() {
     let world = World::new();
+    world.repository();
     fs::create_dir_all(world.path("private")).unwrap();
     fs::write(
         world.path("private/upstream.md"),

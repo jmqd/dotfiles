@@ -18,6 +18,8 @@ const STDERR_BYTES: usize = 64 << 10;
 
 pub struct Output {
     pub success: bool,
+    /// None when a signal ended the program.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -94,6 +96,7 @@ pub async fn run<S: AsRef<OsStr>>(
 
     Ok(Output {
         success: raw.status.success(),
+        code: raw.status.code(),
         stdout: text(raw.stdout),
         stderr: text(raw.stderr),
     })

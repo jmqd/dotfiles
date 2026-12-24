@@ -33,6 +33,9 @@ use crate::worktree;
 const PLAN_BYTES: u64 = 512 * 1024;
 /// Plan files read in one directory.
 const DIR_PLANS: usize = 200;
+/// Branches a plan's history is read down, through the merges that joined
+/// them.
+const BRANCHES: usize = 16;
 /// More steps than this is a backlog, not a map.
 const MAX_STEPS: usize = 60;
 const GOAL_CHARS: usize = 400;
@@ -535,9 +538,11 @@ fn pair(newer: &[Step], older: &[Step]) -> Vec<Option<usize>> {
 }
 
 /// One commit's change to a plan file, with the whole file before and after.
+/// Before is as the commit's first parent has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Revision {
     commit: String,
+    parents: Vec<String>,
     /// The plan's path in this commit, as git printed it.
     path: String,
     before: String,
@@ -552,9 +557,16 @@ fn revisions(log: &str) -> Vec<Revision> {
     for record in log.split('\0').skip(1) {
         let mut lines = record.lines();
 
-        let Some(commit) = lines.next() else {
+        let mut names = lines.next().unwrap_or_default().split(' ');
+
+        let Some(commit) = names.next().filter(|commit| !commit.is_empty()) else {
             continue;
         };
+
+        let parents = names
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_owned)
+            .collect();
 
         let mut path = String::new();
 
@@ -602,6 +614,7 @@ fn revisions(log: &str) -> Vec<Revision> {
 
         out.push(Revision {
             commit: commit.to_owned(),
+            parents,
             path,
             before,
             after,
@@ -611,50 +624,52 @@ fn revisions(log: &str) -> Vec<Revision> {
     out
 }
 
-/// The steps of the newest revision, each done one with the position of the
-/// revision that ticked it: `None` when the history read does not reach back
-/// that far.
-fn ticks(history: &[Revision]) -> Vec<(Step, Option<usize>)> {
-    let Some(Ok(Some(newest))) = history.first().map(|revision| parse(&revision.after)) else {
-        return Vec::new();
+/// For each text in `wanted`, a done step of the newest revision, the
+/// position of the revision that ticked it and the step's text there. `None`
+/// when that cannot be told: the history read does not reach back that far,
+/// or the map could not be read at the time of the tick.
+fn ticked_at(history: &[Revision], wanted: &[&str]) -> Vec<Option<(usize, String)>> {
+    let mut found = vec![None; wanted.len()];
+
+    let Some(Ok(Some(mut current))) = history.first().map(|revision| parse(&revision.after)) else {
+        return found;
     };
 
-    let mut found: Vec<Option<usize>> = vec![None; newest.len()];
     // Where each step still being traced sits in `current`.
-    let mut traced: Vec<Option<usize>> = newest
+    let mut traced: Vec<Option<usize>> = wanted
         .iter()
-        .enumerate()
-        .map(|(index, step)| (step.mark == Mark::Done).then_some(index))
+        .map(|text| current.iter().position(|step| step.text == *text))
         .collect();
-    let mut current = newest.clone();
+    // Whether an unreadable map lies between `current` and the next one.
+    let mut gap = false;
 
     for (at, revision) in history.iter().enumerate() {
-        let older = match parse(&revision.before) {
-            Ok(older) => older.unwrap_or_default(),
-            // The map was broken for a while; go on to the revision before.
-            Err(_) => continue,
+        let Ok(older) = parse(&revision.before) else {
+            gap = true;
+            continue;
         };
+
+        let older = older.unwrap_or_default();
         let pairs = pair(&current, &older);
 
-        for (index, place) in traced.iter_mut().enumerate() {
+        for (place, found) in traced.iter_mut().zip(&mut found) {
             let Some(held) = *place else { continue };
-            let was = pairs[held].filter(|old| older[*old].mark == Mark::Done);
+            *place = pairs[held].filter(|old| older[*old].mark == Mark::Done);
 
-            if was.is_none() {
-                found[index] = Some(at);
+            if place.is_none() && !gap {
+                *found = Some((at, current[held].text.clone()));
             }
-
-            *place = was;
         }
 
         if traced.iter().all(Option::is_none) {
             break;
         }
 
+        gap = false;
         current = older;
     }
 
-    newest.into_iter().zip(found).collect()
+    found
 }
 
 /// A tick traced to the commit that made it.
@@ -671,11 +686,12 @@ enum GitWord {
     Ticked(Tick),
     /// The tick is in the file and not in the branch.
     Uncommitted,
-    /// Each commit the step names, and whether the branch holds it.
-    Commits(Vec<(String, bool)>),
+    /// Each commit the step names, and whether the branch holds it: `None`
+    /// when git failed.
+    Commits(Vec<(String, Option<bool>)>),
     /// The plan is outside a repository, or its repository has no commits.
     NoHistory,
-    /// Git failed, or the tick is older than the history that was read.
+    /// Git failed, or the commit that ticked the step cannot be told.
     Untraced,
 }
 
@@ -689,18 +705,44 @@ struct Place {
     repository: Option<String>,
 }
 
-async fn git_says(git: &Path, root: &Path, args: &[&str]) -> Option<String> {
+/// What a git command came to.
+enum GitReply {
+    /// It succeeded, and printed this.
+    Said(String),
+    /// Exit 1, which is how `merge-base --is-ancestor` and `rev-parse
+    /// --quiet` say no.
+    No,
+    /// It stopped with another error.
+    Refused,
+    /// It did not start, or was killed.
+    Silent,
+}
+
+async fn git_says(git: &Path, root: &Path, args: &[&str]) -> GitReply {
     let mut command: Vec<&OsStr> = vec![OsStr::new("-C"), root.as_os_str()];
     command.extend(args.iter().map(OsStr::new));
 
-    run(git, &command, None, None, GIT_LIMIT)
-        .await
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| output.stdout)
+    match run(git, &command, None, None, GIT_LIMIT).await {
+        Ok(output) => match output.code {
+            Some(0) => GitReply::Said(output.stdout),
+            Some(1) => GitReply::No,
+            Some(_) => GitReply::Refused,
+            None => GitReply::Silent,
+        },
+        Err(_) => GitReply::Silent,
+    }
 }
 
-async fn locate(git: &Path, cache: &mut worktree::Cache, dir: &Path) -> Option<Place> {
+/// What git says of a directory.
+#[derive(Clone)]
+enum Located {
+    Inside(Place),
+    /// It is in no repository, or in one without commits.
+    Outside,
+    Unknown,
+}
+
+async fn locate(git: &Path, cache: &mut worktree::Cache, dir: &Path) -> Located {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -708,15 +750,23 @@ async fn locate(git: &Path, cache: &mut worktree::Cache, dir: &Path) -> Option<P
         "--git-common-dir",
         "HEAD",
     ];
-    let said = git_says(git, dir, &args).await?;
+    let said = match git_says(git, dir, &args).await {
+        GitReply::Said(said) => said,
+        GitReply::No | GitReply::Refused => return Located::Outside,
+        GitReply::Silent => return Located::Unknown,
+    };
     let mut lines = said.lines();
-    let (root, common, head) = (lines.next()?, lines.next()?, lines.next()?);
+
+    let (Some(root), Some(common), Some(head)) = (lines.next(), lines.next(), lines.next()) else {
+        return Located::Unknown;
+    };
+
     let repository = cache
         .probe(git, root, false)
         .await
         .and_then(|found| found.repository);
 
-    Some(Place {
+    Located::Inside(Place {
         root: PathBuf::from(root),
         common: PathBuf::from(common),
         head: head.to_owned(),
@@ -724,9 +774,13 @@ async fn locate(git: &Path, cache: &mut worktree::Cache, dir: &Path) -> Option<P
     })
 }
 
-/// Every commit that changed the plan at `rel`, newest first, with the whole
-/// file as context. `None` when git failed.
-async fn plan_log(git: &Path, root: &Path, rel: &str) -> Option<Vec<Revision>> {
+/// Every commit on the first-parent line of `from` that changed the plan at
+/// `rel`, newest first, with the whole file as context. `None` when git
+/// failed.
+///
+/// Without `--first-parent` git leaves merges out and mixes the lines they
+/// join, so one revision would not be the one before the next.
+async fn plan_log(git: &Path, root: &Path, from: &str, rel: &str) -> Option<Vec<Revision>> {
     let args = [
         OsStr::new("-C"),
         root.as_os_str(),
@@ -735,6 +789,8 @@ async fn plan_log(git: &Path, root: &Path, rel: &str) -> Option<Vec<Revision>> {
         OsStr::new("core.quotePath=false"),
         OsStr::new("log"),
         OsStr::new("--follow"),
+        OsStr::new("--first-parent"),
+        OsStr::new("--diff-merges=first-parent"),
         OsStr::new("--no-color"),
         OsStr::new("--no-show-signature"),
         OsStr::new("--no-ext-diff"),
@@ -742,8 +798,9 @@ async fn plan_log(git: &Path, root: &Path, rel: &str) -> Option<Vec<Revision>> {
         OsStr::new("--src-prefix=a/"),
         OsStr::new("--dst-prefix=b/"),
         OsStr::new("--unified=1000000"),
-        OsStr::new("--format=%x00%H"),
+        OsStr::new("--format=%x00%H %P"),
         OsStr::new("--patch"),
+        OsStr::new(from),
         OsStr::new("--"),
         OsStr::new(rel),
     ];
@@ -766,61 +823,173 @@ async fn plan_log(git: &Path, root: &Path, rel: &str) -> Option<Vec<Revision>> {
 struct History {
     /// The last commit that changed the plan.
     touched: String,
-    /// `None` when git failed. A done step without a tick was ticked before
-    /// the history that was read.
+    /// `None` when the committed map cannot be read. A done step without a
+    /// tick has one that cannot be told.
     steps: Option<Vec<(Step, Option<Tick>)>>,
 }
 
-async fn trace(git: &Path, root: &Path, rel: &str, touched: String) -> History {
-    let Some(history) = plan_log(git, root, rel).await else {
-        return History {
-            touched,
+/// Whether `revision` changed files other than the plan; `None` when git
+/// failed. A merge changed what it brought to its first parent.
+async fn with_work(git: &Path, root: &Path, revision: &Revision) -> Option<bool> {
+    let mut args = vec![
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "--find-renames",
+        "-r",
+        "-z",
+    ];
+
+    match revision.parents.first() {
+        Some(parent) => args.push(parent),
+        None => args.push("--root"),
+    }
+
+    args.push(&revision.commit);
+
+    match git_says(git, root, &args).await {
+        GitReply::Said(changed) => Some(
+            changed
+                .split('\0')
+                .any(|name| !name.is_empty() && name != revision.path),
+        ),
+        GitReply::No | GitReply::Refused | GitReply::Silent => None,
+    }
+}
+
+/// Finds the commit that ticked each done step of the plan at `rel`, as
+/// `touched` has it. `None` when git failed, so that it is asked again.
+///
+/// A tick that a merge brought in belongs to the commit that made it, so the
+/// branch that was merged is read too.
+async fn trace(git: &Path, root: &Path, rel: &str, touched: &str) -> Option<History> {
+    /// Steps, by position in the newest map, to trace down one branch.
+    struct Branch {
+        from: String,
+        path: String,
+        wanted: Vec<(usize, String)>,
+    }
+
+    let mut log = plan_log(git, root, touched, rel).await?;
+
+    let Some(Ok(newest)) = log.first().map(|revision| parse(&revision.after)) else {
+        return Some(History {
+            touched: touched.to_owned(),
             steps: None,
-        };
+        });
     };
 
-    let traced = ticks(&history);
-    let mut work: HashMap<usize, bool> = HashMap::new();
+    let mut steps: Vec<(Step, Option<Tick>)> = newest
+        .unwrap_or_default()
+        .into_iter()
+        .map(|step| (step, None))
+        .collect();
+    let mut branch = Branch {
+        from: touched.to_owned(),
+        path: rel.to_owned(),
+        wanted: steps
+            .iter()
+            .enumerate()
+            .filter(|(_, (step, _))| step.mark == Mark::Done)
+            .map(|(index, (step, _))| (index, step.text.clone()))
+            .collect(),
+    };
+    let mut branches: Vec<Branch> = Vec::new();
 
-    for at in traced.iter().filter_map(|(_, at)| *at) {
-        if work.contains_key(&at) {
-            continue;
+    for read in 1..=BRANCHES {
+        let history = std::mem::take(&mut log);
+        let texts: Vec<&str> = branch
+            .wanted
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let mut by_revision: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+
+        for ((index, _), found) in branch.wanted.iter().zip(ticked_at(&history, &texts)) {
+            if let Some((at, text)) = found {
+                by_revision.entry(at).or_default().push((*index, text));
+            }
         }
 
-        let revision = &history[at];
-        let args = [
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "--name-only",
-            "--find-renames",
-            "-r",
-            "-z",
-            &revision.commit,
-        ];
-        let changed = git_says(git, root, &args).await.unwrap_or_default();
-        let others = changed
-            .split('\0')
-            .any(|name| !name.is_empty() && name != revision.path);
-        work.insert(at, others);
+        for (at, mut ticked) in by_revision {
+            let revision = &history[at];
+
+            for parent in revision.parents.iter().skip(1) {
+                let object = format!("{parent}:{}", revision.path);
+                let theirs = match git_says(git, root, &["cat-file", "blob", &object]).await {
+                    GitReply::Said(text) => parse(&text),
+                    GitReply::No | GitReply::Refused | GitReply::Silent => {
+                        let args = ["rev-parse", "--verify", "--quiet", &object];
+
+                        match git_says(git, root, &args).await {
+                            // That branch has no such file.
+                            GitReply::No => continue,
+                            GitReply::Said(_) | GitReply::Refused | GitReply::Silent => {
+                                return None;
+                            }
+                        }
+                    }
+                };
+
+                let (Ok(Some(merged)), Ok(theirs)) = (parse(&revision.after), theirs) else {
+                    // The tick may be on that branch, where it cannot be read.
+                    ticked.clear();
+                    break;
+                };
+
+                let theirs = theirs.unwrap_or_default();
+                let pairs = pair(&merged, &theirs);
+                let mut wanted = Vec::new();
+                ticked.retain(|(index, text)| {
+                    let was = merged
+                        .iter()
+                        .position(|step| step.text == *text)
+                        .and_then(|place| pairs[place])
+                        .map(|old| &theirs[old])
+                        .filter(|step| step.mark == Mark::Done);
+
+                    if let Some(step) = was {
+                        wanted.push((*index, step.text.clone()));
+                    }
+
+                    was.is_none()
+                });
+
+                if !wanted.is_empty() {
+                    branches.push(Branch {
+                        from: parent.clone(),
+                        path: revision.path.clone(),
+                        wanted,
+                    });
+                }
+            }
+
+            if ticked.is_empty() {
+                continue;
+            }
+
+            let tick = Tick {
+                commit: revision.commit.clone(),
+                with_work: with_work(git, root, revision).await?,
+            };
+
+            for (index, _) in ticked {
+                steps[index].1 = Some(tick.clone());
+            }
+        }
+
+        let Some(next) = branches.pop().filter(|_| read < BRANCHES) else {
+            break;
+        };
+
+        log = plan_log(git, root, &next.from, &next.path).await?;
+        branch = next;
     }
 
-    let steps = traced
-        .into_iter()
-        .map(|(step, at)| {
-            let tick = at.map(|at| Tick {
-                commit: history[at].commit.clone(),
-                with_work: work[&at],
-            });
-
-            (step, tick)
-        })
-        .collect();
-
-    History {
-        touched,
+    Some(History {
+        touched: touched.to_owned(),
         steps: Some(steps),
-    }
+    })
 }
 
 /// A plan file as last read, by when and how long it was.
@@ -838,6 +1007,9 @@ struct Consulted {
     doc: Arc<Doc>,
     history: Option<Arc<History>>,
     words: Vec<Option<GitWord>>,
+    /// Whether git answered everything it was asked. If not, it is asked
+    /// again at the next refresh.
+    settled: bool,
 }
 
 /// A plan file with a quest map.
@@ -889,6 +1061,8 @@ pub struct Shelf {
     home: PathBuf,
     remembered: BTreeSet<PathBuf>,
     readings: HashMap<PathBuf, Reading>,
+    /// By directory: where git last said it is.
+    places: HashMap<PathBuf, Located>,
     consulted: HashMap<PathBuf, Consulted>,
     plans: Vec<Plan>,
 }
@@ -1013,8 +1187,8 @@ impl Shelf {
             return Changes::default();
         };
 
-        let mut places: HashMap<PathBuf, Option<Place>> = HashMap::new();
-        let mut copies: BTreeMap<String, Vec<(Plan, Option<Place>)>> = BTreeMap::new();
+        let mut places: HashMap<PathBuf, Located> = HashMap::new();
+        let mut copies: BTreeMap<String, Vec<(Plan, Located)>> = BTreeMap::new();
 
         for path in paths {
             let (Some(reading), Some(parent)) = (readings.get(&path), path.parent()) else {
@@ -1026,14 +1200,23 @@ impl Shelf {
             };
 
             if !places.contains_key(parent) {
-                let place = locate(git, cache, parent).await;
-                places.insert(parent.to_owned(), place);
+                let located = match locate(git, cache, parent).await {
+                    // A plan keeps its identity while git does not answer.
+                    Located::Unknown => self.places.remove(parent).unwrap_or(Located::Unknown),
+                    located => located,
+                };
+                places.insert(parent.to_owned(), located);
             }
 
-            let place = places[parent]
-                .clone()
-                .filter(|place| path.starts_with(&place.root));
-            let identity = match &place {
+            let located = match &places[parent] {
+                Located::Inside(place) if !path.starts_with(&place.root) => Located::Outside,
+                located => located.clone(),
+            };
+            let place = match &located {
+                Located::Inside(place) => Some(place),
+                Located::Outside | Located::Unknown => None,
+            };
+            let identity = match place {
                 Some(place) => {
                     let rel = path.strip_prefix(&place.root).unwrap_or(&path);
                     let base = match &place.repository {
@@ -1046,7 +1229,7 @@ impl Shelf {
                 None => path.display().to_string(),
             };
             let id = format!("plan-{}", hex(&Sha256::digest(identity.as_bytes())[..6]));
-            let repository = place.as_ref().and_then(|place| place.repository.clone());
+            let repository = place.and_then(|place| place.repository.clone());
             let named = doc
                 .map
                 .iter()
@@ -1055,7 +1238,7 @@ impl Shelf {
                 .collect();
             let plan = Plan {
                 id: id.clone(),
-                root: place.as_ref().map(|place| place.root.clone()),
+                root: place.map(|place| place.root.clone()),
                 repository,
                 modified: reading.modified,
                 doc,
@@ -1064,10 +1247,11 @@ impl Shelf {
                 writers: writers.remove(&path).unwrap_or_default(),
                 path,
             };
-            copies.entry(id).or_default().push((plan, place));
+            copies.entry(id).or_default().push((plan, located));
         }
 
         self.readings = readings;
+        self.places = places;
         let mut plans = Vec::new();
         let mut consulted = HashMap::new();
 
@@ -1083,29 +1267,28 @@ impl Shelf {
                 ))
             });
 
-            let Some((mut plan, place)) = best else {
+            let Some((mut plan, located)) = best else {
                 continue;
             };
 
-            let answer = match &place {
-                Some(place) => {
-                    Some(consult(git, place, &plan, self.consulted.remove(&plan.path)).await)
-                }
-                None => None,
-            };
-            plan.words = match &answer {
-                Some(answer) => answer.words.clone(),
-                None => plan
-                    .steps()
+            let every_tick = |word: GitWord| -> Vec<Option<GitWord>> {
+                plan.steps()
                     .iter()
-                    .map(|step| (step.mark == Mark::Done).then_some(GitWord::NoHistory))
-                    .collect(),
+                    .map(|step| (step.mark == Mark::Done).then(|| word.clone()))
+                    .collect()
             };
-
-            if let Some(answer) = answer {
-                consulted.insert(plan.path.clone(), answer);
-            }
-
+            let words = match &located {
+                Located::Inside(place) => {
+                    let held = self.consulted.remove(&plan.path);
+                    let answer = consult(git, place, &plan, held).await;
+                    let words = answer.words.clone();
+                    consulted.insert(plan.path.clone(), answer);
+                    words
+                }
+                Located::Outside => every_tick(GitWord::NoHistory),
+                Located::Unknown => every_tick(GitWord::Untraced),
+            };
+            plan.words = words;
             plans.push(plan);
         }
 
@@ -1223,39 +1406,50 @@ impl Shelf {
 /// rests on has changed.
 async fn consult(git: &Path, place: &Place, plan: &Plan, held: Option<Consulted>) -> Consulted {
     if let Some(held) = &held
+        && held.settled
         && held.head == place.head
         && Arc::ptr_eq(&held.doc, &plan.doc)
     {
         return held.clone();
     }
 
+    let mut settled = true;
+
     let rel = plan
         .path
         .strip_prefix(&place.root)
         .ok()
         .and_then(Path::to_str);
-    let touched = match rel {
-        Some(rel) => git_says(git, &place.root, &["log", "-1", "--format=%H", "--", rel])
-            .await
-            .map(|said| said.trim().to_owned())
-            .filter(|commit| !commit.is_empty()),
+    // `None` when git failed, and `Some(None)` when the plan is not committed.
+    let history: Option<Option<Arc<History>>> = match rel {
+        Some(rel) => {
+            let args = ["log", "-1", "--first-parent", "--format=%H", "--", rel];
+
+            match git_says(git, &place.root, &args).await {
+                GitReply::Said(said) if said.trim().is_empty() => Some(None),
+                GitReply::Said(said) => {
+                    let touched = said.trim();
+                    let kept = held
+                        .and_then(|held| held.history)
+                        .filter(|history| history.touched == touched);
+
+                    match kept {
+                        Some(history) => Some(Some(history)),
+                        None => trace(git, &place.root, rel, touched)
+                            .await
+                            .map(|history| Some(Arc::new(history))),
+                    }
+                }
+                GitReply::No | GitReply::Refused | GitReply::Silent => None,
+            }
+        }
+        // The path is not UTF-8.
         None => None,
     };
-    let history = match (rel, touched) {
-        (Some(rel), Some(touched)) => {
-            let kept = held
-                .and_then(|held| held.history)
-                .filter(|history| history.touched == touched);
-
-            Some(match kept {
-                Some(history) => history,
-                None => Arc::new(trace(git, &place.root, rel, touched).await),
-            })
-        }
-        _ => None,
-    };
+    settled &= history.is_some();
     let committed: Vec<Step> = history
         .iter()
+        .flatten()
         .filter_map(|history| history.steps.as_ref())
         .flatten()
         .map(|(step, _)| step.clone())
@@ -1273,8 +1467,8 @@ async fn consult(git: &Path, place: &Place, plan: &Plan, held: Option<Consulted>
             let mut held = Vec::with_capacity(named.commits.len());
 
             for commit in &named.commits {
-                let args = ["merge-base", "--is-ancestor", commit, "HEAD"];
-                let on_branch = git_says(git, &place.root, &args).await.is_some();
+                let on_branch = holds(git, &place.root, commit).await;
+                settled &= on_branch.is_some();
                 held.push((commit.clone(), on_branch));
             }
 
@@ -1283,8 +1477,9 @@ async fn consult(git: &Path, place: &Place, plan: &Plan, held: Option<Consulted>
         }
 
         let word = match &history {
-            None => GitWord::Uncommitted,
-            Some(history) => match &history.steps {
+            None => GitWord::Untraced,
+            Some(None) => GitWord::Uncommitted,
+            Some(Some(history)) => match &history.steps {
                 None => GitWord::Untraced,
                 Some(steps) => match paired.map(|index| &steps[index]) {
                     Some((step, tick)) if step.mark == Mark::Done => {
@@ -1300,8 +1495,27 @@ async fn consult(git: &Path, place: &Place, plan: &Plan, held: Option<Consulted>
     Consulted {
         head: place.head.clone(),
         doc: Arc::clone(&plan.doc),
-        history,
+        history: history.flatten(),
         words,
+        settled,
+    }
+}
+
+/// Whether the branch at `root` holds the commit that `name` starts; `None`
+/// when git failed, or the name fits several commits.
+async fn holds(git: &Path, root: &Path, name: &str) -> Option<bool> {
+    let object = format!("{name}^{{commit}}");
+
+    match git_says(git, root, &["rev-parse", "--verify", "--quiet", &object]).await {
+        GitReply::Said(_) => {}
+        GitReply::No => return Some(false),
+        GitReply::Refused | GitReply::Silent => return None,
+    }
+
+    match git_says(git, root, &["merge-base", "--is-ancestor", name, "HEAD"]).await {
+        GitReply::Said(_) => Some(true),
+        GitReply::No => Some(false),
+        GitReply::Refused | GitReply::Silent => None,
     }
 }
 
@@ -1350,13 +1564,18 @@ impl Backing {
 
         if let GitWord::Commits(commits) = word {
             for (commit, held) in commits {
-                proofs.push(if *held {
-                    Backing::of(BackingLabel::Landed, format!("{commit} is in this branch"))
-                } else {
-                    Backing::of(
+                proofs.push(match held {
+                    Some(true) => {
+                        Backing::of(BackingLabel::Landed, format!("{commit} is in this branch"))
+                    }
+                    Some(false) => Backing::of(
                         BackingLabel::Broken,
                         format!("{commit} is not in this branch"),
-                    )
+                    ),
+                    None => Backing::of(
+                        BackingLabel::Unknown,
+                        format!("Git could not say whether {commit} is in this branch"),
+                    ),
                 });
             }
         } else if !named.commits.is_empty() {
