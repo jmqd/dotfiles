@@ -2500,8 +2500,8 @@ fn the_model_says_which_linked_objects_a_session_is_about() {
     for offered in [
         "o1 | pull request acme/widgets#12 | created by the session",
         "o2 | pull request acme/widgets#7 | pasted by the user",
-        "o3 | pull request acme/widgets#3 | looked at by the session",
-        "o4 | pull request acme/widgets#4 | looked at by the session",
+        "o3 | pull request acme/widgets#3 | viewed by the session",
+        "o4 | pull request acme/widgets#4 | viewed by the session",
     ] {
         assert!(log.contains(offered), "{offered} is not in:\n{log}");
     }
@@ -2697,7 +2697,7 @@ fn an_object_a_session_keeps_naming_can_be_what_it_is_about() {
     // the session does not work in, however often it is named.
     let log = fs::read_to_string(world.path("model.log")).unwrap();
     let offered = "o2 | pull request #21 Enforce foreign keys (open) | \
-                   mentioned in the session's output, 3 times";
+                   mentioned in session output, 3 times";
     assert!(log.contains(offered), "{log}");
     assert!(!log.contains("widgets#22"), "{log}");
     assert!(!log.contains("other/place#9"), "{log}");
@@ -5687,7 +5687,7 @@ fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session
             json!({"type": "command", "requestId": command["requestId"], "session": "s1",
             "action": "prompt", "promptId": "note-1",
             "text": format!(
-                "Review feedback from trueflow, by way of Switchboard.\n\n\
+                "Review feedback from trueflow via Switchboard.\n\n\
                  `src/lib.rs`, lines 11-14 (function), as of commit {}\n\
                  Verdict: rejected\n\n- name it\n- test it",
                 &HEAD[..12]
@@ -5722,9 +5722,9 @@ fn a_verdict_is_recorded_through_trueflow_and_a_rejection_is_sent_to_the_session
         assert_eq!(
             command["text"],
             format!(
-                "Review feedback from trueflow, by way of Switchboard.\n\n\
-                 `src/lib.rs`, line 11 (function) before commit {}, which removes them\n\
-                 Verdict on the removal: comment\n\nwhy drop it?",
+                "Review feedback from trueflow via Switchboard.\n\n\
+                 `src/lib.rs`, line 11 (function), removed in commit {}\n\
+                 Verdict on removal: comment\n\nwhy drop it?",
                 &HEAD[..12]
             )
         );
@@ -6796,12 +6796,13 @@ fn a_reviewer_s_words_are_read_as_a_plan_and_the_review_follows_the_plan() {
     let asked = fs::read_to_string(world.path("model.log")).unwrap();
     assert!(asked.contains("Task: review-plan\n"), "{asked}");
     assert!(
-        asked.contains("Reviewer's words\njust the functions in lib\n"),
+        asked.contains("Reviewer request\njust the functions in lib\n"),
         "{asked}"
     );
     assert!(
-        asked
-            .contains("- src/lib.rs (+10 -2; this session's)\n- README.md (+3 -0; no session's)\n"),
+        asked.contains(
+            "- src/lib.rs (+10 -2; this session)\n- README.md (+3 -0; no recorded session)\n"
+        ),
         "{asked}"
     );
 
@@ -6954,7 +6955,7 @@ fn suggestions_come_with_plans_the_working_tree_can_follow_and_are_asked_for_onc
     assert_eq!(world.asked("review-suggestions"), 1);
     let asked = fs::read_to_string(world.path("model.log")).unwrap();
     assert!(
-        asked.contains("- src/lib.rs (+10 -2; no session's)\n"),
+        asked.contains("- src/lib.rs (+10 -2; no recorded session)\n"),
         "{asked}"
     );
     git_counts(&world, &[(11, 2, "src/lib.rs")]);
@@ -7850,7 +7851,7 @@ fn a_reading_is_made_by_every_model_alone_and_merged_by_the_first() {
     for part in [
         "THE BRIEF: flag what things rest on.",
         &format!(
-            "The change: the commits after {} up to {}.",
+            "Change: commits after {} through {}.",
             &FORK[..12],
             &HEAD[..12]
         ),
@@ -7934,11 +7935,14 @@ fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
     let reading = read(false);
     assert_eq!(
         reading["record"]["outcome"],
-        json!({"state": "failed", "why": "no reader answered"})
+        json!({"state": "failed", "why": "no reader returned a valid review"})
     );
     assert_eq!(
         states(&reading),
-        [quota.clone(), json!(["failed", "it gave no answer"])]
+        [
+            quota.clone(),
+            json!(["failed", "reader returned an empty reply"])
+        ]
     );
     assert_eq!(world.asked("leverage-merge"), 0);
     // The queue shows that it failed, and the inbox item says only what
@@ -7952,7 +7956,7 @@ fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
     let reading = read(true);
     assert_eq!(
         reading["record"]["outcome"],
-        json!({"state": "failed", "why": "the editor's reply was not a report"})
+        json!({"state": "failed", "why": "merge reply did not match the report schema"})
     );
 
     // One reader failed: the report rests on the other, which also edits,
@@ -7990,8 +7994,8 @@ fn a_reading_stands_on_the_readers_that_answered_and_says_what_failed() {
     assert_eq!(stood["record"]["answers"]["1"]["verdict"], "approved");
     assert_eq!(
         stood["record"]["again"]["why"],
-        "no reader answered (first: RESOURCE_EXHAUSTED (code 429): no capacity; \
-         second: it gave no answer)"
+        "no reader returned a valid review (first: RESOURCE_EXHAUSTED (code 429): no capacity; \
+         second: reader returned an empty reply)"
     );
 }
 
@@ -8089,7 +8093,7 @@ fn an_answer_to_a_flag_is_kept_and_a_rejection_is_sent_to_the_session() {
                 &json!("prompt"),
                 &json!("note-1"),
                 &json!(format!(
-                    "Review feedback on a design decision, by way of Switchboard.\n\n\
+                    "Review feedback on a design decision via Switchboard.\n\n\
                      Token ids are array positions\n\
                      `src/lib.rs`, line 41 (Token), as of commit {}\n\
                      Decided: A token is named by its position.\n\
@@ -8141,10 +8145,10 @@ fn an_answer_to_a_flag_is_kept_and_a_rejection_is_sent_to_the_session() {
     });
     let merge = world.prompt("leverage-merge", "first");
     for part in [
-        "# Flags the human has answered",
+        "# Previously answered flags",
         "- Token ids are array positions: A token is named by its position. \
-         The human said: change it: Use a stable id.",
-        "- The parser owns the cache: The parser writes the cache. The human said: it stands",
+         Verdict: change requested: Use a stable id.",
+        "- The parser owns the cache: The parser writes the cache. Verdict: approved",
     ] {
         assert!(merge.contains(part), "{part:?} in {merge}");
     }

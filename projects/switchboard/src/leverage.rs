@@ -289,9 +289,9 @@ impl Outcome {
     pub fn why_not(&self) -> Option<String> {
         match self {
             Outcome::Ready { .. } => None,
-            Outcome::Empty => Some("the change holds nothing a model could read".to_owned()),
+            Outcome::Empty => Some("these commits contain no readable changes".to_owned()),
             Outcome::TooLarge { bytes, limit } => Some(format!(
-                "the change is {bytes} bytes, more than the {limit} a reader is given whole"
+                "change size is {bytes} bytes, exceeding the {limit}-byte limit"
             )),
             Outcome::Failed { why } => Some(why.clone()),
         }
@@ -368,7 +368,7 @@ impl Flag {
             (None, None) => format!("As of commit {commit}"),
         };
         Some(format!(
-            "Review feedback on a design decision, by way of Switchboard.\n\n\
+            "Review feedback on a design decision via Switchboard.\n\n\
              {}\n{place}\nDecided: {}\nInstead: {}\n{verdict}\n\n{note}",
             self.title, self.decided, self.instead
         ))
@@ -439,13 +439,13 @@ async fn change(bin: &Path, subject: &ReviewTarget) -> Result<Change, Outcome> {
             base.as_str().to_owned(),
             format!("{}..{head}", base.as_str()),
             format!(
-                "The change: the commits after {} up to {}",
+                "Change: commits after {} through {}",
                 short(base.as_str()),
                 short(head)
             ),
         ),
-        // Compared with a tree that holds nothing, a commit's diff is all
-        // it holds.
+        // Compared with an empty tree, a commit's diff lists all files it
+        // contains.
         None => (
             git(bin, worktree, &["hash-object", "-t", "tree", "/dev/null"])
                 .await
@@ -454,7 +454,7 @@ async fn change(bin: &Path, subject: &ReviewTarget) -> Result<Change, Outcome> {
                 .to_owned(),
             head.to_owned(),
             format!(
-                "The change: all that commit {} holds, in a repository that is new",
+                "Change: all files in commit {} (new repository)",
                 short(head)
             ),
         ),
@@ -506,10 +506,10 @@ async fn change(bin: &Path, subject: &ReviewTarget) -> Result<Change, Outcome> {
 fn reader_prompt(brief: &str, change: &Change) -> String {
     format!(
         "Task: leverage-read\n\n{}\n\n## Under review\n\n\
-         You are in the repository under review, with tools that read and search it.\n\
-         Read around the change before judging it: callers, stored data, neighbouring\n\
-         modules. Cite only lines you have read.\n\n\
-         {}\n\nIts commits, newest first:\n{}\n\n{}",
+         You are in the repository under review with read-only search and file tools.\n\
+         Inspect callers, stored data, and neighboring modules before judging the change.\n\
+         Cite only lines you have read. Write in clear, declarative plain English.\n\n\
+         {}\n\nCommits, newest first:\n{}\n\n{}",
         brief.trim(),
         change.about,
         change.commits,
@@ -538,62 +538,64 @@ fn answered(reply: &str) -> ReaderReply {
     let first = reply.lines().map(str::trim).find(|line| !line.is_empty());
 
     ReaderReply::Failed {
-        why: first.map_or_else(|| "it gave no answer".to_owned(), |line| clip(line, 200)),
+        why: first.map_or_else(
+            || "reader returned an empty reply".to_owned(),
+            |line| clip(line, 200),
+        ),
     }
 }
 
 const EDITOR_RULES: &str = "\
-You edit a review queue for a human. Each reader below is a model that read the \
-same change alone, following the brief, and returned a map of the code and a \
-queue of flagged decisions. Merge what they returned into one report. You are \
-the editor, not another reader: add no flag of your own and state nothing that \
-no reader stated. You cannot read the code, so judge by what the readers quote \
-and cite.
+You merge independent code review reports into one queue for a human reviewer. \
+Each reader below reviewed the same change using the brief and returned a code \
+map and a list of flagged decisions. Merge their reports without adding new \
+flags or stating facts no reader reported. You cannot read the repository \
+directly, so rely on what the readers quote and cite.
 
 Rules:
-- Two flags are one when they are about the same decision, whatever their \
-wording. Merge them, keep the sharper wording, and name every reader that \
-raised it.
-- Keep a flag several readers raised. Keep a flag one reader raised only when, \
-as that reader states it, it passes the brief's test: it names what rests on \
-the decision and names the alternative.
-- Drop a flag that could be fixed in place without a caller noticing, that \
-names no alternative, or that repeats another.
-- Order the flags by leverage: the costliest to get wrong and the hardest to \
-change later first. Keep at most 7. None is a valid result.
-- Join the stories into one, bottom layer first, one line per layer.
-- Join the call lists into one, of the at most 24 calls that carry the design.
-- Join the names and shapes into one list of at most 24: what others will use, \
-each with its fields or parameters, and the doubt a reader had of it, if any.";
+- Merge flags that address the same decision, regardless of wording. Keep the \
+clearest phrasing and list every reader that raised it.
+- Keep any flag raised by multiple readers. Keep a flag raised by one reader \
+only if it passes the brief's test: it names what depends on the decision and \
+states a concrete alternative.
+- Drop any flag that can be changed locally without callers noticing, that \
+offers no alternative, or that duplicates another flag.
+- Order flags by impact, placing decisions that are costliest to get wrong or \
+hardest to reverse first. Keep at most 7 flags. An empty list is valid.
+- Merge the architecture stories into one bottom-up list, one line per layer.
+- Merge the call lists into at most 24 key calls that explain the design.
+- Merge the public names and shapes into at most 24 items, each with its \
+fields or parameters and any reader doubts.
+- Write every field in clear, declarative plain English.";
 
 const EDITOR_FORMAT: &str = r#"Reply with one JSON object and nothing else:
-{"story": ["<a layer, bottom first>"],
+{"story": ["<layer description, bottom first>"],
  "calls": [{"from": "<caller>", "to": "<callee>"}],
- "names": [{"name": "<type, function, module, key or command>", "shape": "<its fields or parameters>", "path": "<its file, from the root of the repository, or null>", "line": <its line, or null>, "doubt": "<why a reader doubts it, or null>"}],
- "flags": [{"title": "<the decision in a few words>", "path": "<its file, from the root of the repository, or null>", "line": <its line, or null>, "symbol": "<the function or type, or null>", "kind": "<the heading of the brief's list it falls under>", "decided": "<the choice made, in one sentence>", "restsOn": "<what depends on it>", "instead": "<the alternative>", "ask": "<the one question for the human>", "readers": [<the numbers of the readers that raised it>]}],
- "leftClosed": "<the black boxes, in one line, or null>"}"#;
+ "names": [{"name": "<type, function, module, key, or command>", "shape": "<fields or parameters>", "path": "<file path relative to repository root, or null>", "line": <line number, or null>, "doubt": "<reader concern, or null>"}],
+ "flags": [{"title": "<decision summary in a few words>", "path": "<file path relative to repository root, or null>", "line": <line number, or null>, "symbol": "<function or type, or null>", "kind": "<brief category heading>", "decided": "<one-sentence statement of the choice made>", "restsOn": "<what depends on it>", "instead": "<concrete alternative>", "ask": "<one question for the human reviewer>", "readers": [<1-based reader numbers that raised it>]}],
+ "leftClosed": "<black-box areas left unreviewed, in one line, or null>"}"#;
 
 fn word(verdict: Verdict) -> &'static str {
     match verdict {
-        Verdict::Approved => "it stands",
-        Verdict::Rejected => "change it",
+        Verdict::Approved => "approved",
+        Verdict::Rejected => "change requested",
         Verdict::Comment => "comment",
     }
 }
 
-/// What the editor is asked. Readers are numbered from one, by their place
-/// in `readers`; one that failed is left out.
+/// Builds the merge prompt for the editor model. Failed readers are omitted.
 fn editor_prompt(brief: &str, readers: &[Reader], earlier: &[SettledFlag]) -> String {
     let mut prompt = format!("Task: leverage-merge\n\n{EDITOR_RULES}\n");
     if !earlier.is_empty() {
         prompt.push_str(
-            "- The human has answered the flags listed last, on an earlier reading of this \
-             work. Leave out a flag that restates one of them, unless a reader gives grounds \
-             the answer does not cover; then say in `decided` what is new.\n",
+            "- The human already answered the flags listed at the end on an earlier review \
+             of this work. Omit any flag that repeats an answered decision unless a reader \
+             provides new grounds not covered by the answer; if so, state what is new in \
+             `decided`.\n",
         );
     }
     prompt.push_str(&format!(
-        "\n{EDITOR_FORMAT}\n\n# The brief the readers were given\n\n{}\n",
+        "\n{EDITOR_FORMAT}\n\n# Review brief\n\n{}\n",
         brief.trim()
     ));
     for (at, reader) in readers.iter().enumerate() {
@@ -607,11 +609,12 @@ fn editor_prompt(brief: &str, readers: &[Reader], earlier: &[SettledFlag]) -> St
         }
     }
     if !earlier.is_empty() {
-        prompt.push_str("\n# Flags the human has answered\n\n");
+        prompt.push_str("\n# Previously answered flags\n\n");
+
         for flag in earlier.iter().take(ANSWERED_MAX) {
             let note = flag.note.as_deref().map(|note| clip(note, LINE_CHARS));
             prompt.push_str(&format!(
-                "- {}: {} The human said: {}{}\n",
+                "- {}: {} Verdict: {}{}\n",
                 clip(&flag.title, NAME_CHARS),
                 clip(&flag.decided, LINE_CHARS),
                 word(flag.verdict),
@@ -860,7 +863,7 @@ impl Readers {
             Ok(brief) => brief,
             Err(err) => {
                 return failed(format!(
-                    "cannot read the brief {}: {err}",
+                    "cannot read review brief {}: {err}",
                     self.brief.display()
                 ));
             }
@@ -910,7 +913,7 @@ impl Readers {
                     (
                         0,
                         ReaderReply::Failed {
-                            why: "the reader stopped before it answered".to_owned(),
+                            why: "reader exited without returning an answer".to_owned(),
                         },
                     )
                 });
@@ -931,13 +934,13 @@ impl Readers {
             return LeverageRun {
                 readers,
                 outcome: Outcome::Failed {
-                    why: "no reader answered".to_owned(),
+                    why: "no reader returned a valid review".to_owned(),
                 },
             };
         }
 
         let prompt = editor_prompt(&brief, &readers, earlier);
-        let mut last_failure = String::from("the editor's reply was not a report");
+        let mut last_failure = String::from("merge reply did not match the report schema");
 
         for editor in editors {
             match llm::ask_within(&self.runner(&editor.model), &prompt, EDITOR_LIMIT).await {
@@ -949,11 +952,11 @@ impl Readers {
                         };
                     }
                     None => {
-                        last_failure = "the editor's reply was not a report".to_owned();
+                        last_failure = "merge reply did not match the report schema".to_owned();
                     }
                 },
                 Err(why) => {
-                    last_failure = format!("the merge failed: {why}");
+                    last_failure = format!("merge failed: {why}");
                 }
             }
         }

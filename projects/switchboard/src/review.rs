@@ -1689,14 +1689,14 @@ impl Mark {
             ),
             BlockChange::Deleted => (
                 format!(
-                    "`{}`, {lines} ({}) before commit {commit}, which removes them",
+                    "`{}`, {lines} ({}), removed in commit {commit}",
                     self.path, self.kind
                 ),
-                format!("Verdict on the removal: {}", self.verdict.word()),
+                format!("Verdict on removal: {}", self.verdict.word()),
             ),
         };
         Some(format!(
-            "Review feedback from trueflow, by way of Switchboard.\n\n\
+            "Review feedback from trueflow via Switchboard.\n\n\
              {place}\n{verdict}\n\n{note}"
         ))
     }

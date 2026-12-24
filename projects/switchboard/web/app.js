@@ -207,9 +207,9 @@ const state = {
   keymap: DEFAULT_KEYMAP,
   transforms: [],
   pipelines: [
-    { id: "default", name: "Graph Polish", steps: ["expert", "tighten"] },
-    { id: "safe-dispatch", name: "Safe Dispatch", steps: ["expert", "collision-guard", "tighten"] },
-    { id: "tight", name: "Quick Tighten", steps: ["tighten"] },
+    { id: "default", name: "Context + Clarify", steps: ["expert", "tighten"] },
+    { id: "safe-dispatch", name: "Context + Collision Guard", steps: ["expert", "collision-guard", "tighten"] },
+    { id: "tight", name: "Clarify Only", steps: ["tighten"] },
   ],
   mode: "normal", // "normal" | "insert" | "steer" | "leader" | "picker" | "sheet"
   chord: "",

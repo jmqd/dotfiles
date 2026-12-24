@@ -5464,7 +5464,7 @@ impl Snapshot {
             lines.push(format!("Summary: {summary}"));
         }
         if let Some(decisions) = ws.decisions.as_deref().filter(|s| !s.is_empty()) {
-            lines.push(format!("Pinned decisions / invariants:\n{decisions}"));
+            lines.push(format!("Pinned decisions and invariants:\n{decisions}"));
         }
         let mut linked = Vec::new();
         for oid in ws.objects.iter().take(8) {
