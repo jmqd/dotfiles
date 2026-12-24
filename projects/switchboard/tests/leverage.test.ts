@@ -135,14 +135,14 @@ test("a queue row's badge says where its reading stands", () => {
   assert.equal(badge({ state: "off" }), null);
   assert.equal(badge({ state: "unread" }), null);
   assert.equal(badge({ state: "empty" }), null);
-  assert.equal(badge({ state: "waiting" }), "to be read");
-  assert.equal(badge({ state: "reading" }), "being read");
+  assert.equal(badge({ state: "waiting" }), "queued");
+  assert.equal(badge({ state: "reading" }), "reviewing");
   assert.equal(badge({ state: "ready", flags: 3, open: 2 }), "2 decisions");
   assert.equal(badge({ state: "ready", flags: 3, open: 1 }), "1 decision");
   assert.equal(badge({ state: "ready", flags: 3, open: 0 }), "decisions answered");
   assert.equal(badge({ state: "ready", flags: 0, open: 0 }), "nothing flagged");
-  assert.equal(badge({ state: "tooLarge" }), "too large to read");
-  assert.equal(badge({ state: "failed" }), "reading failed");
+  assert.equal(badge({ state: "tooLarge" }), "too large");
+  assert.equal(badge({ state: "failed" }), "review failed");
   assert.throws(() => queueReadingBadge({ state: "novel" }));
 });
 
@@ -176,18 +176,18 @@ test("a reading says in one line where it stands and what can be asked", () => {
   assert.equal(leverageStatus({ state: "off" }, 0).ask, null);
   assert.equal(leverageStatus({ state: "notCommits", range: "uncommitted" }, 0).ask, null);
   assert.deepEqual(leverageStatus({ state: "unread", models }, 0), {
-    text: "Not read yet. claude-opus-5-5 and gemini-4-neon can pick the decisions in these commits that need you.",
+    text: "Not reviewed yet. claude-opus-5-5 and gemini-4-neon can identify decisions in these commits that need your input.",
     ask: "read",
   });
   assert.equal(leverageStatus({ state: "waiting", models }, 0).ask, null);
   assert.deepEqual(leverageStatus({ state: "reading", models, since: 1000 }, 1130), {
-    text: "claude-opus-5-5 and gemini-4-neon started reading 2 min ago. A reading takes a few minutes.",
+    text: "claude-opus-5-5 and gemini-4-neon started reviewing 2 min ago. This takes a few minutes.",
     ask: null,
   });
-  assert.match(leverageStatus({ state: "reading", models, since: 1000 }, 1010).text, /started reading just now/);
+  assert.match(leverageStatus({ state: "reading", models, since: 1000 }, 1010).text, /started reviewing just now/);
 
   assert.deepEqual(leverageStatus(read(), 0), {
-    text: "Read by claude-opus-5-5 and gemini-4-neon.",
+    text: "Reviewed by claude-opus-5-5 and gemini-4-neon.",
     ask: "again",
   });
   // A reader that failed is named, with why: the report rests on the other.
@@ -196,22 +196,22 @@ test("a reading says in one line where it stands and what can be asked", () => {
   one.record.readers[1] = { model: NEON, seconds: 1, state: "failed", why: "RESOURCE_EXHAUSTED (code 429)." };
   assert.equal(
     leverageStatus(one, 0).text,
-    "Read by claude-opus-5-5. gemini-4-neon failed: RESOURCE_EXHAUSTED (code 429).",
+    "Reviewed by claude-opus-5-5. gemini-4-neon failed: RESOURCE_EXHAUSTED (code 429).",
   );
   assert.equal(
     leverageStatus(read({}, { state: "tooLarge", bytes: 1_840_000, limit: 600_000 }), 0).text,
-    "These commits change 1840 KB, more than a reader is given whole (600 KB). Narrow the review, then have it read.",
+    "These commits total 1840 KB, exceeding the 600 KB single-review limit. Narrow the review scope and run again.",
   );
   assert.deepEqual(leverageStatus(read({}, { state: "failed", why: "no reader answered" }), 0), {
-    text: "The reading failed: no reader answered.",
+    text: "Model review failed: no reader answered.",
     ask: "again",
   });
-  // A report stands when reading the change again comes to nothing, and says so.
+  // Keep the prior report visible when a re-run fails.
   const stood = read();
   stood.record.again = { at: 400, why: "no reader answered (gemini-4-neon: quota.)" };
   assert.equal(
     leverageStatus(stood, 0).text,
-    "Read by claude-opus-5-5 and gemini-4-neon. Reading them again came to nothing: no reader answered (gemini-4-neon: quota.).",
+    "Reviewed by claude-opus-5-5 and gemini-4-neon. Re-run failed: no reader answered (gemini-4-neon: quota.).",
   );
   assert.equal(leverageStatus(read({}, { state: "empty" }), 0).ask, "again");
   assert.throws(() => leverageStatus({ state: "novel" }, 0));
@@ -325,11 +325,11 @@ test("duplicate model basenames disambiguate, out-of-range reader indices are ig
     { model: high, seconds: 10, state: "answered", reply: "…" },
   ];
   dup.record.outcome.report.flags = [flag("Shared", [0, 1, 99])];
-  assert.equal(leverageStatus(dup, 0).text, "Read by claude-opus-5-5:low and claude-opus-5-5:high.");
+  assert.equal(leverageStatus(dup, 0).text, "Reviewed by claude-opus-5-5:low and claude-opus-5-5:high.");
   assert.deepEqual(leverageFlagCards(dup)[0].raisedBy, ["claude-opus-5-5:low", "claude-opus-5-5:high"]);
 
   const barelyOver = leverageStatus(read({}, { state: "tooLarge", bytes: 600_100, limit: 600_000 }), 0).text;
-  assert.match(barelyOver, /601 KB.*\(600 KB\)/);
+  assert.match(barelyOver, /601 KB.*600 KB/);
   assert.equal(leveragePlaceText({ path: "src/lib.rs" }), "src/lib.rs");
 });
 

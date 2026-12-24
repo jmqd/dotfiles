@@ -81,16 +81,16 @@ function queueReadingBadge(reading) {
     case "empty":
       return null;
     case "waiting":
-      return { text: "to be read", tone: "" };
+      return { text: "queued", tone: "" };
     case "reading":
-      return { text: "being read", tone: "warn" };
+      return { text: "reviewing", tone: "warn" };
     case "ready":
       if (reading.open > 0) return { text: leverageCount(reading.open, "decision"), tone: "bad" };
       return { text: reading.flags > 0 ? "decisions answered" : "nothing flagged", tone: "ok" };
     case "tooLarge":
-      return { text: "too large to read", tone: "" };
+      return { text: "too large", tone: "" };
     case "failed":
-      return { text: "reading failed", tone: "bad" };
+      return { text: "review failed", tone: "bad" };
     default:
       throw new Error(`unknown reading state ${reading.state}`);
   }
@@ -148,49 +148,49 @@ function leverageStatus(reading, now) {
     case "noChanges":
       return null;
     case "off":
-      return { text: "No model reads here: the daemon was started without --review-model.", ask: null };
+      return { text: "Model review is disabled. Start the daemon with --review-model to enable it.", ask: null };
     case "notCommits":
-      return { text: "Models read commits, and this review is of something else.", ask: null };
+      return { text: "Model review supports commit ranges only.", ask: null };
     case "unread":
       return {
-        text: `Not read yet. ${models()} can pick the decisions in these commits that need you.`,
+        text: `Not reviewed yet. ${models()} can identify decisions in these commits that need your input.`,
         ask: "read",
       };
     case "waiting":
-      return { text: "To be read once the readers are done with another change.", ask: null };
+      return { text: "Queued behind another model review.", ask: null };
     case "reading": {
       const minutes = Math.max(0, Math.round((now - reading.since) / 60));
       const since = minutes < 1 ? "just now" : `${minutes} min ago`;
-      return { text: `${models()} started reading ${since}. A reading takes a few minutes.`, ask: null };
+      return { text: `${models()} started reviewing ${since}. This takes a few minutes.`, ask: null };
     }
     case "read": {
       const { outcome } = reading.record;
       const { read, failed } = leverageReaders(reading.record);
-      // A reader's own words may end in a full stop; the sentences here do.
+      // Strip trailing punctuation from reader messages before joining sentences.
       const sentences = (parts) => parts.map((part) => `${part.replace(/[.\s]+$/, "")}.`).join(" ");
       const lost = failed.map((reader) => `${reader.name} failed: ${reader.why}`);
       switch (outcome.state) {
         case "ready": {
-          // The report stands when reading the change again came to nothing.
+          // Keep the prior report visible when a re-run fails.
           const again = reading.record.again;
-          const fruitless = again ? [`Reading them again came to nothing: ${again.why}`] : [];
+          const fruitless = again ? [`Re-run failed: ${again.why}`] : [];
           return {
-            text: sentences([`Read by ${leverageList(read)}`, ...lost, ...fruitless]),
+            text: sentences([`Reviewed by ${leverageList(read)}`, ...lost, ...fruitless]),
             ask: "again",
           };
         }
         case "empty":
-          return { text: "These commits change nothing a model could read.", ask: "again" };
+          return { text: "These commits contain no readable changes.", ask: "again" };
         case "tooLarge": {
           const roundedSame =
             outcome.bytes > outcome.limit && Math.round(outcome.bytes / 1000) <= Math.round(outcome.limit / 1000);
           return {
-            text: `These commits change ${kb(outcome.bytes, roundedSame)}, more than a reader is given whole (${kb(outcome.limit)}). Narrow the review, then have it read.`,
+            text: `These commits total ${kb(outcome.bytes, roundedSame)}, exceeding the ${kb(outcome.limit)} single-review limit. Narrow the review scope and run again.`,
             ask: "again",
           };
         }
         case "failed":
-          return { text: sentences([`The reading failed: ${outcome.why}`, ...lost]), ask: "again" };
+          return { text: sentences([`Model review failed: ${outcome.why}`, ...lost]), ask: "again" };
         default:
           throw new Error(`unknown reading outcome ${outcome.state}`);
       }
@@ -251,9 +251,9 @@ function leverageAnswered(reading, index, verdict, note, at) {
 function leverageAnswerText(answer) {
   switch (answer.verdict) {
     case "approved":
-      return "Stands";
+      return "Approved";
     case "rejected":
-      return "To change";
+      return "Change requested";
     case "comment":
       return "Comment";
     default:

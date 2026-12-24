@@ -94,13 +94,13 @@ function reviewLines(block) {
 function reviewScopeText(scope) {
   switch (scope.basis) {
     case "branch":
-      return `Commits on ${scope.branch} that ${scope.trunk} does not have`;
+      return `Commits on ${scope.branch} not in ${scope.trunk}`;
     case "sessionStart":
       return scope.branch
         ? `Commits on ${scope.branch} since this session started`
-        : "Commits since this session started, with no branch checked out";
+        : "Commits since this session started (no branch checked out)";
     case "newRepository":
-      return "Everything in the working tree: no commit is older than this session";
+      return "All files in the working tree (no commit predates this session)";
     default:
       throw new Error(`unknown review basis ${scope.basis}`);
   }
@@ -124,9 +124,9 @@ function reviewRangeText(scope, plan) {
       return `Commits${scope.branch ? ` on ${scope.branch}` : ""} since ${commit}`;
     }
     case "uncommitted":
-      return "Files with changes not yet committed";
+      return "Files with uncommitted changes";
     case "everything":
-      return "Everything in the working tree, changed or not";
+      return "All files in the working tree, changed or unchanged";
     default:
       throw new Error(`unknown review range ${plan.range.kind}`);
   }
@@ -161,23 +161,23 @@ function reviewSummaryText(review, cards) {
   return [
     `${open} to review`,
     review.focus && seconds > 0 && `about ${reviewDuration(seconds)} of reading`,
-    answered > 0 && `${answered} waiting on a change`,
+    answered > 0 && `${answered} waiting on changes`,
     review.focus?.leftOut > 0 && `${review.focus.leftOut} more outside this pass`,
-    review.omitted > 0 && `${review.omitted} more after these`,
+    review.omitted > 0 && `${review.omitted} more not shown`,
   ]
     .filter(Boolean)
     .join(" · ");
 }
 
-/** What a review that lists nothing says. */
+/** Message shown when a review returns no blocks. */
 function reviewNothingText(review) {
   if (review.focus?.leftOut > 0) {
     const n = review.focus.leftOut;
-    return `This pass picked nothing. ${n} ${n === 1 ? "block outside it is" : "blocks outside it are"} not approved.`;
+    return `This pass selected no blocks. ${n} other ${n === 1 ? "block is" : "blocks are"} unapproved.`;
   }
   return reviewPlain(review.plan)
     ? "Every block in these commits is approved."
-    : "Nothing this asks for is waiting on a review.";
+    : "No blocks matching this request need review.";
 }
 
 /**
@@ -192,23 +192,23 @@ function reviewStamp(session, plan) {
   return `${session.worktree?.headOid ?? ""} ${session.branch ?? ""} ${edits ?? ""}`;
 }
 
-/** Why a review cannot be shown. */
+/** Explains why a review is unavailable. */
 function reviewUnavailableText(review) {
   switch (review.reason) {
     case "noRepository":
-      return "This session's folder is not in a git repository that has a commit.";
+      return "This session's directory is not in a git repository with commits.";
     case "noStart":
-      return "When this session started is not recorded, so nothing says which commits here are its work.";
+      return "The session start time is not recorded, so Switchboard cannot determine which commits belong to it.";
     case "failed":
-      return `${review.program} could not answer: ${review.detail}`;
+      return `${review.program} failed: ${review.detail}`;
     case "plan":
-      return `That cannot be reviewed here: ${review.detail}.`;
+      return `Cannot review this request: ${review.detail}.`;
     default:
       throw new Error(`unknown review reason ${review.reason}`);
   }
 }
 
-/** Why a reviewer's words did not become a plan, or null when they did. */
+/** Explains why a text request did not produce a review plan, or returns null if it succeeded. */
 function reviewPlanningText(answer) {
   switch (answer.state) {
     case "planned":
@@ -216,9 +216,9 @@ function reviewPlanningText(answer) {
     case "unclear":
       return answer.why;
     case "off":
-      return "This daemon runs without a model, so it cannot read words. Enter with nothing typed reviews all of the session's commits.";
+      return "This daemon is running without a model, so it cannot parse text requests. Press Enter with an empty box to review all commits in this session.";
     case "failed":
-      return `No plan came of that: ${answer.why}.`;
+      return `Could not build a review plan: ${answer.why}.`;
     case "unavailable":
       return reviewUnavailableText(answer);
     default:
@@ -226,20 +226,16 @@ function reviewPlanningText(answer) {
   }
 }
 
-/**
- * What the model suggests a reviewer might say, as `{suggestions, note}`:
- * each suggestion `{words, plan}`, and `note` why there are none when that
- * is worth saying.
- */
+/** Extracts model suggestions and an optional status note. */
 function reviewSuggested(answer) {
   switch (answer.state) {
     case "ready":
       return { suggestions: answer.suggestions, note: null };
     case "off":
-      return { suggestions: [], note: "Suggestions are off: this daemon runs without a model." };
+      return { suggestions: [], note: "Suggestions are disabled because this daemon is running without a model." };
     case "failed":
-      return { suggestions: [], note: `No suggestions: ${answer.why}.` };
-    // The review itself says why it cannot be shown.
+      return { suggestions: [], note: `Could not load suggestions: ${answer.why}.` };
+    // The review itself explains why it is unavailable.
     case "unavailable":
       return { suggestions: [], note: null };
     default:
@@ -268,10 +264,10 @@ function reviewOutcome(outcome, sessionId, name) {
     case "delivered":
       return { text: `Sent to ${who}.`, again: false, among: null };
     case "undelivered":
-      return { text: `Recorded, but ${who} was not told: ${outcome.reason}`, again: true, among: null };
+      return { text: `Recorded, but not sent to ${who}: ${outcome.reason}`, again: true, among: null };
     case "unknown":
       return {
-        text: `Recorded, but ${who} took the note without answering and may not have it.`,
+        text: `Recorded, but ${who} did not confirm delivery.`,
         again: true,
         among: null,
       };
@@ -279,13 +275,13 @@ function reviewOutcome(outcome, sessionId, name) {
       switch (outcome.owner.kind) {
         case "shared":
           return {
-            text: "Recorded, and sent to no one: several sessions edited this file.",
+            text: "Recorded, not sent: multiple sessions edited this file.",
             again: false,
             among: outcome.owner.sessions,
           };
         case "unknown":
           return {
-            text: "Recorded, and sent to no one: no session's edit tools wrote this file.",
+            text: "Recorded, not sent: no session's edit tools wrote this file.",
             again: false,
             among: [],
           };

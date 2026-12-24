@@ -199,26 +199,26 @@ test("lines are counted from one and the last line is named", () => {
 
 test("the scope says which commits are covered and why", () => {
   const scope = (basis: string, branch: string | null) => ({ basis, branch, trunk: "origin/main" });
-  assert.equal(reviewScopeText(scope("branch", "fix")), "Commits on fix that origin/main does not have");
+  assert.equal(reviewScopeText(scope("branch", "fix")), "Commits on fix not in origin/main");
   assert.equal(reviewScopeText(scope("sessionStart", "main")), "Commits on main since this session started");
   assert.equal(
     reviewScopeText(scope("sessionStart", null)),
-    "Commits since this session started, with no branch checked out",
+    "Commits since this session started (no branch checked out)",
   );
-  assert.match(reviewScopeText(scope("newRepository", "main")), /^Everything in the working tree/);
+  assert.match(reviewScopeText(scope("newRepository", "main")), /^All files in the working tree/);
   assert.throws(() => reviewScopeText(scope("sinceTuesday", "main")), /unknown review basis sinceTuesday/);
 });
 
 test("a review that cannot be shown names the tool that failed and what it said", () => {
   assert.equal(
     reviewUnavailableText({ reason: "failed", program: "trueflow", detail: "Error: no such revision" }),
-    "trueflow could not answer: Error: no such revision",
+    "trueflow failed: Error: no such revision",
   );
-  assert.match(reviewUnavailableText({ reason: "noStart" }), /started is not recorded/);
+  assert.match(reviewUnavailableText({ reason: "noStart" }), /start time is not recorded/);
   assert.match(reviewUnavailableText({ reason: "noRepository" }), /not in a git repository/);
   assert.equal(
     reviewUnavailableText({ reason: "plan", detail: "`src/nope.rs` is not a file in this working tree" }),
-    "That cannot be reviewed here: `src/nope.rs` is not a file in this working tree.",
+    "Cannot review this request: `src/nope.rs` is not a file in this working tree.",
   );
   assert.throws(() => reviewUnavailableText({ reason: "asleep" }), /unknown review reason asleep/);
 });
@@ -229,10 +229,10 @@ test("a review says what it reads: the session's commits, or what its plan names
   assert.equal(reviewRangeText(scope, plan()), "Commits on main since this session started");
   assert.equal(reviewRangeText(scope, since), "Commits on main since 0123456");
   assert.equal(reviewRangeText({ ...scope, branch: null }, since), "Commits since 0123456");
-  assert.equal(reviewRangeText(scope, plan({ range: { kind: "uncommitted" } })), "Files with changes not yet committed");
+  assert.equal(reviewRangeText(scope, plan({ range: { kind: "uncommitted" } })), "Files with uncommitted changes");
   assert.equal(
     reviewRangeText(scope, plan({ range: { kind: "everything" } })),
-    "Everything in the working tree, changed or not",
+    "All files in the working tree, changed or unchanged",
   );
   assert.throws(() => reviewRangeText(scope, plan({ range: { kind: "tuesday" } })), /unknown review range tuesday/);
 });
@@ -263,10 +263,10 @@ test("what trueflow was told reads as the command, with commit ids cut short", (
 
 test("the summary counts what is left, and in a focused pass how long it reads and what lies outside", () => {
   const full = review("branch", [file("a.rs", mine, [block("a", 0), block("b", 5, rejected)])]);
-  assert.equal(reviewSummaryText(full, reviewCards(full)), "1 to review · 1 waiting on a change");
+  assert.equal(reviewSummaryText(full, reviewCards(full)), "1 to review · 1 waiting on changes");
   assert.equal(
     reviewSummaryText({ ...full, omitted: 12 }, reviewCards(full)),
-    "1 to review · 1 waiting on a change · 12 more after these",
+    "1 to review · 1 waiting on changes · 12 more not shown",
   );
 
   const picked = (seconds: number, said: Said = null): Block => ({
@@ -275,10 +275,10 @@ test("the summary counts what is left, and in a focused pass how long it reads a
   });
   const focus = { budgetSeconds: 300, estimatedSeconds: 270, leftOut: 8 };
   const pass = { ...review("branch", [file("a.rs", mine, [picked(40), picked(200), picked(30, rejected)])]), focus };
-  // Only what is still to be read counts toward the time.
+  // Only unreviewed blocks count toward reading time.
   assert.equal(
     reviewSummaryText(pass, reviewCards(pass)),
-    "2 to review · about 4 min of reading · 1 waiting on a change · 8 more outside this pass",
+    "2 to review · about 4 min of reading · 1 waiting on changes · 8 more outside this pass",
   );
   const short = { ...pass, files: [file("a.rs", mine, [picked(40)])], focus: { ...focus, leftOut: 0 } };
   assert.equal(reviewSummaryText(short, reviewCards(short)), "1 to review · about 40 s of reading");
@@ -287,14 +287,14 @@ test("the summary counts what is left, and in a focused pass how long it reads a
 test("a review that lists nothing says whether that means all of it is approved", () => {
   const none = review("branch", []);
   assert.equal(reviewNothingText(none), "Every block in these commits is approved.");
-  // Narrowed, an empty list says nothing of the rest.
+  // Narrowed, an empty list says nothing about the rest.
   assert.equal(
     reviewNothingText(review("branch", [], { only: ["struct"] })),
-    "Nothing this asks for is waiting on a review.",
+    "No blocks matching this request need review.",
   );
   assert.equal(
     reviewNothingText({ ...none, focus: { budgetSeconds: 5, estimatedSeconds: 0, leftOut: 3 } }),
-    "This pass picked nothing. 3 blocks outside it are not approved.",
+    "This pass selected no blocks. 3 other blocks are unapproved.",
   );
 });
 
@@ -310,10 +310,10 @@ test("a review is asked for again when the head moves, and one of uncommitted wo
 test("words that did not become a plan say why", () => {
   assert.equal(reviewPlanningText({ state: "planned", plan: plan() }), null);
   assert.equal(reviewPlanningText({ state: "unclear", why: "Which parser?" }), "Which parser?");
-  assert.match(reviewPlanningText({ state: "off" }), /runs without a model/);
+  assert.match(reviewPlanningText({ state: "off" }), /running without a model/);
   assert.equal(
     reviewPlanningText({ state: "failed", why: "the model's reply was not a plan" }),
-    "No plan came of that: the model's reply was not a plan.",
+    "Could not build a review plan: the model's reply was not a plan.",
   );
   assert.match(reviewPlanningText({ state: "unavailable", reason: "noRepository" }), /not in a git repository/);
   assert.throws(() => reviewPlanningText({ state: "maybe" }), /unknown planning state maybe/);
@@ -322,10 +322,10 @@ test("words that did not become a plan say why", () => {
 test("suggestions come as the model offered them, and their absence is explained when that helps", () => {
   const offered = [{ words: "All of it", plan: plan() }];
   assert.deepEqual(reviewSuggested({ state: "ready", suggestions: offered }), { suggestions: offered, note: null });
-  assert.match(reviewSuggested({ state: "off" }).note, /runs without a model/);
+  assert.match(reviewSuggested({ state: "off" }).note, /running without a model/);
   assert.equal(
     reviewSuggested({ state: "failed", why: "the model did not answer within 45s" }).note,
-    "No suggestions: the model did not answer within 45s.",
+    "Could not load suggestions: the model did not answer within 45s.",
   );
   assert.deepEqual(reviewSuggested({ state: "unavailable", reason: "noStart" }), { suggestions: [], note: null });
   assert.throws(() => reviewSuggested({ state: "later" }), /unknown suggestions state later/);
@@ -347,12 +347,12 @@ test("a note says who it went to, and can be sent again only when it did not sur
   });
   const refused = { state: "undelivered", sessionId: "s2", reason: "this session is read-only", text: "t", id: "i" };
   assert.deepEqual(reviewOutcome(refused, "s1", name), {
-    text: "Recorded, but “s2” was not told: this session is read-only",
+    text: "Recorded, but not sent to “s2”: this session is read-only",
     again: true,
     among: null,
   });
   const unanswered = reviewOutcome({ state: "unknown", sessionId: "s1", text: "t", id: null }, "s1", name);
-  assert.match(unanswered.text, /^Recorded, but the session took the note without answering/);
+  assert.match(unanswered.text, /^Recorded, but the session did not confirm delivery\./);
   assert.equal(unanswered.again, true);
   assert.throws(() => reviewOutcome({ state: "lost" }, "s1", name), /unknown feedback state lost/);
 });
@@ -361,7 +361,7 @@ test("a note on a file no one session wrote is sent to no one, and says whom to 
   const name = (id: string) => id;
   const shared = reviewOutcome({ state: "unsent", owner: both, text: "t", id: "i" }, "s1", name);
   assert.deepEqual([shared.again, shared.among], [false, ["s1", "s2"]]);
-  assert.match(shared.text, /several sessions edited this file/);
+  assert.match(shared.text, /multiple sessions edited this file/);
   const unowned = reviewOutcome({ state: "unsent", owner: nobody, text: "t", id: "i" }, "s1", name);
   assert.deepEqual([unowned.again, unowned.among], [false, []]);
   assert.match(unowned.text, /no session's edit tools wrote this file/);
