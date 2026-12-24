@@ -24,13 +24,16 @@ use serde::{Deserialize, Serialize};
 use turso::transaction::TransactionBehavior;
 use turso::{Builder, Connection, Database};
 
+use crate::diagram::ProjectDiagram;
+use crate::engine::ProjectPhase;
 use crate::github::Resolution;
+use crate::harness::HarnessKind;
 use crate::object::{KindHint, ObjectKey};
 use crate::transcript::{FACTS_VERSION, Facts};
 
 /// Schema steps in order; `PRAGMA user_version` counts the ones applied.
 /// `{now}` in a step stands for the time it is applied.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     "
 CREATE TABLE transcripts (
     path          TEXT PRIMARY KEY,
@@ -161,6 +164,35 @@ CREATE TABLE leverage_readings (
 ",
     "
 CREATE INDEX IF NOT EXISTS idx_watch_events_watch_id ON watch_events (watch_id);
+",
+    "
+CREATE TABLE entity_overrides (
+    uri        TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE project_dashboard_overrides (
+    project_id TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE suggestions (
+    id         TEXT PRIMARY KEY,
+    status     TEXT NOT NULL,
+    record     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_suggestions_status ON suggestions (status, updated_at DESC);
+CREATE TABLE orchestrator_sessions (
+    session_id      TEXT PRIMARY KEY,
+    harness         TEXT NOT NULL,
+    title           TEXT,
+    cwd             TEXT NOT NULL,
+    transcript_path TEXT,
+    active          INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
 ",
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -328,6 +360,168 @@ pub struct TriageRecord {
     pub item_key: String,
     pub disposition: TriageDisposition,
     pub state_digest: String,
+    pub updated_at: i64,
+}
+
+/// Durable user or orchestrator overrides on any Switchboard entity URI
+/// (`session:*`, `project:*`, `object:*`, `workstream:*`, `worktree:*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityOverride {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ProjectPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub updated_at: i64,
+}
+
+impl EntityOverride {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.topic.is_none()
+            && self.short_summary.is_none()
+            && self.summary.is_none()
+            && self.phase.is_none()
+            && self.phase_reason.is_none()
+            && self.next_step.is_none()
+            && self.hue.is_none()
+            && self.note.is_none()
+    }
+}
+
+/// Durable overrides layered over a project's cached or generated dashboard
+/// brief and interactive diagrams.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDashboardOverride {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(default)]
+    pub clear_next_action: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_points: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risks_or_missed: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagrams: Option<Vec<ProjectDiagram>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub updated_at: i64,
+}
+
+impl ProjectDashboardOverride {
+    pub fn is_empty(&self) -> bool {
+        self.overview.is_none()
+            && self.next_action.is_none()
+            && !self.clear_next_action
+            && self.status_points.is_none()
+            && self.risks_or_missed.is_none()
+            && self.diagrams.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SuggestionBucket {
+    QuickWin,
+    ReadyToClose,
+    Missed,
+    #[default]
+    Insight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SuggestionKind {
+    NextStep,
+    Warning,
+    Cleanup,
+    Workflow,
+    Summary,
+    Diagram,
+    #[default]
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SuggestionStatus {
+    #[default]
+    Open,
+    Applied,
+    Dismissed,
+}
+
+impl SuggestionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuggestionStatus::Open => "open",
+            SuggestionStatus::Applied => "applied",
+            SuggestionStatus::Dismissed => "dismissed",
+        }
+    }
+}
+
+/// A durable recommendation surfaced in Switchboard, optionally carrying an
+/// executable typed `DaemonAction` JSON payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_uri: Option<String>,
+    #[serde(default)]
+    pub bucket: SuggestionBucket,
+    #[serde(default)]
+    pub kind: SuggestionKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub status: SuggestionStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Persisted metadata for a dedicated Switchboard orchestrator thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestratorSessionRecord {
+    pub session_id: String,
+    pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    pub active: bool,
+    pub created_at: i64,
     pub updated_at: i64,
 }
 
@@ -1240,6 +1434,320 @@ impl Store {
                 ),
             )
             .await?;
+        Ok(())
+    }
+
+    pub async fn delete_replies_for_session(&self, session_id: &str) -> Result<Vec<String>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT digest FROM model_replies WHERE session_id = ?1",
+                (session_id,),
+            )
+            .await?;
+        let mut digests = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            digests.push(row.get::<String>(0)?);
+        }
+
+        drop(rows);
+
+        if !digests.is_empty() {
+            self.conn
+                .execute(
+                    "DELETE FROM model_replies WHERE session_id = ?1",
+                    (session_id,),
+                )
+                .await?;
+        }
+
+        Ok(digests)
+    }
+
+    pub async fn delete_replies_by_task(&self, task: &str) -> Result<Vec<String>, Error> {
+        let mut rows = self
+            .conn
+            .query("SELECT digest FROM model_replies WHERE task = ?1", (task,))
+            .await?;
+        let mut digests = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            digests.push(row.get::<String>(0)?);
+        }
+
+        drop(rows);
+
+        if !digests.is_empty() {
+            self.conn
+                .execute("DELETE FROM model_replies WHERE task = ?1", (task,))
+                .await?;
+        }
+
+        Ok(digests)
+    }
+
+    pub async fn entity_overrides(&self) -> Result<Vec<EntityOverride>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT record FROM entity_overrides ORDER BY updated_at DESC, uri",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            let raw: String = row.get(0)?;
+
+            if let Ok(rec) = serde_json::from_str::<EntityOverride>(&raw) {
+                out.push(rec);
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub async fn put_entity_override(&self, record: &EntityOverride) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO entity_overrides (uri, record, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (uri) DO UPDATE SET
+                     record = excluded.record,
+                     updated_at = excluded.updated_at",
+                (record.uri.as_str(), to_json(record)?, record.updated_at),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn delete_entity_override(&self, uri: &str) -> Result<bool, Error> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM entity_overrides WHERE uri = ?1", (uri,))
+            .await?;
+
+        Ok(removed > 0)
+    }
+
+    pub async fn project_dashboard_overrides(
+        &self,
+    ) -> Result<Vec<ProjectDashboardOverride>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT record FROM project_dashboard_overrides ORDER BY updated_at DESC, project_id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            let raw: String = row.get(0)?;
+
+            if let Ok(rec) = serde_json::from_str::<ProjectDashboardOverride>(&raw) {
+                out.push(rec);
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub async fn put_project_dashboard_override(
+        &self,
+        record: &ProjectDashboardOverride,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO project_dashboard_overrides (project_id, record, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (project_id) DO UPDATE SET
+                     record = excluded.record,
+                     updated_at = excluded.updated_at",
+                (
+                    record.project_id.as_str(),
+                    to_json(record)?,
+                    record.updated_at,
+                ),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn delete_project_dashboard_override(&self, project_id: &str) -> Result<bool, Error> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM project_dashboard_overrides WHERE project_id = ?1",
+                (project_id,),
+            )
+            .await?;
+
+        Ok(removed > 0)
+    }
+
+    pub async fn suggestions(&self) -> Result<Vec<SuggestionRecord>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT record FROM suggestions ORDER BY updated_at DESC, id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            let raw: String = row.get(0)?;
+
+            if let Ok(rec) = serde_json::from_str::<SuggestionRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub async fn put_suggestion(&self, record: &SuggestionRecord) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO suggestions (id, status, record, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET
+                     status = excluded.status,
+                     record = excluded.record,
+                     updated_at = excluded.updated_at",
+                (
+                    record.id.as_str(),
+                    record.status.as_str(),
+                    to_json(record)?,
+                    record.updated_at,
+                ),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn delete_suggestion(&self, id: &str) -> Result<bool, Error> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM suggestions WHERE id = ?1", (id,))
+            .await?;
+
+        Ok(removed > 0)
+    }
+
+    pub async fn orchestrator_sessions(&self) -> Result<Vec<OrchestratorSessionRecord>, Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT session_id, harness, title, cwd, transcript_path, active, created_at, updated_at
+                 FROM orchestrator_sessions
+                 ORDER BY active DESC, updated_at DESC, session_id",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+
+        while let Some(row) = rows.next().await? {
+            let harness_raw: String = row.get(1)?;
+            let harness = match harness_raw.as_str() {
+                "claude" => HarnessKind::Claude,
+                "agy" | "antigravity" => HarnessKind::Antigravity,
+                "gemini" => HarnessKind::Gemini,
+                "codex" => HarnessKind::Codex,
+                "pi" => HarnessKind::Pi,
+                _ => HarnessKind::Omp,
+            };
+            let active: i64 = row.get(5)?;
+            out.push(OrchestratorSessionRecord {
+                session_id: row.get(0)?,
+                harness,
+                title: row.get(2)?,
+                cwd: row.get(3)?,
+                transcript_path: row.get(4)?,
+                active: active != 0,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            });
+        }
+
+        Ok(out)
+    }
+
+    pub async fn put_orchestrator_session(
+        &mut self,
+        record: &OrchestratorSessionRecord,
+    ) -> Result<(), Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        if record.active {
+            tx.execute("UPDATE orchestrator_sessions SET active = 0", ())
+                .await?;
+        }
+
+        let harness = match record.harness {
+            HarnessKind::Omp => "omp",
+            HarnessKind::Claude => "claude",
+            HarnessKind::Antigravity => "agy",
+            HarnessKind::Gemini => "gemini",
+            HarnessKind::Codex => "codex",
+            HarnessKind::Pi => "pi",
+        };
+        tx.execute(
+            "INSERT INTO orchestrator_sessions
+                 (session_id, harness, title, cwd, transcript_path, active, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (session_id) DO UPDATE SET
+                 harness = excluded.harness,
+                 title = COALESCE(excluded.title, orchestrator_sessions.title),
+                 cwd = excluded.cwd,
+                 transcript_path = COALESCE(excluded.transcript_path, orchestrator_sessions.transcript_path),
+                 active = excluded.active,
+                 updated_at = excluded.updated_at",
+            (
+                record.session_id.as_str(),
+                harness,
+                record.title.as_deref(),
+                record.cwd.as_str(),
+                record.transcript_path.as_deref(),
+                i64::from(record.active),
+                record.created_at,
+                record.updated_at,
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_active_orchestrator_session(
+        &mut self,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Result<(), Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        tx.execute("UPDATE orchestrator_sessions SET active = 0", ())
+            .await?;
+
+        if let Some(sid) = session_id {
+            tx.execute(
+                "UPDATE orchestrator_sessions SET active = 1, updated_at = ?2 WHERE session_id = ?1",
+                (sid, now),
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 

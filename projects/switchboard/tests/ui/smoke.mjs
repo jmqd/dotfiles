@@ -315,6 +315,79 @@ async function sessionChat(page, size) {
   await page.locator("#notice").waitFor({ state: "hidden" });
 }
 
+async function checkOrchestratorBox(page, where, expectedMode) {
+  const m = await page.evaluate(() => {
+    const box = (node) => {
+      if (!node) return null;
+      const r = node.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const dock = document.getElementById("orchestrator-dock");
+    return {
+      mode: dock?.dataset?.orchMode ?? null,
+      dock: box(dock),
+      textarea: box(dock?.querySelector("textarea")),
+      send: box(dock?.querySelector(".orch-composer button.primary")),
+      chips: dock?.querySelectorAll(".orch-chip").length ?? 0,
+      vw: innerWidth,
+      vh: innerHeight,
+    };
+  });
+  check(where, `orchestrator mode is ${expectedMode}`, m.mode === expectedMode, `mode=${m.mode}`);
+  check(where, "orchestrator attaches point/screen context chips", m.chips >= 2, `${m.chips} chips`);
+  for (const name of ["dock", "textarea", "send"]) {
+    const r = m[name];
+    const inside =
+      r !== null &&
+      r.width > 0 &&
+      r.height > 0 &&
+      r.left >= -0.5 &&
+      r.top >= -0.5 &&
+      r.right <= m.vw + 0.5 &&
+      r.bottom <= m.vh + 0.5;
+    const measured = r ? `${describe(r)} in ${m.vw}x${m.vh}` : "missing";
+    check(where, `orchestrator ${name} is inside the viewport`, inside, measured);
+  }
+}
+
+async function orchestrator(page, size) {
+  const barWhere = `${size.width}x${size.height} orchestrator bar`;
+  await page.keyboard.press("Space");
+  await page.locator("#which-key").waitFor();
+  await page.keyboard.press("Backquote");
+  await page.locator('#orchestrator-dock[data-orch-mode="bar"]').waitFor();
+  await checkNoPageScroll(page, barWhere);
+  await checkOrchestratorBox(page, barWhere, "bar");
+
+  // Typing `@` in the floating command bar must open the mention popup without
+  // clipping it against the dock's top edge.
+  await page.locator("#orchestrator-dock textarea").type("@");
+  await page.locator("#orchestrator-dock .textbox-menu li").first().waitFor();
+  const menu = await page.evaluate(() => {
+    const r = document.querySelector("#orchestrator-dock .textbox-menu")?.getBoundingClientRect();
+    return r ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height, vw: innerWidth, vh: innerHeight } : null;
+  });
+  const menuOk =
+    menu !== null && menu.width > 0 && menu.height > 20 && menu.left >= 0 && menu.top >= 0 && menu.right <= menu.vw && menu.bottom <= menu.vh;
+  check(barWhere, "@-mention popup floats cleanly inside viewport", menuOk, menu ? `${describe(menu)} in ${menu.vw}x${menu.vh}` : "missing");
+  await page.keyboard.press("Escape");
+  await page.locator("#orchestrator-dock textarea").fill("");
+  await shoot(page, "orchestrator-bar", size);
+  checkErrors(barWhere);
+
+  const drawerWhere = `${size.width}x${size.height} orchestrator drawer`;
+  await page.locator("#orchestrator-dock .orch-head-actions button", { hasText: /^(Expand|Drawer)$/ }).click();
+  await page.locator('#orchestrator-dock[data-orch-mode="drawer"]').waitFor();
+  await checkNoPageScroll(page, drawerWhere);
+  await checkOrchestratorBox(page, drawerWhere, "drawer");
+  await shoot(page, "orchestrator-drawer", size);
+  checkErrors(drawerWhere);
+
+  await page.keyboard.press("Escape");
+  await page.locator("#orchestrator-dock").waitFor({ state: "hidden" });
+  checkErrors(`${drawerWhere} close`);
+}
+
 async function sessionDetails(page, size) {
   const where = `${size.width}x${size.height} session details`;
   await slotTab(page, "Details");
@@ -357,7 +430,7 @@ async function main() {
       await page.setViewportSize(size);
       await page.goto(`${origin}/`);
       await ready(page);
-      for (const view of [home, projects, sessionChat, sessionDetails, pullRequest, topology]) {
+      for (const view of [home, projects, sessionChat, orchestrator, sessionDetails, pullRequest, topology]) {
         try {
           await view(page, size);
         } catch (error) {

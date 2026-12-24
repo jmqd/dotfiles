@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::acp::{self, AcpHub};
-use crate::actions;
+use crate::actions::{self, CacheTarget};
 use crate::artifact::{self, ArtifactView};
 use crate::bridge::Bridge;
+use crate::diagram::ProjectDiagram;
 use crate::discover::{self, Root, SessionFile, SessionHead};
 use crate::github::{self, CiState, RecordKind, Resolution, ReviewDecision, State};
 use crate::harness::{self, ControlMode, HarnessKind, RootIndex};
@@ -23,8 +24,10 @@ use crate::relate::{self, OverlapDetail, OverlapSeverity, Reason, SessionInput};
 use crate::review::{self, Writer};
 use crate::review_queue::{self, ReviewQueue};
 use crate::store::{
-    self, CacheKey, DurableWorkstream, NodeEdgeRecord, PinnedEdge, ProjectRecord, ReplyMeta, Store,
-    StoredResolution, TriageDisposition, TriageRecord, WorkstreamStatus,
+    self, CacheKey, DurableWorkstream, EntityOverride, NodeEdgeRecord, OrchestratorSessionRecord,
+    PinnedEdge, ProjectDashboardOverride, ProjectRecord, ReplyMeta, Store, StoredResolution,
+    SuggestionBucket, SuggestionKind, SuggestionRecord, SuggestionStatus, TriageDisposition,
+    TriageRecord, WorkstreamStatus,
 };
 use crate::think::{
     Ask, Inference, Linked, ModelSlot, Narration, PasteFacts, ProjectContext, ProjectMeta,
@@ -67,6 +70,14 @@ pub struct Config {
     /// Model asked what might be typed into a box, where someone waits on
     /// the answer; none asks `model`. Not asked when `model` is none.
     pub suggest_model: Option<String>,
+    /// Harness running the dedicated Switchboard orchestrator session.
+    pub orchestrator_harness: HarnessKind,
+    /// Optional model override for the dedicated orchestrator session; none
+    /// lets the harness pick its default model.
+    pub orchestrator_model: Option<String>,
+    /// Optional working directory override for the orchestrator session; none
+    /// uses `<state_dir>/orchestrator`.
+    pub orchestrator_cwd: Option<PathBuf>,
     /// How leverage readings of a session's work are made.
     pub reviews: review_queue::Settings,
     /// The user's home directory, shown as `~` in folder names.
@@ -158,6 +169,8 @@ pub enum TitleOrigin {
     Session,
     /// Written by the model.
     Model,
+    /// Explicitly curated by the user or orchestrator.
+    Override,
     /// First line of the first prompt.
     Prompt,
     /// Nothing to name the session by.
@@ -171,6 +184,8 @@ pub enum SummaryOrigin {
     Recap,
     /// Written by the model.
     Model,
+    /// Explicitly curated by the user or orchestrator.
+    Override,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -710,11 +725,115 @@ pub struct Graph {
     /// Grows whenever a leverage reading is asked for, starts, ends or is
     /// answered: the page asks for the reading it shows again.
     pub review_seq: u64,
+    /// Grows whenever a project dashboard or diagram override changes or cache
+    /// is invalidated: open project dashboards re-fetch automatically.
+    pub dashboard_seq: u64,
+    /// Durable recommendations surfaced by the orchestrator or MCP clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<SuggestionRecord>,
+    /// Active entity-level overrides keyed by Switchboard URI.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entity_overrides: BTreeMap<String, EntityOverride>,
+    /// Project ids carrying explicit dashboard brief or diagram overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dashboard_overridden: Vec<String>,
     pub sessions: Vec<SessionView>,
     pub objects: Vec<ObjectView>,
     /// Unified bidirectional edges across all cataloged nodes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<GraphEdge>,
+}
+
+/// Patch applied to an entity's durable override record.
+#[derive(Clone, Debug, Default)]
+pub struct EntityOverridePatch {
+    pub uri: String,
+    pub title: Option<String>,
+    pub clear_title: bool,
+    pub topic: Option<String>,
+    pub clear_topic: bool,
+    pub short_summary: Option<String>,
+    pub clear_short_summary: bool,
+    pub summary: Option<String>,
+    pub clear_summary: bool,
+    pub phase: Option<ProjectPhase>,
+    pub clear_phase: bool,
+    pub phase_reason: Option<String>,
+    pub clear_phase_reason: bool,
+    pub next_step: Option<String>,
+    pub clear_next_step: bool,
+    pub hue: Option<String>,
+    pub clear_hue: bool,
+    pub note: Option<String>,
+    pub clear_note: bool,
+    pub source: Option<String>,
+}
+
+/// Patch applied to a project's dashboard brief override.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectDashboardPatch {
+    pub project_id: String,
+    pub overview: Option<String>,
+    pub clear_overview: bool,
+    pub next_action: Option<String>,
+    pub clear_next_action: bool,
+    pub status_points: Option<Vec<String>>,
+    pub clear_status_points: bool,
+    pub risks_or_missed: Option<Vec<String>>,
+    pub clear_risks_or_missed: bool,
+    pub source: Option<String>,
+}
+
+/// Input for creating a durable suggestion.
+#[derive(Clone, Debug)]
+pub struct SuggestionInput {
+    pub id: Option<String>,
+    pub target_uri: Option<String>,
+    pub bucket: Option<SuggestionBucket>,
+    pub kind: Option<SuggestionKind>,
+    pub title: String,
+    pub detail: Option<String>,
+    pub action: Option<serde_json::Value>,
+    pub action_label: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Patch applied to an existing durable suggestion.
+#[derive(Clone, Debug, Default)]
+pub struct SuggestionPatch {
+    pub id: String,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub bucket: Option<SuggestionBucket>,
+    pub kind: Option<SuggestionKind>,
+    pub status: Option<SuggestionStatus>,
+    pub action: Option<serde_json::Value>,
+    pub clear_action: bool,
+    pub action_label: Option<String>,
+}
+
+/// Validates and normalizes a canonical Switchboard entity URI
+/// (`session:*`, `project:*`, `object:*`, `workstream:*`, `worktree:*`,
+/// `artifact:*`).
+pub fn normalize_entity_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+
+    let Some((kind, id)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "expected a Switchboard entity URI (<kind>:<id>), got {trimmed:?}"
+        ));
+    };
+
+    let valid_kind = matches!(
+        kind,
+        "session" | "project" | "object" | "workstream" | "worktree" | "artifact"
+    );
+
+    if !valid_kind || !crate::object::is_valid_id(id) {
+        return Err(format!("malformed Switchboard entity URI {trimmed:?}"));
+    }
+
+    Ok(trimmed.to_owned())
 }
 
 pub struct Snapshot {
@@ -733,6 +852,11 @@ pub struct Snapshot {
     pub written: BTreeMap<String, BTreeSet<String>>,
     /// The leverage readings kept and under way.
     pub reviews: Arc<review_queue::ReviewSnapshot>,
+    /// Durable per-project dashboard brief and diagram overrides.
+    pub dashboard_overrides: BTreeMap<String, ProjectDashboardOverride>,
+    /// All persisted suggestions across all statuses (`open`, `applied`,
+    /// `dismissed`).
+    pub all_suggestions: Vec<SuggestionRecord>,
     /// `graph` as JSON, encoded the first time it is served and shared by
     /// every request for this snapshot.
     pub graph_json: OnceLock<Arc<[u8]>>,
@@ -868,6 +992,11 @@ pub struct Engine {
     pub(crate) triage_states: BTreeMap<String, TriageRecord>,
     pub(crate) watches: BTreeMap<String, Watch>,
     pub(crate) watch_events: Vec<WatchEvent>,
+    pub(crate) entity_overrides: BTreeMap<String, EntityOverride>,
+    pub(crate) project_dashboard_overrides: BTreeMap<String, ProjectDashboardOverride>,
+    pub(crate) suggestions: BTreeMap<String, SuggestionRecord>,
+    pub(crate) orchestrator_sessions: BTreeMap<String, OrchestratorSessionRecord>,
+    dashboard_seq: u64,
     /// Watch id -> generation of its in-flight evaluation task.
     watches_in_flight: HashMap<String, u64>,
     /// Watch id -> monotonic generation bumped on create/patch/delete.
@@ -982,6 +1111,11 @@ impl Engine {
             triage_states: BTreeMap::new(),
             watches: BTreeMap::new(),
             watch_events: Vec::new(),
+            entity_overrides: BTreeMap::new(),
+            project_dashboard_overrides: BTreeMap::new(),
+            suggestions: BTreeMap::new(),
+            orchestrator_sessions: BTreeMap::new(),
+            dashboard_seq: 0,
             watches_in_flight: HashMap::new(),
             watch_generations: HashMap::new(),
             next_watch_gen: 0,
@@ -1092,6 +1226,34 @@ impl Engine {
             .await?
             .into_iter()
             .filter_map(|(_, raw)| serde_json::from_str::<WatchEvent>(&raw).ok())
+            .collect();
+        self.entity_overrides = self
+            .store
+            .entity_overrides()
+            .await?
+            .into_iter()
+            .map(|rec| (rec.uri.clone(), rec))
+            .collect();
+        self.project_dashboard_overrides = self
+            .store
+            .project_dashboard_overrides()
+            .await?
+            .into_iter()
+            .map(|rec| (rec.project_id.clone(), rec))
+            .collect();
+        self.suggestions = self
+            .store
+            .suggestions()
+            .await?
+            .into_iter()
+            .map(|rec| (rec.id.clone(), rec))
+            .collect();
+        self.orchestrator_sessions = self
+            .store
+            .orchestrator_sessions()
+            .await?
+            .into_iter()
+            .map(|rec| (rec.session_id.clone(), rec))
             .collect();
         self.reviews.load(&self.store).await?;
         Ok(())
@@ -1502,6 +1664,651 @@ impl Engine {
         self.store.put_reply(&digest, &about, &reply, now).await?;
         self.replies.insert(digest, reply);
         Ok(())
+    }
+
+    /// Patches or sets durable overrides on a Switchboard entity URI
+    /// (`session:*`, `project:*`, `object:*`, `workstream:*`, `worktree:*`).
+    pub async fn set_entity_override(
+        &mut self,
+        patch: EntityOverridePatch,
+    ) -> Result<Option<EntityOverride>, String> {
+        let uri = normalize_entity_uri(&patch.uri)?;
+        let now = unix_seconds();
+        let mut record = self
+            .entity_overrides
+            .get(&uri)
+            .cloned()
+            .unwrap_or(EntityOverride {
+                uri: uri.clone(),
+                ..EntityOverride::default()
+            });
+
+        let apply_text =
+            |slot: &mut Option<String>, val: Option<String>, clear: bool, max_chars: usize| {
+                if clear {
+                    *slot = None;
+                } else if let Some(raw) = val {
+                    let cleaned = clip(raw.trim(), max_chars);
+                    *slot = (!cleaned.is_empty()).then_some(cleaned);
+                }
+            };
+
+        apply_text(&mut record.title, patch.title, patch.clear_title, 120);
+        apply_text(&mut record.topic, patch.topic, patch.clear_topic, 40);
+        apply_text(
+            &mut record.short_summary,
+            patch.short_summary,
+            patch.clear_short_summary,
+            240,
+        );
+        apply_text(
+            &mut record.summary,
+            patch.summary,
+            patch.clear_summary,
+            1600,
+        );
+
+        if patch.clear_phase {
+            record.phase = None;
+        } else if let Some(phase) = patch.phase {
+            record.phase = Some(phase);
+        }
+
+        apply_text(
+            &mut record.phase_reason,
+            patch.phase_reason,
+            patch.clear_phase_reason,
+            200,
+        );
+        apply_text(
+            &mut record.next_step,
+            patch.next_step,
+            patch.clear_next_step,
+            240,
+        );
+        apply_text(&mut record.hue, patch.hue, patch.clear_hue, 32);
+        apply_text(&mut record.note, patch.note, patch.clear_note, 1000);
+
+        if let Some(src) = patch.source {
+            let cleaned = clip(src.trim(), 40);
+
+            if !cleaned.is_empty() {
+                record.source = Some(cleaned);
+            }
+        } else if record.source.is_none() {
+            record.source = Some("orchestrator".to_owned());
+        }
+
+        record.updated_at = now;
+
+        if record.is_empty() {
+            self.store
+                .delete_entity_override(&uri)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.entity_overrides.remove(&uri);
+            return Ok(None);
+        }
+
+        self.store
+            .put_entity_override(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.entity_overrides.insert(uri, record.clone());
+        Ok(Some(record))
+    }
+
+    pub async fn clear_entity_override(&mut self, uri: &str) -> Result<bool, String> {
+        let uri = normalize_entity_uri(uri)?;
+        let removed = self
+            .store
+            .delete_entity_override(&uri)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.entity_overrides.remove(&uri);
+        Ok(removed)
+    }
+
+    pub async fn update_project_dashboard_override(
+        &mut self,
+        patch: ProjectDashboardPatch,
+    ) -> Result<Option<ProjectDashboardOverride>, String> {
+        let project_id = patch.project_id.trim().to_owned();
+
+        if !crate::object::is_valid_id(&project_id) {
+            return Err("malformed project id".into());
+        }
+
+        let now = unix_seconds();
+        let mut record = self
+            .project_dashboard_overrides
+            .get(&project_id)
+            .cloned()
+            .unwrap_or(ProjectDashboardOverride {
+                project_id: project_id.clone(),
+                ..ProjectDashboardOverride::default()
+            });
+
+        if patch.clear_overview {
+            record.overview = None;
+        } else if let Some(raw) = patch.overview {
+            let cleaned = clip(raw.trim(), 1600);
+            record.overview = (!cleaned.is_empty()).then_some(cleaned);
+        }
+
+        if patch.clear_next_action {
+            record.next_action = None;
+            record.clear_next_action = true;
+        } else if let Some(raw) = patch.next_action {
+            let cleaned = clip(raw.trim(), 240);
+
+            if cleaned.is_empty() {
+                record.next_action = None;
+                record.clear_next_action = true;
+            } else {
+                record.next_action = Some(cleaned);
+                record.clear_next_action = false;
+            }
+        }
+
+        if patch.clear_status_points {
+            record.status_points = None;
+        } else if let Some(points) = patch.status_points {
+            let cleaned: Vec<String> = points
+                .into_iter()
+                .map(|p| clip(p.trim(), 240))
+                .filter(|p| !p.is_empty())
+                .take(8)
+                .collect();
+            record.status_points = Some(cleaned);
+        }
+
+        if patch.clear_risks_or_missed {
+            record.risks_or_missed = None;
+        } else if let Some(risks) = patch.risks_or_missed {
+            let cleaned: Vec<String> = risks
+                .into_iter()
+                .map(|r| clip(r.trim(), 220))
+                .filter(|r| !r.is_empty())
+                .take(5)
+                .collect();
+            record.risks_or_missed = Some(cleaned);
+        }
+
+        if let Some(src) = patch.source {
+            let cleaned = clip(src.trim(), 40);
+
+            if !cleaned.is_empty() {
+                record.source = Some(cleaned);
+            }
+        } else if record.source.is_none() {
+            record.source = Some("orchestrator".to_owned());
+        }
+
+        record.updated_at = now;
+        self.dashboard_seq = self.dashboard_seq.saturating_add(1);
+
+        if record.is_empty() {
+            self.store
+                .delete_project_dashboard_override(&project_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.project_dashboard_overrides.remove(&project_id);
+            return Ok(None);
+        }
+
+        self.store
+            .put_project_dashboard_override(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.project_dashboard_overrides
+            .insert(project_id, record.clone());
+
+        Ok(Some(record))
+    }
+
+    pub async fn clear_project_dashboard_override(
+        &mut self,
+        project_id: &str,
+    ) -> Result<bool, String> {
+        let project_id = project_id.trim();
+
+        if !crate::object::is_valid_id(project_id) {
+            return Err("malformed project id".into());
+        }
+
+        let removed = self
+            .store
+            .delete_project_dashboard_override(project_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.project_dashboard_overrides.remove(project_id);
+        self.dashboard_seq = self.dashboard_seq.saturating_add(1);
+        Ok(removed)
+    }
+
+    /// Replaces or appends a validated [`ProjectDiagram`] in a project's
+    /// dashboard override, starting from `base_diagrams` when no diagram
+    /// override exists yet so sibling diagrams are preserved.
+    pub async fn upsert_project_diagram(
+        &mut self,
+        project_id: &str,
+        index: Option<usize>,
+        match_title: Option<&str>,
+        diagram: ProjectDiagram,
+        base_diagrams: Vec<ProjectDiagram>,
+        source: Option<String>,
+    ) -> Result<ProjectDashboardOverride, String> {
+        let project_id = project_id.trim().to_owned();
+
+        if !crate::object::is_valid_id(&project_id) {
+            return Err("malformed project id".into());
+        }
+
+        let now = unix_seconds();
+        let mut record = self
+            .project_dashboard_overrides
+            .get(&project_id)
+            .cloned()
+            .unwrap_or(ProjectDashboardOverride {
+                project_id: project_id.clone(),
+                ..ProjectDashboardOverride::default()
+            });
+        let mut diagrams = record.diagrams.unwrap_or(base_diagrams);
+
+        let target_idx = index.or_else(|| {
+            match_title
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .and_then(|wanted| {
+                    diagrams
+                        .iter()
+                        .position(|d| d.title.eq_ignore_ascii_case(wanted))
+                })
+                .or_else(|| {
+                    diagrams
+                        .iter()
+                        .position(|d| d.title.eq_ignore_ascii_case(&diagram.title))
+                })
+        });
+
+        match target_idx {
+            Some(idx) if idx < diagrams.len() => diagrams[idx] = diagram,
+            Some(_) => {
+                return Err(format!(
+                    "diagram index out of range (project has {} diagrams)",
+                    diagrams.len()
+                ));
+            }
+            None => {
+                if diagrams.len() >= 6 {
+                    return Err("a project dashboard may hold at most 6 diagrams".into());
+                }
+
+                diagrams.push(diagram);
+            }
+        }
+
+        record.diagrams = Some(diagrams);
+
+        if let Some(src) = source {
+            let cleaned = clip(src.trim(), 40);
+
+            if !cleaned.is_empty() {
+                record.source = Some(cleaned);
+            }
+        } else if record.source.is_none() {
+            record.source = Some("orchestrator".to_owned());
+        }
+
+        record.updated_at = now;
+        self.dashboard_seq = self.dashboard_seq.saturating_add(1);
+        self.store
+            .put_project_dashboard_override(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.project_dashboard_overrides
+            .insert(project_id, record.clone());
+
+        Ok(record)
+    }
+
+    pub async fn delete_project_diagram(
+        &mut self,
+        project_id: &str,
+        index: Option<usize>,
+        title: Option<&str>,
+        base_diagrams: Vec<ProjectDiagram>,
+    ) -> Result<bool, String> {
+        let project_id = project_id.trim().to_owned();
+
+        if !crate::object::is_valid_id(&project_id) {
+            return Err("malformed project id".into());
+        }
+
+        let now = unix_seconds();
+        let mut record = self
+            .project_dashboard_overrides
+            .get(&project_id)
+            .cloned()
+            .unwrap_or(ProjectDashboardOverride {
+                project_id: project_id.clone(),
+                ..ProjectDashboardOverride::default()
+            });
+        let mut diagrams = record.diagrams.unwrap_or(base_diagrams);
+        let removed_idx = index.or_else(|| {
+            title
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .and_then(|wanted| {
+                    diagrams
+                        .iter()
+                        .position(|d| d.title.eq_ignore_ascii_case(wanted))
+                })
+        });
+
+        let Some(idx) = removed_idx else {
+            return Ok(false);
+        };
+
+        if idx >= diagrams.len() {
+            return Ok(false);
+        }
+
+        diagrams.remove(idx);
+        record.diagrams = Some(diagrams);
+        record.updated_at = now;
+        self.dashboard_seq = self.dashboard_seq.saturating_add(1);
+        self.store
+            .put_project_dashboard_override(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.project_dashboard_overrides.insert(project_id, record);
+        Ok(true)
+    }
+
+    pub async fn create_suggestion(
+        &mut self,
+        input: SuggestionInput,
+    ) -> Result<SuggestionRecord, String> {
+        let title = clip(input.title.trim(), 160);
+
+        if title.is_empty() {
+            return Err("suggestion title cannot be empty".into());
+        }
+
+        let target_uri = match input.target_uri {
+            Some(raw) if !raw.trim().is_empty() => Some(normalize_entity_uri(&raw)?),
+            _ => None,
+        };
+
+        if let Some(ref action_val) = input.action {
+            serde_json::from_value::<actions::DaemonAction>(action_val.clone())
+                .map_err(|err| format!("invalid suggestion action: {err}"))?;
+        }
+
+        let now = unix_seconds();
+        let id = match input
+            .id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => {
+                if !crate::object::is_valid_id(&explicit) {
+                    return Err("malformed suggestion id".into());
+                }
+
+                explicit
+            }
+            None => {
+                let mut nonce = 0u64;
+
+                loop {
+                    let seed = format!("sug:{title}:{now}:{nonce}");
+                    let candidate = format!("sug-{}", hex(&Sha256::digest(seed.as_bytes())[..5]));
+
+                    if !self.suggestions.contains_key(&candidate) {
+                        break candidate;
+                    }
+
+                    nonce += 1;
+                }
+            }
+        };
+        let created_at = self.suggestions.get(&id).map_or(now, |s| s.created_at);
+        let record = SuggestionRecord {
+            id: id.clone(),
+            target_uri,
+            bucket: input.bucket.unwrap_or_default(),
+            kind: input.kind.unwrap_or_default(),
+            title,
+            detail: input
+                .detail
+                .map(|d| clip(d.trim(), 800))
+                .filter(|d| !d.is_empty()),
+            action: input.action,
+            action_label: input
+                .action_label
+                .map(|l| clip(l.trim(), 48))
+                .filter(|l| !l.is_empty()),
+            source: input
+                .source
+                .map(|s| clip(s.trim(), 40))
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some("orchestrator".to_owned())),
+            status: SuggestionStatus::Open,
+            created_at,
+            updated_at: now,
+        };
+        self.store
+            .put_suggestion(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.suggestions.insert(id, record.clone());
+        Ok(record)
+    }
+
+    pub async fn update_suggestion(
+        &mut self,
+        patch: SuggestionPatch,
+    ) -> Result<SuggestionRecord, String> {
+        let Some(mut record) = self.suggestions.get(&patch.id).cloned() else {
+            return Err(format!("unknown suggestion {}", patch.id));
+        };
+
+        if let Some(title) = patch.title {
+            let cleaned = clip(title.trim(), 160);
+
+            if cleaned.is_empty() {
+                return Err("suggestion title cannot be empty".into());
+            }
+
+            record.title = cleaned;
+        }
+
+        if let Some(detail) = patch.detail {
+            let cleaned = clip(detail.trim(), 800);
+            record.detail = (!cleaned.is_empty()).then_some(cleaned);
+        }
+
+        if let Some(bucket) = patch.bucket {
+            record.bucket = bucket;
+        }
+
+        if let Some(kind) = patch.kind {
+            record.kind = kind;
+        }
+
+        if let Some(status) = patch.status {
+            record.status = status;
+        }
+
+        if patch.clear_action {
+            record.action = None;
+            record.action_label = None;
+        } else if let Some(action_val) = patch.action {
+            serde_json::from_value::<actions::DaemonAction>(action_val.clone())
+                .map_err(|err| format!("invalid suggestion action: {err}"))?;
+            record.action = Some(action_val);
+        }
+
+        if let Some(label) = patch.action_label {
+            let cleaned = clip(label.trim(), 48);
+            record.action_label = (!cleaned.is_empty()).then_some(cleaned);
+        }
+
+        record.updated_at = unix_seconds();
+        self.store
+            .put_suggestion(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.suggestions.insert(record.id.clone(), record.clone());
+        Ok(record)
+    }
+
+    pub async fn delete_suggestion(&mut self, id: &str) -> Result<bool, String> {
+        let removed = self
+            .store
+            .delete_suggestion(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.suggestions.remove(id);
+        Ok(removed)
+    }
+
+    pub async fn invalidate_cache(&mut self, target: CacheTarget) -> Result<usize, String> {
+        let mut cleared = 0usize;
+
+        match target {
+            CacheTarget::AllProjects => {
+                self.bump_project_refresh();
+                let digests = self
+                    .store
+                    .delete_replies_by_task("project-compile")
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                for d in &digests {
+                    self.replies.remove(d);
+                }
+
+                cleared = digests.len();
+            }
+            CacheTarget::ProjectDashboard { project_id } => {
+                if !crate::object::is_valid_id(&project_id) {
+                    return Err("malformed project id".into());
+                }
+
+                let digests = self
+                    .store
+                    .delete_replies_by_task("project-dashboard")
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                for d in &digests {
+                    self.replies.remove(d);
+                }
+
+                self.dashboard_seq = self.dashboard_seq.saturating_add(1);
+                cleared = digests.len();
+            }
+            CacheTarget::SessionSummary { session_id } => {
+                if !crate::object::is_valid_id(&session_id) {
+                    return Err("malformed session id".into());
+                }
+
+                let digests = self
+                    .store
+                    .delete_replies_for_session(&session_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                for d in &digests {
+                    self.replies.remove(d);
+                }
+
+                cleared = digests.len();
+            }
+            CacheTarget::AllSummaries => {
+                for task in [
+                    "session-summary",
+                    "session-name",
+                    "project-compile",
+                    "project-dashboard",
+                ] {
+                    let digests = self
+                        .store
+                        .delete_replies_by_task(task)
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                    for d in &digests {
+                        self.replies.remove(d);
+                    }
+
+                    cleared += digests.len();
+                }
+
+                self.bump_project_refresh();
+                self.dashboard_seq = self.dashboard_seq.saturating_add(1);
+            }
+        }
+
+        Ok(cleared)
+    }
+
+    pub async fn record_orchestrator_session(
+        &mut self,
+        record: OrchestratorSessionRecord,
+    ) -> Result<(), String> {
+        if record.active {
+            for existing in self.orchestrator_sessions.values_mut() {
+                existing.active = false;
+            }
+        }
+
+        self.store
+            .put_orchestrator_session(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.orchestrator_sessions
+            .insert(record.session_id.clone(), record);
+
+        Ok(())
+    }
+
+    pub async fn set_active_orchestrator_session(
+        &mut self,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let now = unix_seconds();
+        self.store
+            .set_active_orchestrator_session(session_id, now)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        for existing in self.orchestrator_sessions.values_mut() {
+            existing.active = session_id.is_some_and(|sid| sid == existing.session_id);
+
+            if existing.active {
+                existing.updated_at = now;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn orchestrator_sessions_list(&self) -> Vec<OrchestratorSessionRecord> {
+        let mut list: Vec<OrchestratorSessionRecord> =
+            self.orchestrator_sessions.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+
+        list
     }
 
     /// Creates or updates a durable workstream. Passing the `id` of an inferred
@@ -2728,7 +3535,12 @@ impl Engine {
             .cloned()
             .collect();
         let pending_permissions = if thinking == LlmPolicy::Ask {
-            self.hosted.permissions.clone()
+            self.hosted
+                .permissions
+                .iter()
+                .filter(|p| !self.orchestrator_sessions.contains_key(&p.session))
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
@@ -2867,6 +3679,36 @@ impl Engine {
             }
 
             out.extend(compiled);
+
+            for proj in &mut out {
+                if let Some(ov) = self.entity_overrides.get(&format!("project:{}", proj.id)) {
+                    if let Some(ref title) = ov.title {
+                        proj.name.clone_from(title);
+                        proj.inferred = false;
+                    }
+
+                    if let Some(ref summary) = ov.summary {
+                        proj.summary = Some(summary.clone());
+                    }
+
+                    if let Some(phase) = ov.phase {
+                        proj.phase = phase;
+                    }
+
+                    if let Some(ref reason) = ov.phase_reason {
+                        proj.phase_reason = Some(reason.clone());
+                    }
+
+                    if let Some(ref next_step) = ov.next_step {
+                        proj.next_step = Some(next_step.clone());
+                    }
+
+                    if let Some(ref hue) = ov.hue {
+                        proj.hue = Some(hue.clone());
+                    }
+                }
+            }
+
             (out, pending)
         } else {
             (Vec::new(), false)
@@ -2935,7 +3777,7 @@ impl Engine {
 
         // Keep muted overlaps when clustering deterministic workstreams so muting a
         // noisy warning between intentionally paired sessions does not split them apart.
-        let workstreams = build_workstreams(
+        let mut workstreams = build_workstreams(
             &views,
             &details,
             &projects,
@@ -2943,6 +3785,23 @@ impl Engine {
             &self.durable_workstreams,
             &self.workstream_sessions,
         );
+
+        for ws in &mut workstreams {
+            if let Some(ov) = self.entity_overrides.get(&format!("workstream:{}", ws.id)) {
+                if let Some(ref title) = ov.title {
+                    ws.name.clone_from(title);
+                }
+
+                if let Some(ref summary) = ov.summary {
+                    ws.summary = Some(summary.clone());
+                }
+
+                if let Some(ref note) = ov.note {
+                    ws.decisions = Some(note.clone());
+                }
+            }
+        }
+
         let mut group_slot: HashMap<String, String> = HashMap::new();
         for ws in &workstreams {
             for sid in &ws.sessions {
@@ -3031,7 +3890,7 @@ impl Engine {
             .collect();
         let modified_of: HashMap<&str, u64> =
             views.iter().map(|v| (v.id.as_str(), v.modified)).collect();
-        let mut workstreams = workstreams;
+
         for ws in &mut workstreams {
             ws.sessions
                 .sort_by_key(|sid| order.get(sid.as_str()).copied().unwrap_or(usize::MAX));
@@ -3318,6 +4177,34 @@ impl Engine {
             &self.node_edges,
             &canon,
         );
+        let mut all_suggestions: Vec<SuggestionRecord> =
+            self.suggestions.values().cloned().collect();
+        all_suggestions.sort_by(|a, b| {
+            a.bucket
+                .cmp(&b.bucket)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let open_suggestions: Vec<SuggestionRecord> = if thinking == LlmPolicy::Ask {
+            all_suggestions
+                .iter()
+                .filter(|s| s.status == SuggestionStatus::Open)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let entity_overrides = if thinking == LlmPolicy::Ask {
+            self.entity_overrides.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let dashboard_overridden: Vec<String> = if thinking == LlmPolicy::Ask {
+            self.project_dashboard_overrides.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(Snapshot {
             graph: Graph {
                 version: 0,
@@ -3339,6 +4226,10 @@ impl Engine {
                 watch_events,
                 review_queue,
                 review_seq: reviews.seq,
+                dashboard_seq: self.dashboard_seq,
+                suggestions: open_suggestions,
+                entity_overrides,
+                dashboard_overridden,
                 sessions: views,
                 objects,
                 edges,
@@ -3351,6 +4242,8 @@ impl Engine {
             session_prompts,
             written,
             reviews,
+            dashboard_overrides: self.project_dashboard_overrides.clone(),
+            all_suggestions,
             graph_json: OnceLock::new(),
         })
     }
@@ -3358,10 +4251,14 @@ impl Engine {
     /// Marks ACP-hosted sessions live and adds newly spawned ACP sessions whose
     /// transcript files have not yet been flushed to disk.
     fn apply_hosted_sessions(&self, sessions: &mut Vec<DiscoveredSession>) {
+        // Dedicated orchestrator threads stay isolated from regular coding
+        // sessions so they never pollute Projects, Overlaps, or Close-Out.
+        sessions.retain(|s| !self.orchestrator_sessions.contains_key(&s.head.header.id));
         let acp_hosted: BTreeMap<String, acp::AcpSessionView> = self
             .hosted
             .sessions
             .iter()
+            .filter(|s| !s.orchestrator && !self.orchestrator_sessions.contains_key(&s.session))
             .map(|s| (s.session.clone(), s.clone()))
             .collect();
         for sess in sessions.iter_mut() {
@@ -4364,6 +5261,26 @@ impl Engine {
             _ => None,
         };
 
+        let session_override = self.entity_overrides.get(&format!("session:{id}"));
+        let (title, title_origin) = match session_override.and_then(|ov| ov.title.as_ref()) {
+            Some(ov_title) => (ov_title.clone(), TitleOrigin::Override),
+            None => (narration.title, narration.title_origin),
+        };
+        let topic = session_override
+            .and_then(|ov| ov.topic.clone())
+            .or(narration.topic);
+        let short_summary = session_override
+            .and_then(|ov| ov.short_summary.clone())
+            .or(narration.short_summary);
+        let summary = match session_override.and_then(|ov| ov.summary.as_ref()) {
+            Some(ov_summary) => Some(Summary {
+                text: ov_summary.clone(),
+                origin: SummaryOrigin::Override,
+                stale: false,
+            }),
+            None => narration.summary,
+        };
+
         SessionView {
             resume_command: harness.resume_command(&id),
             id,
@@ -4379,11 +5296,11 @@ impl Engine {
             repository: parts.repository.clone(),
             branch: parts.branch.clone(),
             worktree: parts.worktree.as_ref().map(|wt| wt.view(&self.cfg.home)),
-            title: narration.title,
-            title_origin: narration.title_origin,
-            topic: narration.topic,
-            short_summary: narration.short_summary,
-            summary: narration.summary,
+            title,
+            title_origin,
+            topic,
+            short_summary,
+            summary,
             project_id: None,
             project: None,
             workstream_id: None,
@@ -4429,7 +5346,7 @@ impl Engine {
             }
             (ObjectKey::Link { .. }, _, _) => ObjectKind::Link,
         };
-        let (title, title_source) = match (key, source, inference) {
+        let (mut title, mut title_source) = match (key, source, inference) {
             (ObjectKey::GitHub { number, .. }, Some(source), _) => {
                 (format!("#{number} {}", source.title), TitleSource::Source)
             }
@@ -4440,6 +5357,16 @@ impl Engine {
             (_, _, Some(inference)) => (inference.title.clone(), TitleSource::Inferred),
             _ => (key.fallback_title(), TitleSource::Fallback),
         };
+
+        if let Some(ov_title) = self
+            .entity_overrides
+            .get(&format!("object:{}", key.id()))
+            .and_then(|ov| ov.title.as_ref())
+        {
+            title.clone_from(ov_title);
+            title_source = TitleSource::Source;
+        }
+
         let state = match source.and_then(|s| s.state) {
             Some(State::Open) => StateView::Open,
             Some(State::Draft) => StateView::Draft,
@@ -6311,6 +7238,9 @@ mod tests {
             model: None,
             project_model: None,
             suggest_model: None,
+            orchestrator_harness: HarnessKind::Omp,
+            orchestrator_model: None,
+            orchestrator_cwd: None,
             reviews: review_queue::Settings {
                 scan: false,
                 readers: None,
@@ -6344,6 +7274,10 @@ mod tests {
                 watch_events: Vec::new(),
                 review_queue: Vec::new(),
                 review_seq: 0,
+                dashboard_seq: 0,
+                suggestions: Vec::new(),
+                entity_overrides: BTreeMap::new(),
+                dashboard_overridden: Vec::new(),
                 sessions: Vec::new(),
                 objects: Vec::new(),
                 edges: Vec::new(),
@@ -6356,6 +7290,8 @@ mod tests {
             session_prompts: BTreeMap::new(),
             written: BTreeMap::new(),
             reviews: Arc::default(),
+            dashboard_overrides: BTreeMap::new(),
+            all_suggestions: Vec::new(),
             graph_json: OnceLock::new(),
         }
     }

@@ -9667,3 +9667,512 @@ fn projects_expose_operational_phases_next_steps_and_merged_pr_rollups() {
             .is_none_or(|arr| arr.iter().all(|i| i["key"] != missed_dirty["key"]))
     );
 }
+
+#[test]
+fn mcp_server_curates_summaries_diagrams_statuses_caches_and_executable_suggestions() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Lease recovery session",
+        &[
+            user("u1", "Fix WAL lock recovery"),
+            says("a1", "Updated lock probing."),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.model(
+        "project-compile",
+        r#"{"projects": [{"title": "WAL Recovery", "summary": "Fixes lock probing.", "sessions": ["s1"], "prs": []}]}"#,
+    );
+    let server = world.serve();
+    let graph = server.wait_for(|g| {
+        g["projects"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "WAL Recovery"))
+    });
+    let proj_id = graph["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "WAL Recovery")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Launch real `switchboard mcp` stdio server against this daemon's state
+    // dir.
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+        .args(["--state-dir"])
+        .arg(world.path("state"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+
+    let mut rpc = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC reply")
+    };
+
+    let init = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05" }
+    }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "switchboard");
+
+    // Notification produces no reply (drop closure briefly to write raw line,
+    // or verify via a dedicated helper).
+    drop(rpc);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut rpc = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC reply")
+    };
+
+    let overview = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "graph_overview", "arguments": { "section": "projects" } }
+    }));
+    assert_eq!(overview["result"]["isError"], false);
+    let overview_payload: Value =
+        serde_json::from_str(overview["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(overview_payload["projects"][0]["name"], "WAL Recovery");
+
+    // Override session title/summary and project status/nextStep via MCP.
+    let ov_sess = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "entity_override_set",
+            "arguments": {
+                "uri": "session:s1",
+                "title": "Curated WAL Lock Fix",
+                "shortSummary": "Rewrote lock probe for moved worktrees.",
+                "summary": "Full curated summary for s1."
+            }
+        }
+    }));
+    assert_eq!(ov_sess["result"]["isError"], false, "{ov_sess}");
+
+    let ov_proj = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "entity_override_set",
+            "arguments": {
+                "uri": format!("project:{proj_id}"),
+                "phase": "readyToShip",
+                "phaseReason": "Orchestrator verified green suite",
+                "nextStep": "Merge WAL lock PR"
+            }
+        }
+    }));
+    assert_eq!(ov_proj["result"]["isError"], false, "{ov_proj}");
+
+    let g_after_ov = server.wait_for(|g| {
+        g["sessions"]
+            .as_array()
+            .is_some_and(|ss| ss.iter().any(|s| s["title"] == "Curated WAL Lock Fix"))
+            && g["projects"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["phase"] == "readyToShip"))
+    });
+    let s1_view = g_after_ov["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s1")
+        .unwrap();
+    assert_eq!(s1_view["titleOrigin"], "override");
+    assert_eq!(s1_view["summary"]["origin"], "override");
+    assert_eq!(s1_view["summary"]["text"], "Full curated summary for s1.");
+    let p_view = g_after_ov["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj_id)
+        .unwrap();
+    assert_eq!(p_view["phase"], "readyToShip");
+    assert_eq!(p_view["nextStep"], "Merge WAL lock PR");
+
+    // Update project dashboard brief + author a validated interactive diagram.
+    let dash_upd = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "project_dashboard_update",
+            "arguments": {
+                "projectId": proj_id,
+                "overview": "Curated architectural brief for WAL recovery.",
+                "nextAction": "Tag release after final smoke check.",
+                "statusPoints": ["All unit tests passing", "Lock race closed"]
+            }
+        }
+    }));
+    assert_eq!(dash_upd["result"]["isError"], false, "{dash_upd}");
+
+    // Invalid diagram returns structured validation error.
+    let bad_diag = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "diagram_upsert",
+            "arguments": {
+                "projectId": proj_id,
+                "diagram": {
+                    "title": "Broken Flow",
+                    "spec": {
+                        "kind": "flow",
+                        "nodes": [{ "id": "a", "label": "Only A" }],
+                        "edges": [{ "from": "a", "to": "missing", "label": "oops" }]
+                    }
+                }
+            }
+        }
+    }));
+    assert_eq!(bad_diag["result"]["isError"], true, "{bad_diag}");
+
+    // Valid entity-grounded architecture diagram succeeds and resolves URI.
+    let good_diag = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "diagram_upsert",
+            "arguments": {
+                "projectId": proj_id,
+                "diagram": {
+                    "title": "WAL Recovery Architecture",
+                    "caption": "Orchestrator-curated view",
+                    "spec": {
+                        "kind": "architecture",
+                        "direction": "LR",
+                        "nodes": [
+                            { "id": "probe", "label": "Lease Probe", "kind": "module", "status": "changed", "entity": "session:s1" },
+                            { "id": "store", "label": "Turso Store", "kind": "store", "status": "ok" }
+                        ],
+                        "edges": [
+                            { "from": "probe", "to": "store", "label": "verifies lock", "tone": "accent" }
+                        ]
+                    }
+                }
+            }
+        }
+    }));
+    assert_eq!(good_diag["result"]["isError"], false, "{good_diag}");
+
+    let (st_dash, raw_dash) = server.request(
+        "GET",
+        &format!("/api/projects/{proj_id}/dashboard?cachedOnly=1"),
+        &[],
+    );
+    assert_eq!(st_dash, 200, "{raw_dash}");
+    let dash_body: Value = serde_json::from_str(&raw_dash).unwrap();
+    assert_eq!(dash_body["state"], "ready");
+    assert_eq!(dash_body["overridden"], true);
+    assert_eq!(
+        dash_body["dashboard"]["overview"],
+        "Curated architectural brief for WAL recovery."
+    );
+    assert_eq!(
+        dash_body["dashboard"]["diagrams"][0]["title"],
+        "WAL Recovery Architecture"
+    );
+    assert_eq!(
+        dash_body["dashboard"]["diagrams"][0]["spec"]["nodes"][0]["entityUri"],
+        "session:s1"
+    );
+
+    // Create a durable suggestion with an executable DaemonAction and apply it.
+    let sug = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "suggestion_create",
+            "arguments": {
+                "targetUri": format!("project:{proj_id}"),
+                "bucket": "quickWin",
+                "kind": "nextStep",
+                "title": "Mark WAL project likelyDone",
+                "detail": "Clean tree and verified checks.",
+                "actionLabel": "Mark likelyDone",
+                "action": {
+                    "type": "setEntityOverride",
+                    "uri": format!("project:{proj_id}"),
+                    "phase": "likelyDone"
+                }
+            }
+        }
+    }));
+    assert_eq!(sug["result"]["isError"], false, "{sug}");
+    let sug_payload: Value =
+        serde_json::from_str(sug["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sug_id = sug_payload["suggestion"]["id"].as_str().unwrap().to_owned();
+
+    // MCP resource read exposes the created suggestion.
+    let res_sug = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "resources/read",
+        "params": { "uri": "switchboard://suggestions" }
+    }));
+    assert!(
+        res_sug["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&sug_id)
+    );
+
+    let (st_apply, apply_body) = post(
+        &server,
+        &format!("/api/suggestions/{sug_id}/apply"),
+        &json!({}),
+    );
+    assert_eq!(st_apply, 200, "{apply_body}");
+    assert_eq!(apply_body["suggestion"]["status"], "applied");
+
+    // Applying the suggestion executed its embedded DaemonAction!
+    let g_after_apply = server.wait_for(|g| {
+        g["projects"].as_array().is_some_and(|ps| {
+            ps.iter()
+                .any(|p| p["id"] == proj_id && p["phase"] == "likelyDone")
+        }) && g["suggestions"]
+            .as_array()
+            .is_none_or(|arr| arr.iter().all(|s| s["id"] != sug_id))
+    });
+    assert!(g_after_apply["dashboardSeq"].as_u64().unwrap() >= 2);
+
+    // Clear override & delete diagram via MCP.
+    let clr = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": { "name": "entity_override_clear", "arguments": { "uri": "session:s1" } }
+    }));
+    assert_eq!(clr["result"]["isError"], false);
+    let del_diag = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": "diagram_delete", "arguments": { "projectId": proj_id, "index": 0 } }
+    }));
+    assert_eq!(del_diag["result"]["isError"], false);
+
+    drop(stdin);
+    let status = mcp.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn orchestrator_session_isolates_threads_mounts_mcp_and_attaches_point_context() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Auth token refactor",
+        &[user("u1", "Harden auth cookies"), says("a1", "Done.")],
+    );
+    world.hold(&["s1"]);
+
+    let log_path = world.path("orch-rpc.log");
+    let pids_path = world.path("orch-rpc.pids");
+    let counter_path = world.path("orch-rpc.counter");
+    fs::write(&counter_path, "0").unwrap();
+    let fake_omp = format!(
+        r#"#!/bin/sh
+case "$*" in
+*lease*) exec cat '{}' ;;
+*'--mode rpc'*) ;;
+*) exit 3 ;;
+esac
+echo $$ >>'{}'
+printf 'ARGV: %s | CWD: %s\n' "$*" "$(pwd -P)" >>'{}'
+sdir=""
+prev=""
+for arg; do
+  if [ "$prev" = "--session-dir" ]; then sdir="$arg"; fi
+  prev="$arg"
+done
+n=$(( $(cat '{}') + 1 ))
+echo "$n" >'{}'
+sid="orch-thread-$n"
+for arg; do last=$arg; done
+case "$*" in
+*--resume*) sid="${{last#--resume=}}" ;;
+esac
+sfile="$sdir/2026-12-23T08-00-00-000Z_${{sid}}.jsonl"
+reply() {{ printf '{{"id":"%s","type":"response","command":"%s","success":true,"data":%s}}\n' "$1" "$2" "$3"; }}
+number() {{ printf '%s\n' "$1" | sed -n 's/.*"id":"\(sb-[0-9]*\)".*/\1/p'; }}
+printf '{{"type":"ready","protocolVersion":1}}\n'
+while IFS= read -r line; do
+  printf 'IN: %s\n' "$line" >>'{}'
+  id=$(number "$line")
+  case "$line" in
+  *'"type":"set_event_filter"'*) reply "$id" set_event_filter '{{}}' ;;
+  *'"type":"get_state"'*)
+    reply "$id" get_state "{{\"sessionId\":\"$sid\",\"sessionFile\":\"$sfile\",\"isStreaming\":false}}"
+    ;;
+  *'"type":"get_available_commands"'*)
+    reply "$id" get_available_commands '{{"commands":[]}}'
+    ;;
+  *'"type":"prompt"'*)
+    reply "$id" prompt '{{}}'
+    printf '{{"type":"agent_start"}}\n'
+    mkdir -p "$sdir"
+    if [ ! -f "$sfile" ]; then
+      printf '{{"type":"session","version":3,"id":"%s","timestamp":"2026-12-23T08:00:00Z","cwd":"%s"}}\n' "$sid" "$(pwd -P)" >>"$sfile"
+    fi
+    printf '{{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-23T08:00:01Z","message":{{"role":"user","content":"Update summary"}}}}\n' >>"$sfile"
+    printf '{{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-23T08:00:02Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Updated summary for session:s1."}}],"stopReason":"stop"}}}}\n' >>"$sfile"
+    printf '{{"type":"message_update","messageId":"m-1","message":{{"role":"assistant"}},"assistantMessageEvent":{{"type":"text_delta","contentIndex":0,"delta":"Updated summary for session:s1."}}}}\n'
+    printf '{{"type":"message_end","messageId":"m-1","message":{{"role":"assistant","content":[]}}}}\n'
+    printf '{{"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}}\n'
+    printf '{{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"completed","sessionSettled":true}}\n' "$id"
+    ;;
+  esac
+done
+"#,
+        world.path("lease.json").display(),
+        pids_path.display(),
+        log_path.display(),
+        counter_path.display(),
+        counter_path.display(),
+        log_path.display(),
+    );
+    world.program("omp", &fake_omp);
+
+    let server = world.serve();
+    let graph = server.wait_for(|g| {
+        g["sessions"]
+            .as_array()
+            .is_some_and(|ss| ss.iter().any(|s| s["id"] == "s1"))
+    });
+    assert_eq!(graph["sessions"].as_array().unwrap().len(), 1);
+
+    // Send a prompt with rich point/screen context.
+    let (st, resp) = post(
+        &server,
+        "/api/orchestrator/prompt",
+        &json!({
+            "text": "Tighten this session summary",
+            "context": {
+                "view": "workspace",
+                "railMode": "sessions",
+                "pointUri": "session:s1",
+                "targetUri": "session:s1",
+                "targetTab": "chat",
+                "markedUris": ["session:s1"],
+                "selection": "Harden auth cookies"
+            }
+        }),
+    );
+    assert_eq!(st, 200, "{resp}");
+    let first_sid = resp["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(first_sid, "orch-thread-1");
+
+    // Verify private `.mcp.json` and `SYSTEM.md` were created with mode 0600.
+    let mcp_path = world.path("state/orchestrator/.mcp.json");
+    assert!(mcp_path.is_file(), "orchestrator .mcp.json should exist");
+    let mode = fs::metadata(&mcp_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let mcp_cfg: Value = serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    let mcp_args = mcp_cfg["mcpServers"]["switchboard"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(mcp_args.last().unwrap(), "mcp");
+
+    // Verify the prompt included enriched `<switchboard_context>` and args
+    // included `--session-dir` and `--append-system-prompt`.
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("--session-dir"), "{log}");
+    assert!(log.contains("--append-system-prompt"), "{log}");
+    assert!(log.contains("<switchboard_context>"), "{log}");
+    assert!(log.contains("Auth token refactor"), "{log}");
+    assert!(log.contains("Harden auth cookies"), "{log}");
+
+    // Verify the orchestrator session is NEVER leaked into regular
+    // Graph.sessions.
+    let g_after = server.wait_for(|g| g["version"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        g_after["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != first_sid),
+        "orchestrator session must not appear in coding sessions list"
+    );
+
+    // Wait for the fake orchestrator turn to finish flushing its JSONL
+    // transcript.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut conv = Value::Null;
+
+    while std::time::Instant::now() < deadline {
+        let (st_conv, raw_conv) = server.request("GET", "/api/orchestrator/conversation", &[]);
+        assert_eq!(st_conv, 200, "{raw_conv}");
+        let parsed: Value = serde_json::from_str(&raw_conv).unwrap();
+
+        if parsed["turns"].as_array().is_some_and(|t| !t.is_empty()) {
+            conv = parsed;
+            break;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    assert_eq!(conv["turns"].as_array().unwrap().len(), 2, "{conv}");
+    assert_eq!(conv["turns"][0]["role"], "user");
+    assert_eq!(conv["turns"][0]["text"], "Update summary");
+    assert_eq!(conv["turns"][1]["role"], "assistant");
+    assert_eq!(
+        conv["turns"][1]["steps"][0]["text"],
+        "Updated summary for session:s1."
+    );
+
+    // Reset and start a second thread, then switch back to the first.
+    let (st_reset, _) = post(&server, "/api/orchestrator/reset", &json!({}));
+    assert_eq!(st_reset, 200);
+    let (st2, resp2) = post(
+        &server,
+        "/api/orchestrator/prompt",
+        &json!({ "text": "Second orchestrator thread" }),
+    );
+    assert_eq!(st2, 200, "{resp2}");
+    let second_sid = resp2["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(second_sid, "orch-thread-2");
+
+    let (st_sw, sw_body) = post(
+        &server,
+        "/api/orchestrator/switch",
+        &json!({ "sessionId": first_sid }),
+    );
+    assert_eq!(st_sw, 200, "{sw_body}");
+    assert_eq!(sw_body["status"]["sessionId"], first_sid);
+    assert_eq!(sw_body["status"]["threads"].as_array().unwrap().len(), 2);
+}
