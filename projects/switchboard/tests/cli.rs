@@ -19,6 +19,9 @@ use tempfile::TempDir;
 
 /// A home directory with one omp agent directory and stand-in programs.
 struct World {
+    /// When the last written of the new sessions counts as written. Each new
+    /// session steps it back.
+    session_time: std::cell::Cell<std::time::SystemTime>,
     dir: TempDir,
     /// Whether commands may call the model stand-in.
     llm: std::cell::Cell<bool>,
@@ -53,6 +56,7 @@ const MODEL_TASKS: [&str; 19] = [
 impl World {
     fn new() -> World {
         let world = World {
+            session_time: std::cell::Cell::new(std::time::SystemTime::now()),
             dir: TempDir::new().unwrap(),
             llm: std::cell::Cell::new(false),
             queue: std::cell::Cell::new(false),
@@ -210,6 +214,10 @@ impl World {
     }
 
     /// Writes a session file: title slot, header, then `entries`.
+    ///
+    /// Switchboard lists the latest written session first. Each new session
+    /// counts as written just before the one made before it, so that sessions
+    /// are listed in the order a test makes them, however slowly it runs.
     fn session(&self, id: &str, title: &str, entries: &[Value]) -> PathBuf {
         self.session_with_header(id, title, json!({}), entries)
     }
@@ -233,7 +241,21 @@ impl World {
             header,
         ];
         lines.extend_from_slice(entries);
+        let is_new = !path.exists();
         write_lines(&path, &lines);
+
+        // A rewrite keeps its real time: that is how the daemon notices it.
+        if is_new {
+            let at = self.session_time.get() - std::time::Duration::from_millis(1);
+            self.session_time.set(at);
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+
         path
     }
 
