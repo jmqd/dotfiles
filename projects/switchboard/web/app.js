@@ -12172,7 +12172,7 @@ function openDiagramEntity(uri) {
 }
 
 function diagramToneDefs(prefix) {
-  const tones = ["neutral", "accent", "ok", "warn", "bad", "muted"];
+  const tones = ["neutral", "accent", "changed", "active", "ok", "warn", "bad", "done", "muted"];
   return svgEl(
     "defs",
     {},
@@ -13541,6 +13541,7 @@ function renderProjectDashboard(container, project, graph) {
 
   const diagrams = dash?.state === "ready" ? (dash.dashboard?.diagrams ?? []) : [];
   const diagramPlan = dash?.state === "ready" ? (dash.dashboard?.diagramPlan ?? null) : null;
+  const diagramFailures = diagramPlan?.failures ?? [];
 
   fill(
     container,
@@ -13675,14 +13676,14 @@ function renderProjectDashboard(container, project, graph) {
         el("h3", {}, `Suggestions (${projectSuggestions.length})`),
         el("ul", { class: "suggestions-list" }, projectSuggestions.map(renderSuggestionCard)),
       ),
-    diagrams.length > 0 &&
+    diagrams.length + diagramFailures.length > 0 &&
       el(
         "section",
         { class: "detail-section project-diagrams-section", "aria-label": "Project diagrams" },
         el(
           "div",
           { class: "project-diagrams-head" },
-          el("h3", {}, diagrams.length === 1 ? "Diagram" : `Diagrams (${diagrams.length})`),
+          el("h3", {}, diagrams.length > 1 ? `Diagrams (${diagrams.length})` : "Diagram"),
           diagramPlan?.complexity &&
             el(
               "span",
@@ -13696,6 +13697,29 @@ function renderProjectDashboard(container, project, graph) {
           "div",
           { class: "project-diagrams-stack" },
           diagrams.map((d, idx) => renderProjectDiagramCard(d, idx)),
+          diagramFailures.map((failure) =>
+            el(
+              "article",
+              { class: "project-diagram-card is-failed" },
+              el(
+                "div",
+                { class: "project-diagram-head" },
+                el("h3", {}, `Could not draw “${failure.title}”`),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn",
+                    disabled: Boolean(dash?.loading),
+                    title: "Regenerate overview and diagrams for this project",
+                    onclick: () => void loadProjectDashboard(project, stamp, true),
+                  },
+                  dash?.loading ? "Retrying…" : "Retry",
+                ),
+              ),
+              el("p", { class: "project-diagram-caption" }, failure.reason),
+            ),
+          ),
         ),
       ),
     el(

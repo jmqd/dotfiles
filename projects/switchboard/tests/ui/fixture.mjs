@@ -414,7 +414,7 @@ function modelReplies() {
         direction: "LR",
         groups: [
           { id: "g-work", label: "Worktree & Tracking", tone: "neutral", members: ["issue7", "sess1"] },
-          { id: "g-daemon", label: "Switchboard Daemon", tone: "changed", members: ["discover", "engine", "store"] },
+          { id: "g-daemon", label: "Switchboard Daemon", tone: "accent", members: ["discover", "engine", "store"] },
           { id: "g-ship", label: "Delivery", tone: "warn", members: ["pr12"] },
         ],
         nodes: [

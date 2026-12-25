@@ -1017,6 +1017,15 @@ pub struct ProjectDashboardBrief {
     pub diagrams: Vec<ProjectDiagram>,
 }
 
+impl ProjectDashboardBrief {
+    /// Whether every planned diagram was drawn.
+    pub fn is_complete(&self) -> bool {
+        self.diagram_plan
+            .as_ref()
+            .is_none_or(|plan| plan.failures.is_empty())
+    }
+}
+
 pub fn project_dashboard_prompt(input: &ProjectDashboardInput<'_>) -> String {
     let mut text = String::from(
         "Task: project-dashboard\n\

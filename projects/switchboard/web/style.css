@@ -2700,6 +2700,9 @@ button.grey-pill:focus-visible,
   gap: 9px;
   min-width: 0;
 }
+.project-diagram-card.is-failed {
+  border-color: var(--warn);
+}
 .project-diagram-head {
   display: flex;
   align-items: center;
@@ -2795,11 +2798,13 @@ button.grey-pill:focus-visible,
   stroke-width: 1.25;
   stroke-dasharray: 5 4;
 }
+.dg-group.tone-accent .dg-group-bg,
 .dg-group.tone-changed .dg-group-bg,
 .dg-group.tone-active .dg-group-bg { stroke: var(--accent); }
 .dg-group.tone-ok .dg-group-bg { stroke: var(--ok); }
 .dg-group.tone-warn .dg-group-bg { stroke: var(--warn); }
 .dg-group.tone-bad .dg-group-bg { stroke: var(--bad); }
+.dg-group.tone-done .dg-group-bg { stroke: var(--done); }
 .dg-group-tab {
   fill: var(--surface);
   stroke: var(--border);
@@ -2824,6 +2829,7 @@ button.grey-pill:focus-visible,
   stroke-width: 1.4;
   transition: stroke 0.14s ease, fill 0.14s ease;
 }
+.dg-node.status-accent .dg-node-bg,
 .dg-node.status-changed .dg-node-bg,
 .dg-node.status-active .dg-node-bg { stroke: var(--accent); }
 .dg-node.status-ok .dg-node-bg { stroke: var(--ok); }
@@ -2847,8 +2853,10 @@ button.grey-pill:focus-visible,
 .dg-node.status-done .dg-state-inner { stroke: var(--done); }
 .dg-node-accent,
 .dg-node-top-bar { fill: var(--border-strong); }
+.dg-node-accent.status-accent,
 .dg-node-accent.status-changed,
 .dg-node-accent.status-active,
+.dg-node-top-bar.status-accent,
 .dg-node-top-bar.status-changed,
 .dg-node-top-bar.status-active { fill: var(--accent); }
 .dg-node-accent.status-ok,
@@ -2860,6 +2868,7 @@ button.grey-pill:focus-visible,
 .dg-node-accent.status-done,
 .dg-node-top-bar.status-done { fill: var(--done); }
 .dg-status-dot { fill: var(--muted); }
+.dg-status-dot.status-accent,
 .dg-status-dot.status-changed,
 .dg-status-dot.status-active { fill: var(--accent); }
 .dg-status-dot.status-ok { fill: var(--ok); }
@@ -2909,22 +2918,31 @@ button.grey-pill:focus-visible,
 .dg-seq-step.kind-reply .dg-edge-path { stroke-dasharray: 5 4; }
 .dg-edge.style-emphasis .dg-edge-path { stroke-width: 2.35; }
 .dg-edge.tone-accent .dg-edge-path,
-.dg-seq-step.tone-accent .dg-edge-path { stroke: var(--accent); }
+.dg-edge.tone-changed .dg-edge-path,
+.dg-edge.tone-active .dg-edge-path,
+.dg-seq-step.tone-accent .dg-edge-path,
+.dg-seq-step.tone-changed .dg-edge-path,
+.dg-seq-step.tone-active .dg-edge-path { stroke: var(--accent); }
 .dg-edge.tone-ok .dg-edge-path,
 .dg-seq-step.tone-ok .dg-edge-path { stroke: var(--ok); }
 .dg-edge.tone-warn .dg-edge-path,
 .dg-seq-step.tone-warn .dg-edge-path { stroke: var(--warn); }
 .dg-edge.tone-bad .dg-edge-path,
 .dg-seq-step.tone-bad .dg-edge-path { stroke: var(--bad); }
+.dg-edge.tone-done .dg-edge-path,
+.dg-seq-step.tone-done .dg-edge-path { stroke: var(--done); }
 .dg-edge.tone-muted .dg-edge-path,
 .dg-seq-step.tone-muted .dg-edge-path { stroke: var(--border-strong); }
 .dg-edge.is-hot .dg-edge-path,
 .dg-seq-step.is-hot .dg-edge-path { stroke-width: 2.4; }
 .dg-marker-fill { fill: var(--muted); }
-.dg-marker-fill.tone-accent { fill: var(--accent); }
+.dg-marker-fill.tone-accent,
+.dg-marker-fill.tone-changed,
+.dg-marker-fill.tone-active { fill: var(--accent); }
 .dg-marker-fill.tone-ok { fill: var(--ok); }
 .dg-marker-fill.tone-warn { fill: var(--warn); }
 .dg-marker-fill.tone-bad { fill: var(--bad); }
+.dg-marker-fill.tone-done { fill: var(--done); }
 .dg-marker-fill.tone-muted { fill: var(--border-strong); }
 .dg-marker-open {
   fill: none;
@@ -2933,10 +2951,13 @@ button.grey-pill:focus-visible,
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.dg-marker-open.tone-accent { stroke: var(--accent); }
+.dg-marker-open.tone-accent,
+.dg-marker-open.tone-changed,
+.dg-marker-open.tone-active { stroke: var(--accent); }
 .dg-marker-open.tone-ok { stroke: var(--ok); }
 .dg-marker-open.tone-warn { stroke: var(--warn); }
 .dg-marker-open.tone-bad { stroke: var(--bad); }
+.dg-marker-open.tone-done { stroke: var(--done); }
 .dg-marker-open.tone-muted { stroke: var(--border-strong); }
 .dg-edge-pill {
   fill: var(--surface);
@@ -2944,13 +2965,19 @@ button.grey-pill:focus-visible,
   stroke-width: 1;
 }
 .dg-edge-label-group.tone-accent .dg-edge-pill,
-.dg-seq-step.tone-accent .dg-edge-pill { stroke: var(--accent); }
+.dg-edge-label-group.tone-changed .dg-edge-pill,
+.dg-edge-label-group.tone-active .dg-edge-pill,
+.dg-seq-step.tone-accent .dg-edge-pill,
+.dg-seq-step.tone-changed .dg-edge-pill,
+.dg-seq-step.tone-active .dg-edge-pill { stroke: var(--accent); }
 .dg-edge-label-group.tone-bad .dg-edge-pill,
 .dg-seq-step.tone-bad .dg-edge-pill { stroke: var(--bad); }
 .dg-edge-label-group.tone-ok .dg-edge-pill,
 .dg-seq-step.tone-ok .dg-edge-pill { stroke: var(--ok); }
 .dg-edge-label-group.tone-warn .dg-edge-pill,
 .dg-seq-step.tone-warn .dg-edge-pill { stroke: var(--warn); }
+.dg-edge-label-group.tone-done .dg-edge-pill,
+.dg-seq-step.tone-done .dg-edge-pill { stroke: var(--done); }
 .dg-edge-label {
   fill: var(--fg);
   font-size: 10.5px;
@@ -2989,10 +3016,13 @@ button.grey-pill:focus-visible,
   stroke: var(--border-strong);
   stroke-width: 1.3;
 }
-.dg-step-num-bg.tone-accent { stroke: var(--accent); }
+.dg-step-num-bg.tone-accent,
+.dg-step-num-bg.tone-changed,
+.dg-step-num-bg.tone-active { stroke: var(--accent); }
 .dg-step-num-bg.tone-ok { stroke: var(--ok); }
 .dg-step-num-bg.tone-warn { stroke: var(--warn); }
 .dg-step-num-bg.tone-bad { stroke: var(--bad); }
+.dg-step-num-bg.tone-done { stroke: var(--done); }
 .dg-step-num {
   fill: var(--fg-soft);
   font-size: 9.5px;
@@ -3005,7 +3035,11 @@ button.grey-pill:focus-visible,
 }
 .dg-seq-note.tone-warn .dg-note-bg { stroke: var(--warn); }
 .dg-seq-note.tone-bad .dg-note-bg { stroke: var(--bad); }
-.dg-seq-note.tone-info .dg-note-bg { stroke: var(--accent); }
+.dg-seq-note.tone-accent .dg-note-bg,
+.dg-seq-note.tone-changed .dg-note-bg,
+.dg-seq-note.tone-active .dg-note-bg { stroke: var(--accent); }
+.dg-seq-note.tone-ok .dg-note-bg { stroke: var(--ok); }
+.dg-seq-note.tone-done .dg-note-bg { stroke: var(--done); }
 .dg-note-text {
   fill: var(--fg-soft);
   font-size: 11px;

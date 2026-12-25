@@ -1101,14 +1101,17 @@ offers three unforced choices:
      `project-diagram-repair`)**:
      opening a project dashboard lazily fetches `GET /api/projects/{id}/dashboard`
      (single-flight deduplicated and cached in memory + Turso `model_replies`
-     under a `project-dashboard-v3` content digest, with
+     under a `project-dashboard-v4` content digest, with
      `POST /api/projects/{id}/dashboard/refresh` to regenerate). Rust scores
      project complexity deterministically (`Low` / `Medium` / `High`, capping
-     diagrams at `0..=3`), runs the prose brief and diagram planner in
+     diagrams at `1..=3`), runs the prose brief and diagram planner in
      parallel, synthesizes up to 3 complementary typed diagrams
      (`architecture`, `flow`, `sequence`, `state`) concurrently with trusted
      entity-alias grounding (`s1`/`p1`/`m1`/`o1` -> `session:...`/`object:...`)
-     and at most one bounded repair pass on invalid specs. `web/diagram.js`
+     and at most one bounded repair pass on invalid specs. Every project gets
+     at least one diagram: when the planner names none, an overview is drawn.
+     A diagram that still fails is logged and shown with its reason and a
+     `Retry` button, and is drawn again on the next visit. `web/diagram.js`
      lays out each archetype deterministically with overlap-free Sugiyama /
      interval-packed swimlanes, UML sequence timelines, and state machines,
      rendered natively as strict-CSP interactive SVG with hover/focus subgraph

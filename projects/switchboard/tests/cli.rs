@@ -9230,7 +9230,7 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     );
     world.model(
         "project-diagram-plan",
-        r#"{"complexity": "low", "rationale": "Prose is sufficient now.", "diagrams": []}"#,
+        r#"{"complexity": "low", "rationale": "No diagram is needed.", "diagrams": []}"#,
     );
     let (st3, body3) = post(
         &server,
@@ -9241,7 +9241,13 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     assert_eq!(body3["state"], "ready");
     assert_eq!(body3["cached"], false);
     assert_eq!(body3["dashboard"]["overview"], "Refreshed overview.");
-    assert_eq!(body3["dashboard"].get("diagrams"), None);
+    // A planner that names no diagram still gets an overview drawn.
+    assert_eq!(
+        body3["dashboard"]["diagrams"].as_array().unwrap().len(),
+        1,
+        "{body3}"
+    );
+    assert_eq!(world.asked("project-diagram-flow"), 2);
     assert_eq!(world.asked("project-dashboard"), 2);
     assert_eq!(world.asked("project-diagram-plan"), 2);
 
@@ -9258,6 +9264,84 @@ fn project_dashboard_generates_lazily_caches_in_store_and_refreshes_on_demand() 
     assert_eq!(st5, 200);
     let _ = server.wait_for(|_| world.asked("project-compile") > before_compile);
     assert_eq!(world.asked("project-compile"), before_compile + 1);
+}
+
+#[test]
+fn a_diagram_that_cannot_be_drawn_is_reported_and_drawn_again_on_the_next_visit() {
+    let world = World::new();
+    world.session(
+        "s1",
+        "Replace Bevy",
+        &[
+            user("u1", "Replace Bevy with WebGPU"),
+            says("a1", "Building the web frontend."),
+        ],
+    );
+    world.hold(&["s1"]);
+    world.model(
+        "project-compile",
+        r#"{"projects": [{"title": "Bevy to WebGPU", "summary": "Replaces Bevy.", "sessions": ["s1"], "prs": []}]}"#,
+    );
+    world.model(
+        "project-dashboard",
+        r#"{"overview": "Replaces Bevy with WebGPU."}"#,
+    );
+    world.model(
+        "project-diagram-plan",
+        r#"{"rationale": "One view fits.", "diagrams": [{"kind": "architecture", "title": "Frontends"}]}"#,
+    );
+    let broken = r#"{"spec": {"kind": "architecture", "nodes": [{"id": "web", "label": "Web", "kind": "widget"}, {"id": "bevy", "label": "Bevy"}], "edges": [{"from": "web", "to": "bevy"}]}}"#;
+    world.model("project-diagram-architecture", broken);
+    world.model("project-diagram-repair", broken);
+
+    let server = world.serve();
+    let graph = server.wait_for(|g| {
+        g["projects"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "Bevy to WebGPU"))
+    });
+    let project = graph["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Bevy to WebGPU")
+        .unwrap();
+    let path = format!(
+        "/api/projects/{}/dashboard",
+        project["id"].as_str().unwrap()
+    );
+    let visit = || {
+        let (status, raw) = server.request("GET", &path, &[]);
+        assert_eq!(status, 200, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+
+    let failed = visit();
+    assert_eq!(
+        failed["dashboard"]["overview"],
+        "Replaces Bevy with WebGPU."
+    );
+    let failure = &failed["dashboard"]["diagramPlan"]["failures"][0];
+    assert_eq!(failure["title"], "Frontends");
+    let reason = failure["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("nodes[0]") && reason.contains("widget"),
+        "{reason}"
+    );
+
+    // Group and edge tones the live model mixed up.
+    world.model(
+        "project-diagram-architecture",
+        r#"{"spec": {"kind": "architecture", "groups": [{"id": "g", "label": "Native", "tone": "accent", "members": ["web"]}], "nodes": [{"id": "web", "label": "Web"}, {"id": "bevy", "label": "Bevy"}], "edges": [{"from": "web", "to": "bevy", "tone": "changed"}]}}"#,
+    );
+    let drawn = visit();
+    assert_eq!(drawn["cached"], false);
+    assert_eq!(drawn["dashboard"]["diagrams"][0]["title"], "Frontends");
+    assert_eq!(drawn["dashboard"]["diagramPlan"].get("failures"), None);
+    assert_eq!(world.asked("project-diagram-repair"), 1);
+
+    assert_eq!(visit()["cached"], true);
+    assert_eq!(world.asked("project-diagram-architecture"), 2);
 }
 
 #[test]

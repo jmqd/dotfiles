@@ -36,7 +36,9 @@ use crate::auth::{TICKET_PATH, Ticket, Token};
 use crate::bridge::{Action, Bridge, CommandError};
 use crate::command_probe::{CommandProbe, ProbeError};
 use crate::control::{self, CommandView, Control, Runs, TypedOutcome};
-use crate::diagram::{self, DiagramPlanSummary, EntityAliasTable, ProjectDiagram};
+use crate::diagram::{
+    self, DiagramFailure, DiagramPlanItem, DiagramPlanSummary, EntityAliasTable, ProjectDiagram,
+};
 use crate::engine::{
     EntityOverridePatch, ProjectDashboardPatch, ProjectPhase, SessionView, Snapshot, StateView,
     SuggestionInput, SuggestionPatch,
@@ -61,7 +63,7 @@ use crate::store::{
 };
 use crate::svg;
 use crate::think::{activity_words, ci_words, review_words};
-use crate::transcript::EvidenceError;
+use crate::transcript::{EvidenceError, clip};
 use crate::transform::{self, TransformConfig};
 use crate::watch::{self as watch_mod, EventTrigger, Watch, WatchRepeat, WatchStatus};
 use crate::worktree;
@@ -2223,12 +2225,37 @@ async fn ask_model_within(
 
 /// How long a project dashboard brief call may take before returning failure.
 const DASHBOARD_WAIT: Duration = Duration::from_secs(60);
-/// How long Stage 1 diagram planning may take before skipping diagrams.
+/// How long Stage 1 diagram planning may take before the overview is drawn
+/// instead.
 const DIAGRAM_PLAN_WAIT: Duration = Duration::from_secs(45);
 /// How long each parallel Stage 2 diagram synthesis call may take.
 const DIAGRAM_MAKE_WAIT: Duration = Duration::from_secs(60);
 /// How long a bounded single-shot diagram repair call may take.
 const DIAGRAM_REPAIR_WAIT: Duration = Duration::from_secs(45);
+/// Longest failure reason shown on the page.
+const DIAGRAM_REASON_CHARS: usize = 300;
+
+/// Draws one planned diagram, with a single repair of an invalid reply.
+/// `Err` says why there is no diagram.
+async fn draw_diagram(
+    runner: &llm::LlmRunner,
+    prompt: &str,
+    item: &DiagramPlanItem,
+    aliases: &EntityAliasTable,
+) -> Result<ProjectDiagram, String> {
+    let parse = |reply: &str| {
+        diagram::parse_diagram(reply, item.kind, &item.title, Some(&item.question), aliases)
+    };
+    let reply = ask_model_within(runner, prompt, DIAGRAM_MAKE_WAIT).await?;
+    let issues = match parse(&reply) {
+        Ok(drawn) => return Ok(drawn),
+        Err(issues) => issues,
+    };
+    let repair_prompt = diagram::diagram_repair_prompt(item, &reply, &issues, aliases);
+    let repaired = ask_model_within(runner, &repair_prompt, DIAGRAM_REPAIR_WAIT).await?;
+
+    parse(&repaired).map_err(|issues| format!("invalid diagram: {}", issues.join("; ")))
+}
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -2239,7 +2266,7 @@ enum ProjectDashboardResponse {
         cached: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         overridden: bool,
-        dashboard: ProjectDashboardBrief,
+        dashboard: Box<ProjectDashboardBrief>,
     },
     Off,
     Failed {
@@ -2303,6 +2330,10 @@ fn apply_dashboard_override(
 
     if let Some(ref diagrams) = ov.diagrams {
         base.diagrams.clone_from(diagrams);
+
+        if let Some(plan) = &mut base.diagram_plan {
+            plan.failures.clear();
+        }
     }
 
     base
@@ -2526,7 +2557,7 @@ async fn project_dashboard_load(
                     .unwrap_or_else(|| "orchestrator".to_owned()),
                 cached: true,
                 overridden: true,
-                dashboard: override_only_dashboard(project, ov),
+                dashboard: Box::new(override_only_dashboard(project, ov)),
             })
             .into_response();
         }
@@ -2618,13 +2649,15 @@ async fn project_dashboard_load(
     digest_parts.extend(project.objects.iter().cloned());
 
     let part_refs: Vec<&str> = digest_parts.iter().map(String::as_str).collect();
-    let digest = llm::digest(&runner.model, "project-dashboard-v3", &part_refs);
+    let digest = llm::digest(&runner.model, "project-dashboard-v4", &part_refs);
 
     let lock = shared.dashboards.lock_for(id);
     let _guard = lock.lock().await;
 
     if !force_refresh {
-        if let Some(dashboard) = shared.dashboards.get(&digest) {
+        if let Some(dashboard) = shared.dashboards.get(&digest)
+            && (cached_only || dashboard.is_complete())
+        {
             let (dashboard, overridden) = match &dash_override {
                 Some(ov) => (apply_dashboard_override(dashboard, ov), true),
                 None => (dashboard, false),
@@ -2634,7 +2667,7 @@ async fn project_dashboard_load(
                 model: runner.model.clone(),
                 cached: true,
                 overridden,
-                dashboard,
+                dashboard: Box::new(dashboard),
             })
             .into_response();
         }
@@ -2664,7 +2697,7 @@ async fn project_dashboard_load(
                 model: runner.model.clone(),
                 cached: true,
                 overridden,
-                dashboard,
+                dashboard: Box::new(dashboard),
             })
             .into_response();
         }
@@ -2679,7 +2712,7 @@ async fn project_dashboard_load(
                         .unwrap_or_else(|| "orchestrator".to_owned()),
                     cached: true,
                     overridden: true,
-                    dashboard: override_only_dashboard(project, ov),
+                    dashboard: Box::new(override_only_dashboard(project, ov)),
                 })
                 .into_response();
             }
@@ -2893,91 +2926,73 @@ async fn project_dashboard_load(
         .into_response();
     };
 
-    // Stage 2: synthesize planned diagrams (0..=3) in parallel with bounded
+    // Stage 2: synthesize planned diagrams (1..=3) in parallel with bounded
     // single-shot repair on structural validation errors.
-    if let Ok(raw_plan) = plan_reply
-        && let Some(plan) = diagram::parse_diagram_plan(&raw_plan, &complexity, &aliases)
-    {
-        dashboard.diagram_plan = Some(DiagramPlanSummary {
-            complexity: plan.complexity,
-            rationale: plan.rationale.clone(),
-        });
+    if let Err(why) = &plan_reply {
+        eprintln!("cannot plan diagrams for project {id}, drawing an overview: {why}");
+    }
 
-        let mut jobs: JoinSet<(usize, Option<ProjectDiagram>)> = JoinSet::new();
+    let plan = diagram::plan_diagrams(plan_reply.as_deref().ok(), &complexity, &aliases);
+    // A slot keeps this reason if its task ends without a result.
+    let mut drawn: Vec<Result<ProjectDiagram, String>> = plan
+        .diagrams
+        .iter()
+        .map(|_| Err("the drawing task stopped early".to_owned()))
+        .collect();
+    let mut jobs: JoinSet<(usize, Result<ProjectDiagram, String>)> = JoinSet::new();
 
-        for (idx, item) in plan.diagrams.iter().enumerate() {
-            let siblings: Vec<&str> = plan
-                .diagrams
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != idx)
-                .map(|(_, other)| other.title.as_str())
-                .collect();
-            let make_prompt =
-                diagram::diagram_make_prompt(&dashboard_input, &aliases, item, &siblings);
-            let item_owned = item.clone();
-            let aliases_owned = aliases.clone();
-            let task_runner = Arc::clone(runner);
+    for (idx, item) in plan.diagrams.iter().enumerate() {
+        let siblings: Vec<&str> = plan
+            .diagrams
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != idx)
+            .map(|(_, other)| other.title.as_str())
+            .collect();
+        let prompt = diagram::diagram_make_prompt(&dashboard_input, &aliases, item, &siblings);
+        let item = item.clone();
+        let aliases = aliases.clone();
+        let runner = Arc::clone(runner);
 
-            jobs.spawn(async move {
-                let Ok(raw) = ask_model_within(&task_runner, &make_prompt, DIAGRAM_MAKE_WAIT).await
-                else {
-                    return (idx, None);
-                };
+        jobs.spawn(async move { (idx, draw_diagram(&runner, &prompt, &item, &aliases).await) });
+    }
 
-                match diagram::parse_diagram(
-                    &raw,
-                    item_owned.kind,
-                    &item_owned.title,
-                    Some(&item_owned.question),
-                    &aliases_owned,
-                ) {
-                    Ok(valid) => (idx, Some(valid)),
-                    Err(issues) => {
-                        let repair_prompt = diagram::diagram_repair_prompt(
-                            &item_owned,
-                            &raw,
-                            &issues,
-                            &aliases_owned,
-                        );
-                        let repaired =
-                            ask_model_within(&task_runner, &repair_prompt, DIAGRAM_REPAIR_WAIT)
-                                .await
-                                .ok()
-                                .and_then(|fixed| {
-                                    diagram::parse_diagram(
-                                        &fixed,
-                                        item_owned.kind,
-                                        &item_owned.title,
-                                        Some(&item_owned.question),
-                                        &aliases_owned,
-                                    )
-                                    .ok()
-                                });
-
-                        (idx, repaired)
-                    }
-                }
-            });
+    while let Some(res) = jobs.join_next().await {
+        match res {
+            Ok((idx, outcome)) => drawn[idx] = outcome,
+            Err(err) => eprintln!("a diagram task for project {id} stopped: {err}"),
         }
+    }
 
-        let mut built: Vec<(usize, ProjectDiagram)> = Vec::new();
+    let mut failures = Vec::new();
 
-        while let Some(res) = jobs.join_next().await {
-            if let Ok((idx, Some(diag))) = res {
-                built.push((idx, diag));
+    for (item, outcome) in plan.diagrams.iter().zip(drawn) {
+        match outcome {
+            Ok(diagram) => dashboard.diagrams.push(diagram),
+            Err(why) => {
+                eprintln!("cannot draw {:?} for project {id}: {why}", item.title);
+                failures.push(DiagramFailure {
+                    title: item.title.clone(),
+                    reason: clip(&why, DIAGRAM_REASON_CHARS),
+                });
             }
         }
-
-        built.sort_by_key(|(idx, _)| *idx);
-        dashboard.diagrams = built.into_iter().map(|(_, d)| d).collect();
     }
+
+    dashboard.diagram_plan = Some(DiagramPlanSummary {
+        complexity: plan.complexity,
+        rationale: plan.rationale,
+        failures,
+    });
 
     shared
         .dashboards
         .keep(id.to_owned(), digest.clone(), dashboard.clone());
 
-    if let Ok(serialized) = serde_json::to_string(&dashboard) {
+    // An incomplete dashboard is not stored, so the next visit draws again.
+    if dashboard.is_complete()
+        && let Ok(serialized) = serde_json::to_string(&dashboard)
+    {
         let (tx, rx) = oneshot::channel();
 
         if shared
@@ -3006,7 +3021,7 @@ async fn project_dashboard_load(
         model: runner.model.clone(),
         cached: false,
         overridden,
-        dashboard,
+        dashboard: Box::new(dashboard),
     })
     .into_response()
 }

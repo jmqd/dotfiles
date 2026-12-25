@@ -1132,7 +1132,7 @@ function layoutSequenceDiagram(spec) {
         over: note.over,
         text: note.text,
         lines,
-        tone: note.tone ?? "info",
+        tone: note.tone ?? "neutral",
         x: fmtCoord(boxX),
         y: fmtCoord(y),
         w: boxW,
@@ -1823,11 +1823,12 @@ function diagramToStandaloneSvg(diagram, layout) {
     ".g-box{fill:var(--alt);fill-opacity:.55;stroke:var(--border);stroke-width:1.3;stroke-dasharray:5 4}" +
     ".g-lbl{fill:var(--muted);font-size:11px;font-weight:700}" +
     ".n-box{fill:var(--surface);stroke:var(--border);stroke-width:1.4}" +
-    ".n-box.st-changed,.n-box.st-active{stroke:var(--accent)}" +
+    ".n-box.st-accent,.n-box.st-changed,.n-box.st-active{stroke:var(--accent)}" +
     ".n-box.st-ok{stroke:var(--ok)}.n-box.st-warn{stroke:var(--warn)}.n-box.st-bad{stroke:var(--bad)}.n-box.st-done{stroke:var(--done)}" +
     ".n-lbl{fill:var(--fg);font-size:12.5px;font-weight:600}.n-sub{fill:var(--muted);font-size:10.5px}.n-badge{fill:var(--muted);font-size:9px;font-weight:700}" +
     ".e-path{fill:none;stroke:var(--muted);stroke-width:1.6}.e-path.dashed{stroke-dasharray:5 4}.e-path.emphasis{stroke-width:2.3;stroke:var(--accent)}" +
-    ".e-path.t-accent{stroke:var(--accent)}.e-path.t-ok{stroke:var(--ok)}.e-path.t-warn{stroke:var(--warn)}.e-path.t-bad{stroke:var(--bad)}" +
+    ".e-path.t-accent,.e-path.t-changed,.e-path.t-active{stroke:var(--accent)}" +
+    ".e-path.t-ok{stroke:var(--ok)}.e-path.t-warn{stroke:var(--warn)}.e-path.t-bad{stroke:var(--bad)}.e-path.t-done{stroke:var(--done)}" +
     ".e-pill{fill:var(--surface);stroke:var(--border);stroke-width:1}.e-lbl{fill:var(--fg);font-size:10.5px;font-weight:500}" +
     ".life{stroke:var(--border);stroke-width:1.3;stroke-dasharray:4 4}" +
     ".band{fill:var(--alt);fill-opacity:.45;stroke:var(--border);stroke-width:1.2}.band-lbl{fill:var(--fg);font-size:10.5px;font-weight:600}" +

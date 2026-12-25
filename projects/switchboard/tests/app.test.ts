@@ -3072,6 +3072,11 @@ test("Projects tile page opens from Home, filters tiles, loads lazy Project Dash
             dashboard: {
               overview: "Updated overview after manual refresh.",
               statusPoints: ["Checks passing"],
+              diagramPlan: {
+                complexity: "low",
+                rationale: "One focused flow covers worktree lease validation.",
+                failures: [{ title: "Lease Flow", reason: "the model did not answer within 60s" }],
+              },
               diagrams: [],
             },
           }),
@@ -3152,6 +3157,16 @@ test("Projects tile page opens from Home, filters tiles, loads lazy Project Dash
   assert.equal(dashCalls[1].method, "POST");
   assert.equal(dashCalls[1].url, "/api/projects/p-wal/dashboard/refresh");
   assert.match(app.doc.getElementById("projects-dash-view")!.textContent, /Updated overview after manual refresh/);
+
+  // A diagram that could not be drawn says why and offers another try.
+  assert.match(app.doc.getElementById("projects-dash-view")!.textContent, /Could not draw “Lease Flow”/);
+  assert.match(app.doc.getElementById("projects-dash-view")!.textContent, /did not answer within 60s/);
+  app.doc
+    .querySelectorAll("#projects-dash-view button")
+    .find((b) => b.textContent === "Retry")!
+    .click();
+  await app.flushMicrotasks();
+  assert.equal(dashCalls[2].url, "/api/projects/p-wal/dashboard/refresh");
 
   // Clicking an associated PR jumps into Workspace with a Back breadcrumb to the project dashboard.
   const prCard = app.doc.querySelector("#projects-dash-view .project-pr-card")!;
