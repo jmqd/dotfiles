@@ -18,7 +18,7 @@ buildNpmPackage rec {
       ./bin
     ];
   };
-  npmDepsHash = "sha256-2/RJXa/Y+5krp0Xu0D88EujePrSgrv9u7IVDZpXmGGg=";
+  npmDepsHash = "sha256-JHbehrSp9AZ+kVy0NCY0C2AZK7XMbDaKPfAFRi5r0KU=";
   npmDepsFetcherVersion = 2;
   dontNpmBuild = true;
   npmFlags = [ "--ignore-scripts" ];
