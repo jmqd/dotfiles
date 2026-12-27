@@ -354,7 +354,7 @@ fails keeps the worktree and makes the run exit 1. Branches are never deleted.
 ## omp fan-out
 
 `omp-fan-out` opens one forked omp session per follow-up, each in its own git
-worktree and its own WezTerm tab or tmux window, so several follow-ups of one
+worktree and its own Rex tab, WezTerm tab or tmux window, so several follow-ups of one
 session run in parallel without sharing a checkout.
 
 ```bash
@@ -369,7 +369,8 @@ SESSION is an omp session id prefix or `.jsonl` path. Each fork runs
 branch `fan/<tag>-<i>` (`<tag>`: the last 8 letters and digits of the session id),
 made by `omp wt add` from the current HEAD; uncommitted changes stay behind. Every
 path, branch and worktree entry is checked before anything is created. The
-terminal is tmux inside tmux, else WezTerm; `--terminal wezterm|tmux` overrides.
+terminal is tmux inside tmux, else Rex inside Rex, else WezTerm;
+`--terminal rex|wezterm|tmux` overrides.
 
 ## Agent feedback
 
@@ -603,8 +604,7 @@ sudo /bin/bash ~/src/dotfiles/bin/remove-nix-cache.sh
 
 This removes the `dotfiles-cache.conf` include from `nix.custom.conf`, renames
 the old file to `dotfiles-cache.conf.removed`, and restarts the daemon. Packages
-that only that cache carried, such as `wezterm` between nixpkgs builds, are then
-built locally. Check the result:
+that only that cache carried are then built locally. Check the result:
 
 ```bash
 nix config show substituters
@@ -980,6 +980,10 @@ competing with Nix; otherwise the next switch restores the pinned version.
 `hm-switch` copies the app to `~/Applications/Home Manager Apps/Rex.app` and
 puts `rex` on `PATH`. `rex` runs the CLI inside that copy, so it matches the
 installed app, which runs the Rex server.
+
+Rex is the default terminal on macOS: `home/darwin/rex.nix` sets `TERMINAL=rex`,
+and WezTerm is installed only on Linux. Rex opens folders but not scripts or
+`ssh://` links, so macOS still opens `.command` files in Terminal.
 
 Rex also updates itself in place. A switch replaces the app only when the
 pinned package changes, and then installs the pin even over a newer version.

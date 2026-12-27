@@ -18,4 +18,6 @@ in
     package
     cli
   ];
+
+  home.sessionVariables.TERMINAL = "rex";
 }

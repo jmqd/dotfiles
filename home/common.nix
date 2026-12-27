@@ -74,7 +74,6 @@ in
     ./tls.nix
     ./trueflow.nix
     ./yubikey.nix
-    ./wezterm.nix
     ./zsh.nix
   ];
 

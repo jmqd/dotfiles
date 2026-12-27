@@ -1,15 +1,16 @@
 #!/bin/sh
 # Fans one omp session out into parallel forks: one `omp --fork SESSION [PROMPT]`
 # per follow-up, each in its own git worktree (made with `omp wt add` next to the
-# current repository) and its own WezTerm tab or tmux window. Reads the git
-# repository of the current directory, $TMUX and $WEZTERM_PANE. By default it only
-# prints the plan; --run creates the worktrees and branches and opens the tabs.
+# current repository) and its own Rex tab, WezTerm tab or tmux window. Reads the
+# git repository of the current directory, $TMUX, $REX_BLOCK and $WEZTERM_PANE. By
+# default it only prints the plan; --run creates the worktrees and branches and
+# opens the tabs.
 set -u
 
 usage() {
 	cat <<EOF
-usage: ${0##*/} [--run] [--terminal wezterm|tmux] [--in-place] SESSION PROMPT...
-       ${0##*/} [--run] [--terminal wezterm|tmux] [--in-place] -n COUNT SESSION
+usage: ${0##*/} [--run] [--terminal rex|wezterm|tmux] [--in-place] SESSION PROMPT...
+       ${0##*/} [--run] [--terminal rex|wezterm|tmux] [--in-place] -n COUNT SESSION
 
 Open one forked omp session per PROMPT, each starting with that prompt as its
 first message, or COUNT forks with no prompt. SESSION is an omp session id
@@ -24,8 +25,9 @@ before anything is created.
 Options:
   --run              create the worktrees and open the forks (default: print
                      the plan and change nothing)
-  --terminal NAME    wezterm or tmux (default: tmux when \$TMUX is set, else
-                     wezterm when \$WEZTERM_PANE is set)
+  --terminal NAME    rex, wezterm or tmux (default: tmux when \$TMUX is set,
+                     else rex when \$REX_BLOCK is set, else wezterm when
+                     \$WEZTERM_PANE is set)
   --in-place         open every fork in the current directory, no worktrees
                      (for read-only follow-ups)
   -n COUNT           open COUNT forks without an initial prompt
@@ -126,6 +128,9 @@ launch() {
 	_title=$2
 	shift 2
 	case $terminal in
+	rex)
+		step rex window new "$_title" --cwd "$_dir" -- "$@"
+		;;
 	wezterm)
 		if [ "$run" -eq 1 ]; then
 			_pane=$(wezterm cli spawn --cwd "$_dir" -- "$@") ||
@@ -235,15 +240,17 @@ main() {
 	if [ -z "$terminal" ]; then
 		if [ -n "${TMUX:-}" ]; then
 			terminal=tmux
+		elif [ -n "${REX_BLOCK:-}" ]; then
+			terminal=rex
 		elif [ -n "${WEZTERM_PANE:-}" ]; then
 			terminal=wezterm
 		else
-			err "not inside tmux or WezTerm; pass --terminal wezterm|tmux"
+			err "not inside tmux, Rex or WezTerm; pass --terminal rex|wezterm|tmux"
 		fi
 	fi
 	case $terminal in
-	wezterm | tmux) ;;
-	*) err "unknown terminal '$terminal' (want wezterm or tmux)" ;;
+	rex | wezterm | tmux) ;;
+	*) err "unknown terminal '$terminal' (want rex, wezterm or tmux)" ;;
 	esac
 	need_cmd "$terminal"
 

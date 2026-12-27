@@ -276,6 +276,8 @@ in
   imports = [
     ./common.nix
     ./linux-desktop.nix
+    # Rex has no Linux app, so Linux desktops keep WezTerm.
+    ./wezterm.nix
   ];
 
   options.jmq.linux = {

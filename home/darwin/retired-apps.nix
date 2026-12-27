@@ -4,8 +4,9 @@
   ...
 }:
 let
-  # Hand-installed apps that Home Manager now provides. Each is trashed only
-  # when its bundle ID matches, so an unrelated app at the same path survives.
+  # Hand-installed apps that Home Manager now provides, or, like WezTerm, that
+  # Rex replaced. Each is trashed only when its bundle ID matches, so an
+  # unrelated app at the same path survives.
   retired = [
     {
       path = "/Applications/WhatsApp.app";
