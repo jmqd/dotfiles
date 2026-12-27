@@ -31,7 +31,7 @@
       flake = false;
     };
     voxtype = {
-      url = "github:peteonrails/voxtype/v1.4.1";
+      url = "github:peteonrails/voxtype/v1.4.4";
       inputs.flake-utils.follows = "flake-utils";
       inputs.nixpkgs.follows = "nixpkgs";
     };
@@ -226,11 +226,11 @@
                     "openvino-genai-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
                     "openvino-genai-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
                     "openvino-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
-                    "voxasr-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
-                    "voxasr-arm-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
-                    "voxasr-core-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
-                    "voxasr-vk-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
-                    "voxasr-x86-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+                    "voxasr-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
+                    "voxasr-arm-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
+                    "voxasr-core-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
+                    "voxasr-vk-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
+                    "voxasr-x86-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
                   };
                 };
                 # Racy upstream tests. The meeting_title one asserts the daemon
