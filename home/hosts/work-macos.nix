@@ -13,6 +13,9 @@
   # WebAuthn origin never match here, so nobody could sign in.
   services.omp-phone.enable = false;
 
+  # A personal project; its checkout does not exist here.
+  launchd.agents.billiard-calendar-collect.enable = lib.mkForce false;
+
   jmq.xcode.enable = false;
 
   # Makes a plain `hm-switch` / `just switch` pick #work-macos-aarch64.
