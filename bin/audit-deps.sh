@@ -363,10 +363,7 @@ run_cargo_audits() {
 		"$trueflow_src/trueflow/Cargo.lock"
 	cargo_audit_lock \
 		"voxtype (pkgs/voxtype)" \
-		"pkgs/voxtype/Cargo.lock" \
-		RUSTSEC-2026-0194 \
-		RUSTSEC-2026-0195 \
-		RUSTSEC-2026-0459
+		"pkgs/voxtype/Cargo.lock"
 }
 
 cleanup_group_tmp() {

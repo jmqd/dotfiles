@@ -31,7 +31,7 @@
       flake = false;
     };
     voxtype = {
-      url = "github:peteonrails/voxtype/v1.3.2";
+      url = "github:peteonrails/voxtype/v1.4.1";
       inputs.flake-utils.follows = "flake-utils";
       inputs.nixpkgs.follows = "nixpkgs";
     };
@@ -213,9 +213,7 @@
               # recently serde_json, RUSTSEC-2026-0649/0650/0659, and url,
               # RUSTSEC-2026-0592). pkgs/voxtype/Cargo.lock is upstream's lock
               # after
-              #   cargo update -p rustls-webpki -p webpki-roots@<old> -p rustls \
-              #     -p quinn-proto -p quinn-udp -p bytes -p crossbeam-epoch \
-              #     -p serde_json
+              #   cargo update -p serde_json
               #   cargo update -p url --precise <latest>
               # (a plain `-p url` leaves it in place). Regenerate it on each
               # voxtype bump; drop it once upstream catches up.
@@ -228,12 +226,13 @@
                     "openvino-genai-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
                     "openvino-genai-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
                     "openvino-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
+                    "voxasr-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+                    "voxasr-arm-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+                    "voxasr-core-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+                    "voxasr-vk-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+                    "voxasr-x86-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
                   };
                 };
-                # nixpkgs' cargoSetupHook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1,
-                # which overrides rusqlite's `bundled` feature and links the
-                # system sqlite that upstream's flake does not provide.
-                buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.sqlite ];
                 # Racy upstream tests. The meeting_title one asserts the daemon
                 # has not yet rewritten the transcript after a live retitle, and
                 # a fast builder loses that race. The oauth ones re-bind local
