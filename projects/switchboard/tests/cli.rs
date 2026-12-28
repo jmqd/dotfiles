@@ -2438,7 +2438,16 @@ fn a_grouping_that_names_an_unknown_session_is_discarded_while_duplicates_keep_f
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0]["name"], "X");
     assert_eq!(projects[0]["summary"], "Shared goal.");
-    assert_eq!(projects[0]["sessions"], json!(["a1", "b1"]));
+    // Members are listed most recently modified first, which depends on when
+    // the files were written.
+    let mut members: Vec<&str> = projects[0]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members, ["a1", "b1"]);
     assert_eq!(session(&graph, "a1")["project"], "X");
 }
 
