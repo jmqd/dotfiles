@@ -41,6 +41,8 @@ in
 {
   imports = [
     ../hardware-configuration.nix
+    ./jmws-billiards.nix
+    ./jmws-cpu-cap.nix
     ./jmws-nas.nix
     ./jmws-thermal.nix
   ];

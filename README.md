@@ -526,6 +526,25 @@ Run the tests with
 `node --test projects/switchboard/tests/*.test.ts`, and
 `node --test projects/switchboard/extension/index.test.ts`.
 
+## CPU cap and billiards on jmws
+
+`cpu-cap.service` holds every CPU at 2 GHz without boost from boot on, because
+the VRMs overheat under a full load at full speed
+([`nixos/hosts/jmws-cpu-cap.nix`](nixos/hosts/jmws-cpu-cap.nix)). Lift it until
+the next boot with `sudo bin/cpu-throttle.sh off`.
+
+`billiards-engine.service` serves the billiards website to the tailnet and runs
+its searches on the cores nobody else is using
+([`nixos/hosts/jmws-billiards.nix`](nixos/hosts/jmws-billiards.nix)). It needs a
+billiards checkout at `~/src/billiards-engine`, and starts only once the cap is
+set. To update it:
+
+```bash
+git -C ~/src/billiards-engine fetch origin
+git -C ~/src/billiards-engine checkout --detach origin/main
+sudo systemctl restart billiards-engine
+```
+
 ## Thermal logging
 
 `flow thermal` reads temperatures from the BMC (`ipmitool sdr`, where the board
