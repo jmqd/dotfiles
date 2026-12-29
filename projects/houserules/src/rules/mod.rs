@@ -16,18 +16,25 @@ mod comment_wrap;
 pub enum Rule {
     Blanklines,
     BlanklinesBefore,
+    BlanklinesDoc,
     CommentWrap,
 }
 
 impl Rule {
     /// Every rule, in the order houserules runs them.
-    pub const ALL: &[Rule] = &[Rule::Blanklines, Rule::BlanklinesBefore, Rule::CommentWrap];
+    pub const ALL: &[Rule] = &[
+        Rule::Blanklines,
+        Rule::BlanklinesBefore,
+        Rule::BlanklinesDoc,
+        Rule::CommentWrap,
+    ];
 
     /// The name used on the command line and in reports.
     pub fn name(self) -> &'static str {
         match self {
             Rule::Blanklines => "blanklines",
             Rule::BlanklinesBefore => "blanklines-before",
+            Rule::BlanklinesDoc => "blanklines-doc",
             Rule::CommentWrap => "comment-wrap",
         }
     }
@@ -41,6 +48,7 @@ impl Rule {
         match self {
             Rule::Blanklines => blanklines::check(source, blanklines::Side::After),
             Rule::BlanklinesBefore => blanklines::check(source, blanklines::Side::Before),
+            Rule::BlanklinesDoc => blanklines::check_doc(source),
             Rule::CommentWrap => comment_wrap::check(source),
         }
     }

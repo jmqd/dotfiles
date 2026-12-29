@@ -38,7 +38,7 @@ pub fn check(
 
 /// Applies the fixes in `findings`, which must come from [`check`] on the
 /// same `source`. All rules see the original source, so identical edits
-/// from different rules (such as one blank line both `blanklines` rules
+/// from different rules (such as one blank line several `blanklines` rules
 /// want) apply once, and an edit that overlaps an earlier one is skipped;
 /// running again picks it up.
 pub fn apply_fixes(source: &str, findings: &[Finding]) -> String {

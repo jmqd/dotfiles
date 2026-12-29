@@ -1,5 +1,8 @@
-//! `blanklines` and `blanklines-before`: a multi-line block statement must
-//! be separated by a blank line from the code after it and before it.
+//! `blanklines`, `blanklines-before`, and `blanklines-doc`: blank lines
+//! separate code that does not belong together.
+//!
+//! `blanklines` and `blanklines-before` separate a multi-line block statement
+//! from the code after it and before it.
 //!
 //! A statement qualifies when it spans several lines and ends in a block:
 //! `if`, `match`, `for`, `while`, `loop`, `unsafe { }`, or `let … else { }`.
@@ -12,6 +15,12 @@
 //! it returns, from the statement before it when either spans several lines,
 //! and puts a blank line above every function definition that follows other
 //! code, above its first attribute or doc comment.
+//!
+//! `blanklines-doc` puts a blank line after every documented item, enum
+//! variant, and field that something follows. A comment reads as covering all
+//! the lines below it up to a blank line, but a doc comment documents only
+//! one member. Items include trait, impl, and `extern` block members. Plain
+//! `//` comments are exempt because they may head a group on purpose.
 
 use std::borrow::Cow;
 
@@ -62,8 +71,8 @@ pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, Rul
                 Side::Before => continue,
             };
 
-            if let Some(finding) = missing_blank_line(source, side, message, &current, next) {
-                findings.push(finding);
+            if let Some(gap) = missing_blank_line(source, &current, next) {
+                findings.push(side_finding(side, message, gap));
             }
         }
     }
@@ -83,19 +92,65 @@ pub(super) fn check(source: &Source<'_>, side: Side) -> Result<Vec<Finding>, Rul
                 continue;
             };
 
-            if let Some(finding) = missing_blank_line(
-                source,
-                side,
-                "missing blank line before function",
-                &previous,
-                function,
-            ) {
-                findings.push(finding);
+            if let Some(gap) = missing_blank_line(source, &previous, function) {
+                findings.push(side_finding(
+                    side,
+                    "missing blank line before function",
+                    gap,
+                ));
             }
         }
     }
 
     Ok(findings)
+}
+
+pub(super) fn check_doc(source: &Source<'_>) -> Result<Vec<Finding>, RuleError> {
+    let root = source.rust(Rule::BlanklinesDoc)?;
+    let mut findings = Vec::new();
+
+    for member in root.descendants().filter(is_member) {
+        let Some(doc) = outer_doc_comment(&member) else {
+            continue;
+        };
+
+        let Some(next) = member.next_sibling() else {
+            continue;
+        };
+
+        if let Some(gap) = missing_blank_line(source, &member, &next) {
+            // Start at the comment: adding one to an existing member is what
+            // makes the blank line necessary, so `--base` must see it.
+            let doc_start = source.line_of(doc.text_range().start().into());
+            findings.push(Finding {
+                rule: Rule::BlanklinesDoc,
+                line: gap.current_end,
+                lines: doc_start..=gap.next_start,
+                message: Cow::Borrowed("missing blank line after documented member"),
+                edit: Some(gap.edit),
+            });
+        }
+    }
+
+    Ok(findings)
+}
+
+fn is_member(node: &SyntaxNode) -> bool {
+    let kind = node.kind();
+
+    ast::Item::can_cast(kind)
+        || ast::Variant::can_cast(kind)
+        || ast::RecordField::can_cast(kind)
+        || ast::TupleField::can_cast(kind)
+}
+
+fn outer_doc_comment(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.children()
+        .filter(|child| ast::DocComment::can_cast(child.kind()))
+        .find(|doc| {
+            doc.first_token()
+                .is_some_and(|token| token.kind() == SyntaxKind::OUTER_DOC_COMMENT)
+        })
 }
 
 fn is_multiline(node: &SyntaxNode) -> bool {
@@ -133,17 +188,38 @@ fn is_block_construct(expr: &Expr) -> bool {
     }
 }
 
+/// Two neighbours that need a blank line between them.
+struct Gap {
+    /// Line the first neighbour ends on.
+    current_end: u32,
+
+    /// Line the second neighbour's code starts on.
+    next_start: u32,
+
+    /// Inserts the blank line.
+    edit: Edit,
+}
+
+fn side_finding(side: Side, message: &'static str, gap: Gap) -> Finding {
+    let (rule, line) = match side {
+        Side::After => (Rule::Blanklines, gap.current_end),
+        Side::Before => (Rule::BlanklinesBefore, gap.next_start),
+    };
+
+    Finding {
+        rule,
+        line,
+        lines: gap.current_end..=gap.next_start,
+        message: Cow::Borrowed(message),
+        edit: Some(gap.edit),
+    }
+}
+
 /// Checks the first line break after `current`. Comments on the same line as
 /// `current` stay with it; a comment on its own line belongs to `next`, so
-/// the blank line goes above that comment. Both sides use this gap, so the
-/// two rules agree on where a shared blank line goes.
-fn missing_blank_line(
-    source: &Source<'_>,
-    side: Side,
-    message: &'static str,
-    current: &SyntaxNode,
-    next: &SyntaxNode,
-) -> Option<Finding> {
+/// the blank line goes above that comment. Every rule here uses this gap, so
+/// they agree on where a shared blank line goes.
+fn missing_blank_line(source: &Source<'_>, current: &SyntaxNode, next: &SyntaxNode) -> Option<Gap> {
     let code_start = first_code_token(next)?.text_range().start();
     let mut token = current.last_token()?.next_token();
 
@@ -164,21 +240,13 @@ fn missing_blank_line(
                 Some(_) => (token_start + newline - 1, "\r\n"),
                 None => (token_start + newline, "\n"),
             };
-            let current_end = source.line_of(current.text_range().end().into());
-            let next_start = source.line_of(code_start.into());
-            let (rule, line) = match side {
-                Side::After => (Rule::Blanklines, current_end),
-                Side::Before => (Rule::BlanklinesBefore, next_start),
-            };
-            return Some(Finding {
-                rule,
-                line,
-                lines: current_end..=next_start,
-                message: Cow::Borrowed(message),
-                edit: Some(Edit {
+            return Some(Gap {
+                current_end: source.line_of(current.text_range().end().into()),
+                next_start: source.line_of(code_start.into()),
+                edit: Edit {
                     range: insert_at..insert_at,
                     replacement: Cow::Borrowed(line_ending),
-                }),
+                },
             });
         }
 
