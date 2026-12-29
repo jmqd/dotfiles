@@ -137,6 +137,7 @@ pub(super) fn check_doc(source: &Source<'_>) -> Result<Vec<Finding>, RuleError> 
 
 fn is_member(node: &SyntaxNode) -> bool {
     let kind = node.kind();
+
     ast::Item::can_cast(kind)
         || ast::Variant::can_cast(kind)
         || ast::RecordField::can_cast(kind)
@@ -204,6 +205,7 @@ fn side_finding(side: Side, message: &'static str, gap: Gap) -> Finding {
         Side::After => (Rule::Blanklines, gap.current_end),
         Side::Before => (Rule::BlanklinesBefore, gap.next_start),
     };
+
     Finding {
         rule,
         line,
@@ -215,15 +217,9 @@ fn side_finding(side: Side, message: &'static str, gap: Gap) -> Finding {
 
 /// Checks the first line break after `current`. Comments on the same line as
 /// `current` stay with it; a comment on its own line belongs to `next`, so
-/// the blank line goes above that comment. Both sides use this gap, so the
-/// two rules agree on where a shared blank line goes.
-fn missing_blank_line(
-    source: &Source<'_>,
-    side: Side,
-    message: &'static str,
-    current: &SyntaxNode,
-    next: &SyntaxNode,
-) -> Option<Finding> {
+/// the blank line goes above that comment. Every rule here uses this gap, so
+/// they agree on where a shared blank line goes.
+fn missing_blank_line(source: &Source<'_>, current: &SyntaxNode, next: &SyntaxNode) -> Option<Gap> {
     let code_start = first_code_token(next)?.text_range().start();
     let mut token = current.last_token()?.next_token();
 
