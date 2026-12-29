@@ -10,3 +10,13 @@ Shibboleth (n.): a usage or custom that reveals who belongs to a group. "Saying 
 Kayfabe (n., KAY-fayb): a staged fiction that everyone involved agrees to treat as real. "The deadline is kayfabe."
 Apophenia (n.): seeing meaningful patterns in noise. "Three flaky runs isn't a trend; it's apophenia."
 Lagniappe (n., LAN-yap): a small, unexpected extra given for free. "The speedup was lagniappe; we only wanted the bug fix."
+xaptation (n.): a trait evolved for one purpose and co-opted for another.
+Autotomy (n.): shedding a body part to survive, as a lizard drops its tail.
+Syzygy (n., SIZ-uh-jee): an alignment of three celestial bodies; a rare lineup. "The bug needs a syzygy: a checkpoint, a rollback, and a full cache."
+Ullage (n., UL-ij): the empty space in a container that isn't full. "We pay for the disk's ullage too."
+Akrasia (n.): acting against your own better judgment. "I knew to split the PR and didn't. Pure akrasia."
+Antinomy (n.): a contradiction between two principles that each seem sound. "'Never block' and 'never lose a write' can feel like an antinomy."
+Mondegreen (n.): a misheard phrase that makes its own sense. "'Post-grass' is my favorite mondegreen for Postgres."
+Apophasis (n., uh-POF-uh-sis): raising a point by claiming you won't. "'I won't mention the missing tests' is apophasis."
+Haecceity (n., hek-SEE-ity): the "thisness" that makes a thing this one and not another. "Two rows can match; rowid is their haecceity."
+Deixis (n., DIKE-sis): words whose meaning depends on context, such as "here," "this," and "now."
