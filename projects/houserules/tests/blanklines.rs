@@ -278,7 +278,7 @@ fn adjacent_blocks_get_one_shared_blank_line_from_both_rules() {
     }
 }
 ";
-    assert_eq!(fix_both(input), expected);
+    assert_eq!(fix_all(input), expected);
 }
 
 #[test]
@@ -400,6 +400,191 @@ extern \"C\" {
     assert_eq!(fix_before(input), expected);
 }
 
+fn fix_doc(source: &str) -> String {
+    let findings =
+        check(source, &[Rule::BlanklinesDoc], &ChangedLines::All).expect("test input parses");
+
+    apply_fixes(source, &findings)
+}
+
+#[test]
+fn documented_fields_and_variants_are_separated_from_the_next_one() {
+    let input = "struct S {
+    a: u8,
+    /// Covers only b.
+    #[serde(default)]
+    b: u8, // trailing note
+    c: u8,
+    d: u8,
+    /** Covers only e. */
+    e: u8,
+    // heads f and g
+    f: u8,
+    g: u8,
+    /// Last.
+    h: u8,
+}
+
+struct T(
+    /// First.
+    u8,
+    u8,
+);
+
+union U {
+    /// First.
+    a: u8,
+    b: u8,
+}
+
+enum E {
+    /// First.
+    A,
+    /// Second.
+    B {
+        /// Inner.
+        x: u8,
+        y: u8,
+    },
+    C,
+    D,
+}
+";
+    let expected = "struct S {
+    a: u8,
+    /// Covers only b.
+    #[serde(default)]
+    b: u8, // trailing note
+
+    c: u8,
+    d: u8,
+    /** Covers only e. */
+    e: u8,
+
+    // heads f and g
+    f: u8,
+    g: u8,
+    /// Last.
+    h: u8,
+}
+
+struct T(
+    /// First.
+    u8,
+
+    u8,
+);
+
+union U {
+    /// First.
+    a: u8,
+
+    b: u8,
+}
+
+enum E {
+    /// First.
+    A,
+
+    /// Second.
+    B {
+        /// Inner.
+        x: u8,
+
+        y: u8,
+    },
+
+    C,
+    D,
+}
+";
+    assert_eq!(fix_doc(input), expected);
+}
+
+#[test]
+fn documented_items_are_separated_from_the_next_one() {
+    let input = "//! Module docs.
+use a::b;
+/// Limit.
+const X: u8 = 1;
+const Y: u8 = 2;
+const Z: u8 = 3;
+trait T {
+    /// Kind.
+    type A;
+    /// Size.
+    const N: usize;
+    /// Reads.
+    fn read(&self);
+    fn write(&self);
+    fn flush(&self);
+}
+extern \"C\" {
+    /// Opens.
+    fn open();
+    fn close();
+}
+fn f() {
+    /// Local.
+    const L: u8 = 1;
+    g(L);
+}
+";
+    let expected = "//! Module docs.
+use a::b;
+/// Limit.
+const X: u8 = 1;
+
+const Y: u8 = 2;
+const Z: u8 = 3;
+trait T {
+    /// Kind.
+    type A;
+
+    /// Size.
+    const N: usize;
+
+    /// Reads.
+    fn read(&self);
+
+    fn write(&self);
+    fn flush(&self);
+}
+extern \"C\" {
+    /// Opens.
+    fn open();
+
+    fn close();
+}
+fn f() {
+    /// Local.
+    const L: u8 = 1;
+
+    g(L);
+}
+";
+    assert_eq!(fix_doc(input), expected);
+}
+
+#[test]
+fn documented_members_sharing_a_line_are_left_alone() {
+    let input = "struct S { /** A. */ a: u8, /** B. */ b: u8 }\n";
+    assert_eq!(fix_doc(input), input);
+}
+
+#[test]
+fn documenting_an_existing_field_counts_as_changing_its_spacing() {
+    let source = "struct S {\n    /// New.\n    a: u8,\n    b: u8,\n}\n";
+    let comment = 2..=2;
+    let only_comment_changed = ChangedLines::Ranges(vec![comment]);
+    let findings =
+        check(source, &[Rule::BlanklinesDoc], &only_comment_changed).expect("test input parses");
+    assert_eq!(
+        apply_fixes(source, &findings),
+        "struct S {\n    /// New.\n    a: u8,\n\n    b: u8,\n}\n"
+    );
+}
+
 /// Statements a generated function body is built from. Each is a complete,
 /// rustfmt-shaped statement at four spaces of indent.
 const STATEMENTS: &[&str] = &[
@@ -417,6 +602,7 @@ const STATEMENTS: &[&str] = &[
     "    unsafe {\n        g();\n    }",
     "    m! {\n        if a {\n            b();\n        }\n        c();\n    }",
     "    fn nested() {}",
+    "    /// doc\n    const X: u8 = 1;",
     "    #[inline]\n    /// doc\n    fn nested_with_attrs() {\n        a();\n    }",
 ];
 
@@ -460,10 +646,15 @@ fn without_blank_lines(source: &str) -> String {
         .join("\n")
 }
 
-/// Fixes `source` with both blank-line rules.
-fn fix_both(source: &str) -> String {
-    let rules = [Rule::Blanklines, Rule::BlanklinesBefore];
-    let findings = check(source, &rules, &ChangedLines::All).expect("test input parses");
+const BLANK_LINE_RULES: &[Rule] = &[
+    Rule::Blanklines,
+    Rule::BlanklinesBefore,
+    Rule::BlanklinesDoc,
+];
+
+/// Fixes `source` with every blank-line rule.
+fn fix_all(source: &str) -> String {
+    let findings = check(source, BLANK_LINE_RULES, &ChangedLines::All).expect("test input parses");
     apply_fixes(source, &findings)
 }
 
@@ -472,22 +663,21 @@ proptest! {
 
     #[test]
     fn fixing_twice_changes_nothing_more(source in function_body()) {
-        let once = fix_both(&source);
-        prop_assert_eq!(fix_both(&once), once);
+        let once = fix_all(&source);
+        prop_assert_eq!(fix_all(&once), once);
     }
 
     #[test]
     fn fixing_only_adds_blank_lines(source in function_body()) {
-        let fixed = fix_both(&source);
+        let fixed = fix_all(&source);
         prop_assert_eq!(without_blank_lines(&fixed), without_blank_lines(&source));
         prop_assert!(fixed.lines().count() >= source.lines().count());
     }
 
     #[test]
     fn one_fix_leaves_nothing_to_report(source in function_body()) {
-        let fixed = fix_both(&source);
-        let rules = [Rule::Blanklines, Rule::BlanklinesBefore];
-        let left = check(&fixed, &rules, &ChangedLines::All).expect("fixed output parses");
+        let fixed = fix_all(&source);
+        let left = check(&fixed, BLANK_LINE_RULES, &ChangedLines::All).expect("fixed output parses");
         prop_assert!(left.is_empty(), "{left:?}");
     }
 }
