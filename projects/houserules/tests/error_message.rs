@@ -75,6 +75,7 @@ fn f() -> Result<()> {
     bail!("rows need ids, names, etc.");
 }
 "#;
+
     let expected = input.replace("the header.", "the header");
     assert_eq!(fix(input), expected);
 }
@@ -106,6 +107,7 @@ fn ordinary_capitalized_openers_are_reported_but_not_changed() {
     bail!("No: stop");
 }
 "#;
+
     let found: Vec<(u32, String)> = findings(input)
         .into_iter()
         .map(|finding| (finding.line, finding.message.into_owned()))
