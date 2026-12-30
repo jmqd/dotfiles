@@ -10,7 +10,9 @@ use std::{borrow::Cow, cell::OnceCell, fmt, ops::Range, ops::RangeInclusive};
 use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxNode};
 
 mod blanklines;
+mod comment_period;
 mod comment_wrap;
+mod comments;
 mod error_message;
 mod let_type;
 
@@ -21,6 +23,7 @@ pub enum Rule {
     BlanklinesDoc,
     BlanklinesItems,
     BlanklinesLet,
+    CommentPeriod,
     CommentWrap,
     ErrorMessage,
     LetType,
@@ -34,6 +37,7 @@ impl Rule {
         Rule::BlanklinesDoc,
         Rule::BlanklinesItems,
         Rule::BlanklinesLet,
+        Rule::CommentPeriod,
         Rule::CommentWrap,
         Rule::ErrorMessage,
         Rule::LetType,
@@ -47,6 +51,7 @@ impl Rule {
             Rule::BlanklinesDoc => "blanklines-doc",
             Rule::BlanklinesItems => "blanklines-items",
             Rule::BlanklinesLet => "blanklines-let",
+            Rule::CommentPeriod => "comment-period",
             Rule::CommentWrap => "comment-wrap",
             Rule::ErrorMessage => "error-message",
             Rule::LetType => "let-type",
@@ -65,6 +70,7 @@ impl Rule {
             Rule::BlanklinesDoc => blanklines::check_doc(source),
             Rule::BlanklinesItems => blanklines::check_items(source),
             Rule::BlanklinesLet => blanklines::check_let(source),
+            Rule::CommentPeriod => comment_period::check(source),
             Rule::CommentWrap => comment_wrap::check(source),
             Rule::ErrorMessage => error_message::check(source),
             Rule::LetType => let_type::check(source),
