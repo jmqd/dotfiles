@@ -585,6 +585,236 @@ fn documenting_an_existing_field_counts_as_changing_its_spacing() {
     );
 }
 
+fn fix_with(rule: Rule, source: &str) -> String {
+    let findings = check(source, &[rule], &ChangedLines::All).expect("test input parses");
+    apply_fixes(source, &findings)
+}
+
+#[test]
+fn multiline_let_is_separated_from_a_let_that_uses_it() {
+    let input = r#"fn f() {
+    let rows = load()
+        .rows();
+    // Rows are sorted.
+    let first = rows[0];
+    let (low, high) = split(
+        first,
+    );
+    let text = format!("{low}");
+    let Bounds { top, .. } = bounds(
+        text,
+    );
+    let label = format!("{}", top);
+    let label = trim(
+        label,
+    );
+    let point = Point { label };
+}
+"#;
+    let expected = r#"fn f() {
+    let rows = load()
+        .rows();
+
+    // Rows are sorted.
+    let first = rows[0];
+    let (low, high) = split(
+        first,
+    );
+
+    let text = format!("{low}");
+    let Bounds { top, .. } = bounds(
+        text,
+    );
+
+    let label = format!("{}", top);
+    let label = trim(
+        label,
+    );
+
+    let point = Point { label };
+}
+"#;
+    assert_eq!(fix_with(Rule::BlanklinesLet, input), expected);
+}
+
+#[test]
+fn lets_that_do_not_use_a_multiline_let_above_them_stay_together() {
+    let input = r#"fn f() {
+    let dx = Inches {
+        magnitude: a,
+    };
+    let dy = Inches {
+        magnitude: b,
+    };
+    let x = 1;
+    let y = x;
+    let id = make(
+        y,
+    );
+    let other = row.id;
+    let id = make(
+        y,
+    );
+    let other = Row { id: 1 }.id();
+    let id = make(
+        y,
+    );
+    let other = format!("{} id {idle}", row.id);
+    let sim = Simulation::new(
+        y,
+    );
+    sim.run();
+}
+"#;
+    assert_eq!(fix_with(Rule::BlanklinesLet, input), input);
+}
+
+#[test]
+fn multiline_items_are_separated_from_their_neighbours() {
+    let input = "const A: u8 = 1;
+#[derive(Debug)]
+struct Attributed;
+struct S {
+    a: u8,
+} // trailing note
+// Explains the impl.
+impl S {
+    const B: u8 = 1;
+}
+macro_rules! m {
+    () => {};
+}
+const C: u8 = 1;
+mod inline {
+    enum E {
+        A,
+    }
+    type T = E;
+}
+fn f() {
+    struct Local {
+        a: u8,
+    }
+    let x = Local { a: 1 };
+}
+";
+    let expected = "const A: u8 = 1;
+
+#[derive(Debug)]
+struct Attributed;
+
+struct S {
+    a: u8,
+} // trailing note
+
+// Explains the impl.
+impl S {
+    const B: u8 = 1;
+}
+
+macro_rules! m {
+    () => {};
+}
+
+const C: u8 = 1;
+
+mod inline {
+    enum E {
+        A,
+    }
+
+    type T = E;
+}
+
+fn f() {
+    struct Local {
+        a: u8,
+    }
+
+    let x = Local { a: 1 };
+}
+";
+    assert_eq!(fix_with(Rule::BlanklinesItems, input), expected);
+}
+
+#[test]
+fn runs_of_mod_and_use_declarations_are_separated_from_other_code() {
+    let input = "//! Module docs.
+extern crate self as simul;
+mod a;
+mod b;
+use std::{
+    fmt,
+    io,
+};
+pub use other::X;
+const A: u8 = 1;
+const B: u8 = 2;
+#[cfg(test)]
+mod tests;
+fn f() {
+    use std::fmt::Write;
+    g();
+}
+";
+    let expected = "//! Module docs.
+extern crate self as simul;
+mod a;
+mod b;
+
+use std::{
+    fmt,
+    io,
+};
+pub use other::X;
+
+const A: u8 = 1;
+const B: u8 = 2;
+
+#[cfg(test)]
+mod tests;
+
+fn f() {
+    use std::fmt::Write;
+
+    g();
+}
+";
+    assert_eq!(fix_with(Rule::BlanklinesItems, input), expected);
+}
+
+#[test]
+fn use_of_a_module_declared_above_stays_with_its_declaration() {
+    let input = "mod a;
+pub use a::*;
+mod b;
+use self::b::{C, D};
+mod c;
+";
+    assert_eq!(fix_with(Rule::BlanklinesItems, input), input);
+}
+
+#[test]
+fn adjacent_uses_stay_together_whether_or_not_they_name_a_declared_module() {
+    let input = "mod assets;
+
+use crate::assets::pixel;
+use assets::ball_size;
+use core::fmt;
+";
+    assert_eq!(fix_with(Rule::BlanklinesItems, input), input);
+}
+
+#[test]
+fn one_line_items_under_a_comment_stay_together() {
+    let input = "// Heads both markers.
+struct A;
+struct B;
+type C = A;
+";
+    assert_eq!(fix_with(Rule::BlanklinesItems, input), input);
+}
+
 /// Statements a generated function body is built from. Each is a complete,
 /// rustfmt-shaped statement at four spaces of indent.
 const STATEMENTS: &[&str] = &[
@@ -604,6 +834,12 @@ const STATEMENTS: &[&str] = &[
     "    fn nested() {}",
     "    /// doc\n    const X: u8 = 1;",
     "    #[inline]\n    /// doc\n    fn nested_with_attrs() {\n        a();\n    }",
+    "    let x = g(\n        x,\n    );",
+    "    let z = x;",
+    "    use a::b;",
+    "    mod m;",
+    "    /// doc\n    struct S {\n        a: u8,\n    }",
+    "    // note\n    impl S {\n        fn g() {}\n    }",
 ];
 
 /// Tail expressions a generated function body may end with.
@@ -650,6 +886,8 @@ const BLANK_LINE_RULES: &[Rule] = &[
     Rule::Blanklines,
     Rule::BlanklinesBefore,
     Rule::BlanklinesDoc,
+    Rule::BlanklinesItems,
+    Rule::BlanklinesLet,
 ];
 
 /// Fixes `source` with every blank-line rule.

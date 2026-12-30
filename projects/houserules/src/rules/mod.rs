@@ -17,6 +17,8 @@ pub enum Rule {
     Blanklines,
     BlanklinesBefore,
     BlanklinesDoc,
+    BlanklinesItems,
+    BlanklinesLet,
     CommentWrap,
 }
 
@@ -26,6 +28,8 @@ impl Rule {
         Rule::Blanklines,
         Rule::BlanklinesBefore,
         Rule::BlanklinesDoc,
+        Rule::BlanklinesItems,
+        Rule::BlanklinesLet,
         Rule::CommentWrap,
     ];
 
@@ -35,6 +39,8 @@ impl Rule {
             Rule::Blanklines => "blanklines",
             Rule::BlanklinesBefore => "blanklines-before",
             Rule::BlanklinesDoc => "blanklines-doc",
+            Rule::BlanklinesItems => "blanklines-items",
+            Rule::BlanklinesLet => "blanklines-let",
             Rule::CommentWrap => "comment-wrap",
         }
     }
@@ -49,6 +55,8 @@ impl Rule {
             Rule::Blanklines => blanklines::check(source, blanklines::Side::After),
             Rule::BlanklinesBefore => blanklines::check(source, blanklines::Side::Before),
             Rule::BlanklinesDoc => blanklines::check_doc(source),
+            Rule::BlanklinesItems => blanklines::check_items(source),
+            Rule::BlanklinesLet => blanklines::check_let(source),
             Rule::CommentWrap => comment_wrap::check(source),
         }
     }
