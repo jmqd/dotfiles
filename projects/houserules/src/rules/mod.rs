@@ -11,6 +11,7 @@ use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxNode};
 
 mod blanklines;
 mod comment_wrap;
+mod error_message;
 mod let_type;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,6 +22,7 @@ pub enum Rule {
     BlanklinesItems,
     BlanklinesLet,
     CommentWrap,
+    ErrorMessage,
     LetType,
 }
 
@@ -33,6 +35,7 @@ impl Rule {
         Rule::BlanklinesItems,
         Rule::BlanklinesLet,
         Rule::CommentWrap,
+        Rule::ErrorMessage,
         Rule::LetType,
     ];
 
@@ -45,6 +48,7 @@ impl Rule {
             Rule::BlanklinesItems => "blanklines-items",
             Rule::BlanklinesLet => "blanklines-let",
             Rule::CommentWrap => "comment-wrap",
+            Rule::ErrorMessage => "error-message",
             Rule::LetType => "let-type",
         }
     }
@@ -62,6 +66,7 @@ impl Rule {
             Rule::BlanklinesItems => blanklines::check_items(source),
             Rule::BlanklinesLet => blanklines::check_let(source),
             Rule::CommentWrap => comment_wrap::check(source),
+            Rule::ErrorMessage => error_message::check(source),
             Rule::LetType => let_type::check(source),
         }
     }
