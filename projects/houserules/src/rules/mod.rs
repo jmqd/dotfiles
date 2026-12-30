@@ -3,11 +3,13 @@
 //! the file so the source is parsed at most once.
 //!
 //! To add a rule: add a module, a [`Rule`] variant, and its arms in
-//! [`Rule::name`] and [`Rule::check`].
+//! [`Rule::name`], [`Rule::covers`], and [`Rule::check`].
 
 use std::{borrow::Cow, cell::OnceCell, fmt, ops::Range, ops::RangeInclusive};
 
 use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxNode};
+
+use crate::Language;
 
 mod blanklines;
 mod comment_period;
@@ -15,6 +17,7 @@ mod comment_wrap;
 mod comments;
 mod error_message;
 mod let_type;
+mod markdown_table;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
@@ -27,6 +30,7 @@ pub enum Rule {
     CommentWrap,
     ErrorMessage,
     LetType,
+    MarkdownTable,
 }
 
 impl Rule {
@@ -41,6 +45,7 @@ impl Rule {
         Rule::CommentWrap,
         Rule::ErrorMessage,
         Rule::LetType,
+        Rule::MarkdownTable,
     ];
 
     /// The name used on the command line and in reports.
@@ -55,11 +60,28 @@ impl Rule {
             Rule::CommentWrap => "comment-wrap",
             Rule::ErrorMessage => "error-message",
             Rule::LetType => "let-type",
+            Rule::MarkdownTable => "markdown-table",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Rule> {
         Rule::ALL.iter().copied().find(|rule| rule.name() == name)
+    }
+
+    /// Whether this rule has anything to check in `language`.
+    pub fn covers(self, language: Language) -> bool {
+        match self {
+            Rule::MarkdownTable => true,
+            Rule::Blanklines
+            | Rule::BlanklinesBefore
+            | Rule::BlanklinesDoc
+            | Rule::BlanklinesItems
+            | Rule::BlanklinesLet
+            | Rule::CommentPeriod
+            | Rule::CommentWrap
+            | Rule::ErrorMessage
+            | Rule::LetType => language == Language::Rust,
+        }
     }
 
     /// Runs this rule over one file.
@@ -74,6 +96,7 @@ impl Rule {
             Rule::CommentWrap => comment_wrap::check(source),
             Rule::ErrorMessage => error_message::check(source),
             Rule::LetType => let_type::check(source),
+            Rule::MarkdownTable => markdown_table::check(source),
         }
     }
 }
@@ -122,6 +145,7 @@ impl std::error::Error for RuleError {}
 
 /// One file as the rules see it.
 pub(crate) struct Source<'a> {
+    language: Language,
     text: &'a str,
     lines: LineStarts,
     /// The syntax tree, or the first syntax error, built on first use.
@@ -129,12 +153,17 @@ pub(crate) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    pub(crate) fn new(text: &'a str) -> Self {
+    pub(crate) fn new(language: Language, text: &'a str) -> Self {
         Source {
+            language,
             text,
             lines: LineStarts::new(text),
             syntax: OnceCell::new(),
         }
+    }
+
+    fn language(&self) -> Language {
+        self.language
     }
 
     fn text(&self) -> &'a str {

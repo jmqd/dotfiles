@@ -1,9 +1,15 @@
-use houserules::{Rule, apply_fixes, check, diff::ChangedLines};
+use houserules::{Language, Rule, apply_fixes, check, diff::ChangedLines};
 use proptest::prelude::*;
 
 fn fix(source: &str) -> String {
-    let findings =
-        check(source, &[Rule::CommentWrap], &ChangedLines::All).expect("test input parses");
+    let findings = check(
+        Language::Rust,
+        source,
+        &[Rule::CommentWrap],
+        &ChangedLines::All,
+    )
+    .expect("test input parses");
+
     apply_fixes(source, &findings)
 }
 
@@ -77,7 +83,13 @@ fn f() {}
 ";
     let fixed = fix(input);
     assert_eq!(fixed, expected);
-    let findings = check(&fixed, &[Rule::CommentWrap], &ChangedLines::All).expect("parses");
+    let findings = check(
+        Language::Rust,
+        &fixed,
+        &[Rule::CommentWrap],
+        &ChangedLines::All,
+    )
+    .expect("parses");
     assert!(findings.is_empty(), "{findings:?}");
 }
 

@@ -1,8 +1,14 @@
-use houserules::{Rule, apply_fixes, check, diff::ChangedLines};
+use houserules::{Language, Rule, apply_fixes, check, diff::ChangedLines};
 use proptest::prelude::*;
 
 fn findings(source: &str) -> Vec<houserules::Finding> {
-    check(source, &[Rule::Blanklines], &ChangedLines::All).expect("test input parses")
+    check(
+        Language::Rust,
+        source,
+        &[Rule::Blanklines],
+        &ChangedLines::All,
+    )
+    .expect("test input parses")
 }
 
 fn fix(source: &str) -> String {
@@ -203,14 +209,24 @@ fn crlf_files_keep_crlf_line_endings() {
 
 #[test]
 fn source_with_syntax_errors_is_refused() {
-    let err = check("fn f() {\n    if a {\n}\n", Rule::ALL, &ChangedLines::All)
-        .expect_err("unbalanced braces");
+    let err = check(
+        Language::Rust,
+        "fn f() {\n    if a {\n}\n",
+        Rule::ALL,
+        &ChangedLines::All,
+    )
+    .expect_err("unbalanced braces");
     assert_eq!(err.rule, Rule::Blanklines);
 }
 
 fn fix_before(source: &str) -> String {
-    let findings =
-        check(source, &[Rule::BlanklinesBefore], &ChangedLines::All).expect("test input parses");
+    let findings = check(
+        Language::Rust,
+        source,
+        &[Rule::BlanklinesBefore],
+        &ChangedLines::All,
+    )
+    .expect("test input parses");
 
     apply_fixes(source, &findings)
 }
@@ -401,8 +417,13 @@ extern \"C\" {
 }
 
 fn fix_doc(source: &str) -> String {
-    let findings =
-        check(source, &[Rule::BlanklinesDoc], &ChangedLines::All).expect("test input parses");
+    let findings = check(
+        Language::Rust,
+        source,
+        &[Rule::BlanklinesDoc],
+        &ChangedLines::All,
+    )
+    .expect("test input parses");
 
     apply_fixes(source, &findings)
 }
@@ -577,8 +598,13 @@ fn documenting_an_existing_field_counts_as_changing_its_spacing() {
     let source = "struct S {\n    /// New.\n    a: u8,\n    b: u8,\n}\n";
     let comment = 2..=2;
     let only_comment_changed = ChangedLines::Ranges(vec![comment]);
-    let findings =
-        check(source, &[Rule::BlanklinesDoc], &only_comment_changed).expect("test input parses");
+    let findings = check(
+        Language::Rust,
+        source,
+        &[Rule::BlanklinesDoc],
+        &only_comment_changed,
+    )
+    .expect("test input parses");
     assert_eq!(
         apply_fixes(source, &findings),
         "struct S {\n    /// New.\n    a: u8,\n\n    b: u8,\n}\n"
@@ -586,7 +612,9 @@ fn documenting_an_existing_field_counts_as_changing_its_spacing() {
 }
 
 fn fix_with(rule: Rule, source: &str) -> String {
-    let findings = check(source, &[rule], &ChangedLines::All).expect("test input parses");
+    let findings =
+        check(Language::Rust, source, &[rule], &ChangedLines::All).expect("test input parses");
+
     apply_fixes(source, &findings)
 }
 
@@ -892,7 +920,9 @@ const BLANK_LINE_RULES: &[Rule] = &[
 
 /// Fixes `source` with every blank-line rule.
 fn fix_all(source: &str) -> String {
-    let findings = check(source, BLANK_LINE_RULES, &ChangedLines::All).expect("test input parses");
+    let findings = check(Language::Rust, source, BLANK_LINE_RULES, &ChangedLines::All)
+        .expect("test input parses");
+
     apply_fixes(source, &findings)
 }
 
@@ -915,7 +945,7 @@ proptest! {
     #[test]
     fn one_fix_leaves_nothing_to_report(source in function_body()) {
         let fixed = fix_all(&source);
-        let left = check(&fixed, BLANK_LINE_RULES, &ChangedLines::All).expect("fixed output parses");
+        let left = check(Language::Rust, &fixed, BLANK_LINE_RULES, &ChangedLines::All).expect("fixed output parses");
         prop_assert!(left.is_empty(), "{left:?}");
     }
 }

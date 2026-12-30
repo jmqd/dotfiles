@@ -1,7 +1,13 @@
-use houserules::{Finding, Rule, apply_fixes, check, diff::ChangedLines};
+use houserules::{Finding, Language, Rule, apply_fixes, check, diff::ChangedLines};
 
 fn findings(source: &str) -> Vec<Finding> {
-    check(source, &[Rule::ErrorMessage], &ChangedLines::All).expect("test input parses")
+    check(
+        Language::Rust,
+        source,
+        &[Rule::ErrorMessage],
+        &ChangedLines::All,
+    )
+    .expect("test input parses")
 }
 
 fn fix(source: &str) -> String {

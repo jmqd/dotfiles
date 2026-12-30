@@ -11,20 +11,49 @@
 pub mod diff;
 pub mod rules;
 
+use std::path::Path;
+
 use diff::ChangedLines;
 pub use rules::{Edit, Finding, Rule, RuleError};
 
-/// Runs `rules` over `source` and returns the findings on `changed` lines,
-/// ordered by line, then by rule order.
+/// A kind of file that rules can check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Markdown,
+    Rust,
+}
+
+impl Language {
+    /// The file extensions of each language.
+    pub const EXTENSIONS: &[(&str, Language)] = &[
+        ("markdown", Language::Markdown),
+        ("md", Language::Markdown),
+        ("rs", Language::Rust),
+    ];
+
+    /// The language of the file at `path`, judged by its extension.
+    pub fn of(path: &Path) -> Option<Language> {
+        let extension = path.extension()?;
+
+        Language::EXTENSIONS
+            .iter()
+            .find(|(known, _)| extension == *known)
+            .map(|&(_, language)| language)
+    }
+}
+
+/// Runs the `rules` that cover `language` over `source` and returns the
+/// findings on `changed` lines, ordered by line, then by rule order.
 pub fn check(
+    language: Language,
     source: &str,
     rules: &[Rule],
     changed: &ChangedLines,
 ) -> Result<Vec<Finding>, RuleError> {
-    let source = rules::Source::new(source);
+    let source = rules::Source::new(language, source);
     let mut findings = Vec::new();
 
-    for rule in rules {
+    for rule in rules.iter().filter(|rule| rule.covers(language)) {
         findings.extend(
             rule.check(&source)?
                 .into_iter()

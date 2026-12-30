@@ -1,7 +1,9 @@
-use houserules::{Rule, apply_fixes, check, diff::ChangedLines};
+use houserules::{Language, Rule, apply_fixes, check, diff::ChangedLines};
 
 fn fix(source: &str) -> String {
-    let findings = check(source, &[Rule::LetType], &ChangedLines::All).expect("test input parses");
+    let findings = check(Language::Rust, source, &[Rule::LetType], &ChangedLines::All)
+        .expect("test input parses");
+
     apply_fixes(source, &findings)
 }
 

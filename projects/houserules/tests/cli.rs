@@ -107,6 +107,28 @@ fn whole_project_mode_reports_every_file() {
 }
 
 #[test]
+fn markdown_files_are_checked_in_both_modes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path();
+    git(repo, &["init", "--quiet", "--initial-branch=main"]);
+    let table = "| a | b |\n|---|---|\n| c | d |\n";
+    fs::write(repo.join("old.md"), table).expect("write");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "--quiet", "-m", "base"]);
+    fs::write(repo.join("new.md"), table).expect("write");
+
+    let message = "markdown-table: table columns are not aligned";
+    let (code, stdout) = run(repo, &["--check", "--base", "HEAD"]);
+    assert_eq!((code, stdout), (1, format!("new.md:1: {message}\n")));
+
+    let (code, stdout) = run(repo, &["--check"]);
+    assert_eq!(
+        (code, stdout),
+        (1, format!("new.md:1: {message}\nold.md:1: {message}\n"))
+    );
+}
+
+#[test]
 fn whole_project_mode_skips_unreadable_directories() {
     use std::os::unix::fs::PermissionsExt;
 

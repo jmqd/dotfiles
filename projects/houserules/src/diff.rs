@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, fmt, ops::RangeInclusive, path::PathBuf, process::Command};
 
+use crate::Language;
+
 /// The lines of one file that a change touched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangedLines {
@@ -38,13 +40,18 @@ impl std::error::Error for GitError {}
 /// tree, plus untracked files, keyed by absolute path. Deleted files are
 /// left out. Before the first commit every file is new, so every tracked
 /// and untracked file counts as wholly changed. `pathspecs` limits the
-/// result; empty means every Rust file in the repository.
+/// result; empty means every file in the repository whose [`Language`] is
+/// known.
 pub fn changed_since(
     base: &str,
     pathspecs: &[PathBuf],
 ) -> Result<BTreeMap<PathBuf, ChangedLines>, GitError> {
     let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"], &[])?.trim_end());
-    let whole_repo = [PathBuf::from(":(top,glob)**/*.rs")];
+    let whole_repo: Vec<PathBuf> = Language::EXTENSIONS
+        .iter()
+        .map(|(extension, _)| PathBuf::from(format!(":(top,glob)**/*.{extension}")))
+        .collect();
+
     let pathspecs = if pathspecs.is_empty() {
         &whole_repo[..]
     } else {

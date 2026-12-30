@@ -1,8 +1,10 @@
-use houserules::{Rule, apply_fixes, check, diff::ChangedLines};
+use houserules::{Language, Rule, apply_fixes, check, diff::ChangedLines};
 use proptest::prelude::*;
 
 fn fix_with(rules: &[Rule], source: &str) -> String {
-    let findings = check(source, rules, &ChangedLines::All).expect("test input parses");
+    let findings =
+        check(Language::Rust, source, rules, &ChangedLines::All).expect("test input parses");
+
     apply_fixes(source, &findings)
 }
 

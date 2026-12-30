@@ -8,7 +8,7 @@ use std::{
 
 use clap::Parser;
 use houserules::{
-    Finding, Rule,
+    Finding, Language, Rule,
     diff::{self, ChangedLines},
 };
 
@@ -75,10 +75,11 @@ fn main() -> ExitCode {
     let mut fixed = 0;
     let mut fixed_files = 0;
 
-    for (path, changed) in &targets {
+    for target in &targets {
+        let path = &target.path;
         let shown = path.strip_prefix(&cwd).unwrap_or(path).display();
 
-        match process(path, changed, rules, mode) {
+        match process(target, rules, mode) {
             Ok(outcome) => {
                 for finding in &outcome.unfixed {
                     println!(
@@ -111,25 +112,40 @@ fn main() -> ExitCode {
     }
 }
 
-/// Rust files to process and the lines each may change, in path order.
-fn collect_targets(cli: &Cli) -> Result<Vec<(PathBuf, ChangedLines)>, String> {
-    let targets: Vec<(PathBuf, ChangedLines)> = match &cli.base {
-        Some(base) => diff::changed_since(base, &cli.paths)
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .filter(|(path, _)| is_rust(path) && is_regular_file(path))
-            .collect(),
+/// A file to process and the lines that may change in it.
+struct Target {
+    path: PathBuf,
+    language: Language,
+    changed: ChangedLines,
+}
+
+/// The files to process, in path order.
+fn collect_targets(cli: &Cli) -> Result<Vec<Target>, String> {
+    let files = match &cli.base {
+        Some(base) => diff::changed_since(base, &cli.paths).map_err(|err| err.to_string())?,
         None => walk(&cli.paths)?
             .into_iter()
             .map(|path| (path, ChangedLines::All))
             .collect(),
     };
-    Ok(targets)
+
+    Ok(files
+        .into_iter()
+        .filter(|(path, _)| is_regular_file(path))
+        .filter_map(|(path, changed)| {
+            Some(Target {
+                language: Language::of(&path)?,
+                path,
+                changed,
+            })
+        })
+        .collect())
 }
 
-/// Rust files under `paths`, skipping anything git or `.ignore` files ignore.
-/// Unreadable entries, such as a database's data directory, are skipped
-/// with a warning: houserules could not read or fix files there anyway.
+/// Files under `paths` in a known language, skipping anything git or
+/// `.ignore` files ignore. Unreadable entries, such as a database's data
+/// directory, are skipped with a warning: houserules could not read or fix
+/// files there anyway.
 fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
     let current = [PathBuf::from(".")];
     let paths = if paths.is_empty() {
@@ -155,7 +171,7 @@ fn walk(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
             };
             let path = entry.path();
 
-            if is_regular_file(path) && is_rust(path) {
+            if is_regular_file(path) && Language::of(path).is_some() {
                 files.insert(fs::canonicalize(path).map_err(|err| err.to_string())?);
             }
         }
@@ -175,10 +191,6 @@ fn is_permission_denied(err: &ignore::Error) -> bool {
         .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
-fn is_rust(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "rs")
-}
-
 struct Outcome {
     /// Findings left in the file: all of them in check mode, the ones
     /// without a fix in fix mode.
@@ -186,15 +198,10 @@ struct Outcome {
     fixed: usize,
 }
 
-fn process(
-    path: &Path,
-    changed: &ChangedLines,
-    rules: &[Rule],
-    mode: Mode,
-) -> Result<Outcome, String> {
-    let source = fs::read_to_string(path).map_err(|err| err.to_string())?;
-    let findings =
-        houserules::check(&source, rules, changed).map_err(|err| format!("skipped, {err}"))?;
+fn process(target: &Target, rules: &[Rule], mode: Mode) -> Result<Outcome, String> {
+    let source = fs::read_to_string(&target.path).map_err(|err| err.to_string())?;
+    let findings = houserules::check(target.language, &source, rules, &target.changed)
+        .map_err(|err| format!("skipped, {err}"))?;
 
     match mode {
         Mode::Check => Ok(Outcome {
@@ -207,7 +214,7 @@ fn process(
                 .partition(|finding| !finding.edits.is_empty());
 
             if !fixable.is_empty() {
-                write_atomically(path, &houserules::apply_fixes(&source, &fixable))?;
+                write_atomically(&target.path, &houserules::apply_fixes(&source, &fixable))?;
             }
 
             Ok(Outcome {
