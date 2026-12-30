@@ -8,7 +8,7 @@
 }:
 buildNpmPackage rec {
   pname = "oracle";
-  version = "0.27.0";
+  version = "0.28.0";
 
   src = lib.fileset.toSource {
     root = ./.;
@@ -18,7 +18,7 @@ buildNpmPackage rec {
       ./bin
     ];
   };
-  npmDepsHash = "sha256-JHbehrSp9AZ+kVy0NCY0C2AZK7XMbDaKPfAFRi5r0KU=";
+  npmDepsHash = "sha256-Um0xbkWNXnDtSthNW93hyOJgwxClb26hXxyLz+gC4SY=";
   npmDepsFetcherVersion = 2;
   dontNpmBuild = true;
   npmFlags = [ "--ignore-scripts" ];
