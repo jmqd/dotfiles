@@ -31,7 +31,7 @@
       flake = false;
     };
     voxtype = {
-      url = "github:peteonrails/voxtype/v1.4.4";
+      url = "github:peteonrails/voxtype/v2.0.0";
       inputs.flake-utils.follows = "flake-utils";
       inputs.nixpkgs.follows = "nixpkgs";
     };
@@ -210,15 +210,17 @@
             let
               upstream = voxtype.packages.${system};
               # Upstream's lock keeps releases with open advisories (most
-              # recently serde_json, RUSTSEC-2026-0649/0650/0659, and url,
-              # RUSTSEC-2026-0592). pkgs/voxtype/Cargo.lock is upstream's lock
-              # after
+              # recently serde_json, RUSTSEC-2026-0649/0650/0659, url,
+              # RUSTSEC-2026-0592, and zbus 5 with zvariant 5,
+              # RUSTSEC-2026-0724/0740/0741). pkgs/voxtype/Cargo.lock is
+              # upstream's lock after
               #   cargo update -p serde_json
               #   cargo update -p url --precise <latest>
+              #   cargo update -p zbus@<locked 5.x>
               # (a plain `-p url` leaves it in place). Regenerate it on each
               # voxtype bump; drop it once upstream catches up.
               lockFile = ./pkgs/voxtype/Cargo.lock;
-              unwrapped = upstream.voxtype-vulkan-unwrapped.overrideAttrs (old: {
+              unwrapped = upstream.voxtype-unwrapped.overrideAttrs (old: {
                 cargoDeps = pkgs.rustPlatform.importCargoLock {
                   inherit lockFile;
                   outputHashes = {
@@ -226,20 +228,19 @@
                     "openvino-genai-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
                     "openvino-genai-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
                     "openvino-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
-                    "voxasr-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
-                    "voxasr-arm-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
-                    "voxasr-core-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
-                    "voxasr-vk-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
-                    "voxasr-x86-0.1.0" = "sha256-JwS9pJEi6fq9zchgEQ14mfOSyQ/+pc/VRLH4Za8xXRQ=";
+                    "voxasr-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
+                    "voxasr-arm-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
+                    "voxasr-core-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
+                    "voxasr-hexagon-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
+                    "voxasr-metal-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
+                    "voxasr-vk-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
+                    "voxasr-x86-0.1.0" = "sha256-vLlq3ZHw8Zrt3Rg9T89B5jF6jUz9gslUPp6IxrLYGvQ=";
                   };
                 };
-                # Racy upstream tests. The meeting_title one asserts the daemon
-                # has not yet rewritten the transcript after a live retitle, and
-                # a fast builder loses that race. The oauth ones re-bind local
-                # ports that parallel tests' forked children can still hold, so
-                # they fail with PortsBusy now and then (see free_port upstream).
+                # Racy upstream tests: they re-bind local ports that parallel
+                # tests' forked children can still hold, so they fail with
+                # PortsBusy now and then (see free_port upstream).
                 checkFlags = (old.checkFlags or [ ]) ++ [
-                  "--skip=a_running_meeting_is_retitled_through_the_daemon"
                   "--skip=meeting::actions::oauth::tests::"
                 ];
                 postPatch = (old.postPatch or "") + ''
@@ -247,9 +248,7 @@
                 '';
               });
             in
-            # Vulkan gives the NVIDIA Linux desktop GPU acceleration without
-            # introducing the CUDA/ONNX closure into every Home Manager switch.
-            upstream.vulkan.overrideAttrs { paths = [ unwrapped ]; }
+            upstream.default.overrideAttrs { paths = [ unwrapped ]; }
             // {
               inherit (unwrapped) version;
             };
