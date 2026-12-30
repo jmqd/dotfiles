@@ -204,7 +204,7 @@ fn process(
         Mode::Fix => {
             let (fixable, unfixed): (Vec<_>, Vec<_>) = findings
                 .into_iter()
-                .partition(|finding| finding.edit.is_some());
+                .partition(|finding| !finding.edits.is_empty());
 
             if !fixable.is_empty() {
                 write_atomically(path, &houserules::apply_fixes(&source, &fixable))?;

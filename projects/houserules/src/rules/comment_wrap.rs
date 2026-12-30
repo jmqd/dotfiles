@@ -251,10 +251,10 @@ fn reflow(
         line: overlong.line,
         lines: first.line..=lines[lines.len() - 1].line,
         message: Cow::Borrowed(MESSAGE),
-        edit: Some(Edit {
+        edits: vec![Edit {
             range,
             replacement: Cow::Owned(out),
-        }),
+        }],
     })
 }
 

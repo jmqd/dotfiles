@@ -11,6 +11,7 @@ use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxNode};
 
 mod blanklines;
 mod comment_wrap;
+mod let_type;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
@@ -20,6 +21,7 @@ pub enum Rule {
     BlanklinesItems,
     BlanklinesLet,
     CommentWrap,
+    LetType,
 }
 
 impl Rule {
@@ -31,6 +33,7 @@ impl Rule {
         Rule::BlanklinesItems,
         Rule::BlanklinesLet,
         Rule::CommentWrap,
+        Rule::LetType,
     ];
 
     /// The name used on the command line and in reports.
@@ -42,6 +45,7 @@ impl Rule {
             Rule::BlanklinesItems => "blanklines-items",
             Rule::BlanklinesLet => "blanklines-let",
             Rule::CommentWrap => "comment-wrap",
+            Rule::LetType => "let-type",
         }
     }
 
@@ -58,6 +62,7 @@ impl Rule {
             Rule::BlanklinesItems => blanklines::check_items(source),
             Rule::BlanklinesLet => blanklines::check_let(source),
             Rule::CommentWrap => comment_wrap::check(source),
+            Rule::LetType => let_type::check(source),
         }
     }
 }
@@ -78,8 +83,8 @@ pub struct Finding {
     /// of them changed.
     pub lines: RangeInclusive<u32>,
     pub message: Cow<'static, str>,
-    /// The fix, when the rule can make one.
-    pub edit: Option<Edit>,
+    /// The edits that together fix it, empty when the rule cannot.
+    pub edits: Vec<Edit>,
 }
 
 /// Replaces the byte `range` of the source with `replacement`.

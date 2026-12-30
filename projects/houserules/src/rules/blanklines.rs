@@ -139,7 +139,7 @@ pub(super) fn check_doc(source: &Source<'_>) -> Result<Vec<Finding>, RuleError> 
                 line: gap.current_end,
                 lines: doc_start..=gap.next_start,
                 message: Cow::Borrowed("missing blank line after documented member"),
-                edit: Some(gap.edit),
+                edits: vec![gap.edit],
             });
         }
     }
@@ -437,7 +437,7 @@ impl Gap {
             line: self.current_end,
             lines: self.current_end..=self.next_start,
             message: Cow::Borrowed(message),
-            edit: Some(self.edit),
+            edits: vec![self.edit],
         }
     }
 }
@@ -453,7 +453,7 @@ fn side_finding(side: Side, message: &'static str, gap: Gap) -> Finding {
         line,
         lines: gap.current_end..=gap.next_start,
         message: Cow::Borrowed(message),
-        edit: Some(gap.edit),
+        edits: vec![gap.edit],
     }
 }
 

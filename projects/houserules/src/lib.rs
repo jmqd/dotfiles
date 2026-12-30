@@ -42,7 +42,7 @@ pub fn check(
 /// want) apply once, and an edit that overlaps an earlier one is skipped;
 /// running again picks it up.
 pub fn apply_fixes(source: &str, findings: &[Finding]) -> String {
-    let mut edits: Vec<&Edit> = findings.iter().filter_map(|f| f.edit.as_ref()).collect();
+    let mut edits: Vec<&Edit> = findings.iter().flat_map(|f| &f.edits).collect();
     edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
     edits.dedup();
 
