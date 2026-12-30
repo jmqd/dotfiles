@@ -144,6 +144,48 @@ cargo_target "$src/app/target/wt-busy"
 file "$src/app/target/wt-busy/debug/app"
 file "$src/app/target/wt-busy/release/app"
 touch_recent "$src/app/target/wt-busy/release/app"
+# A profile still being built loses only its stale units. rustc hard-links
+# objects between incremental/ and deps/.
+hash=0123456789abcdef
+busy="$src/busy/target/debug"
+cargo_target "$src/busy/target"
+file "$busy/.cargo-lock"
+file "$busy/build/dep-$hash/out/$hash-c.o"
+file "$busy/deps/libdep-$hash.rlib"
+file "$busy/deps/old_test-$hash"
+file "$busy/deps/old_test-$hash.cgu.rcgu.o"
+file "$busy/deps/new_test-$hash"
+file "$busy/incremental/app-old/s-1/query-cache.bin"
+ln "$busy/deps/old_test-$hash.cgu.rcgu.o" "$busy/incremental/app-old/s-1/cgu.o"
+file "$busy/incremental/app-new/s-1/dep-graph.bin"
+file "$busy/incremental/app-new/s-1/query-cache.bin"
+file "$busy/build/app/$hash/out/unit_test-$hash"
+file "$busy/build/app/$hash/out/libapp-$hash.rlib"
+touch_recent "$busy/deps/new_test-$hash" "$busy/incremental/app-new/s-1/dep-graph.bin"
+# A process that has a profile open, as cargo does its lock, protects it.
+open_profile="$src/open/target/debug"
+cargo_target "$src/open/target"
+file "$open_profile/.cargo-lock"
+file "$open_profile/build/app/$hash/out/unit_test-$hash"
+file "$open_profile/deps/new_test-$hash"
+touch_recent "$open_profile/deps/new_test-$hash"
+(
+	exec 9<"$open_profile/.cargo-lock"
+	exec sleep 300
+) &
+busy_pids+=("$!")
+# Cargo does not tag a target dir that existed before it. Files beside
+# its profiles may be the user's.
+untagged="$src/untagged-target"
+file "$untagged/debug/.cargo-lock"
+file "$untagged/debug/build/app/$hash/out/app"
+file "$untagged/release/deps/libdep-$hash.rlib"
+file "$untagged/release/build/dep-$hash/output"
+file "$untagged/data/run1.db"
+# Sources whose directories share cargo's names.
+file "$src/sources/core/incremental/view.rs"
+file "$src/sources/core/deps/lib.rs"
+file "$src/sources/core/build/main.rs"
 cargo_target "$src/old/target"
 file "$src/old/target/debug/app"
 cache_tag "$src/app/.pytest_cache" pytest
@@ -162,6 +204,10 @@ file "$XDG_DATA_HOME/Trash/files/gone/target/debug/app"
 cargo_target "$src/.Trash-$(id -u)/files/gone/target"
 file "$src/.Trash-$(id -u)/files/gone/target/debug/app"
 
+file "$XDG_DATA_HOME/pnpm/store/v3/files/00/a"
+file "$XDG_DATA_HOME/pnpm/store/v11/files/00/a"
+file "$XDG_DATA_HOME/pnpm/store/v11/links/a/node_modules/a/index.js"
+file "$HOME/.colima/_lima/_disks/colima/datadisk"
 file "$HOME/.cache/stale-app/data"
 file "$HOME/.cache/fresh-app/data"
 touch_recent "$HOME/.cache/fresh-app/data"
@@ -428,6 +474,9 @@ expected_gone=(
 	"$src/app/target/wt-old"
 	"$src/app/target/wt-busy/debug"
 	"$src/old/target"
+	"$untagged/debug"
+	"$untagged/release"
+	"$XDG_DATA_HOME/pnpm/store/v3"
 	"$src/old2/target/debug"
 	"$src/old2/target/task/build"
 	"$src/old3/target"
@@ -453,10 +502,28 @@ expected_gone=(
 	"$src/proj/result"
 	"$src/envproj/.direnv"
 )
+stale_units=(
+	"$busy/deps/old_test-$hash"
+	"$busy/deps/old_test-$hash.cgu.rcgu.o"
+	"$busy/incremental/app-old"
+	"$busy/build/app/$hash/out/unit_test-$hash"
+)
 expected_kept=(
 	"$src/app/target/CACHEDIR.TAG"
 	"$src/app/target/debug/deps/libapp.rlib"
 	"$src/app/target/wt-busy/release/app"
+	"$busy/.cargo-lock"
+	"$busy/build/dep-$hash/out/$hash-c.o"
+	"$busy/deps/libdep-$hash.rlib"
+	"$busy/deps/new_test-$hash"
+	"$busy/incremental/app-new/s-1/query-cache.bin"
+	"$busy/build/app/$hash/out/libapp-$hash.rlib"
+	"$untagged/data/run1.db"
+	"$src/sources/core/incremental/view.rs"
+	"$src/sources/core/deps/lib.rs"
+	"$src/sources/core/build/main.rs"
+	"$XDG_DATA_HOME/pnpm/store/v11/files/00/a"
+	"$HOME/.colima/_lima/_disks/colima/datadisk"
 	"$src/app/.venv/lib/site.py"
 	"$src/vendored/vendor/crate/docs/index.html"
 	"$HOME/.cargo/registry/cache/crate.crate"
@@ -523,7 +590,8 @@ if [ "$(uname -s)" = Darwin ]; then
 	expected_kept+=("$HOME/Library/Caches/com.apple.Safari/data")
 fi
 if [ -e "$bin/lsof" ] || [ -d /proc/self/fd ]; then
-	expected_kept+=("$tmp/busy/data" "$src/busyenv/.direnv")
+	expected_kept+=("$tmp/busy/data" "$src/busyenv/.direnv" "$open_profile/build/app/$hash/out/unit_test-$hash")
+	expected_notes+=("$open_profile: open in a process; its stale units were not checked")
 fi
 
 for bad_age in 0 5x 1w 1234567h; do
@@ -644,6 +712,9 @@ duplicate="$(planned | awk 'seen[$0]++ { print; exit }')"
 for line in "${expected_notes[@]}"; do
 	case "$output" in *"  $line$nl"* | *"  $line") ;; *) fail "dry run does not report kept $line${nl}$output" ;; esac
 done
+# Four 8 KiB files: the object linked from two places counts once.
+case "$output" in *" 32K  $busy (stale units only)$nl"*) ;; *) fail "dry run does not size the stale units of $busy${nl}$output" ;; esac
+case "$output" in *"  $HOME/.colima/_lima/_disks/colima/datadisk: 8K VM disk idle for 36h"*) ;; *) fail "dry run does not note the idle VM disk${nl}$output" ;; esac
 case "$output" in *"$src/wt-squashed (git worktree remove --force: diff already in the default branch)$nl"*) ;; *) fail "dry run does not force-remove the squash-merged worktree${nl}$output" ;; esac
 case "$output" in *"$src/proj/.git: prune 1 stale worktree entries"*) ;; *) fail "dry run does not prune the gone worktree${nl}$output" ;; esac
 case "$output" in *"$profiles/profile: delete generations 1 2 3$nl"*) ;; *) fail "dry run does not delete old generations${nl}$output" ;; esac
@@ -656,7 +727,7 @@ for name in "${installed[@]}"; do
 done
 case "$output" in *"cargo +nightly -Zgc clean gc --max-src-age=2160minutes --max-git-co-age=2160minutes$nl"*) ;; *) fail "dry run does not run cargo gc${nl}$output" ;; esac
 [ ! -s "$calls" ] || fail "dry run ran collectors:$nl$(cat "$calls")"
-assert_kept "${expected_gone[@]}" "${expected_kept[@]}"
+assert_kept "${expected_gone[@]}" "${expected_kept[@]}" "${stale_units[@]}"
 
 # Without lsof, Linux reads open files from /proc, where many fds link to
 # sockets, pipes, and anonymous inodes rather than paths.
@@ -704,7 +775,7 @@ if ! output="$(run --yes 2>&1)"; then
 fi
 case "$output" in *"taking over the lock of exited run $holder"*) ;; *) fail "run --yes did not take over the stale lock:$nl$output" ;; esac
 [ ! -L "$lock" ] || fail "run --yes left its lock behind"
-assert_gone "${expected_gone[@]}"
+assert_gone "${expected_gone[@]}" "${stale_units[@]}"
 assert_kept "${expected_kept[@]}"
 for name in "${uninstalled[@]}"; do
 	assert_gone "$toolchains/$name"

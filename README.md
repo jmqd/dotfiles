@@ -808,7 +808,8 @@ clean-stale --root ~/src --dry-run # search only ~/src for projects
 
 Once idle, it deletes Rust `target` dirs (or the idle profiles and per-task
 dirs inside a busy one), tagged build caches, per-app and package caches
-(`~/Library/Caches`, `~/.cache`, npm, bun, yarn, Go modules, rustup downloads),
+(`~/Library/Caches`, `~/.cache`, npm, bun, yarn, Go modules, rustup downloads,
+pnpm stores of older pnpm versions),
 the caches of Chromium and Electron profiles (`Cache`, `Code Cache`,
 `Service Worker/CacheStorage`, `*_crx_cache` in a dir with Chromium's
 `Local State` or `Network Persistent State` file, in
@@ -820,6 +821,17 @@ orphaned omp task copies, stale worktree entries, Nix `result*` out-links and
 `.direnv` dirs, profile generations past the newest five, idle dylint drivers
 (which cargo-dylint rebuilds on demand), and versioned rustup toolchains that
 nothing else selects.
+
+A cargo profile that you still build in keeps growing, because cargo never
+removes what earlier builds left. From such a profile it deletes the
+incremental sessions, test binaries, and object files that no build has written
+within the threshold; the plan marks these rows "stale units only". Cargo links
+a deleted test binary again when you next run it, and the first build of a crate
+without its incremental session is slower. Libraries stay, since losing one
+rebuilds every crate above it. Profiles are recognized by their contents, so
+this also covers target dirs without a `CACHEDIR.TAG` (cargo tags only the dirs
+it creates); other files beside those profiles stay. A profile that a process
+has open, as during a build, is skipped.
 
 Then it runs `docker`/`podman image prune` for images no container uses that
 were created before the threshold and `docker builder prune` for build cache
@@ -852,6 +864,10 @@ It keeps:
   embedded repositories. These are kept without being inspected;
 - linked worktrees with ignored files that are not build output, such as
   `.env`;
+- disk images of container VMs (OrbStack, Docker Desktop, Colima), which can
+  hold volumes. Idle ones are listed with their size: start the VM and rerun to
+  prune its images, or delete the VM;
+- pnpm stores with a `links` dir, which installs point into;
 - dev shells of projects that a process has open;
 - undated toolchain channels (`stable`, `beta`, `nightly`), and versioned
   toolchains that the default, an override, a dylint driver, or a
