@@ -28,12 +28,15 @@ ${default_age}). The plan is printed first; nothing is deleted until you
 confirm it.
 
 Deletes, once idle for AGE:
-  - Rust target dirs, or the idle profiles and task dirs inside them
+  - Rust target dirs, or the idle profiles and task dirs inside them,
+    also where cargo left no cache tag; in a profile still being built,
+    the incremental sessions, test binaries, and object files idle for
+    AGE, unless a process has the profile open
   - other tagged build caches (.pytest_cache, .mypy_cache, ...)
   - per-app caches in ~/Library/Caches and ~/.cache, the caches of
     Chromium and Electron profiles (Cache, Code Cache, CacheStorage, ...),
-    package caches (npm, bun, yarn, Go modules, rustup downloads), Xcode
-    DerivedData
+    package caches (npm, bun, yarn, Go modules, rustup downloads, pnpm
+    stores that no install links into), Xcode DerivedData
   - your files in the temp directories
   - linked git worktrees that are clean, whose HEAD a branch, tag, or
     remote holds, and whose ignored files are all build output
@@ -63,7 +66,8 @@ anything containing a socket or FIFO; empty files and directories; caches
 that hold installs or models (playwright, puppeteer, huggingface, ...);
 anything in the trash; any git checkout with uncommitted changes,
 stashes, or commits no remote or tag holds, unless it is a linked
-worktree whose diff the default branch holds; and, without inspecting
+worktree whose diff the default branch holds; disk images of container
+VMs, which it only lists once idle; and, without inspecting
 it, any git checkout whose own config could make git run a command
 (filters, diff or merge drivers, includes). Reads count only where the
 filesystem records them: Linux relatime records at most one read a day,
@@ -153,6 +157,7 @@ build_plan() {
 	} | classify_discoveries
 	find_contained_checkouts
 	plan_rust_targets
+	plan_cargo_profiles
 	plan_build_caches
 	if [ "$os" = Darwin ]; then
 		plan_cache_root "$home/Library/Caches"
@@ -172,6 +177,7 @@ build_plan() {
 	plan_dylint_drivers
 	plan_rustup_toolchains
 	plan_collectors
+	note_vm_disks
 	dedupe_plan
 	size_plan
 	# Round up so our last planning reads fall before the mark.
@@ -964,25 +970,26 @@ discover_below() {
 }
 
 # Prints, NUL-separated, every CACHEDIR.TAG, .git, rust-toolchain file,
-# direnv layout dir, and result* symlink under the search and temp roots.
+# .cargo-lock, deps dir, direnv layout dir, and result* symlink under the
+# search and temp roots.
 # Trees that cannot hold projects are pruned. One find covers the top two
 # levels of every root; the directories it reaches at the second level
 # (each project under ~/src) are then walked in parallel.
 discover() {
 	local root dir walker discover_expr skip prune=(
 		-name node_modules -o
-		-name deps -o -name .fingerprint -o -name incremental -o
+		-name .fingerprint -o -name incremental -o
 		-name .Trashes -o -name ".Trash-$uid" -o -path "$home/.Trash" -o -path "$data_home/Trash" -o
 		-path "$home/Library" -o
 		-path "$home/Pictures" -o -path "$home/Music" -o -path "$home/Movies" -o
 		-path "$cache_home" -o -path "$cargo_home" -o -path "$rustup_home" -o
 		-path "$home/.npm" -o -path "$home/.nix-defexpr"
 	)
-	skip=(\( \( -name .git -o -name .direnv \) -type d -prune \) -o \( \( "${prune[@]}" \) -prune \))
+	skip=(\( \( -name .git -o -name .direnv -o -name deps \) -type d -prune \) -o \( \( "${prune[@]}" \) -prune \))
 	discover_expr=(
-		\( \( -name .git -o -name .direnv \) -type d -print0 -prune \) -o
+		\( \( -name .git -o -name .direnv -o -name deps \) -type d -print0 -prune \) -o
 		\( \( "${prune[@]}" \) -prune \) -o
-		\( -type f \( -name CACHEDIR.TAG -o -name .git -o -name rust-toolchain -o -name rust-toolchain.toml \) -print0 \) -o
+		\( -type f \( -name CACHEDIR.TAG -o -name .git -o -name .cargo-lock -o -name rust-toolchain -o -name rust-toolchain.toml \) -print0 \) -o
 		\( -type l \( -name result -o -name 'result-*' \) -print0 \)
 	)
 	walker="$(declare -p discover_expr gnu_stat)
@@ -1009,13 +1016,26 @@ discover_cache_checkouts() {
 	find -H "${roots[@]}" -xdev -name .git \( -type d -o -type f \) -print0 -prune 2>/dev/null || true
 }
 
+# File name pattern of the 16-digit hash cargo ends unit names with.
+readonly hex='[0-9a-f]'
+readonly unit_hash="$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex"
+
+# Succeeds when DIR is a cargo profile dir (target/debug): it holds build/
+# beside cargo's lock or beside a deps/ with rustc output. Names alone
+# prove nothing; projects have source dirs called deps and incremental.
+is_cargo_profile() {
+	[ -d "$1/build" ] && [ ! -e "$1/Cargo.toml" ] || return 1
+	[ ! -f "$1/.cargo-lock" ] || return 0
+	[ -n "$(find "$1/deps" -maxdepth 1 -type f \( -name "*-$unit_hash.*.rcgu.o" -o -name "lib*-$unit_hash.rlib" -o -name "lib*-$unit_hash.rmeta" \) -print -quit 2>/dev/null)" ]
+}
+
 # Splits discoveries into cargo target dirs (cargo's tag plus
 # .rustc_info.json; vendored crates and CARGO_HOME carry only the tag),
-# other tagged caches, git checkouts, direnv layout dirs, nix out-links,
-# and toolchain pins.
+# cargo profile dirs, other tagged caches, git checkouts, direnv layout
+# dirs, nix out-links, and toolchain pins.
 classify_discoveries() {
 	local path dir list tag_line
-	for list in rust-targets build-caches checkouts direnvs outlinks pins; do
+	for list in rust-targets cargo-profiles build-caches checkouts direnvs outlinks pins; do
 		: >"$work/$list.unsorted"
 	done
 	while IFS= read -r -d '' path; do
@@ -1040,6 +1060,11 @@ classify_discoveries() {
 			;;
 		*/.git) printf '%s\n' "$dir" >>"$work/checkouts.unsorted" ;;
 		*/.direnv) printf '%s\n' "$path" >>"$work/direnvs.unsorted" ;;
+		*/deps | */.cargo-lock)
+			if is_cargo_profile "$dir"; then
+				printf '%s\n' "$dir" >>"$work/cargo-profiles.unsorted"
+			fi
+			;;
 		*/result | */result-*)
 			case "$(readlink -- "$path" 2>/dev/null || true)" in
 			/nix/store/*) printf '%s\n' "$path" >>"$work/outlinks.unsorted" ;;
@@ -1048,7 +1073,7 @@ classify_discoveries() {
 		*) printf '%s\n' "$path" >>"$work/pins.unsorted" ;;
 		esac
 	done
-	for list in rust-targets build-caches checkouts direnvs outlinks pins; do
+	for list in rust-targets cargo-profiles build-caches checkouts direnvs outlinks pins; do
 		LC_ALL=C sort -u "$work/$list.unsorted" >"$work/$list"
 	done
 }
@@ -1057,7 +1082,7 @@ classify_discoveries() {
 # build output, temp directories, caches, and omp task copies.
 find_contained_checkouts() {
 	{
-		cat "$work/rust-targets" "$work/build-caches"
+		cat "$work/rust-targets" "$work/cargo-profiles" "$work/build-caches"
 		printf '%s\n' "$home/.omp/wt" ${temp_roots[@]+"${temp_roots[@]}"}
 		cache_roots
 	} >"$work/containers"
@@ -1104,6 +1129,100 @@ plan_rust_targets() {
 			plan_path rust "$entry"
 		done < <(children "$target")
 	done 3<"$work/rust-targets"
+}
+
+# Prints, NUL-separated, the parts of cargo profile dir PROFILE that no
+# build has written for AGE and that no other crate builds against:
+#   - incremental sessions, which rustc replaces whenever it compiles the
+#     crate, so an idle one belongs to a crate or feature set not built
+#   - test, example, and binary executables, which cargo links again when
+#     one is missing
+#   - rustc's object files. Relinking gives them new names and leaves the
+#     old ones behind; debuggers read the current ones on macOS.
+# Libraries stay: builds read them without leaving a trace on macOS, and
+# losing one rebuilds every crate above it. Fails when it cannot read
+# PROFILE, as when a build changes it meanwhile.
+stale_units() {
+	local profile="$1" unit
+	local -A fresh=()
+	local used=(-newermm "$cutoff" -o -newercm "$cutoff" -o \( ! -type d -neweram "$reads_after")
+	if [ -n "$reads_before" ]; then
+		used+=(! -neweram "$reads_before")
+	fi
+	used+=(\))
+	if [ -d "$profile/incremental" ] && [ ! -L "$profile/incremental" ]; then
+		find "$profile/incremental" -mindepth 1 -xdev \( "${used[@]}" \) -print >"$work/fresh-paths" 2>/dev/null || return 1
+		while IFS= read -r unit; do
+			fresh[$unit]=1
+		done < <(P="$profile/incremental/" awk '
+			BEGIN { p = ENVIRON["P"] }
+			index($0, p) == 1 {
+				unit = substr($0, length(p) + 1)
+				sub(/\/.*/, "", unit)
+				if (!seen[unit]++) print unit
+			}' "$work/fresh-paths")
+		while IFS= read -r -d '' unit; do
+			if [ -z "${fresh[${unit##*/}]+x}" ]; then
+				printf '%s\0' "$unit"
+			fi
+		done < <(children "$profile/incremental" -type d)
+	fi
+	local outputs=(-type f \( -name '*.rcgu.o' -o -name "*-$unit_hash" \) ! \( "${used[@]}" \) -print0)
+	for unit in deps examples; do
+		if [ -d "$profile/$unit" ] && [ ! -L "$profile/$unit" ]; then
+			find "$profile/$unit" -mindepth 1 -maxdepth 1 "${outputs[@]}" 2>/dev/null || return 1
+		fi
+	done
+	# Cargo 1.100 keeps each unit in build/<package>/<hash>/out instead.
+	find "$profile/build" -mindepth 4 -maxdepth 4 -xdev -path '*/out/*' "${outputs[@]}" 2>/dev/null || return 1
+}
+
+# Prints the KiB that deleting the NUL-separated paths in FILE frees.
+# rustc hard-links objects between incremental/ and deps/, so a file
+# counts once, and only when no link to it stays.
+freed_kb() {
+	local flag=-f format='%d:%i %l %b'
+	if [ "$gnu_stat" -eq 1 ]; then
+		flag=-c
+		format='%d:%i %h %b'
+	fi
+	# shellcheck disable=SC2016 # the inner bash expands these
+	xargs -0 "$BASH" -c 'flag="$1" format="$2"; shift 2
+		find "$@" -xdev -type f -exec stat "$flag" "$format" {} +' _ "$flag" "$format" <"$1" 2>/dev/null |
+		awk '
+			{ links[$1] = $2; blocks[$1] = $3; seen[$1]++ }
+			END { for (f in seen) if (seen[f] >= links[f]) sum += blocks[f]; printf "%d\n", sum / 2 }'
+}
+
+# Plans the cargo profiles plan_rust_targets left: whole when idle, which
+# covers target dirs without a tag (cargo tags only those it creates),
+# otherwise their stale units.
+plan_cargo_profiles() {
+	local profile kb
+	prefetch_listed "$work/cargo-profiles"
+	while IFS= read -r profile <&3; do
+		if [ -n "${planned_dirs[$profile]+x}" ] || under_planned "$profile"; then
+			continue
+		fi
+		if plannable "$profile"; then
+			plan_path rust "$profile"
+			continue
+		fi
+		[ -O "$profile" ] && [ ! -L "$profile" ] || continue
+		if in_use "$profile"; then
+			note "$profile" "open in a process; its stale units were not checked"
+			continue
+		fi
+		if ! stale_units "$profile" >"$work/units"; then
+			note "$profile" "changed or unreadable while listing its stale units"
+			continue
+		fi
+		[ -s "$work/units" ] || continue
+		kb="$(freed_kb "$work/units")" || continue
+		if [ "$kb" -gt 0 ]; then
+			add units rust "$profile" "$kb"
+		fi
+	done 3<"$work/cargo-profiles"
 }
 
 plan_build_caches() {
@@ -1216,6 +1335,19 @@ cache_roots() {
 	package_caches
 }
 
+# Prints, NUL-separated, the pnpm stores nothing links into. Each pnpm
+# major version keeps its own store and never cleans an older one's.
+# Projects hold clones or hard links of its files, which outlive it, but
+# newer versions also symlink installs into <store>/links.
+pnpm_stores() {
+	local store
+	for store in "$home/Library/pnpm/store"/v* "$data_home/pnpm/store"/v*; do
+		if [ -d "$store/files" ] && [ ! -e "$store/links" ]; then
+			printf '%s\0' "$store"
+		fi
+	done
+}
+
 plan_package_caches() {
 	local unit
 	local existing=()
@@ -1232,6 +1364,7 @@ plan_package_caches() {
 	fi
 	plan_entries cache "$rustup_home/downloads"
 	plan_entries cache "$rustup_home/tmp"
+	plan_each cache pnpm_stores
 	# Cargo's sources and git checkouts stay: cargo cleans them by its own
 	# record of use, and builds read them without leaving a trace on macOS.
 }
@@ -1687,6 +1820,20 @@ plan_collectors() {
 	fi
 }
 
+# Notes the disk images of container VMs that sat idle for AGE. They can
+# hold volumes and containers, so only the owner can judge them, and a
+# stopped VM's images are out of reach of the prunes above.
+note_vm_disks() {
+	local image
+	for image in "$home/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img.raw" \
+		"$home/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw" \
+		"${COLIMA_HOME:-$home/.colima}/_lima/_disks"/*/datadisk; do
+		if [ -f "$image" ] && is_idle "$image"; then
+			note "$image" "$(human_kb "$(du -k -- "$image" | awk '{ print $1 }')") VM disk idle for $age; start the VM and rerun to prune its images, or delete the VM if you no longer use it"
+		fi
+	done
+}
+
 # --- Sizing and printing the plan ---
 
 # Drops repeated entries and entries inside another planned directory:
@@ -1717,8 +1864,9 @@ human_kb() {
 }
 
 # Records sizes, measuring up to $parallel_jobs trees at a time; drops
-# paths that occupy no blocks, since deleting them frees nothing. Links
-# and commands free space only through a collector.
+# paths that occupy no blocks, since deleting them frees nothing. Rows of
+# units carry their size. Links and commands free space only through a
+# collector.
 size_plan() {
 	local method label path arg batch
 	local tree_paths=()
@@ -1738,7 +1886,7 @@ size_plan() {
 	awk -F '\t' -v trees="$tree_methods" "$awk_trees"'
 		FILENAME == ARGV[1] { kb[substr($0, index($0, "\t") + 1)] = $1; next }
 		{
-			size = ($1 in tree) ? kb[$3] + 0 : 0
+			size = ($1 in tree) ? kb[$3] + 0 : ($1 == "units" ? $4 : 0)
 			if ($1 == "path" && size == 0) next
 			print size "\t" $0
 		}' "$work/sizes" "$plan" >"$work/sized"
@@ -1774,6 +1922,7 @@ print_plan() {
 				if (method == "worktree") return path " (git worktree remove)"
 				if (method == "merged-worktree") return path " (git worktree remove --force: diff already in the default branch)"
 				if (method == "prune") return path (arg > 0 ? ": prune " arg " stale worktree entries" : ": prune worktree entries after deletions")
+				if (method == "units") return path " (stale units only)"
 				if (method == "link") return path " (nix out-link)"
 				if (method == "generations") return path ": delete generations " arg
 				if (method == "toolchain") return "rustup toolchain uninstall " arg
@@ -1838,6 +1987,13 @@ still_planned() {
 			return 1
 		fi
 		;;
+	units)
+		[ -d "$path" ] || return 1
+		if in_use "$path"; then
+			printf 'kept (in use since planning): %s\n' "$path"
+			return 1
+		fi
+		;;
 	toolchain)
 		still_idle "$path" || return 1
 		# Driver rows run first; one kept or rebuilt since keeps its toolchain.
@@ -1865,10 +2021,19 @@ still_idle() {
 	fi
 }
 
+# Lists PROFILE's stale units afresh, all before the first deletion:
+# removing one hard link makes the others look changed.
+delete_stale_units() {
+	stale_units "$1" >"$work/units" || return 1
+	[ -s "$work/units" ] || return 0
+	xargs -0 rm -rf "$rm_one_fs" -- <"$work/units"
+}
+
 run_row() {
 	local method="$1" path="$2" arg="$3"
 	case "$method" in
 	path) delete_path "$path" ;;
+	units) delete_stale_units "$path" ;;
 	link) rm -f -- "$path" ;;
 	worktree) git_repo "$arg" worktree remove "$path" ;;
 	merged-worktree) git_repo "$arg" worktree remove --force "$path" ;;
@@ -1914,7 +2079,7 @@ execute_plan() {
 	reads_before=""
 	forget_assessments
 	forget_verdicts
-	run_rows path worktree merged-worktree link toolchain
+	run_rows path units worktree merged-worktree link toolchain
 	run_rows prune
 	run_rows generations
 	run_rows images buildcache cargo-gc flatpak simctl
