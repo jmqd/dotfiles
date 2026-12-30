@@ -132,9 +132,7 @@ in
       just
       lefthook
       languagetool
-      # lldb 23 does not build on Darwin. Return to plain lldb once
-      # nixpkgs-unstable has https://github.com/NixOS/nixpkgs/pull/567008.
-      llvmPackages_22.lldb
+      lldb
       nil
       nix-diff
       noto-fonts-cjk-sans-static
