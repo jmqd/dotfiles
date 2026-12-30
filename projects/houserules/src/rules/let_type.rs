@@ -48,6 +48,7 @@ fn check_let(source: &Source<'_>, statement: &ast::LetStmt) -> Option<Finding> {
 
     let turbofish = call.generic_arg_list()?;
     let mut arguments = turbofish.generic_args();
+
     let (Some(GenericArg::TypeArg(argument)), None) = (arguments.next(), arguments.next()) else {
         return None;
     };
