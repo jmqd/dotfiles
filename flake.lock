@@ -155,11 +155,11 @@
     "turso": {
       "flake": false,
       "locked": {
-        "lastModified": 1798183160,
-        "narHash": "sha256-ELTqYt9N4vvieHLF+Yw0/pkanD3MeCJZJT7L2vGW4vg=",
+        "lastModified": 1798652371,
+        "narHash": "sha256-xtvXHMEqZk9skM6kVWtKvYBIDoCgbNbJCAvE/GEVZDc=",
         "owner": "tursodatabase",
         "repo": "turso",
-        "rev": "c1021adcf0f994a54d8a28208d6c329d5a92a230",
+        "rev": "4d7774228f6311c1c362359213f118bd1fbb763f",
         "type": "github"
       },
       "original": {
