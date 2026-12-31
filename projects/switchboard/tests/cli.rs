@@ -8612,20 +8612,22 @@ fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
     world.hold(&["s1", "s2"]);
     let server = world.serve();
 
-    // Replace `omp` and `gh` after startup with slow stand-ins (1.5s sleep) so
-    // any HTTP mutation that synchronously awaited a full `Engine::refresh()`
-    // would blow well past the 500ms budget.
+    // Replace `omp` and `gh` after startup with slow stand-ins, so any HTTP
+    // mutation that synchronously awaited a full `Engine::refresh()` would
+    // overrun the budget. They sleep for less than the 20 seconds the daemon
+    // gives omp, and the budget leaves room for a busy machine.
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
     world.program(
         "omp",
         &format!(
-            "#!/bin/sh\nsleep 1.5\nexec cat '{}'\n",
+            "#!/bin/sh\nsleep 15\nexec cat '{}'\n",
             world.path("lease.json").display()
         ),
     );
     world.program(
         "gh",
         &format!(
-            "#!/bin/sh\nsleep 1.5\nexec cat '{}'\n",
+            "#!/bin/sh\nsleep 15\nexec cat '{}'\n",
             world.path("gh.json").display()
         ),
     );
@@ -8638,7 +8640,7 @@ fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
     let elapsed_proj = t0.elapsed();
     assert_eq!(status, 200, "{body}");
     assert!(
-        elapsed_proj < std::time::Duration::from_millis(500),
+        elapsed_proj < BUDGET,
         "upsertProject blocked for {elapsed_proj:?} on slow subprocesses"
     );
 
@@ -8660,7 +8662,7 @@ fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
     let elapsed_mute = t1.elapsed();
     assert_eq!(status, 200, "{body}");
     assert!(
-        elapsed_mute < std::time::Duration::from_millis(500),
+        elapsed_mute < BUDGET,
         "muteOverlap blocked for {elapsed_mute:?} on slow subprocesses"
     );
 
@@ -8676,7 +8678,7 @@ fn http_mutations_reply_promptly_without_waiting_on_slow_subprocesses() {
     let elapsed_pin = t2.elapsed();
     assert_eq!(status, 200, "{body}");
     assert!(
-        elapsed_pin < std::time::Duration::from_millis(500),
+        elapsed_pin < BUDGET,
         "pinObject blocked for {elapsed_pin:?} on slow subprocesses"
     );
     let g2 = server.get("/api/graph");
