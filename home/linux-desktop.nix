@@ -41,9 +41,17 @@ in
       ".config/i3status".source = ../.config/i3status;
 
       ".config/autorandr/default/config".source = ../autorandr.profile;
+
+      ".wezterm.lua".source = ../.wezterm.lua;
     };
 
-    home.packages = [ pkgs.x11vnc ];
+    home.packages = [
+      # Rex has no Linux app yet, only the server that home/linux.nix runs.
+      pkgs.wezterm
+      pkgs.x11vnc
+    ];
+
+    home.sessionVariables.TERMINAL = "wezterm";
 
     systemd.user.services.x11vnc = {
       Unit = {

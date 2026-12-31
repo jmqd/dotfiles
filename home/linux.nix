@@ -276,8 +276,6 @@ in
   imports = [
     ./common.nix
     ./linux-desktop.nix
-    # Rex has no Linux app, so Linux desktops keep WezTerm.
-    ./wezterm.nix
   ];
 
   options.jmq.linux = {
@@ -296,7 +294,6 @@ in
 
   config = {
     home.sessionVariables = {
-      TERMINAL = "wezterm";
       JM_PERF_TOOLS = lib.concatStringsSep " " (
         corePerfTools
         ++ lib.optionals cfg.desktop.enable desktopPerfTools

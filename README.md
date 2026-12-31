@@ -987,7 +987,7 @@ puts `rex` on `PATH`. `rex` runs the CLI inside that copy, so it matches the
 installed app, which runs the Rex server.
 
 Rex is the default terminal on macOS: `home/darwin/rex.nix` sets `TERMINAL=rex`,
-and WezTerm is installed only on Linux. Rex opens folders but not scripts or
+and WezTerm is installed only on Linux desktops. Rex opens folders but not scripts or
 `ssh://` links, so macOS still opens `.command` files in Terminal.
 
 Rex also updates itself in place. A switch replaces the app only when the
