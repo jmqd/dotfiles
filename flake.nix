@@ -39,6 +39,12 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # The prebuilt Rex server for Linux. flake.lock records the URL of one
+    # release. macOS uses the app in pkgs/rex, which bundles its own server.
+    rex = {
+      url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -52,6 +58,7 @@
       voxtype,
       emacs-sops,
       home-manager,
+      rex,
       ...
     }:
     let
@@ -957,6 +964,7 @@
             module
             (mkHomePackagesModule { inherit localPkgs; })
             voxtype.homeManagerModules.default
+            rex.homeManagerModules.default
           ]
           ++ extraModules;
         };
@@ -1043,6 +1051,7 @@
                       homeModule
                       (mkHomePackagesModule { inherit localPkgs; })
                       voxtype.homeManagerModules.default
+                      rex.homeManagerModules.default
                     ];
                   };
               }

@@ -995,6 +995,25 @@ pinned package changes, and then installs the pin even over a newer version.
 
 For updates, run `flow pin bump rex` (see [Pinned binaries](#pinned-binaries)).
 
+## rex on Linux
+
+Rex has no Linux app yet, so Linux desktops keep WezTerm as `TERMINAL`. Every
+Linux home runs the Rex server as the systemd user service `rex`, from Rex's own
+flake. It listens only on a Unix socket; connect from a Mac over SSH:
+
+```bash
+rex hosts add jmws ssh://jmws
+rex -S jmws ls
+```
+
+The server stops, and its sessions end, when the account's last login ends. Run
+`loginctl enable-linger` once on the machine to start it at boot and keep it
+running. This applies to every user service of the account.
+
+For updates, run `nix flake update rex`. A switch leaves a running server on the
+old version, because a restart ends its sessions; `systemctl --user restart rex`
+moves it to the new one.
+
 ## wispr flow on macOS
 
 `pkgs/wispr-flow` pins Wispr's signed DMG for Apple Silicon.

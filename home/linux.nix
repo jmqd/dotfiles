@@ -308,6 +308,10 @@ in
       top = "btm";
     };
 
+    # Rex on other machines opens sessions here over SSH. The server listens
+    # only on this account's Unix socket.
+    services.rex.enable = true;
+
     home.packages =
       (with pkgs; [
         killall
