@@ -320,8 +320,7 @@
                 local.omp
                 local.slack-cache
                 local.trueflow
-              ]
-              ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ local.codex-desktop ];
+              ];
               programs.agent-feedback.package = local.agent-feedback;
               services.omp-phone.package = local.omp-phone;
               services.switchboard.package = local.switchboard;
@@ -885,7 +884,6 @@
             voxtype = voxtypePkg;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-            codex-desktop = codexDesktopPkg;
             rex = local.rex;
             wispr-flow = wisprFlowPkg;
           };
