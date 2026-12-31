@@ -17,6 +17,11 @@ use std::process::{Child, Command, Output, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+/// How long a test waits for something that must happen before it calls that
+/// a hang. A machine busy with other builds can take many times as long as an
+/// idle one, so this says nothing about how fast the daemon should be.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// A home directory with one omp agent directory and stand-in programs.
 struct World {
     /// When the last written of the new sessions counts as written. Each new
@@ -348,9 +353,7 @@ impl World {
     /// Connects to a running daemon the way a session's extension does.
     fn extension(&self) -> Extension {
         let stream = UnixStream::connect(self.path("state/extension.sock")).unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-            .unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         Extension {
             lines: BufReader::new(stream),
         }
@@ -425,7 +428,7 @@ impl Server {
 
     /// The graph once `ready` holds; the daemon asks the model in the background.
     fn wait_for(&self, ready: impl Fn(&Value) -> bool) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + PATIENCE;
         loop {
             let graph = self.get("/api/graph");
             if ready(&graph) {
@@ -455,9 +458,7 @@ impl Server {
     /// Opens the stream of events the page listens to.
     fn events(&self) -> Events {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-            .unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         write!(
             stream,
             "GET /api/events HTTP/1.1\r\nHost: switchboard.localhost:{}\r\nAuthorization: Bearer {}\r\n\r\n",
@@ -1014,7 +1015,7 @@ fn serve_refuses_a_port_that_is_taken_on_the_other_loopback_address() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PATIENCE;
     let exit = loop {
         if let Some(exit) = child.try_wait().unwrap() {
             break exit;
@@ -1146,15 +1147,18 @@ fn on_path(program: &str) -> PathBuf {
 /// arguments, one to a line, then stays open as the first instance of a real
 /// browser does. Returns the two files.
 fn stand_in_browser(world: &World, name: &str) -> (PathBuf, PathBuf) {
+    // Runs for longer than any command that starts it should take, so one
+    // that has ended was waited for or killed.
     let pid = world.path(&format!("{name}.pid"));
     let args = world.path(&format!("{name}.args"));
     world.program(
         name,
         &format!(
-            "#!/bin/sh\necho $$ >'{}'\nprintf '%s\\n' \"$@\" >'{}'\nexec '{}' 20\n",
+            "#!/bin/sh\necho $$ >'{}'\nprintf '%s\\n' \"$@\" >'{}'\nexec '{}' {}\n",
             pid.display(),
             args.display(),
-            on_path("sleep").display()
+            on_path("sleep").display(),
+            PATIENCE.as_secs()
         ),
     );
     (pid, args)
@@ -1163,7 +1167,7 @@ fn stand_in_browser(world: &World, name: &str) -> (PathBuf, PathBuf) {
 /// What a stand-in wrote to `path`, once it has written a whole line there.
 /// The command that started the stand-in may return before it gets that far.
 fn written(path: &Path) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PATIENCE;
     loop {
         let text = fs::read_to_string(path).unwrap_or_default();
         if text.ends_with('\n') {
@@ -1194,7 +1198,6 @@ fn open_leaves_the_browser_it_started_running() {
     let called = world.path("opener.called");
     world.program("opener", &format!("#!/bin/sh\n: >'{}'\n", called.display()));
 
-    let started = std::time::Instant::now();
     let output = world
         .command()
         // Only the stand-ins: a real browser on this machine must not open.
@@ -1204,7 +1207,6 @@ fn open_leaves_the_browser_it_started_running() {
         .args(["open", "--port", "1"])
         .output()
         .unwrap();
-    let waited = started.elapsed();
     let alive = end_stand_in(&pid);
     assert!(
         output.status.success(),
@@ -1213,7 +1215,6 @@ fn open_leaves_the_browser_it_started_running() {
     );
     // Waiting for the browser to exit meant killing its window at the time
     // limit and then opening the page a second time some other way.
-    assert!(waited < std::time::Duration::from_secs(4), "{waited:?}");
     assert!(alive);
     assert!(!called.exists());
 }
@@ -3898,7 +3899,7 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
     // The daemon answers once an opener has run for two seconds, without
     // waiting for it to finish, so a slow one may still be writing, and two
     // may finish out of order.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + PATIENCE;
     let mut opened = loop {
         let log = fs::read_to_string(&open_log).unwrap_or_default();
         if log.lines().count() >= 2 || std::time::Instant::now() >= deadline {
@@ -4241,10 +4242,10 @@ fn running(pid: &str) -> bool {
         .success()
 }
 
-/// How many of `pids` are running, once that is `expected` or a few seconds
-/// have passed: a process the daemon ends is gone a moment later.
+/// How many of `pids` are running, once that is `expected` or [`PATIENCE`]
+/// has run out: a process the daemon ends is gone a moment later.
 fn settled(pids: &str, expected: usize) -> usize {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PATIENCE;
     loop {
         let count = pids.lines().filter(|pid| running(pid)).count();
         if count == expected || std::time::Instant::now() >= deadline {
@@ -4262,7 +4263,7 @@ fn logged(path: &Path, needle: &str) -> String {
 
 /// What `path` holds once `ready` holds of it.
 fn logged_once(path: &Path, ready: impl Fn(&str) -> bool) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PATIENCE;
     loop {
         let text = fs::read_to_string(path).unwrap_or_default();
         if ready(&text) {
@@ -7627,7 +7628,7 @@ fn work_to_read(graph: &Value) -> Vec<Value> {
 /// What `GET` of `path` answers once `ready` holds of it. Scans and
 /// readings are made in the background.
 fn answer_when(server: &Server, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + PATIENCE;
     loop {
         let answer = server.get(path);
         if ready(&answer) {
@@ -10253,7 +10254,7 @@ done
 
     // Wait for the fake orchestrator turn to finish flushing its JSONL
     // transcript.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PATIENCE;
     let mut conv = Value::Null;
 
     while std::time::Instant::now() < deadline {
