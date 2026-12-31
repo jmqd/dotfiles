@@ -298,7 +298,7 @@ would say:
 
 | Approach | Standing | Evidence |
 |---|---|---|
-| Example tests | On demand | `tests/cli.rs`, ten web test files, and the extension tests; the Nix build and `nix flake check` run them |
+| Example tests | On demand | `tests/cli.rs`, ten web test files, and the extension tests; `nix flake check` runs them |
 | Property tests | On demand | Seeded laws for labels, escaping and incremental scans |
 | UI tests | On demand | `scripts/ui-smoke.sh`; no flake check or test runner calls it |
 | Fuzzing | None | Best targets: the transcript scanner and the diagram parser, which both read untrusted text |

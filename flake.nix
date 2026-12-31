@@ -875,6 +875,7 @@
             shfmt-bin-scripts = shfmtCheck;
             slack-cache = local.slack-cache;
             switchboard = local.switchboard;
+            switchboard-crate-tests = local.switchboard.tests.crate;
             switchboard-desktop = local.switchboard.desktop;
             switchboard-extension-tests = switchboardExtensionTests;
             switchboard-web-tests = switchboardWebTests;
