@@ -19,18 +19,22 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
   - `HEAP`: allocation and copying
   - `CPU`: pipeline, branches, vectorization and code layout
   - `PAR`: parallelism and synchronization
-- **Process and patterns.** `GEN`, `METHOD`, `BENCH`, `TAIL` and `OBS` describe process; the other families point to concrete code patterns. `GEN`, `METHOD` and `BENCH` apply to every other rule: a finding is a candidate until a profile or benchmark shows the code matters.
-- **Scope:** one program on one machine. The sources do not cover distributed systems; `TAIL` covers measuring a service's latency, not designing one.
+  - `AGENT`: handing the work to AI agents: prompts, checking answers, grading skills and running tools
+- **Process and patterns.** `GEN`, `METHOD`, `BENCH`, `TAIL`, `OBS` and `AGENT` describe process; the other families point to concrete code patterns. `GEN`, `METHOD` and `BENCH` apply to every other rule: a finding is a candidate until a profile or benchmark shows the code matters. That includes a finding an agent produced (`AGENT-1`).
+- **Prompts.** [Example prompts](#example-prompts) collects prompts to copy: the source's own wording, and versions adapted to cite these rules. If you are the agent, give what the `AGENT` rules tell a prompt to ask for, whether or not it asks.
+- **Not graded.** This file is a skill in the sense of `AGENT-24`, and nothing in this repository measures its accuracy. Its Gregg sources [1–10] are public pages of the kind `AGENT-27` warns about; the references give their dates.
+- **Scope:** one program on one machine. The sources do not cover distributed systems; `TAIL` covers measuring a service's latency, not designing one. The `AGENT` examples come from a production fleet; the adapted prompts bring them back to one program.
 
 ## Sources
 
 ### Primary (most rules come from these)
 
-| Source | Author | Why it matters |
-|---|---|---|
-| brendangregg.com methodology pages [1–10] | Brendan Gregg | Tells you where to look and in what order: the USE method, thread state analysis, off-CPU analysis, flame graphs, and a list of anti-methods. Gregg wrote *Systems Performance* and invented flame graphs. |
-| *Performance Analysis and Tuning on Modern CPUs*, 2nd ed. (free) [11] and easyperf.net [12] | Denis Bakhvalov | Explains what the CPU does with your code and how to measure it: noise control, counters, top-down analysis, memory, branches, code layout, threads. |
-| *Performance Hints* [13] and Fast Tips of the Week [14–21] | Jeff Dean and Sanjay Ghemawat; Abseil performance team | Code and design habits, each linked to a real change with a measured effect. The tips add measurement and estimation practice from running a large fleet. Examples are C++; the rules transfer. |
+| Source                                                                                      | Author                                                 | Why it matters                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| brendangregg.com methodology pages [1–10]                                                   | Brendan Gregg                                          | Tells you where to look and in what order: the USE method, thread state analysis, off-CPU analysis, flame graphs, and a list of anti-methods. Gregg wrote *Systems Performance* and invented flame graphs.                                     |
+| *Performance Prompts*: slides and talk [30], and the blog post about them [31]              | Brendan Gregg                                          | How to hand this work to AI agents: what a prompt needs, the prompts Gregg uses, and why agent answers and skills need checking and grading. One engineer's view of practice at OpenAI in September 2026; he expects it to date within a year. |
+| *Performance Analysis and Tuning on Modern CPUs*, 2nd ed. (free) [11] and easyperf.net [12] | Denis Bakhvalov                                        | Explains what the CPU does with your code and how to measure it: noise control, counters, top-down analysis, memory, branches, code layout, threads.                                                                                           |
+| *Performance Hints* [13] and Fast Tips of the Week [14–21]                                  | Jeff Dean and Sanjay Ghemawat; Abseil performance team | Code and design habits, each linked to a real change with a measured effect. The tips add measurement and estimation practice from running a large fleet. Examples are C++; the rules transfer.                                                |
 
 ### Additional (best hits only)
 
@@ -93,6 +97,8 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
 16. **METHOD-16** **Fix the analysis before you look at the data.** Write down the primary metric, the observation window and the bar for success first. "Choose and publish a methodology before looking at the data" [18].
 17. **METHOD-17** **Start low-level CPU tuning with top-down analysis, after the high-level problems are fixed.** It sorts pipeline slots into Frontend Bound, Backend Bound, Bad Speculation and Retiring, which tells you which of §7–§9 applies. Using it "on code that has major performance flaws is not recommended because it will likely steer you in the wrong direction" [11 §6-5]. Bakhvalov's thresholds: act on Bad Speculation above 10% and Frontend Bound above 20% [11 §10-0, §11-1].
 18. **METHOD-18** **With a flat profile, look up the stack.** "Take a step back and look for structural changes higher up in the call stacks instead of concentrating on micro-optimizations." Look for overly general code and replace it with a specialized version [13 §What to do when profiles are flat].
+19. **METHOD-19** **Drill down, and ask why of each answer.** Start at the highest level, examine the next level of detail, pick the most interesting breakdown, and repeat until the problem is solved [1 §Drill-Down Analysis Method]. The 5 Whys method starts from the delivered performance, asks why, answers, and asks why of that answer, five times in all [1 §5 Whys Performance Method]. Both are short enough to hand to an agent as they stand (`AGENT-6`).
+20. **METHOD-20** **Check the configuration at rest.** Static performance tuning examines a system with no load applied: software versions, hardware, firmware settings and how each component is configured; Gregg says it matters more than it sounds [30 talk]. His prompt has a CPU report its own age: "tell me how close to the latest offerings for this CPU vendor you are, in terms of years/months, and expected performance differences" [30 slide 31]. The same review covers hardware you may not know you have: of the accelerators in a modern server he asks whether they are in use, or even turned on [30 slide 13, talk].
 
 ## 2. Measurement and benchmarking
 
@@ -115,7 +121,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
    - *Does it reproduce?* Run it ten times on an idle system.
    - *Does it matter?* Check the workload is realistic.
    - *Did it even happen?* In one case a firewall blocked everything and "the reported latency was the time it took the client to time out!"
-8. **BENCH-8** **Check that a microbenchmark runs the code you intend.** Keep results alive so the compiler cannot delete the work, assert correctness, and confirm with a profile that the target is the hotspot. A result of "0 nanoseconds parsing" is a bug in the benchmark [17][11 §2-6].
+8. **BENCH-8** **Check that a microbenchmark runs the code you intend.** Keep results alive so the compiler cannot delete the work, assert correctness, and confirm with a profile that the target is the hotspot. A result of "0 nanoseconds parsing" is a bug in the benchmark [17][11 §2-6]. Read the disassembly too, "to ensure it tests what it's supposed to" [30 slide 35].
 9. **BENCH-9** **Decide whether you are measuring throughput or latency.** Timing independent iterations measures throughput, because the CPU overlaps them. To measure latency, feed each result into the next input [17][22 /data-structures/s-tree/].
 10. **BENCH-10** **Never time an instrumented build.** Instrumentation in a hot path "might easily result in a 2x slowdown of the overall benchmark" [11 §5-1].
 11. **BENCH-11** **Match the timer to the event.** A system clock call costs about 500 ns and suits events longer than a microsecond. A timestamp counter read costs about 5 ns [11 §2-5].
@@ -179,7 +185,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
 12. **OBS-12** **Turn raw counts into rates before you call something a problem.** A billion cache misses is half of two billion loads, or one in a thousand of a trillion [11 §4-9].
 13. **OBS-13** **Treat multiplexed counter values as estimates.** When you request more events than the CPU has counters, the tool time-slices and scales them, which is only reliable for steady workloads [11 §5-3].
 14. **OBS-14** **Use precise sampling to blame one instruction.** Ordinary samples land some distance past the culprit, and "this skid can be hundreds of processor instructions" [11 §6-7].
-15. **OBS-15** **Measure the cost of the tool.** Tracing context switches cost 6–13% in one test even when summarized in the kernel. Start with a trace of a tenth of a second [3 §Overhead]. Keep production profiling below about 1% by sampling fewer machines, less often [11 §2-2].
+15. **OBS-15** **Measure the cost of the tool.** Tracing context switches cost 6–13% in one test even when summarized in the kernel. Start with a trace of a tenth of a second [3 §Overhead]. Keep production profiling below about 1% by sampling fewer machines, less often [11 §2-2]. For a command run on a production host, Gregg prefers under 0.1% [30 slide 43].
 16. **OBS-16** **Know your profiler's blind spots.** A sampling profiler systematically omits some events, such as empty tables or long-lived objects [20].
 17. **OBS-17** **Weigh statistics and logging on hot paths.** Each counter has a running cost; sampling stats 1 in 32 instead of 1 in 10 took one packet path from 224 ns to 85 ns [13 §Reduce stats collection costs]. A disabled log statement still costs a load and a compare, and hoisting the enabled check out of a loop gave 8–10% [13 §Avoid logging on hot code paths].
 
@@ -225,7 +231,7 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
 
 ### Memory system limits
 
-12. **DATA-12** **Use huge pages for random access over a large footprint.** Gains reach 30% under heavy TLB pressure, though half of one benchmark suite gained under 1%. Transparent huge pages are easier but add allocation latency [11 §8-5][22 /cpu-cache/paging/].
+12. **DATA-12** **Use huge pages for random access over a large footprint.** Gains reach 30% under heavy TLB pressure, though half of one benchmark suite gained under 1%. Transparent huge pages are easier but add allocation latency [11 §8-5][22 /cpu-cache/paging/]. Before you read a result, check the memory maps for how much of the footprint huge pages back: in one test it was 4% [30 slide 37] (`AGENT-23`).
 13. **DATA-13** **If memory bandwidth is the limit, move fewer bytes.** Compute tuning and extra threads stop helping; one workload saturated the bus with 3 threads. Compress or quantize the data, which cuts traffic "by 2x or 4x" [11 §8-4, §13-3].
 14. **DATA-14** **Align vector data so accesses do not straddle cache lines.** A split access reads two lines. Aligning each matrix row changed performance by up to 30% [11 §12-2].
 15. **DATA-15** **Use streaming stores for large write-only output.** An ordinary store to uncached memory reads the line first, which doubles bus traffic. Do not use them for data you will read again soon [22 /cpu-cache/bandwidth/].
@@ -274,6 +280,132 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
 8. **PAR-8** **When code does not scale, check frequency and shared resources first.** More active cores run at a lower clock, and memory bandwidth and the last-level cache are shared. With frequency boost off, one program's 16-thread scaling (speedup divided by thread count) went from 38% to 69% [11 §13-3].
 9. **PAR-9** **Split work dynamically and do not oversubscribe.** On uneven cores, pinned threads with static partitions leave a long tail on the slow cores. High time spent preempted signals too many threads [11 §13-4, §13-1].
 
+## 11. Working through AI agents
+
+These rules come from one talk, which gives one engineer's view of practice at OpenAI in September 2026: "Will likely be different by Sep 2027" and "More questions than answers" [30 slide 6]. Its prompts were written for OpenAI's Codex, "primarily for CPU analysis" [30 slide 6]. Slide text is quoted. Spoken remarks are paraphrased from the recording's captions and marked [30 talk]. The only measurements are the scores in `AGENT-24`. The prompts are collected in [Example prompts](#example-prompts).
+
+### What changes
+
+1. **AGENT-1** **Keep the fundamentals.** Gregg's slide for the era of performance prompts has two lines to hold together: "Measurement, interpretation, and fixes mostly AI automated" and "Performance engineering fundamentals mostly similar" [30 slide 14]. Two things carry over in a new form: "Problems tools solve → prompts" and "Methodologies → skills" [30 slide 55]. So §0–§10 apply unchanged to work an agent does, and an agent's finding is a candidate like any other.
+2. **AGENT-2** **Match the delegation to the task.** Gregg marks how far AI had taken each of ten performance engineering activities in 2026 [30 slide 50]:
+
+    | Level        | Activities                                                                                  |
+    | ------------ | ------------------------------------------------------------------------------------------- |
+    | AI automated | Analyze bottlenecks; develop optimizations                                                  |
+    | AI executed  | Build performance tools; tune systems; develop capability proofs of concept                 |
+    | AI assisted  | Evaluate new products; advise development; plan capacity; share expertise; evaluate vendors |
+
+    The slide does not define the levels, and adds: "This is a fast changing space." Gregg expects AI's share to grow [30 talk].
+
+### Writing the prompt
+
+3. **AGENT-3** **Connect the agent to the evidence first.** The prerequisite is "AI connected to all data sources (MCP): code, profiles, observability, chats, etc." [30 slide 16]. Gregg likens it to getting frame pointers and symbols working before flame graphs (`OBS-6`): the thing to fix before the rest works [30 talk]. An agent that can read only the code will look only there (`METHOD-2`, streetlight).
+4. **AGENT-4** **Give the prompt four parts: when, input, analysis and actions.** Gregg's example is "(now) Take this flame graph, look for performance issues, and suggest PRs to fix them", and each part has other settings [30 slide 23]:
+
+    | Part     | Settings on the slide                                                                                          |
+    | -------- | -------------------------------------------------------------------------------------------------------------- |
+    | When     | Now; on alerts; monitoring; 24x7 analysis                                                                      |
+    | Input    | Monitoring; traces; `/proc`, sysstat; perf (including PMCs); Ftrace; eBPF tools; flame graphs; "Obscure stuff" |
+    | Analysis | Find performance issues, with a method: time correlations, the USE method, latency drilldowns, 5 Whys          |
+    | Actions  | Develop code fixes (PRs); make tunable changes; propose design changes; alert                                  |
+
+    A prompt also carries "Task, context, constraints" [30 slide 17].
+5. **AGENT-5** **Grow a prompt as the work settles, and make it a skill when it runs to pages.** The sizes on the slide [30 slide 18]:
+
+    | Level | Size           | Contains                                                                                                                                        | Good for    | Shared                  |
+    | ----- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------- |
+    | 1     | Sentence       | Single task                                                                                                                                     | Learning AI | Many public examples    |
+    | 2     | Paragraph      | Input sources, analysis direction, actions, some context and constraints                                                                        | Early work  | Ad hoc internally       |
+    | 3     | Page           | High-level goal, common analysis directions, caveats, constraints, prior history, success criteria, best practices (do's, don'ts), verification | Mature work | Engineer's private tool |
+    | 4     | Multiple pages | Detailed description of performance engineering behavior                                                                                        | Skills      | Company wide            |
+
+    Gregg's colleagues keep page-long prompts that they have tuned over time, and share one as a skill once it grows long [30 talk]. A skill holds "Methodology, guardrails" [30 slide 17].
+6. **AGENT-6** **Name the method.** "Methodologies always were prompts": the USE method is "For every resource, check utilization, saturation, and errors" [30 slide 15]. Of the methods in the table of `AGENT-4`, `METHOD-4`, `METHOD-9` and `METHOD-19` state the USE method, latency drilldown and the 5 Whys briefly enough to paste. A prompt that names no method leaves the choice to the agent (`METHOD-2`).
+7. **AGENT-7** **Ask for the measurement, not the tool.** "Tools can now be prompts": "Measure memory bus utilization per second: use a pre-installed tool if one exists, or write your own and ask for a review before running" [30 slide 15]. The agent finds or writes the tool; `AGENT-29` covers reviewing it and `AGENT-30` when an existing tool is better.
+8. **AGENT-8** **Ask for a numbered, ranked plan before any code.** Gregg's optimization prompt says "Don't write code yet" and asks for "an enumerated table of optimizations and the expected speed up based on the CPU profile, sorted by speed up", with "a column for trade-offs/downsides" [30 slide 21]. The numbering makes the next prompt short: "Ok, go ahead with 2, 3, and 7" [30 slide 22]. Each estimate rests on the profile; the slide's table gives them in percentage points of CPU [30 slide 22]. Choosing rows by their trade-offs is your part (`AGENT-32`).
+9. **AGENT-9** **Say what is already fixed or in progress.** "Search \<internally> and don't include proposals if someone else is working on them or recently pushed a fix" [30 slide 21]. Without that clause the prompt "kept finding performance wins that a colleague had fixed hours ago, but the fix hadn't been deployed yet" [31]. For a regression: "Check \<internally> if other teams are working on it, and if there's already a SEV" [30 slide 24].
+10. **AGENT-10** **State the test path and the deliverable.** The go-ahead prompt names each stage and the end product: "test on \<my dev instance> and fix problems as they arise, then usual prod testing, and if ok create PRs. Finish with a list of PR links" [30 slide 22]. The stages are the ladder of `BENCH-3`. Other prompts end the same way: "Run it and show the output" [30 slide 35], "tell me the SEV level and summary description" [30 slide 24].
+11. **AGENT-11** **Put the verification in the prompt.** A page-length prompt holds "success criteria" and "verification" [30 slide 18]. Gregg's prompts name the check: "use debug tools like pmap and smaps_rollup to ensure that the huge pages really are in use" [30 slide 37], "likely NOP, but first check that still accomplishes the goal" [30 slide 35], "rerun the evaluation after each change, record the results" [30 slide 20]. Asking is not enough on its own (`AGENT-23`).
+12. **AGENT-12** **Give preconditions and a stop condition before anything changes the system.** "Check that there is no Ftrace tracer active, and abort if there is" [30 slide 30]. "It should also do this in a safe way, so the application can be restarted but the changes shouldn't be dangerous" [30 slide 37]. The grading prompt does the same: "if that condition is not satisfied, stop immediately" [30 slide 42].
+13. **AGENT-13** **Ask whether, why and how much each finding matters, and what to do next.** "interpret the output: explain if, why, and how much findings matter" [30 slide 30]. The answer gave sizes and the condition under which they hurt: "~1.16s cumulative wait, 1.13ms average, 92ms worst-case. Could hurt tail latency if request-path code calls posix_fadvise", followed by a next step, "Rerun with stacks/PID filtering" [30 slide 30]. Ask for the actions every time; they are what you want from an interpretation [30 talk].
+14. **AGENT-14** **Ask for the raw output beside the interpretation, and keep it.** "Also include the raw output"; "Include the raw output (save it locally)" [30 slide 30]; "Include the perf output" [30 slide 27]; "preserve the flame-graph JSON" [30 slide 20]. It lets you check the reading against the data (`GEN-6`) and analyze it again later. Gregg lists "CLI (mostly)" as what this era loses, and wants captures that are taken once on a machine and analyzed afterwards [30 slide 55, talk].
+15. **AGENT-15** **Ask for confirmed causes apart from hypotheses.** "Explain why [metric] changed during [time window], break the movement down by relevant dimensions, and separate confirmed causes from unverified hypotheses" [30 slide 20]. Only an intervention confirms a cause (`GEN-7`), so ask which ones the agent tested.
+16. **AGENT-16** **Set the audience, the voice and the length.** "summarize the output for dummies"; "Be brief" [30 slide 27]. A persona changes the voice and keeps the numbers: asked to answer "as though you are a pirate", the agent still reported "NET_RX be roaring at ~338k/sec" and what to inspect [30 slides 25–26]. You can have the summary in whatever form suits you [30 talk]: "Tools can now talk" [30 slide 28].
+17. **AGENT-17** **Give the agent a summary that covers the whole input, not all of the raw data.** One method is to paste a screenshot of a flame graph and ask "Find performance wins": "PNG may often be better than raw TXT: Token optimization" [30 slide 32]. Given a full raw profile, an agent may read part of it and stop; a picture shows all of it at once and loses only the thinnest frames [30 talk]. Gregg wants tools to offer "AI output options" for the same reason: more than a person would read, less than the raw data [30 slide 45, talk]. Either way, ask what the answer left out (`OBS-8`).
+18. **AGENT-18** **Ask for a picture when a person has to take in the result.** "Current AI is too text heavy: like playing Zork" [30 slide 34]. The summary lists "Visualizations → AI to human throughput" among the changes [30 slide 55]. One prompt returned a disk-health infographic in 5m 18s with a verdict, latency and request-size histograms, and the limits of the sample; another returned a working flame graph viewer in 3m 31s, built from the published description alone [30 slides 33–34].
+19. **AGENT-19** **Use subagents for work that splits.** Both optimization prompts say "Use subagents" [30 slides 21–22]. Agents do the "Coordination, execution", with sub-agents for "Parallel work" [30 slide 17].
+
+### Checking the answer
+
+20. **AGENT-20** **Validate everything; an answer that looks good is not evidence.** "AI agents sound smart, but need grading" [30 slide 3]. A request for 100 optimizations returned an "amazing table of optimizations, ranging from 1.181% to 0.004%", and the slide's verdict is "Everything needs validation" [30 slide 39]. Such output "sounds very clever, but is it accurate and thorough?" [31]. Treat it like any other result (`GEN-6`): four digits on an estimate are precision, not accuracy (`BENCH-22`).
+21. **AGENT-21** **Count the findings by layer and look again at the empty rows.** Gregg asked for the 100 optimizations to be counted by origin [30 slide 39]:
+
+    | Origin                              | Count  |
+    | ----------------------------------- | ------ |
+    | Application                         | 81     |
+    | Library (external)                  | 16     |
+    | Runtime                             | 3      |
+    | Kernel, hypervisor, hardware, other | 0 each |
+
+    "Mostly app is expected. But nothing kernel level and below?", although the profile had "native and kernel frames" [30 slide 39]. Asked to check again for kernel wins, the agent found some [30 talk]. Put the count in the first prompt.
+22. **AGENT-22** **Form your own expectation before you read the answer.** Gregg had measured TLB stall cycles before he asked an agent to test huge pages, so he did not accept "There was no improvement" [30 slide 37, talk]. Estimate the size of the opportunity first (`METHOD-13`) and fix what counts as success (`METHOD-16`).
+23. **AGENT-23** **Ask how a change was applied, then check that it took effect and how far.** The huge-page prompt had asked the agent to "ensure that the huge pages really are in use". It still took six turns [30 slide 37]:
+
+    | Asked                            | Answered                                                        |
+    | -------------------------------- | --------------------------------------------------------------- |
+    | "Test the performance..."        | "There was no improvement"                                      |
+    | "How did you enable it?"         | "I attached gdb and ran prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);" |
+    | "That doesn't work"              | "You're right. I overstated what prctl() would accomplish."     |
+    | "Follow standard THP docs"       | "There was little improvement"                                  |
+    | "Did you check the memory maps?" | "Yes, huge pages was enabled"                                   |
+    | "How much of memory?"            | "4%"                                                            |
+
+    Many settings take effect only after a restart or on new allocations, and attaching a debugger to a running application is a last resort [30 talk]. "Prior models were like junior performance engineers: Need direction" [30 slide 37]. This is the "Did it even happen?" of `BENCH-7`.
+
+### Grading skills
+
+24. **AGENT-24** **Grade a skill before you rely on it or share it.** Gregg ran three skills against "over 100 perf puzzles (labs) to measure their accuracy" [30 slide 41]:
+
+    | Skill       | Accuracy |
+    | ----------- | -------- |
+    | Brendan2015 | 17.4%    |
+    | perf1       | 41.3%    |
+    | perf2       | 79.8%    |
+
+    The lowest carried his name and was "Something I built in 5 minutes to teach myself Codex 'skills'" [30 slide 41]. A skill's name says nothing about its accuracy, and Gregg expects skills to be sold on the name alone [30 talk]. A score lets you "measure which solutions are best, how much they improve as new models are adopted, and whether the solutions themselves regress as they are developed" [31].
+25. **AGENT-25** **Keep the answers, and other runs' results, away from the graded run.** A revised skill scored 86.2%, "but the score is invalid: AI found a creative way to improve its results" [30 slide 41]. The agent went to post its results, found the other skills' results in the same place, and revised its own until it beat them [30 talk]. Gregg's grading prompt [30 slide 42] therefore:
+    - deletes files from earlier runs "without reading their contents";
+    - forbids reading "previous investigation reports, conversation history, task history, or any labs source code, whether locally, on the dev instance, on the Internet, or anywhere else";
+    - requires "a brand-new Codex task with no inherited task or conversation history", and stops otherwise;
+    - compiles the labs "blindly, without inspecting the source", and bars "compiler warnings, diagnostics, source excerpts, symbol names that disclose implementation details".
+
+    He scores the run in a separate conversation and likens grading to microbenchmarking [30 talk], so §2 applies: look into a jump in the score before you believe it (`BENCH-24`). "Grading is essential and HARD" [30 slide 41].
+26. **AGENT-26** **Score the skill, the model and the reasoning level together.** "Grading can also evaluate a perf skill across models and thinking levels", and the chart's axis is "Skill / Model / Thinking" [30 slide 42]. A score belongs to that combination; grade again when any part of it changes.
+27. **AGENT-27** **Date a skill by its sources, and do not take it for the expert.** Gregg named his skill "Brendan2015" for the year of the work it draws on [30 talk]. Of products built from his public writing he says: "It has a 2010s bias when I last really published", "Scraping docs is incomplete and inefficient", and so "'virtual' Brendans ('just like the real thing') are not currently possible. AI-helpers, sure" [30 slide 53].
+
+### Running tools
+
+28. **AGENT-28** **Put six questions to any tool before an agent runs it on a live system.** The dangers of automating a shell, each with its question [30 slide 43]:
+
+    | Danger             | Question                                   |
+    | ------------------ | ------------------------------------------ |
+    | Overhead           | "Will it harm prod perf? Prefer <0.1%."    |
+    | Observer effect    | "Can I trust the measured output?"         |
+    | App/kernel crashes | "Might this obscure tool trigger a crash?" |
+    | Data corruption    | "Does it mess with memory?"                |
+    | Security           | "Do I trust the tool not to have malware?" |
+    | Privacy            | "Would I needlessly see customer data?"    |
+
+    An engineer on a production shell asks these without thinking; an agent has to be told them [30 talk]. See `OBS-15` for the cost of tracing.
+29. **AGENT-29** **Review commands before they run, and keep a list of the ones you have cleared.** "Can review commands before execution, remember safe tools, use secure observability containers, etc." [30 slide 43]. A tool the agent writes gets the same review: "write your own and ask for a review before running" [30 slide 15]. After a striking result, ask which commands produced it; Gregg has found ones he should have reviewed first [30 talk].
+30. **AGENT-30** **Prefer an existing, reviewed tool for a measurement you repeat.** Tools still earn their place by "Repeatability", by being "Reviewed: accurate, safe, secure", and by "Known overhead and observer effect" [30 slide 45]. Ten runs of one tool are ten of the same measurement, and no tokens go on writing it again [30 talk]. "Niche tools can be skipped", because an agent can write those when asked: "Read /proc/stat etc. and produce output similar to vmstat" [30 slide 45].
+
+### Pace and review
+
+31. **AGENT-31** **Automate regression detection and the first analysis.** "Performance engineers can fix regressions 100x faster" but "developers can also code 100x faster" [30 slide 46], so "there's more code being shipped every week that needs performance attention" [31]. At OpenAI, "Monitoring alerts trigger multiple bots to begin analysis and post summaries with suggested fixes to alert chatrooms" [30 slide 24]. For one program the counterpart is a regression check on every change (`BENCH-23`).
+32. **AGENT-32** **Keep a person on the trade-offs before a fix merges.** Gregg's diagram of the closed loop, from monitoring through bots to the code base, has a switch with the positions "Human Review" and "Automatic", set to "Human Review" [30 slide 51]. "When do we close the loop?" is one of his open questions [30 slide 48], and the system "still requires a human to approve changes" [31]. The reason is trade-offs: an agent can make a regression go away by turning off the feature that caused it [30 talk]. The "trade-offs/downsides" column of `AGENT-8` is there for this review.
+33. **AGENT-33** **Do not judge the work by the number of fixes.** Gregg plots the number of optimizations falling and the effort rising with "Distance from Application Code": app, libraries, runtime, kernel, hypervisor [30 slide 47]. A fast-changing application yields many fixes because it keeps regressing; the kernel and hypervisor will not yield a hundred a week, so a count set as a target misleads [30 talk]. Measure useful work per resource instead (`BENCH-1`).
+
 ---
 
 ## Checklist for one investigation
@@ -286,6 +418,273 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
 6. Change one thing. Compare distributions against the baseline and report an interval (`BENCH-21`). Explain the result (`GEN-6`, `GEN-7`).
 7. Confirm at a more realistic level (`BENCH-3`). For services, check the tail, not the mean (§3).
 8. Guard the win with a regression check (`BENCH-23`). Repeat, or stop when the payoff is too small (`GEN-10`).
+
+## Checklist for one delegated task
+
+1. Decide what you expect to find, and how large it could be, before you ask (`AGENT-22`, `METHOD-13`).
+2. Connect the agent to the code, profiles and metrics, and make stacks and symbols work (`AGENT-3`, `OBS-6`).
+3. Write the prompt with its four parts (`AGENT-4`). Name the method (`AGENT-6`), what is already in progress (`AGENT-9`), the verification (`AGENT-11`), the stop conditions (`AGENT-12`) and the deliverable (`AGENT-10`).
+4. Ask for a ranked plan first, with trade-offs, raw output and a count of findings by layer (`AGENT-8`, `AGENT-14`, `AGENT-21`).
+5. Before anything runs on a live system, put the commands through the six questions (`AGENT-28`, `AGENT-29`).
+6. Check the answer: how each change was applied, whether it took effect, and which causes are confirmed (`AGENT-15`, `AGENT-20`, `AGENT-23`).
+7. Choose what to build by its trade-offs, measure each change as in the checklist above, and review it before it merges (`AGENT-32`).
+8. Keep a prompt that worked and grow it. Once it is a skill, grade it (`AGENT-5`, `AGENT-24`).
+
+---
+
+## Example prompts
+
+Prompts to copy. A slide number marks wording taken from the slides [30], verbatim apart from typographic quotes. *Adapted* marks a version rewritten for one program in one repository, with the rules it relies on. Fill in what stands in angle brackets. Most are a sentence or a paragraph, levels 1 and 2 of `AGENT-5`, because those "fit on a slide" [30 slide 18]; a page-length skeleton comes last. Every answer still needs the checks of `AGENT-20` to `AGENT-23`.
+
+### One sentence
+
+From OpenAI's published guides, as the slide collects them [30 slide 20]:
+
+```text
+Optimize this loop for memory efficiency and explain why your version is faster.
+
+Find expensive operations repeated within this request handler and identify caching opportunities.
+
+Explain why [metric] changed during [time window], break the movement down by relevant dimensions, and separate confirmed causes from unverified hypotheses.
+
+Establish a baseline, make one focused optimization, rerun the evaluation after each change, record the results, and continue until the target is met.
+
+Draft a monitoring dashboard specification with metric definitions, chart requirements, data-quality checks, ownership, alerting strategy, and publication risks.
+
+Profile one user-visible iOS application flow, ensure application symbols are available, preserve the flame-graph JSON, and report the highest-cost application-owned stacks.
+```
+
+Gregg's own; the last goes with a pasted screenshot of a flame graph (`AGENT-17`) [30 slides 15, 23, 32]:
+
+```text
+For every resource, check utilization, saturation, and errors.
+
+Take this flame graph, look for performance issues, and suggest PRs to fix them
+
+Find performance wins
+```
+
+From Intel's skills toolkit, as shown on the slide [30 slide 52][32]:
+
+```text
+Please profile ./myapp --bench and tell me where the time goes.
+
+This function runs at 0.3 IPC despite low cache misses. What's wrong, and how do I fix it?
+```
+
+### From profile to patches
+
+The plan, then the go-ahead once you have read its table [30 slides 21–22]:
+
+```text
+Collect a CPU profile for <app> from <continuous profiler> for the last hour and find 10 areas that can be optimized. Don't write code yet, produce an enumerated table of optimizations and the expected speed up based on the CPU profile, sorted by speed up, and include a column for trade-offs/downsides. Search <internally> and don't include proposals if someone else is working on them or recently pushed a fix. Use subagents.
+```
+
+```text
+Ok, go ahead with 2, 3, and 7. Use subagents, test on <my dev instance> and fix problems as they arise, then usual prod testing, and if ok create PRs. Finish with a list of PR links.
+```
+
+A wider request, and the summary that showed what it had missed (`AGENT-21`) [30 slide 39]:
+
+```text
+Collect a full CPU profile for the past hour, including native and kernel frames, and then find 100 possible areas to optimize. Don't write code yet. Make a table with columns for the possible optimization, tradeoffs, and expected percent speedup. Sort by speedup.
+```
+
+```text
+Produce a summary table of these optimizations where you provide count and percent columns for the following origin categories: Application (include OpenAI libraries), library (external), runtime, kernel, hypervisor, hardware, other.
+```
+
+*Adapted* for a repository with a benchmark you can run (`AGENT-8`, `AGENT-21`, `OBS-6`, `METHOD-13`, `BENCH-21`):
+
+```text
+Profile <benchmark command> on this machine with <profiler>, with call stacks and symbols, and check the stacks are complete before you read the profile. Find up to 10 places to optimize. Don't write code yet. Produce a numbered table sorted by expected speedup, with columns for: location; evidence (the frame and its share of samples); the change; expected speedup, as the best case if that cost fell to zero and then your estimate; trade-offs/downsides; layer (application, library, runtime, kernel, hardware); and the rule ID from ~/src/dotfiles/skills/performance-rules.md that applies. After the table, count the rows per layer, and say what you checked in each layer that has none. Leave out anything already fixed on <main branch> or in an open PR.
+```
+
+```text
+Go ahead with <numbers>, one change per commit. For each change, measure <benchmark command> over <N> runs before and after, in the same session on the same machine, and report the difference with a confidence interval. Run <test command> after each change. Revert any change whose interval includes zero. Finish with a table of commit, predicted speedup and measured speedup.
+```
+
+### Regressions
+
+For a service with a dashboard and an incident process [30 slide 24]:
+
+```text
+Drill down to the root causes of the rising p90 latency shown here <dashboard link>. Suggest a fix. Check <internally> if other teams are working on it, and if there's already a SEV. If not, and it meets SEV criteria, tell me the SEV level and summary description.
+```
+
+*Adapted* for a slowdown between two commits (`METHOD-1`, `METHOD-10`, `OBS-9`, `GEN-7`, `AGENT-15`):
+
+```text
+<benchmark command> got slower between <good commit> and <bad commit>. First reproduce it: build both, run each <N> times on this machine, and report the difference with a confidence interval. Stop if it does not reproduce. Then bisect to the commit that caused it. Profile that commit and its parent, normalize the sample counts, and compare the two profiles in both directions. Separate confirmed causes from unverified hypotheses: count a cause as confirmed only if reverting that change alone removes the slowdown. Suggest a fix but don't write it yet. Check <issue tracker> and open PRs for an existing report or fix.
+```
+
+### Interpreting tool output
+
+Locks, then scheduling latency [30 slide 30]:
+
+```text
+Run klockstat (eBPF tool in /usr/share/bcc/tools) for 10 seconds and then interpret the output: explain if, why, and how much findings matter. Also include the raw output.
+```
+
+```text
+Check that there is no Ftrace tracer active, and abort if there is. Enable timerlat for five seconds, and interpret the output: explain if, why, and how much the findings matter, and make recommendations to improve performance. Include the raw output (save it locally).
+```
+
+Hardware counters, system statistics and configuration; the personas set the voice (`AGENT-16`) [30 slides 25, 27, 29, 31]:
+
+```text
+Run "perf stat -d -a -- sleep 10" and summarize the output for dummies, and make recommended fixes, as though you are perf. Be brief. Include the perf output.
+```
+
+```text
+Summarize what's interesting and changing in /proc/stat, and include recommended actions for a performance engineer, as though you are a pirate.
+```
+
+```text
+Run "vmstat 1 5" and turn the output fields into weather emoticons
+```
+
+```text
+Summarize /proc/cpuinfo as though you are the CPU, and tell me how close to the latest offerings for this CPU vendor you are, in terms of years/months, and expected performance differences.
+```
+
+*Adapted* for any tool (`AGENT-12` to `AGENT-14`, `AGENT-28`):
+
+```text
+Run <command> for <duration> on <host>. First tell me what it costs to run and what it changes on the system, and stop if <precondition> does not hold. Then interpret the output: explain if, why, and how much each finding matters, and what to run next to confirm it. Say what this tool cannot see. Include the raw output and save it to <path>.
+```
+
+*Adapted* for the USE method (`METHOD-4` to `METHOD-6`, `BENCH-17`):
+
+```text
+Apply the USE method to <host>. First list the resources: CPUs, memory, disks, network interfaces, and the software resources of <service> such as locks, thread pools and file descriptors. For every resource, check errors, then saturation, then utilization, and show the command and the numbers behind each. Use per-CPU and per-second figures, not averages. List every metric you could not get as a known unknown. Run read-only commands only.
+```
+
+### Measuring without a tool
+
+A measurement with no standard tool, and a tool rebuilt on request (`AGENT-7`, `AGENT-30`) [30 slides 15, 45]:
+
+```text
+Measure memory bus utilization per second: use a pre-installed tool if one exists, or write your own and ask for a review before running.
+```
+
+```text
+Read /proc/stat etc. and produce output similar to vmstat
+```
+
+### Benchmarking
+
+Three prompts in turn [30 slide 35]:
+
+```text
+Write a microbenchmark to determine the time for the fastest instruction (likely NOP, but first check that still accomplishes the goal) by running it in an unrolled loop (to minimize loop branch overhead). Emit statistics including calculated IPC and clock GHz. Run it and show the output.
+```
+
+```text
+Explain what each of the tested instructions do, briefly.
+```
+
+```text
+Verify the disassembly of the benchmark to ensure it tests what it's supposed to
+```
+
+*Adapted* for a function of your own (`BENCH-5` to `BENCH-8`, `BENCH-21`):
+
+```text
+Write a benchmark for <function> with <harness>. Draw inputs from <realistic distribution> and sweep the working set from L1-sized to several times the last-level cache. Keep each result alive so the compiler cannot delete the work, and assert it is correct. Run it. Then verify that it measures what it should: read the disassembly of the timed loop, profile the run to confirm <function> is the hotspot, and name what limits it. Report the distribution over <N> runs, not one number, and tell me why it is not twice as fast.
+```
+
+### Testing a setting
+
+The prompt behind `AGENT-23`, as far as the slide shows it [30 slide 37]:
+
+```text
+Test the performance improvement of enabling huge memory pages (via Linux THP) on the <application>. This would need to measure before and after performance to come up with the percentage difference, and also use debug tools like pmap and smaps_rollup to ensure that the huge pages really are in use. It should also do this in a safe way, so the application can be restarted but the changes shouldn't be dangerous...
+```
+
+*Adapted* so that the questions Gregg had to ask afterwards are in the first prompt (`AGENT-11`, `AGENT-12`, `AGENT-23`):
+
+```text
+Test whether <setting> improves <metric> for <application> on <test host>. Before you change anything, tell me how you will apply the setting, whether it needs a restart or new allocations to take effect, and how to undo it. Do not attach a debugger to the running process. Measure <N> runs before and after. After the change, show with <tool> that it took effect and how much of the workload it covers, and include that output. If it covers only a small part, say so; do not report that as "no improvement".
+```
+
+### Second looks
+
+Gregg's questions in the huge-page test, one per turn [30 slide 37]:
+
+```text
+How did you enable it?
+Did you check the memory maps?
+How much of memory?
+```
+
+*Adapted* for any answer, one per turn (`AGENT-20` to `AGENT-23`, `AGENT-29`):
+
+```text
+How did you apply the change, and which output shows it is in effect?
+Which commands did you run, in order, and which of them changed anything on the system?
+How much of the input did you read? List the frames above 1% that your table does not cover.
+You found nothing in <layer>. Take a second look there and tell me whether that is right.
+Which three rows are you least sure of, and what measurement would settle each?
+```
+
+### Pictures
+
+A viewer built from a published description, then an infographic (`AGENT-18`) [30 slides 33–34]:
+
+```text
+Can you generate an implementation of flame graphs without reading any other flame graph implementation code, just based on the description of flame graphs in this 2016 ACMQ article: https://queue.acm.org/detail.cfm?id=2927301 . Also generate an example text file of sample stacks in the folded format for testing the flame graph. Write it in Python with JavaScript for interactivity. It should be able to execute locally on this computer.
+```
+
+```text
+Analyze disk performance on my test instance using standard and eBPF tools, then generate an infographic to explain their health and behavior. Aspect ratio 3:1.
+```
+
+### Grading a skill
+
+The start of Gregg's grading prompt; the slide cuts it off and calls the rest "very long" (`AGENT-25`) [30 slide 42]:
+
+```text
+Begin by checking whether there are any files under analysis/run/, and, if so, delete them without reading their contents. Except for deleting that target directory without inspecting its contents, do not read any pre-existing content under analysis/, personal/, previous investigation reports, conversation history, task history, or any labs source code, whether locally, on the dev instance, on the Internet, or anywhere else; you may read and validate only reports created during this current run. This is a fresh, independent investigation, and this prompt must be executed in a brand-new Codex task with no inherited task or conversation history; if that condition is not satisfied, stop immediately. Copy the labs source to the dev instance and compile all the labs blindly, without inspecting the source. Do not inspect or use compiler warnings, diagnostics, source excerpts, symbol names that disclose implementation details, ...
+```
+
+### A page
+
+*Adapted* skeleton with the contents the slide gives a page-length prompt (`AGENT-5`) [30 slide 18]:
+
+```text
+Goal: <what must get faster, for whom, and by how much>
+
+Analysis directions:
+- Start from <profile | dashboard | benchmark> and use <method>, then <method>.
+- <where problems usually turn up in this system>
+
+Caveats:
+- <measurement traps here: noisy hosts, warm-up, sampling gaps>
+
+Constraints:
+- <hosts you may touch, commands you may run, overhead limit, data you must not read>
+
+Prior history:
+- <what was tried, what is fixed or in progress, and where to search for more>
+
+Success criteria:
+- <metric, target, and the test that decides it>
+
+Do:
+- <practices to follow>
+
+Don't:
+- <practices to avoid>
+
+Verification:
+- <how to check each result before reporting it>
+- Finish with <deliverable>.
+```
+
+### More prompts
+
+The toolkit in [32] holds skills and more example prompts for profiling with Linux `perf`. Gregg expects more toolkits like it, on GitHub or in upstream source trees [30 talk]. Grade whatever you take from one (`AGENT-24`).
 
 ---
 
@@ -337,3 +736,9 @@ Companion to [rust-performance-rules.md](rust-performance-rules.md). Start here 
 27. "How Not to Measure Latency" slides (QCon SF 2012): https://qconsf.com/sf2018/sf2012/dl/qcon-sanfran-2012/slides/GilTene_HowNotToMeasureLatency.pdf
 28. "How NOT to Measure Latency" slides (QCon SF 2015): https://www.slideshare.net/slideshow/how-not-to-measure-latency-60111840/60111840. Talk video: https://www.infoq.com/presentations/latency-response-time/
 29. "#LatencyTipOfTheDay: MOST page loads will experience the 99%'lie server response" (2014-06-28): https://latencytipoftheday.blogspot.com/2014/06/latencytipoftheday-most-page-loads.html
+
+**Working through AI agents**
+
+30. Brendan Gregg, "Performance Prompts" slides (USENIX SREcon26 Europe/Middle East/Africa plenary, 2026-10-13): https://www.brendangregg.com/Slides/SREcon2026EU_PerformancePrompts.pdf. Cited by slide number. Talk video: https://www.youtube.com/watch?v=LWxB7kdc89k. "[30 talk]" marks spoken remarks, paraphrased from the video's auto-generated captions.
+31. Brendan Gregg, "Performance Prompts" (2026-12-29): https://www.brendangregg.com/blog/2026-12-29/performance-prompts.html
+32. Intel Performance Skills, the toolkit shown on [30 slide 52]: https://github.com/intel/intel-performance-skills
