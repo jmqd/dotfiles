@@ -354,6 +354,7 @@ impl World {
     fn extension(&self) -> Extension {
         let stream = UnixStream::connect(self.path("state/extension.sock")).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
+
         Extension {
             lines: BufReader::new(stream),
         }
@@ -429,6 +430,7 @@ impl Server {
     /// The graph once `ready` holds; the daemon asks the model in the background.
     fn wait_for(&self, ready: impl Fn(&Value) -> bool) -> Value {
         let deadline = std::time::Instant::now() + PATIENCE;
+
         loop {
             let graph = self.get("/api/graph");
             if ready(&graph) {
@@ -1168,6 +1170,7 @@ fn stand_in_browser(world: &World, name: &str) -> (PathBuf, PathBuf) {
 /// The command that started the stand-in may return before it gets that far.
 fn written(path: &Path) -> String {
     let deadline = std::time::Instant::now() + PATIENCE;
+
     loop {
         let text = fs::read_to_string(path).unwrap_or_default();
         if text.ends_with('\n') {
@@ -3896,6 +3899,7 @@ fn daemon_routes_dump_curation_and_allowlisted_host_actions() {
             server.post("/api/actions", json!({"type": "openUrl", "url": forbidden}));
         assert_eq!(status, 400, "{forbidden}: {err}");
     }
+
     // The daemon answers once an opener has run for two seconds, without
     // waiting for it to finish, so a slow one may still be writing, and two
     // may finish out of order.
@@ -4246,6 +4250,7 @@ fn running(pid: &str) -> bool {
 /// has run out: a process the daemon ends is gone a moment later.
 fn settled(pids: &str, expected: usize) -> usize {
     let deadline = std::time::Instant::now() + PATIENCE;
+
     loop {
         let count = pids.lines().filter(|pid| running(pid)).count();
         if count == expected || std::time::Instant::now() >= deadline {
@@ -4264,6 +4269,7 @@ fn logged(path: &Path, needle: &str) -> String {
 /// What `path` holds once `ready` holds of it.
 fn logged_once(path: &Path, ready: impl Fn(&str) -> bool) -> String {
     let deadline = std::time::Instant::now() + PATIENCE;
+
     loop {
         let text = fs::read_to_string(path).unwrap_or_default();
         if ready(&text) {
@@ -7629,6 +7635,7 @@ fn work_to_read(graph: &Value) -> Vec<Value> {
 /// readings are made in the background.
 fn answer_when(server: &Server, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
     let deadline = std::time::Instant::now() + PATIENCE;
+
     loop {
         let answer = server.get(path);
         if ready(&answer) {
