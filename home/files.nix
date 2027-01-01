@@ -54,6 +54,7 @@ in
     ".codex/prompts/commit.md".source = "${agentPrompts}/commit.md";
     ".codex/prompts/oracle.md".source = ./codex/prompts/oracle.md;
     ".codex/skills/cleanup-review".source = ./.pi/agent/skills/cleanup-review;
+    ".codex/skills/japan-land-report".source = ./.pi/agent/skills/japan-land-report;
     ".codex/skills/japan-property-brochure".source = ./.pi/agent/skills/japan-property-brochure;
     ".codex/skills/japan-property-search".source = ./.pi/agent/skills/japan-property-search;
     ".codex/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
@@ -67,6 +68,7 @@ in
     ".omp/agent/PERSONALITY.md".text = "${writingStyle}\n";
     ".omp/agent/config.yml".source = ./.omp/agent/config.yml;
     ".omp/agent/skills/cleanup-review".source = ./.pi/agent/skills/cleanup-review;
+    ".omp/agent/skills/japan-land-report".source = ./.pi/agent/skills/japan-land-report;
     ".omp/agent/skills/japan-property-brochure".source = ./.pi/agent/skills/japan-property-brochure;
     ".omp/agent/skills/japan-property-search".source = ./.pi/agent/skills/japan-property-search;
     ".omp/agent/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;

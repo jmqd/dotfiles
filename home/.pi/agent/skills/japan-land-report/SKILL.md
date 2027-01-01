@@ -1,73 +1,215 @@
 ---
-name: "japan-land-report"
-description: "Build a rated, translated land due-diligence PDF (hazards, terrain, sun, climate, zoning, services) for a coordinate or address in Japan."
+name: japan-land-report
+description: Build a rated land due-diligence report (PDF, in English with a Japanese glossary) for a coordinate or address in Japan, covering hazards, terrain, geology, sun, climate, water, zoning, services, prices and community. Use when asked for due diligence, a hazard or risk check, or a site report on a piece of land or a house's location in Japan. To find listings, use japan-property-search; to translate one listing, use japan-property-brochure.
 ---
 
 # Japan land report
 
-Turns a coordinate (preferred) or a Japanese address into a multi-page PDF report on a piece of land, written for someone thinking of buying it. Every section answers fixed questions, shows print-resolution maps, gives a 1–5 rating (or `unknown` / `n/a`), and adds a Japanese glossary in plain words. The spec and toolkit live on the toolkit artifact:
+Turns a coordinate (preferred) or a Japanese address into a PDF report on a
+piece of land, written for someone thinking of buying it. Every section
+answers fixed questions, shows maps or charts, and gives a rating from 1 to 5,
+`unknown` or `n/a`. Japanese terms get a glossary row in plain words.
 
-**Toolkit artifact:** https://claude.ai/artifact/HaMbKPTTB5iuMaJ45DLQEP
+`references/land-report.xml` is the specification: 41 pages, each with its
+questions, sources, steps, rating rubric and glossary. Read it once before you
+start. It is the contract for what each page must answer.
 
-Files there: `land-report.xml` (the spec: sections, questions, sources, steps, rating rubric, glossary), `js/lr.js` (browser toolkit, `window.LR`), and `py/sun.py`, `py/geo.py`, `py/charts.py`, `py/stitch.py`, `py/grab.sh`, `py/build_report.py` (the page-JSON schema is in its docstring). A sample run is at `sample/shiroizawa-report.pdf`.
+## What you need
 
-## 0. Setup
-1. Fetch the toolkit: Artifact `read` with that URL, `paths` = all files above, `out_dir` = `<workdir>/land-report` (keep the folder layout). `chmod +x py/grab.sh`.
-2. Make a run folder `runs/<slug>/{data,img,pages}` and `inputs.json` with `lat, lon, label, purpose, tz_hours: 9, sun_year`, plus optional `reference_points` (nearest stations etc., coordinates taken from OSM results, not memory).
-3. Read `land-report.xml` once. It is the contract for what each section must answer.
-4. Task list: data collection → maps → analysis/charts → page JSON → build → check.
+- A browser you can drive: open a page, run JavaScript in it and get the
+  result back. In omp that is the `browser` object in eval.
+- Web search, for what the data services do not hold.
+- `uv`, which installs each script's pinned dependencies, and Chrome or
+  Chromium to print the PDF (`$CHROME` overrides the search).
+- This skill's directory, called `SKILL` below. `RUN` is the run folder.
 
-## 1. Browser
-- The cloud shell cannot reach GSI, J-SHIS, Open-Meteo or Overpass, so all data collection runs in the browser pane (built-in browser preferred; load its skill first).
-- Open `https://maps.gsi.go.jp/` (request site access). From that origin, `fetch` and CORS images work for cyberjapandata(2).gsi.go.jp, maps.gsi.go.jp/xyz, disaportaldata.gsi.go.jp, j-shis.bosai.go.jp, archive-api.open-meteo.com, nominatim, overpass, server.arcgisonline.com and NASA GIBS.
-- Paste the whole of `js/lr.js` into `javascript_tool`. If `localStorage.LR_src` exists from an earlier run and `LR.version` matches the file, `eval(localStorage.LR_src)` instead. After pasting, store it: wrap the file in `window.__LRF=function(){...}` and set `localStorage.LR_src='('+__LRF+')()'`.
-- `LR.render` replaces the page body with a canvas. Never navigate the working tab afterwards, because that loses `LR` and the DEM. `preview_start` reuses the active tab; use `tabs_create` for other sites. Background tabs do not paint, so screenshots of them come back blank.
-- `javascript_tool` times out after ~45 s. Run anything slow as `LR.job('name', () => ...)` and poll `LR.jobs.name`.
-- Data reaches the container only through tool output. Return compact JSON (rounded numbers, no raw grids) and write it into `data/*.json` yourself.
+## 1. Set up the run
 
-## 2. Address input
-`await LR.geocode('山梨県北杜市長坂町…')` → candidates. GSI AddressSearch is district-precision, so if the lot itself matters, show the candidate and ask for a map pin or coordinates. Then confirm with `LR.identify(lat, lon)`.
-
-## 3. Data jobs (start in parallel; the limiter caps concurrency at 16)
-```js
-window.SITE={lat,lon};
-LR.job('identity',()=>LR.identify(lat,lon));
-LR.job('dem',async()=>({...(await LR.loadDEM(lat,lon,1500)), terrain:LR.terrain()}));
-LR.job('h40',()=>LR.horizon(lat,lon,40,11)); LR.job('h80',()=>LR.horizon(lat,lon,80,10));  // merge: max angle per azimuth
-LR.job('jshis',()=>LR.jshis(lat,lon));
-LR.job('climate',()=>LR.climate(lat,lon,1995,2024));   // run climate_tokyo afterwards, not at the same moment (rate limit)
-LR.job('services',()=>LR.services(lat,lon,15000)); LR.job('linear',()=>LR.linear(lat,lon,3000));
-LR.job('hz16',()=>LR.sampleMany({...disaportal layers...},lat,lon,{z:16,radius_m:1500}));
-LR.job('hz14',()=>LR.sampleMany({...},lat,lon,{z:14,radius_m:5000,radii:[1000,2000,5000]}));
+```sh
+mkdir -p RUN/data RUN/img RUN/pages
 ```
-Notes learned from the first run:
-- Disaportal layer ids and the NIED landslide map (`https://www.j-shis.bosai.go.jp/map/xyz/landslide/{z}/{x}/{y}.png`, max z15) are listed in the XML. A 404 tile means no designated area. `tiles_timeout > 0` means unknown, so rerun; never report that as "no hazard".
-- J-SHIS accepts **one `attr` per request**, so `LR.jshis` loops over the attributes. Use the newest version that answers (Y2024 at last run).
-- GSI GeoJSON layers only exist at their native zoom: `active_volcanoes` z2, `active_fault` (HERP major zones) z2, `disaster_lore_all` z7, `experimental_landformclassification1` z10 (regional codes). Use `https://cyberjapandata.gsi.go.jp/xyz/<id>/{z}/{x}/{y}.geojson` with `LR.geojsonTiles`, `LR.pip` and `LR.nearestOnGeom`. The 都市圏活断層図 raster (`afm`) is a filled base map; don't sample it for distances.
-- GSI's `seamlessphoto` is a patchwork, so the tile over the site may be decades old. Check the old eras (`ort_USA10`, `ort_old10`, `gazo1`–`gazo4`) and use Esri World Imagery for the current view.
-- GSJ seamless geology (`gbank.gsj.jp/seamless/v2/api/1.2/legend.json?point=lat,lon`) can be down for maintenance. If so, record that and use the literature.
-- Overpass: the large `services` query can take 60+ s, so retry once on its own if it aborts.
 
-## 4. Maps
-Set the viewport with `resize_window` to 1200×900. For each map:
-1. `await LR.render({lat,lon,z,grid:2,part:[i,j],layers:[...],title:'English · 日本語',subtitle,rings,legend,attribution})`, or `LR.renderDEM({radius_m:700,contour:2,grid:2,part})` for shaded relief from the loaded DEM.
-2. Take a **throwaway screenshot at scale 0.1, wait 1 s, then take the real screenshot at scale 1.** Without this the capture can lag one render behind. Check the pink site marker sits in the expected corner (part [0,0] = bottom-right corner, [1,0] = bottom-left, [0,1] = top-right, [1,1] = top-left).
-3. `py/grab.sh RUN OUTNAME 2 <id00> <id10> <id01> <id11>`, using the random suffixes of the saved screenshot files. This gives 1600×1200 images.
-- Use grid 2 for key maps (cover aerial z17, Esri z17, DEM relief, hazard composite at z14). Use grid 1 for the rest: historical eras at z16, faults/volcanoes at z9 with `LR.drawFeatures` lines/triangles, services at z13 with markers, NASA Black Marble at z9 (`maxz:8`), regional at z8, hummock/relief at z14.
-- Reset the viewport (`preset:'desktop'`) when finished.
-- reinfolib and eMAFF 農地ナビ need a foreground tab. If you can't get one, list them as follow-ups.
+Write `RUN/inputs.json`:
 
-## 5. Analysis
-- `python3 py/sun.py RUN` (needs `data/horizon.json`), `py/geo.py RUN` (needs `data/volcanoes.json` for the volcano table), `py/charts.py RUN all`.
-- Web research (WebSearch/WebFetch) for: nearest JMA AMeDAS normals (cross-check ERA5; ERA5 over-estimates rain and sunshine but its temperatures and frost-day counts are good), official land-price points and whether they are inside a 都市計画区域, the prefecture and city groundwater rules, water and sewer, landscape plan, natural-park boundary, population, bears. Cite every source.
-- Write `pages/<id>.json` for every XML page (an id-keyed Python script that reads `data/*.json` keeps the numbers exact). `answers` follow the XML question order. Ratings follow the XML rubric. Anything public data can't settle goes in `flags`, with the office to ask.
-- Write `summary.json` last: verdict, strengths, risks. The overall score is the mean of the integer ratings unless set.
-- Language: English prose. For every Japanese term on a page, add a glossary row (ja, reading, en) in simple, plain Japanese.
+```json
+{"lat": 35.6586, "lon": 139.7454, "label": "Short name", "purpose": "second home",
+ "tz_hours": 9, "sun_year": 2027,
+ "reference_points": [{"name": "Nearest station", "lat": 35.655, "lon": 139.757}]}
+```
 
-## 6. Build and check
-`python3 py/build_report.py RUN` → `report.html` and `report.pdf` (large PNGs are converted to JPEG automatically). Render pages with `pdftoppm -r 45` into a contact sheet and look at it: missing images, empty answers, overflowing tables. Then check two or three pages at higher resolution. Send the PDF with SendUserFile and give the headline verdict plus the top risks in the reply.
+`reference_points` is optional. Take its coordinates from a data source, never
+from memory.
 
-## Guardrails
-- Don't invent coordinates or facts. Take them from tool results, cite them, or mark them unknown.
-- Hazard maps show designated zones only. Say so, and pair them with local history (disaster monuments, past events).
-- This is not a legal or engineering opinion. The checklist page lists what to confirm with the municipality, a licensed agent (宅建士) and a surveyor.
+If you were given an address, run `LR.geocode('山梨県…')` in the page (step 2).
+It is exact only to the district. When the lot itself matters, show the
+candidates and ask for a map pin. Confirm any point with `LR.identify`.
+
+## 2. Load the toolkit in the browser
+
+`scripts/lr.js` runs in a page on `https://maps.gsi.go.jp/`, because the
+Japanese map and hazard servers answer that origin. Use a 1200×900 viewport.
+
+**In omp**, in JavaScript eval cells (the first line is a cell of its own):
+
+```js
+%load "SKILL/scripts/collect.omp.js"
+```
+```js
+const land = await landReport({ skill: "SKILL", run: "RUN" });
+await land.data("identity", "LR.identify(lat, lon)");           // RUN/data/identity.json
+await land.map("loc_z14", "LR.render({ lat, lon, z: 14, layers: [{ url: 'https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png' }], title: 'District · 周辺', attribution: 'GSI 地理院地図', ...frame })");
+```
+
+Give long cells a long timeout. Call `land.close()` at the end.
+
+**With any other browser tool**, evaluate the whole of `scripts/lr.js` in the
+page, then do by hand what the driver does:
+
+- **Data:** start `LR.job('terrain', async () => …)`, poll
+  `LR.jobs.terrain.done`, and save `LR.jobs.terrain.r` as
+  `RUN/data/terrain.json`. Check `LR.jobs.terrain.err` first.
+- **Maps:** call the render function once per part, with `grid: 2` and `part`
+  set to `[0,0]`, `[1,0]`, `[0,1]`, `[1,1]`. After each call save
+  `document.querySelector('canvas').toDataURL('image/png')`. If the browser
+  refuses because a server sends no CORS header, take a screenshot instead.
+  Join the parts in that order:
+  `uv run SKILL/scripts/stitch.py RUN/img/NAME.png 2 PART PART PART PART`.
+
+Rendering a map replaces the page body, but `LR` and its data stay. Navigating
+the tab loses them, so open other sites in other tabs.
+
+## 3. Collect the data
+
+File names matter: the scripts read the ones marked *.
+
+| File                          | Expression                                                                                                                                                                                                                |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identity`                    | `LR.identify(lat, lon)`                                                                                                                                                                                                   |
+| `terrain` *                   | `LR.loadDEM(lat, lon, 1500).then(() => LR.terrain())`                                                                                                                                                                     |
+| `horizon` *                   | `Promise.all([LR.horizon(lat, lon, 40, 11), LR.horizon(lat, lon, 80, 10)]).then(([near, far]) => ({ ...near, radius_km: 80, horizon: near.horizon.map((h, i) => far.horizon[i][1] > h[1] ? far.horizon[i] : h) }))`       |
+| `skyline` *                   | `LR.peaks(lat, lon).then(p => LR.skyline(lat, lon, { eye: p.eye, peaks: p.peaks }))`                                                                                                                                      |
+| `jshis`                       | `LR.jshis(lat, lon)`                                                                                                                                                                                                      |
+| `sediment`                    | `LR.sampleMany({ ...LR.HAZARDS.sediment, ...LR.HAZARDS.landslide_scars }, lat, lon, { z: 16, radius_m: 1500 })`                                                                                                           |
+| `flood`                       | `LR.sampleMany(LR.HAZARDS.flood, lat, lon, { z: 16, radius_m: 1500 })`                                                                                                                                                    |
+| `volcanoes` *                 | `LR.geojsonTiles('https://maps.gsi.go.jp/xyz/active_volcanoes/{z}/{x}/{y}.geojson', lat, lon, 2, 1).then(f => f.map(v => ({ name: v.properties.name, lat: v.geometry.coordinates[1], lon: v.geometry.coordinates[0] })))` |
+| `geology`                     | `LR.gsjGeology(lat, lon)`                                                                                                                                                                                                 |
+| `services`, `linear`          | `LR.services(lat, lon, 15000)`, `LR.linear(lat, lon, 5000)`                                                                                                                                                               |
+| `facilities`, `crowd`         | `LR.facilities(lat, lon, 30000)`, `LR.crowd(lat, lon, 100000)`                                                                                                                                                            |
+| `routes`, `culture`           | `LR.routes(lat, lon)`, `LR.culture(lat, lon, 3000)`                                                                                                                                                                       |
+| `evacuation`, `buildings`     | `LR.evacSites(lat, lon)`, `LR.buildingsFGD(lat, lon, 500)`                                                                                                                                                                |
+| `neighbours`, `noise_sources` | `LR.neighbours(lat, lon)`, `LR.noiseSources(lat, lon)`                                                                                                                                                                    |
+| `air`                         | `LR.airQuality(lat, lon)`                                                                                                                                                                                                 |
+| `climate` *                   | `LR.climate(lat, lon, 1995, 2024)`                                                                                                                                                                                        |
+| `climate_tokyo` *             | `LR.climate(35.6812, 139.7671, 1995, 2024)`                                                                                                                                                                               |
+| `extras` *                    | `LR.dailyExtras(lat, lon, 1995, 2024)`                                                                                                                                                                                    |
+| `future_climate` *            | `LR.futureClimate(lat, lon)`                                                                                                                                                                                              |
+
+- Run `terrain` first: `horizon` and `skyline` take the eye height from it.
+- Run the last four one after another. They share Open-Meteo's free rate
+  limit, and `future_climate` waits a minute between its two requests.
+- Overpass servers are often busy. If one of the OpenStreetMap jobs fails, run
+  it again by itself. `LR.overpassPing()` shows which servers answer.
+- For hazard zones not found within 1.5 km, sample again with
+  `{ z: 14, radius_m: 5000, radii: [1000, 2000, 5000] }`.
+
+### Reading the results
+
+- **Hazard layers:** an empty tile means no designated zone.
+  `tiles_timeout` above 0 means the answer is unknown: run it again, and never
+  report it as "no hazard".
+- **GSI GeoJSON layers** exist only at one zoom each: `active_volcanoes` and
+  `active_fault` z2, `disaster_lore_all` z7,
+  `experimental_landformclassification1` z10. Use `LR.geojsonTiles`, `LR.pip`
+  and `LR.nearestOnGeom`. Do not measure fault distance from the `afm` raster:
+  it is a filled base map.
+- **GSI's `seamlessphoto`** is a patchwork, and the tile over the site can be
+  decades old. Use Esri World Imagery for the current view.
+- **ERA5 climate** overstates rain and sunshine; its temperatures and
+  frost-day counts are good. Check against the nearest JMA station's normals.
+- **The GSJ geology service** is sometimes down. Say so and use literature.
+
+## 4. Draw the maps
+
+The XML lists the maps for each page. Use `grid: 2` for the key ones (aerial
+views, relief, hazards) and `grid: 1` for the rest.
+
+- `LR.render` draws tile layers; `LR.renderDEM` draws relief and contours from
+  the loaded elevation model. Both take `title` (English · 日本語), `subtitle`,
+  `rings`, `legend` and `attribution`. Always give the attribution.
+- To add vectors, chain
+  `.then(r => (LR.drawFeatures([{ type: 'point', coords: [lon, lat], label }]), r))`.
+- Hazard composite: a pale base map plus
+  `...Object.values(LR.HAZARDS.sediment).map(url => ({ url, opacity: 0.7, maxz: 17 }))`.
+- Old maps and scanned sheets (`LR.prewar`, `LR.sheetCrop`, `LR.edoView`) are
+  described on the XML's history page. Scanned sheets must be read from a tab
+  on the site that hosts them.
+- Look at every image: the pink marker sits in the centre and no tiles are
+  missing.
+
+## 5. Compute and chart
+
+```sh
+uv run SKILL/scripts/sun.py RUN
+uv run SKILL/scripts/geo.py RUN
+uv run SKILL/scripts/views.py RUN
+uv run SKILL/scripts/charts.py RUN all
+uv run SKILL/scripts/outlook_charts.py RUN all
+uv run SKILL/scripts/noise.py RUN AADT HEAVY_SHARE DISTANCE_M
+```
+
+`noise.py` needs the road's daily traffic and heavy-vehicle share from the
+road census. `outlook_charts.py` also charts land prices and public sentiment
+once you have written `data/value.json` and `data/sns.json`; its docstring
+defines both files. `geo.py` measures the distance to nuclear plants from a
+built-in list, so check each plant's current status in the news.
+
+## 6. Research the rest
+
+Use web search for what each page's `websearch` sources ask: zoning and
+building rules, groundwater and sewage, land prices, population, municipal
+finances, wildlife, local news. Prefer the municipality, the prefecture and
+ministries. Cite every source.
+
+`scripts/sns.js` counts public posts by theme and tone. Evaluate it in a page
+on `https://search.yahoo.co.jp/realtime/`. Check the site's robots.txt and
+terms first, and skip the page if they do not allow it. Report totals and
+themes only; never quote, name or link a person.
+
+If a site shows a CAPTCHA or needs a login, do not work around it. List it as a
+follow-up.
+
+## 7. Write the pages
+
+Write `RUN/pages/<id>.json` for each page in the XML. The docstring of
+`scripts/build_report.py` defines the format.
+
+- `answers` follow the order of the XML's questions. Ratings follow its rubric.
+- Copy numbers from `data/*.json` with a script, so they stay exact.
+- What public data cannot settle is `unknown`, and goes in `flags` with the
+  office to ask.
+- Write in English. Give every Japanese term on the page a glossary row.
+- Write `summary.json` last: verdict, strengths, risks. The overall score is
+  the mean of the ratings unless you set it.
+
+## 8. Build and check
+
+```sh
+uv run SKILL/scripts/build_report.py RUN      # report.html and report.pdf
+uv run SKILL/scripts/pdf_pages.py RUN         # RUN/review: pages and contact sheets
+```
+
+Look at the contact sheets, then at any doubtful page, for missing images,
+unanswered questions and tables that overflow. Fix and build again. Then give
+the owner the path of `report.pdf`, the verdict and the main risks.
+
+## Rules
+
+- Never invent a coordinate or a fact. Take it from a result, cite it, or mark
+  it unknown.
+- Hazard maps show designated zones only. Say so, and set them beside local
+  history: disaster monuments and past events.
+- The report is not a legal or engineering opinion. Its checklist page names
+  what to confirm with the municipality, a licensed agent (宅建士) and a
+  surveyor.
+- The site's location can be private. Keep run folders out of public
+  repositories.

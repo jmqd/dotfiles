@@ -1,0 +1,751 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Land Due-Diligence Report — page specification
+  ================================================
+  One <page> = one section of the PDF. Each page lists the questions it must answer, the sources it reads,
+  the exact steps to collect evidence, the outputs it must produce, how to interpret them, and a rating rubric.
+
+  Runner contract (see SKILL.md):
+    * Inputs: lat/lon (WGS84) OR an address (geocoded with GSI AddressSearch, confirmed by reverse geocoding).
+    * Browser work happens in a browser page on https://maps.gsi.go.jp with scripts/lr.js loaded (window.LR).
+      That origin can read GSI, disaportal, J-SHIS, Open-Meteo, Nominatim and Overpass with CORS.
+    * Every map image = LR.render(...) or LR.renderDEM(...) at viewport 1200x900, grid=2 (four parts) → scripts/stitch.py.
+      Use grid=1 for minor maps. Third-party web pages are captured with plain screenshots.
+    * Every page writes runs/<slug>/pages/<id>.json  (schema: scripts/build_report.py docstring), then
+      scripts/build_report.py merges this XML + page JSON + images → report.html → report.pdf.
+    * Ratings: 1 (serious problem) … 5 (excellent); "n/a" when not applicable; "unknown" when evidence is missing.
+      Never guess a rating: unknown is an acceptable answer and goes on the follow-up list.
+    * Language: English body text. Every Japanese term shown on a map/table gets a glossary row (ja, reading, en).
+      Keep the Japanese plain.
+-->
+<landReport version="1.6.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+
+  <meta>
+    <title en="Land Due-Diligence Report" ja="土地調査レポート"/>
+    <inputs>
+      <input name="lat" type="float" required="one-of:coord|address"/>
+      <input name="lon" type="float" required="one-of:coord|address"/>
+      <input name="address" type="string" required="one-of:coord|address" note="Japanese address; geocode with GSI AddressSearch (district-level precision only — ask for a pin if lot-level matters)"/>
+      <input name="label" type="string" required="false" note="short name for the run folder and cover"/>
+      <input name="purpose" type="string" required="false" default="residential / second home / resilience retreat"/>
+      <input name="lot_polygon" type="geojson" required="false" note="if the parcel outline is known, draw it on every map instead of the point marker"/>
+    </inputs>
+    <ratingScale>
+      <level v="5">Excellent — no concerns found</level>
+      <level v="4">Good — minor, manageable issues</level>
+      <level v="3">Fair — real issues that cost money/time; verify before buying</level>
+      <level v="2">Poor — significant risk or constraint</level>
+      <level v="1">Serious — likely deal-breaker for the stated purpose</level>
+    </ratingScale>
+    <runLayout>
+      runs/&lt;slug&gt;/inputs.json · data/*.json · img/*.png · pages/&lt;id&gt;.json · report.html · report.pdf
+    </runLayout>
+  </meta>
+
+  <!-- ===================================================================================== -->
+  <page id="cover" order="0" category="front">
+    <title en="Cover" ja="表紙"/>
+    <steps>
+      <step tool="js">LR.identify(lat, lon) → data/identity.json</step>
+      <step tool="js">LR.render overview: z=9, layers=[pale], marker, title=label → img/cover_overview.png (grid=1)</step>
+      <step tool="js">LR.render aerial: z=17, layers=[seamlessphoto], rings=[50,100] → img/cover_aerial.png (grid=2)</step>
+    </steps>
+    <outputs><field>label, address (ja + romaji), coordinates (decimal + DMS), elevation, date generated, overall score</field></outputs>
+  </page>
+
+  <page id="summary" order="1" category="front">
+    <title en="Executive summary &amp; scorecard" ja="概要と評価"/>
+    <purpose>Written LAST. One-paragraph verdict, a scorecard of every rated page, the 5 biggest risks, the 5 biggest strengths, and the follow-up list (everything rated "unknown" or flagged "verify").</purpose>
+    <questions>
+      <q>Is this land suitable for the stated purpose?</q>
+      <q>What are the deal-breakers (if any)?</q>
+      <q>What must be verified in person / with the city / with the seller before signing?</q>
+    </questions>
+    <steps><step tool="synthesis">Collect rating + one-line finding from every page JSON; write verdict; build scorecard table.</step></steps>
+  </page>
+
+  <!-- ===================================================================================== -->
+  <page id="location" order="2" category="identity">
+    <title en="Location &amp; identity" ja="所在地・基本情報"/>
+    <questions>
+      <q>What is the official address (prefecture, municipality, 大字/字)?</q>
+      <q>What are the municipality code, JIS mesh codes and coordinates in all common formats?</q>
+      <q>Where is it relative to the nearest towns, stations, and Tokyo?</q>
+    </questions>
+    <sources>
+      <source id="gsi-revgeo" org="GSI 国土地理院" url="https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress?lat={lat}&amp;lon={lon}" access="browser-js"/>
+      <source id="gsi-geocode" org="GSI" url="https://msearch.gsi.go.jp/address-search/AddressSearch?q={address}" access="browser-js"/>
+      <source id="gsi-elev" org="GSI" url="https://cyberjapandata2.gsi.go.jp/general/dem/scripts/getelevation.php?lon={lon}&amp;lat={lat}&amp;outtype=JSON" access="browser-js"/>
+      <source id="nominatim" org="OpenStreetMap" url="https://nominatim.openstreetmap.org/reverse?format=json&amp;lat={lat}&amp;lon={lon}" access="browser-js"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.identify(lat, lon)</step>
+      <step tool="js">LR.render z=11 [std] + z=14 [std] (grid=1 each) — regional and district context maps.</step>
+      <step tool="py">scripts/geo.py distances to reference points (Tokyo Station, prefectural capital, nearest Shinkansen/express station).</step>
+    </steps>
+    <outputs><image id="loc_z11"/><image id="loc_z14"/><table>identity facts</table></outputs>
+    <glossary><term ja="大字" reading="おおあざ" en="large district (address unit)"/><term ja="字" reading="あざ" en="small district"/><term ja="地番" reading="ちばん" en="lot number (registry), differs from street address 住居表示"/></glossary>
+  </page>
+
+  <page id="aerial" order="3" category="land">
+    <title en="Aerial imagery (current)" ja="空中写真（最新）"/>
+    <questions>
+      <q>What is physically on and around the site (forest, field, buildings, roads)?</q>
+      <q>How recent is the official photo? Is there a newer commercial image?</q>
+    </questions>
+    <sources>
+      <source id="gsi-seamless" url="https://maps.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg" note="mosaic; the date varies by patch — check 撮影期間 (seamlessphoto_spec geojson) at the point"/>
+      <source id="gsi-nendo" url="https://maps.gsi.go.jp/xyz/nendophoto{YYYY}/{z}/{x}/{y}.png" note="yearly photos 2007– (coverage varies; z14–18)"/>
+      <source id="esri" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" note="Esri World Imagery, often newer"/>
+    </sources>
+    <steps>
+      <step tool="js">fetch seamlessphoto_spec geojson tile (z14) at the point → photo date</step>
+      <step tool="js">LR.render z=17 GSI seamless, rings [50,100] (grid=2)</step>
+      <step tool="js">LR.render z=17 Esri (grid=2)</step>
+      <step tool="js">probe nendophoto2026→2007, render the newest year that has a tile at the point (grid=1)</step>
+    </steps>
+    <analysis>Describe land cover, structures, access roads, clearings, cut slopes, ponds. Note when imagery is older than ~5 years.</analysis>
+  </page>
+
+  <page id="history" order="4" category="land">
+    <title en="Historical maps &amp; imagery (Edo 1838 → today)" ja="古地図・戦前の地形図・過去の空中写真"/>
+    <questions>
+      <q>What was this land used for in the past (paddy, forest, quarry, landfill, building)?</q>
+      <q>Has the ground been cut, filled or reshaped (risk of 盛土 fill)?</q>
+      <q>What do the prewar topographic maps (1890s–1945) show at the site and around it: land use, hamlets, ponds, roads, rail?</q>
+      <q>Which Edo-period village (村) was the site in, and what does the 1838 provincial map show around it (rice yield 石高, roads, rivers, shrines)?</q>
+      <q>What does the U.S. Army Map Service sheet (1944–46) show: settlement names in romaji, roads, rail, land cover?</q>
+    </questions>
+    <sources>
+      <source url="https://maps.gsi.go.jp/xyz/ort_USA10/{z}/{x}/{y}.png" label="1945–1950 (US Army)"/>
+      <source url="https://maps.gsi.go.jp/xyz/ort_old10/{z}/{x}/{y}.png" label="1961–1969"/>
+      <source url="https://maps.gsi.go.jp/xyz/gazo1/{z}/{x}/{y}.jpg" label="1974–1978"/>
+      <source url="https://maps.gsi.go.jp/xyz/gazo2/{z}/{x}/{y}.jpg" label="1979–1983"/>
+      <source url="https://maps.gsi.go.jp/xyz/gazo4/{z}/{x}/{y}.jpg" label="1987–1990"/>
+      <source url="https://ktgis.net/kjmapw/kjtilemap/{dataset}/{era}/{z}/{x}/{-y}.png" label="今昔マップ on the web (谷謙二): GSI 旧版地形図 1:50,000 / 1:25,000 from the 1890s, max z15, TMS rows" access="browser-tiles"/>
+      <source url="https://www.digital.archives.go.jp/pickup/41/44" label="天保国絵図 (1838), 国立公文書館デジタルアーカイブ — one map per province, IIIF (level 1, max 3000 px per request, regionByPct); 元禄国絵図 (1702) at /pickup/41/42" access="browser-iiif"/>
+      <source url="https://maps.lib.utexas.edu/maps/ams/" label="U.S. Army Map Service series L774, Japan 1:50,000 (1944–46), UT Austin PCL scans (public domain); sheet bounds = Japanese 1:50k sheet, Tokyo datum" access="browser-image"/>
+      <source url="https://www.gsi.go.jp/MAP/HISTORY/koufu.html" label="GSI 旧版地図の謄抄本 — full-resolution copies of old sheets (¥530–2,550 per sheet, online/post/counter)" access="manual"/>
+    </sources>
+    <steps>
+      <step tool="js">For each aerial era: LR.render z=16 (grid=1) titled with the era; skip eras with no tiles.</step>
+      <step tool="js">Prewar maps: hits = await LR.prewar(lat, lon) (probes 今昔マップ datasets × eras at the site tile). Look up each era's years in the 今昔マップ legend. For every era before 1946: LR.render {z:15, grid:1, layers:[{url: hit.url, maxz:15}], rings:[250,1000]} → img/prewar_&lt;era&gt;.png; plus the oldest era at z13 with rings [1000,3000] → img/prewar_wide.png. Caption with dataset, era years and "今昔マップ on the web (谷謙二) / 旧版地形図".</step>
+      <step tool="js">Edo map (semi-automatic): find the province's 天保国絵図 on the 国立公文書館 pickup page (LR.EDO has known ids; the IIIF base is in the image's manifest.json). Open www.digital.archives.go.jp in the working tab, then LR.edoInfo(iiif) for the size. The map is NOT to scale: get the Edo village name for the site first (旧村名 from the municipality history, 角川日本地名大辞典, or the oldest 今昔 sheet), then search visually: LR.edoView(iiif, x, y, w, h, {grid:true}) over the area between known neighbours (rivers, the castle town, mountains), zooming in until the village oval can be read. Final: LR.edoView(..., {mark:[x,y], title:'Edo-period provincial map, 1838 · 天保国絵図 &lt;国&gt;', subtitle, attribution:'天保国絵図 &lt;国&gt; (1838) · 国立公文書館デジタルアーカイブ (IIIF)'}) → img/edo_tenpo.png. If the village cannot be found, say so; never guess the mark.</step>
+      <step tool="js">AMS map: b = LR.sheet50k(lat, lon) gives the Tokyo-datum sheet bounds. Find the sheet on the UT region index (maps.lib.utexas.edu/maps/ams/&lt;region&gt;/, index_map.jpg; corner labels read e.g. 138°15′10.4″ — the +10.4″ is the old Tokyo meridian, use b as is). In a tab on maps.lib.utexas.edu: img = await LR.loadSheet(url); LR.sheetOverview(img) → screenshot, guess the 4 neatline corners; LR.cornerView(img, guesses) → screenshot, read exact corner pixels [TL,TR,BL,BR]. LR.sheetCrop({img, corners, bounds:b, lat, lon, radius_m:2500, rings:[1000], title:'US Army Map Service 1:50,000 (&lt;year&gt;) · 米軍AMS地形図', subtitle:'Series L774, sheet &lt;no&gt; "&lt;name&gt;"', attribution:'AMS L774 · UT Austin PCL Map Collection (public domain)'}); then await LR.osmCheck() and confirm today's roads/rail line up (re-render without it) → img/ams.png.</step>
+      <step tool="synthesis">Compare the prewar maps with today: was the site forest, paddy (田), dry field (畑), mulberry (桑畑), wasteland (荒地), river bed, pond or settlement? Read hamlet and pond names (old sheets write right to left), roads and rail. Flag former water, paddy or river channels at the site as fill/liquefaction risk. From the Edo map give the village name, its 石高 and the old roads; from the AMS sheet the romaji place names and what lay within 1 km in 1946.</step>
+    </steps>
+  </page>
+
+  <page id="topography" order="5" category="land">
+    <title en="Topography &amp; elevation" ja="地形・標高"/>
+    <questions>
+      <q>Exact elevation, slope and aspect at the point?</q>
+      <q>How high is the site above the surrounding ground in each direction (relief)?</q>
+      <q>Nearby summits, hollows, water bodies within 1 km?</q>
+    </questions>
+    <sources>
+      <source id="dem5a" url="https://cyberjapandata.gsi.go.jp/xyz/dem5a/{z}/{x}/{y}.txt" note="5 m laser DEM (z15); fallback dem5b (photogrammetry), dem (10 m, z≤14)"/>
+      <source url="https://maps.gsi.go.jp/xyz/relief/{z}/{x}/{y}.png" label="色別標高図"/>
+      <source url="https://maps.gsi.go.jp/xyz/hillshademap/{z}/{x}/{y}.png" label="陰影起伏図"/>
+      <source url="https://maps.gsi.go.jp/xyz/slopemap/{z}/{x}/{y}.png" label="傾斜量図"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.loadDEM(lat, lon, 1500) then LR.terrain() → data/terrain.json</step>
+      <step tool="js">LR.renderDEM radius 600 m contour 2 m (grid=2) → img/topo_dem.png</step>
+      <step tool="js">LR.render z=15 relief(0.65)+hillshade(multiply) (grid=2) → img/topo_relief.png</step>
+      <step tool="js">LR.render z=16 slopemap (grid=1) → img/topo_slope.png</step>
+      <step tool="py">scripts/charts.py profiles → img/topo_profiles.png</step>
+    </steps>
+    <analysis>Report elevation, slope %, aspect (south = good sun), drop to flat ground per direction, percentile of the point within 500 m/1 km (high = drains well, exposed to wind), nearby water.</analysis>
+    <rating>5: gentle (&lt;10%) south/east aspect, raised above surroundings, no hollow; 3: steep (&gt;20%) or north-facing; 1: in a closed hollow / valley floor.</rating>
+  </page>
+
+  <page id="landform" order="6" category="land">
+    <title en="Landform &amp; land condition" ja="地形分類・土地条件"/>
+    <questions>
+      <q>What landform type is the site on (terrace, fan, valley floor, hill, artificial fill)?</q>
+      <q>Is it on reclaimed/filled land or a former river channel?</q>
+    </questions>
+    <sources>
+      <source url="https://maps.gsi.go.jp/xyz/experimental_landformclassification1/{z}/{x}/{y}.geojson" label="地形分類（自然地形） vector, z14–16" access="browser-js point query"/>
+      <source url="https://maps.gsi.go.jp/xyz/experimental_landformclassification2/{z}/{x}/{y}.geojson" label="地形分類（人工地形）"/>
+      <source url="https://maps.gsi.go.jp/xyz/lcm25k_2012/{z}/{x}/{y}.png" label="土地条件図 (urban areas only)"/>
+      <source url="https://maps.gsi.go.jp/xyz/lcmfc2/{z}/{x}/{y}.png" label="治水地形分類図 (major river basins only)"/>
+      <source url="https://maps.gsi.go.jp/xyz/landform1_mono/{z}/{x}/{y}.png" label="自然地形（白黒）raster"/>
+      <source url="https://nlftp.mlit.go.jp/kokjo/inspect/landclassification/land/5-1/prefecture{pref2}.html" label="5万分の1都道府県土地分類基本調査 (MLIT): 地形分類図 L, 表層地質図 G, 土壌図 S, 土地利用現況図 U as scanned JPG per sheet (F3/data/{L,G,S,U}/{code}{kind}.jpg) + 簿冊 PDF (F3/data/pdf/{code}t.pdf)" access="browser-image"/>
+    </sources>
+    <steps>
+      <step tool="js">Load the z14 geojson tile containing the point; point-in-polygon → class name + 説明 (code properties); list classes within 1 km.</step>
+      <step tool="js">LR.render z=15 std + landform rasters where available (grid=1).</step>
+      <step tool="js">土地分類基本調査: open LR.LC.index(prefCode) in the working tab and find the sheet whose name matches the 1:50k sheet (or neighbours) covering the site; code = 2-digit pref + 2-digit sheet. Load all kinds: img = await LR.loadSheet(LR.LC.img(code, 'L')) etc. Sheets can be composites of several 1:50k sheets trimmed to the prefecture: read the corner labels (they are printed at the frame corners, e.g. 138°45′ 36°0′) with LR.cornerView; where a corner label is missing, infer the bound from the pixel scale (the scans are isotropic: px per minute of longitude = px per minute of latitude × cos(lat) × 1.0034). Corners differ per kind (L/G/S/U), so read each. LR.sheetCrop({... radius_m:2500, rings:[1000], attribution:'土地分類基本調査 &lt;sheet&gt; (&lt;pref&gt;, &lt;year&gt;) · 国土交通省 国土政策局'}), LR.osmCheck() once per kind, then re-render → img/lc_landform.png (and lc_geology, lc_soils for the geology page). Read the unit at the marker from the sheet legend (view the legend box at full resolution) and cite the 簿冊 PDF.</step>
+    </steps>
+    <glossary><term ja="扇状地" reading="せんじょうち" en="alluvial fan"/><term ja="段丘" reading="だんきゅう" en="terrace"/><term ja="谷底低地" reading="こくていていち" en="valley-floor lowland"/><term ja="盛土地" reading="もりどち" en="artificial fill"/><term ja="山麓堆積地形" reading="さんろくたいせきちけい" en="foothill deposit"/></glossary>
+  </page>
+
+  <page id="geology" order="7" category="land">
+    <title en="Geology" ja="地質"/>
+    <questions>
+      <q>What rock/sediment is under the site, how old, how formed?</q>
+      <q>What does that imply for foundations, drilling and groundwater?</q>
+    </questions>
+    <sources>
+      <source url="https://gbank.gsj.jp/seamless/v2/api/1.2/legend.json?point={lat},{lon}" org="GSJ/AIST 20万分の1日本シームレス地質図" access="browser-js"/>
+      <source url="https://gbank.gsj.jp/seamless/v2/api/1.2/tiles/{z}/{y}/{x}.png" note="y before x"/>
+      <source url="https://gbank.gsj.jp/geonavi/" label="地質図Navi (screenshot)"/>
+      <source access="websearch" query="{municipality} 地質 / {landform} 論文 / 地盤 ボーリング"/>
+      <source url="https://www.kunijiban.pwri.go.jp/" label="国土地盤情報検索サイト KuniJiban — public borehole logs (screenshot)"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.gsjGeology(lat, lon); if service down, record "unavailable" and use literature.</step>
+      <step tool="js">LR.render z=12 GSJ tiles (grid=1) with legend text.</step>
+      <step tool="js">If the 土地分類基本調査 sheet exists (landform page), crop 表層地質図 G and 土壌図 S around the site the same way → img/lc_geology.png, img/lc_soils.png; name the units at the marker from each legend (soil series 統 and group, e.g. 褐色森林土 / 黒ボク土).</step>
+      <step tool="search">Literature search for local geology; quote key facts with sources.</step>
+    </steps>
+  </page>
+
+  <!-- ===================================================================================== -->
+  <page id="earthquake" order="8" category="hazard">
+    <title en="Earthquakes &amp; active faults" ja="地震・活断層"/>
+    <questions>
+      <q>Probability of strong shaking (JMA ≥5-upper / ≥6-lower / ≥6-upper) in 30 years?</q>
+      <q>Distance and direction to the nearest mapped active fault; which major fault zones?</q>
+      <q>Ground amplification / soft-ground indicators (AVS30)?</q>
+    </questions>
+    <sources>
+      <source url="https://www.j-shis.bosai.go.jp/map/api/pshm/Y2020/AVR/TTL_MTTL/meshinfo.geojson?position={lon},{lat}&amp;epsg=4326&amp;attr=T30_I45_PS,T30_I50_PS,T30_I55_PS,T30_I60_PS" org="NIED J-SHIS" access="browser-js"/>
+      <source url="https://www.j-shis.bosai.go.jp/map/api/sstrct/V3/meshinfo.geojson?position={lon},{lat}&amp;epsg=4326" label="subsurface structure (AVS30, ARV)"/>
+      <source url="https://maps.gsi.go.jp/xyz/afm/{z}/{x}/{y}.png" label="都市圏活断層図 (urban fault maps)"/>
+      <source url="https://maps.gsi.go.jp/xyz/active_fault/{z}/{x}/{y}.geojson" label="主要活断層帯 (HERP), z≤11 vector"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.jshis(lat, lon)</step>
+      <step tool="js">LR.sampleLayer(afm, z=13, radius 10 km) → nearest fault trace; fetch active_fault geojson z9–11 tiles → nearest fault zone name + distance.</step>
+      <step tool="js">LR.render z=12 pale + afm (grid=1) with rings [5 km, 10 km].</step>
+    </steps>
+    <analysis>T30_I55_PS = P(≥6-lower in 30 y). Japan context: &lt;3% low, 3–26% "high", &gt;26% "very high" (J-SHIS colour bands). AVS30 &lt;200 m/s = soft ground (amplifies shaking); &gt;400 m/s = firm.</analysis>
+    <rating>5: P(6-lower)&lt;6% and fault &gt;10 km; 3: 6–26% or fault 2–10 km; 1: fault &lt;300 m or P&gt;50%.</rating>
+    <glossary><term ja="震度6弱" reading="しんどろくじゃく" en="JMA intensity 6-lower"/><term ja="活断層" reading="かつだんそう" en="active fault"/><term ja="表層地盤増幅率" reading="ひょうそうじばんぞうふくりつ" en="surface ground amplification factor"/></glossary>
+  </page>
+
+  <page id="sediment" order="9" category="hazard">
+    <title en="Landslides &amp; debris flows" ja="土砂災害"/>
+    <questions>
+      <q>Is the site inside any 土砂災害警戒区域 / 特別警戒区域 (yellow / red zone)?</q>
+      <q>Nearest zones of each type, and mapped old landslide scars (地すべり地形)?</q>
+      <q>Large-scale fill (大規模盛土造成地)?</q>
+    </questions>
+    <sources>
+      <source url="https://disaportaldata.gsi.go.jp/raster/05_dosekiryukeikaikuiki/{z}/{x}/{y}.png" label="土石流 警戒区域"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/05_kyukeishakeikaikuiki/{z}/{x}/{y}.png" label="急傾斜地の崩壊 警戒区域"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/05_jisuberikeikaikuiki/{z}/{x}/{y}.png" label="地すべり 警戒区域"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/05_dosekiryukikenkeiryu/{z}/{x}/{y}.png" label="土石流危険渓流"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/05_kyukeisyachihoukaikikenkasyo/{z}/{x}/{y}.png" label="急傾斜地崩壊危険箇所"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/05_jisuberikikenkasyo/{z}/{x}/{y}.png" label="地すべり危険箇所"/>
+      <source url="https://www.j-shis.bosai.go.jp/map/xyz/landslide/{z}/{x}/{y}.png" label="地すべり地形分布図 (NIED), z≤15"/>
+      <source url="https://disaportal.gsi.go.jp/" label="重ねるハザードマップ (screenshot for visual confirmation)"/>
+      <source access="websearch" query="{prefecture} 土砂災害警戒区域 マップ / {municipality} 大規模盛土造成地"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.sampleMany(all layers above, z=16, radius 1500) → at_point, nearest, area within 100/500/1000 m. Repeat at z=14 radius 5 km for anything not found.</step>
+      <step tool="js">LR.render z=15 pale + all sediment layers (grid=2), legend with layer colours.</step>
+    </steps>
+    <analysis>Red zone (特別警戒区域) at the point = building restrictions (structural requirements, development permits) and lower value. Yellow zone = disclosure duty (重要事項説明). Empty tile (404) = no designated zone.</analysis>
+    <rating>5: nothing within 500 m; 4: nearest &gt;100 m; 2: inside yellow zone; 1: inside red zone.</rating>
+    <glossary><term ja="土砂災害警戒区域" reading="どしゃさいがいけいかいくいき" en="sediment-disaster warning zone (yellow)"/><term ja="土砂災害特別警戒区域" reading="〜とくべつけいかいくいき" en="special warning zone (red)"/><term ja="土石流" reading="どせきりゅう" en="debris flow"/><term ja="急傾斜地" reading="きゅうけいしゃち" en="steep slope"/><term ja="地すべり" reading="じすべり" en="landslide (slow, deep)"/></glossary>
+  </page>
+
+  <page id="flood" order="10" category="hazard">
+    <title en="Flooding, tsunami &amp; storm surge" ja="洪水・津波・高潮"/>
+    <questions>
+      <q>Inundation depth at the site for the maximum-assumed river flood (L2), and duration?</q>
+      <q>House-collapse flood zones, inland (内水) flooding, tsunami, storm surge?</q>
+      <q>Is there an irrigation pond (ため池) or dam upstream?</q>
+    </questions>
+    <sources>
+      <source url="https://disaportaldata.gsi.go.jp/raster/01_flood_l2_shinsuishin_data/{z}/{x}/{y}.png" label="洪水 想定最大規模 浸水深"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/01_flood_l1_shinsuishin_newlegend_data/{z}/{x}/{y}.png" label="洪水 計画規模"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/01_flood_l2_keizoku_data/{z}/{x}/{y}.png" label="浸水継続時間"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/01_flood_l2_kaokutoukai_hanran_data/{z}/{x}/{y}.png" label="家屋倒壊等氾濫想定区域（氾濫流）"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/01_flood_l2_kaokutoukai_kagan_data/{z}/{x}/{y}.png" label="家屋倒壊等氾濫想定区域（河岸侵食）"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/02_naisui_data/{z}/{x}/{y}.png" label="内水"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/03_hightide_l2_shinsuishin_data/{z}/{x}/{y}.png" label="高潮"/>
+      <source url="https://disaportaldata.gsi.go.jp/raster/04_tsunami_newlegend_data/{z}/{x}/{y}.png" label="津波"/>
+      <source access="websearch" query="{municipality} ため池 ハザードマップ / 防災重点農業用ため池"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.sampleMany(all, z=16, radius 1500). Map at_point RGB to the disaportal depth legend (0.5/3/5/10/20 m bands).</step>
+      <step tool="js">Ponds/dams upstream: use DEM mask (water pixels) + OSM water features; note elevation relative to site.</step>
+      <step tool="js">LR.render z=15 pale + flood layers (grid=1) only if anything within 1.5 km.</step>
+    </steps>
+    <rating>5: no flood layer within 500 m and site above nearby water; 3: &lt;0.5 m depth nearby; 1: &gt;3 m at the point or collapse zone.</rating>
+    <glossary><term ja="浸水深" reading="しんすいしん" en="inundation depth"/><term ja="想定最大規模" reading="そうていさいだいきぼ" en="maximum assumed scale (~1/1000 yr)"/><term ja="ため池" reading="ためいけ" en="irrigation pond"/></glossary>
+  </page>
+
+  <page id="volcano" order="11" category="hazard">
+    <title en="Volcanoes" ja="火山"/>
+    <questions>
+      <q>Distance/direction to every active volcano within 150 km; which are monitored 24/7?</q>
+      <q>Ash-fall exposure given prevailing westerlies (upwind vs downwind)?</q>
+      <q>Is the site inside any official volcanic hazard map area?</q>
+    </questions>
+    <sources>
+      <source url="https://maps.gsi.go.jp/xyz/active_volcanoes/{z}/{x}/{y}.geojson" org="JMA via GSI" label="活火山分布 (111 volcanoes)"/>
+      <source access="websearch" query="{volcano} 火山ハザードマップ 降灰 / 富士山 降灰 想定 {prefecture}"/>
+    </sources>
+    <steps>
+      <step tool="js">Fetch active_volcanoes geojson at z5 tiles around the site → distance + bearing to each volcano within 150 km.</step>
+      <step tool="py">scripts/geo.py volcano table; mark volcanoes WEST of the site (ash comes downwind on westerlies).</step>
+    </steps>
+    <rating>5: none &lt;50 km; 4: &gt;30 km and upwind; 3: 10–30 km or downwind of a frequent emitter; 1: inside a hazard-map flow zone.</rating>
+  </page>
+
+  <page id="industrial" order="13" category="hazard">
+    <title en="Nuclear plants &amp; industrial risk" ja="原子力発電所・産業施設"/>
+    <questions><q>Distance to every nuclear power plant within 300 km; within any 30 km UPZ?</q><q>Nearby hazardous facilities, landfills, military bases, airports (noise)?</q></questions>
+    <sources><source tool="py" label="scripts/geo.py built-in NPP coordinates"/><source access="overpass" query="landuse=landfill|military, aeroway=aerodrome within 20 km"/></sources>
+    <rating>5: no NPP &lt;100 km; 3: 30–100 km; 1: inside a 30 km UPZ.</rating>
+  </page>
+
+  <!-- ===================================================================================== -->
+  <page id="climate" order="14" category="living">
+    <title en="Climate (30-year)" ja="気候"/>
+    <questions>
+      <q>Monthly temperature, precipitation, snowfall, sunshine?</q>
+      <q>Extremes: record low/high, maximum gust, heaviest snow day?</q>
+      <q>How does it compare with central Tokyo?</q>
+    </questions>
+    <sources>
+      <source url="https://archive-api.open-meteo.com/v1/archive" org="Open-Meteo (ERA5 reanalysis)" access="browser-js" note="~9–25 km grid; elevation-corrected; good for patterns, not for exact local records"/>
+      <source access="websearch" query="nearest AMeDAS station {municipality} 平年値" note="JMA station normals for cross-check; give station name, elevation and distance"/>
+    </sources>
+    <steps>
+      <step tool="js">LR.climate(lat, lon, 1995, 2024) → data/climate.json; LR.climate(35.6812, 139.7671) for Tokyo comparison (optional).</step>
+      <step tool="py">scripts/charts.py climate → img/climate_monthly.png, img/climate_years.png</step>
+    </steps>
+  </page>
+
+  <page id="winter" order="15" category="living">
+    <title en="Winter, snow &amp; road ice" ja="冬・積雪・路面凍結"/>
+    <questions>
+      <q>Frost nights per month; days that stay below 0 °C all day?</q>
+      <q>How often are roads likely to be icy (wet day followed by a sub-zero night)?</q>
+      <q>Typical and worst snow years; is the access road shaded or steep?</q>
+    </questions>
+    <steps>
+      <step tool="py">From climate.json: frost_days, ice_days, wet_then_freeze_days by month; worst snow years.</step>
+      <step tool="synthesis">Combine with topography (road slope, aspect, forest cover from aerial) for access-road judgement.</step>
+    </steps>
+    <analysis>wet_then_freeze_days is a proxy for black-ice mornings. Shaded north-facing cuts keep ice for days after each storm.</analysis>
+  </page>
+
+  <page id="sun" order="18" category="living">
+    <title en="Sun, first &amp; last light, horizon" ja="日照・日の出・日の入り"/>
+    <questions>
+      <q>Sunrise/sunset and civil/nautical/astronomical twilight on the solstices and equinoxes?</q>
+      <q>When does direct sun actually reach the site, given the mountains around it (terrain horizon)?</q>
+      <q>How many hours of direct sun are lost to terrain in winter?</q>
+    </questions>
+    <sources><source url="https://cyberjapandata.gsi.go.jp/xyz/dem/{z}/{x}/{y}.txt" label="10 m DEM at z11 for a 40 km horizon"/></sources>
+    <steps>
+      <step tool="js">LR.horizon(lat, lon, 40) → data/horizon.json</step>
+      <step tool="py">scripts/sun.py → data/sun.json, img/sun_path.png (sun paths for 4 key dates over the horizon profile)</step>
+    </steps>
+    <rating>5: winter direct sun ≥ 7 h; 3: 4–7 h; 1: &lt; 3 h.</rating>
+  </page>
+
+  <page id="nightsky" order="20" category="living">
+    <title en="Night sky, noise &amp; nuisances" ja="夜空・騒音"/>
+    <questions><q>How dark is the night sky (light pollution)?</q><q>Distance to expressways, railways, power lines (noise, EMF, easements)?</q></questions>
+    <sources>
+      <source url="https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png" org="NASA Black Marble" note="max z8; overzoom"/>
+      <source url="https://www.lightpollutionmap.info/" label="Light pollution map (screenshot; Bortle estimate)"/>
+      <source access="overpass" label="LR.linear(lat, lon, 5000)"/>
+    </sources>
+    <steps><step tool="js">LR.render z=10 Black Marble overzoom (grid=1)</step><step tool="js">LR.linear(lat, lon, 5000)</step></steps>
+  </page>
+
+  <page id="water" order="22" category="living">
+    <title en="Water: groundwater, springs, supply, sewage" ja="水（地下水・上水道・下水）"/>
+    <questions>
+      <q>Is there public water (上水道 / 簡易水道) at the site, or is a private well needed?</q>
+      <q>Expected well depth and quality; any groundwater-extraction rules (地下水条例)?</q>
+      <q>Sewage: public sewer, community plant (農業集落排水), or private septic (合併浄化槽)?</q>
+    </questions>
+    <sources>
+      <source access="websearch" query="{municipality} 地下水 条例 井戸 届出 / {municipality} 給水区域 / {municipality} 下水道 区域 浄化槽 補助金"/>
+      <source label="DEM water mask + OSM springs (natural=spring) and wells"/>
+    </sources>
+    <steps><step tool="search">Find the municipal rules; quote them; record contact department.</step><step tool="js">Overpass natural=spring|water within 3 km.</step></steps>
+  </page>
+
+  <page id="zoning" order="23" category="legal">
+    <title en="Zoning &amp; land-use regulation" ja="法規制（都市計画・農地・森林・自然公園）"/>
+    <questions>
+      <q>都市計画区域 inside/outside? 市街化区域 / 市街化調整区域 / 非線引き? 用途地域 and 建ぺい率/容積率?</q>
+      <q>Is it 農地 (farmland)? Inside 農業振興地域 or 農用地区域 (needs 農地転用 permission, often impossible)?</q>
+      <q>Forest regulations (地域森林計画対象民有林 → 林地開発許可 over 1 ha, 伐採届; 保安林)?</q>
+      <q>Natural park (国立/国定/県立自然公園: 特別地域 / 普通地域), 景観計画 rules (height, colour), 砂防指定地, 宅地造成 rules?</q>
+      <q>Buried cultural property area (埋蔵文化財包蔵地)?</q>
+    </questions>
+    <sources>
+      <source url="https://www.reinfolib.mlit.go.jp/map" org="MLIT 不動産情報ライブラリ" label="都市計画・用途地域・立地適正化・防災 layers (screenshot)" access="browser-screenshot"/>
+      <source url="https://map.maff.go.jp/" org="MAFF eMAFF農地ナビ" label="農地 / 農振 status per parcel (screenshot)" access="browser-screenshot"/>
+      <source url="https://nlftp.mlit.go.jp/ksj/" org="国土数値情報" label="A29 用途地域, A10 自然公園, A13 森林地域, A12 農業地域 (download if needed)"/>
+      <source access="websearch" query="{municipality} 都市計画区域 / 景観計画 / 自然公園 区域 / 埋蔵文化財 包蔵地 地図 / 開発 指導要綱"/>
+    </sources>
+    <steps>
+      <step tool="screenshot">reinfolib map: zoom to site, enable 都市計画区域・区域区分, 用途地域, 防災 layers → screenshot each.</step>
+      <step tool="screenshot">eMAFF 農地ナビ at site → screenshot; record 農振/農用地 status if shown.</step>
+      <step tool="search">Municipal pages for landscape plan, natural park boundaries, development guidelines; cite.</step>
+    </steps>
+    <analysis>This page decides whether you can build at all. If any status is unclear, rating = unknown and it goes on the follow-up list (ask 都市計画課 / 農業委員会 / 林務 / 教育委員会).</analysis>
+    <glossary>
+      <term ja="都市計画区域" reading="としけいかくくいき" en="city-planning area"/><term ja="市街化調整区域" reading="しがいかちょうせいくいき" en="urbanization-control area (building heavily restricted)"/>
+      <term ja="用途地域" reading="ようとちいき" en="use zone"/><term ja="建ぺい率" reading="けんぺいりつ" en="building coverage ratio"/><term ja="容積率" reading="ようせきりつ" en="floor-area ratio"/>
+      <term ja="農業振興地域" reading="のうぎょうしんこうちいき" en="agricultural promotion area"/><term ja="農用地区域" reading="のうようちくいき" en="designated farmland (conversion nearly impossible)"/><term ja="農地転用" reading="のうちてんよう" en="farmland conversion permit"/>
+      <term ja="保安林" reading="ほあんりん" en="protection forest"/><term ja="林地開発許可" reading="りんちかいはつきょか" en="forest development permit"/><term ja="自然公園" reading="しぜんこうえん" en="natural park"/><term ja="景観計画" reading="けいかんけいかく" en="landscape plan"/>
+      <term ja="埋蔵文化財包蔵地" reading="まいぞうぶんかざいほうぞうち" en="known buried-archaeology area"/><term ja="接道義務" reading="せつどうぎむ" en="road-frontage requirement (2 m on a legal road)"/>
+    </glossary>
+  </page>
+
+  <page id="services" order="24" category="living">
+    <title en="Access &amp; services" ja="アクセス・生活利便"/>
+    <questions>
+      <q>Nearest hospital (with ER), clinic, pharmacy, school, childcare, supermarket, convenience store, fuel, fire station, police, post office, town hall?</q>
+      <q>Nearest rail station and expressway interchange; drive time to Tokyo?</q>
+      <q>Mobile coverage and fibre availability?</q>
+    </questions>
+    <sources>
+      <source access="overpass" label="LR.services(lat, lon, 15000)"/>
+      <source url="https://www.docomo.ne.jp/area/" label="docomo area map (screenshot)"/><source url="https://www.au.com/mobile/area/" label="au area map"/><source url="https://www.softbank.jp/mobile/network/area/map/" label="SoftBank area map"/>
+      <source access="manual" label="NTT FLET'S / au Hikari availability check by address"/>
+    </sources>
+    <steps><step tool="js">LR.services → table (straight-line km; driving is typically 1.3–1.6× in hills)</step><step tool="js">LR.render z=12 std with rings 5/10 km (grid=1)</step></steps>
+  </page>
+
+  <page id="market" order="25" category="market">
+    <title en="Land prices &amp; value trends" ja="地価の動き・取引"/>
+    <purpose>What land like this is worth, which way prices have moved over 20–30 years, how active the market is, and what is likely to push values up or down. Official land prices are appraisals of fixed points, not sale prices, so pair them with actual transactions and, where available, model estimates, and present scenarios rather than a forecast. Not financial advice.</purpose>
+    <questions>
+      <q>Nearest official land-price points (地価公示・地価調査) and their ¥/m² trend over 20–30 years; the municipal average.</q>
+      <q>Recent transactions: deal sizes, ¥/m², number of deals per year; any sale in the same district.</q>
+      <q>Drivers and scenarios for the next 10 years: demand (in-migration, second homes, remote work), supply (vacancy, new estates), infrastructure (expressways, rail) and planning changes.</q>
+      <q>Resale liquidity: how quickly similar land sells, and the gap between asking prices and official prices.</q>
+    </questions>
+    <sources>
+      <source url="https://tochidai.info/" label="tochidai.info — every official point per district, with history"/>
+      <source url="https://totinokati.com/" label="totinokati.com — per-point price history (万円/坪) and municipal averages"/>
+      <source url="https://e-estate.jp/" label="e-estate.jp — MLIT transaction summaries (median deal, deals per year)"/>
+      <source url="https://diamond-fudosan.jp/ud/realestate_price_land_2024/url/{prefecture}{municipality}{大字}" label="Diamond 不動産 — district model estimates with 10-year scenarios (indicative only)"/>
+      <source url="https://www.reinfolib.mlit.go.jp/map" label="MLIT 不動産情報ライブラリ (transactions; the API needs a key)"/>
+      <source access="websearch" query="{municipality} {大字} 地価 推移 / {municipality} 土地 売買 坪単価 / {municipality} 別荘 売却 相場"/>
+    </sources>
+    <rating>n/a (prices are context, not a quality of the land); state the trend direction and the scenarios.</rating>
+    <glossary><term ja="地価公示" reading="ちか こうじ" en="national official land price (1 January)"/><term ja="地価調査" reading="ちか ちょうさ" en="prefectural land price survey (1 July)"/><term ja="取引価格" reading="とりひき かかく" en="actual sale price"/><term ja="坪単価" reading="つぼ たんか" en="price per tsubo (3.3 m²)"/></glossary>
+  </page>
+
+  <page id="community" order="27" category="living">
+    <title en="Community, population &amp; wildlife" ja="地域・人口・野生動物"/>
+    <questions><q>Population trend of the municipality and district; ageing; vacant-house rate?</q><q>Local rules: 自治会 (neighbourhood association) duties, 区費, water-channel (堰) maintenance?</q><q>Wildlife: bear sightings, deer/boar damage?</q></questions>
+    <sources><source access="websearch" query="{municipality} 人口 推移 / {municipality} 熊 出没 マップ / {municipality} 移住 自治会"/><source url="https://jstatmap.e-stat.go.jp/" label="jSTAT MAP (screenshot)"/></sources>
+  </page>
+
+  <page id="heritage" order="28" category="living">
+    <title en="History, place names &amp; heritage" ja="歴史・地名・文化財"/>
+    <questions><q>What do the local place names mean (hazard hints like 沢, 窪, 蛇, 崩)?</q><q>Shrines/temples/historic sites nearby; natural-disaster monuments (自然災害伝承碑)?</q></questions>
+    <sources><source url="https://maps.gsi.go.jp/xyz/disaster_lore_all/{z}/{x}/{y}.geojson" label="自然災害伝承碑"/><source access="websearch" query="{大字} 地名 由来 / {大字} 遺跡"/></sources>
+  </page>
+
+  <page id="global" order="29" category="hazard">
+    <title en="Global cross-checks" ja="国際データによる確認"/>
+    <questions><q>Do independent global datasets agree with the Japanese ones (elevation, hazards, climate classification)?</q><q>Long-term climate change outlook for the region?</q></questions>
+    <sources>
+      <source url="https://thinkhazard.org/en/report/{gaul_code}" org="GFDRR ThinkHazard!" label="admin-level hazard levels (screenshot)"/>
+      <source url="https://globalsolaratlas.info/map?c={lat},{lon},11" org="World Bank Global Solar Atlas" label="PV potential (screenshot)"/>
+      <source url="https://api.open-meteo.com/v1/elevation?latitude={lat}&amp;longitude={lon}" label="Copernicus 90 m DEM elevation (cross-check)"/>
+      <source access="websearch" query="IPCC / JMA 日本の気候変動2025 {prefecture}"/>
+    </sources>
+  </page>
+
+  <!-- ===== v1.4 additions: society, reputation, local knowledge, environment, facilities, connectivity, costs, wildlife ===== -->
+  <page id="societal" order="30" category="society">
+    <title en="Social stability, crowds &amp; escape routes" ja="社会的リスク・群衆・避難路"/>
+    <purpose>How the place behaves when society is under stress: after a big quake, a supply shock, an evacuation of a city, or panic and rumours. Rural, low-density, self-sufficient places with several ways out score well; places on a mass-evacuation route, next to crowd magnets, or with one road out score badly.</purpose>
+    <questions>
+      <q>How many people live within 10 / 25 / 50 / 100 km, and how far is the nearest city of 100k+ and 1M+? (who might come this way in a crisis)</q>
+      <q>Is the site near crowd magnets (stations, designated shelters, malls, stadiums, expressway exits and service areas, big tourist sites, campsites) or on an obvious outflow route from a city?</q>
+      <q>How many independent roads lead out (route redundancy at 0.5 / 1.5 / 3 km) and where are the chokepoints (bridges, tunnels, single access)?</q>
+      <q>Social fabric: crime level, police presence, ageing and vacancy, neighbourhood association, history of rumours or unrest in past disasters (e.g. 1923 Kantō rumours vs. orderly 2011), hoarding in 2011/2020?</q>
+      <q>Self-sufficiency within reach: water source, farmland, fuel, firewood, local food producers.</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.crowd(lat, lon, 100000) — OSM places with population, crowd magnets within 5 km"/>
+      <source access="js" label="LR.routes(lat, lon) — distinct roads crossing 0.5 / 1.5 / 3 km rings; bridges and tunnels on main roads"/>
+      <source access="js" label="LR.evacSites(lat, lon) — GSI 指定緊急避難場所 (designated evacuation sites, by hazard)"/>
+      <source access="websearch" query="{municipality} 人口 国勢調査 / {prefecture} 刑法犯認知件数 {municipality} / {municipality} 震災 避難者 受け入れ"/>
+      <source url="https://jstatmap.e-stat.go.jp/" label="jSTAT MAP 500 m mesh population (manual)"/>
+    </sources>
+    <rating>5: &lt;50k people within 25 km, no city ≥1M within 100 km, ≥4 independent exits at 1.5 km, no crowd magnet within 2 km; 3: town-edge, 2–3 exits, a crowd magnet within 2 km; 1: one road out, on a city outflow corridor or beside a shelter/station/expressway exit.</rating>
+  </page>
+
+  <page id="news" order="31" category="society">
+    <title en="Local news, reputation &amp; crime" ja="地域ニュース・評判・治安"/>
+    <purpose>What locals and the local press have said about this exact district in the last ~10 years: disputes, developments, incidents, lawsuits, closures, and crime. Report patterns and public events only; never name private individuals.</purpose>
+    <questions>
+      <q>Recent news that mentions the district (大字/地区) or estate: developments (mega-solar, landfill, resort, quarry), disputes, accidents, disasters, closures, lawsuits, elections and local politics?</q>
+      <q>Crime: municipal / police-station counts (刑法犯認知件数) and trend, burglary of second homes (別荘荒らし), suspicious-person reports, scams; compare with the prefecture per capita.</q>
+      <q>Wildlife and safety alerts in the district (bear sightings, missing hikers, traffic black spots).</q>
+      <q>What residents and second-home owners say (blogs, Q&amp;A sites, estate owners' associations) — summarise themes, with sources.</q>
+    </questions>
+    <sources>
+      <source access="websearch" query="&quot;{大字}&quot; ニュース / {municipality} {大字} 事件 OR 事故 OR 反対 OR 説明会 / {municipality} メガソーラー OR 産廃 OR 開発 反対"/>
+      <source access="websearch" query="regional paper: 下野新聞 (Tochigi), 山梨日日新聞 (Yamanashi), 信濃毎日新聞 (Nagano), 静岡新聞, 北海道新聞 … + {municipality}"/>
+      <source access="websearch" query="{prefecture}警察 犯罪統計 警察署別 / {municipality} 不審者情報 / {municipality} 別荘 空き巣"/>
+      <source access="websearch" query="{municipality} クマ 出没 {大字} / {municipality} 住んでみて / {別荘地名} 管理 評判"/>
+    </sources>
+    <rating>5: no negative pattern, low and falling crime; 3: one live dispute or development nearby, or average crime; 1: an active conflict, nuisance project or crime pattern centred on the district.</rating>
+  </page>
+
+  <page id="culture" order="33" category="society">
+    <title en="Festivals, landmarks, traditions &amp; local knowledge" ja="祭り・名所・風習・地元の知恵"/>
+    <purpose>The things a local would tell you over tea: festivals and when the roads jam, shrines and their duties, legends, customs that newcomers are expected to join, best and worst seasons, local produce, and practical insider tips.</purpose>
+    <questions>
+      <q>Shrines, temples, historic sites, landmarks and viewpoints within 3 km; which shrine is the local 氏神 (tutelary shrine)?</q>
+      <q>Festivals and events through the year (dates, crowds, road closures, noise, fireworks), and duties for residents (祭りの当番, 寄付)?</q>
+      <q>Legends, folklore and place-name stories; what they say about past hazards or local identity.</q>
+      <q>Insider tips: tourist peaks and traffic, local shops/onsen used by residents, seasonal hazards (ice, insects), local produce and farmers' markets, good contacts (区長, 役場 departments, estate office).</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.culture(lat, lon, 3000) — OSM shrines/temples, historic, museums, viewpoints, springs, parks"/>
+      <source access="websearch" query="{municipality} 祭り 年間行事 / {大字} 神社 例大祭 / {municipality} 伝説 民話 / {municipality} 観光協会 イベント / {municipality} 渋滞 ゴールデンウィーク"/>
+      <source access="websearch" query="{municipality}史 (町史) / 教育委員会 文化財 一覧"/>
+    </sources>
+    <rating>n/a (informational), unless customs impose real costs or obligations.</rating>
+  </page>
+
+  <page id="environment" order="34" category="environment">
+    <title en="Air, water, soil &amp; radiation quality" ja="大気・水・土壌・放射線"/>
+    <purpose>Long-term environmental quality that affects health and comfort.</purpose>
+    <questions>
+      <q>Air: annual PM2.5 / PM10 / NO2 / ozone and the number of days over WHO and Japanese standards; yellow-dust (黄砂) and wildfire-smoke episodes; nearest measuring station.</q>
+      <q>Pollen: cedar/cypress (スギ・ヒノキ) plantation share nearby and season length.</q>
+      <q>Water: PFAS / nitrate / arsenic detections in nearby groundwater or the supply; hot-spring or volcanic gas (H2S) nearby?</q>
+      <q>Soil: designated contaminated land (土壌汚染対策法 要措置区域・形質変更時要届出区域), old landfills, mines; Fukushima-2011 radiation (air dose rate now; any temporary soil storage nearby).</q>
+      <q>Odours and dust: livestock farms, composting, quarries, incinerators upwind (prevailing wind).</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.airQuality(lat, lon, '2023-01-01') — Open-Meteo / CAMS modelled air quality"/>
+      <source url="https://soramame.env.go.jp/" label="環境省 そらまめくん — nearest measuring station (manual)"/>
+      <source access="websearch" query="{prefecture} PFAS 地下水 検出 / {prefecture} 土壌汚染対策法 区域 一覧 / {municipality} 空間線量 / {prefecture} 花粉 飛散"/>
+      <source url="https://www.env.go.jp/" label="環境省 data portals (manual)"/>
+    </sources>
+    <rating>5: PM2.5 annual &lt;8, few exceedance days, no contamination within 2 km, background radiation; 3: PM2.5 8–12 or a nuisance source upwind within 2 km; 1: designated contamination or a major emitter within 1 km.</rating>
+  </page>
+
+  <page id="facilities" order="35" category="environment">
+    <title en="Nearby facilities, nuisances &amp; strategic sites" ja="周辺施設・迷惑施設・戦略拠点"/>
+    <purpose>Neighbours that change daily life or crisis risk: noise, smell, traffic, visual impact, and — for a resilience buyer — sites that would be targets or exclusion zones in a conflict or major accident.</purpose>
+    <questions>
+      <q>Within 5 / 30 km: landfills, incinerators, waste and sewage plants, crematoria, quarries, mega-solar and wind farms, big substations, chemical/oil storage, airports and heliports, racetracks, shooting ranges, pachinko/arcades, livestock farms.</q>
+      <q>Strategic / high-consequence sites: military bases (SDF, US forces), power plants, dams upstream, ports, major bridges and junctions — distance and direction.</q>
+      <q>Planned facilities: environmental impact assessments (環境アセスメント) and town plans for new nuisance facilities.</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.facilities(lat, lon, 30000) — nearest of each OSM facility class"/>
+      <source access="websearch" query="{prefecture} 環境影響評価 案件 {municipality} / {municipality} 産業廃棄物 処分場 計画 / {municipality} 自衛隊"/>
+    </sources>
+    <rating>5: nothing within 2 km, no strategic site within 20 km; 3: one nuisance within 1–2 km or strategic site 5–20 km; 1: nuisance within 500 m or strategic site within 5 km.</rating>
+  </page>
+
+  <page id="connectivity" order="36" category="living">
+    <title en="Mobile, internet &amp; power resilience" ja="通信・インターネット・電力"/>
+    <questions>
+      <q>Mobile coverage by carrier (docomo, au, SoftBank, Rakuten) at the lot; Starlink as a fallback.</q>
+      <q>Fibre (光回線) availability at the address.</q>
+      <q>Power: supply area, outage history in storms and snow, distance to the feeder line; solar yield (kWh/kWp) for off-grid backup.</q>
+    </questions>
+    <sources>
+      <source url="https://www.docomo.ne.jp/area/" label="Carrier coverage maps (manual screenshots)"/>
+      <source url="https://globalsolaratlas.info/map?c={lat},{lon},11" label="Global Solar Atlas PV yield (manual)"/>
+      <source access="websearch" query="{municipality} 停電 台風 / {municipality} 光回線 提供エリア"/>
+    </sources>
+    <rating>5: 4G/5G from ≥2 carriers, fibre, short outage history; 3: one carrier or no fibre; 1: no reliable mobile signal.</rating>
+  </page>
+
+  <page id="costs" order="37" category="market">
+    <title en="Holding costs, taxes &amp; insurance" ja="維持費・税金・保険"/>
+    <questions>
+      <q>Annual property tax (固定資産税・都市計画税) estimate; estate management fee (管理費) and arrears; water base charge; road and snow-clearing fees.</q>
+      <q>Fire insurance (with hazard-based pricing) and earthquake insurance (地震保険) rate band for the prefecture; volcano and flood cover.</q>
+      <q>Heating / cooling costs implied by the climate (degree-days); maintenance burden (mowing, pipes, roof snow).</q>
+      <q>Resale liquidity: transaction volume nearby, time on market, akiya-bank listings.</q>
+    </questions>
+    <sources>
+      <source access="websearch" query="{prefecture} 地震保険 料率 / {municipality} 固定資産税 評価 / {別荘地名} 管理費 / {municipality} 空き家バンク"/>
+      <source url="https://www.reinfolib.mlit.go.jp/" label="MLIT 不動産情報ライブラリ — transactions (manual)"/>
+    </sources>
+    <rating>n/a, or 5: low ongoing costs and liquid market; 1: high fees, arrears or no buyers.</rating>
+  </page>
+
+  <page id="wildlife" order="38" category="environment">
+    <title en="Wildlife, insects &amp; biological risks" ja="野生動物・害虫・感染症"/>
+    <questions>
+      <q>Bears (sightings, attacks), wild boar, deer, monkeys; damage to gardens and cars.</q>
+      <q>Hornets (スズメバチ), mamushi snakes, leeches, ticks (SFTS, Japanese spotted fever), mosquitoes; termites and wood-boring insects in older houses.</q>
+      <q>Local animal-health issues (CSF in wild boar, avian flu on nearby farms) that restrict movement.</q>
+    </questions>
+    <sources>
+      <source access="websearch" query="{municipality} クマ 出没 件数 / {prefecture} SFTS 発生 / {municipality} イノシシ シカ 被害 / {prefecture} マダニ 注意"/>
+    </sources>
+    <rating>5: no notable wildlife conflict; 3: bears or boar present with occasional sightings; 1: frequent sightings and attacks near the district.</rating>
+  </page>
+
+  <!-- ===== v1.5 additions: wildfire, climate in 2050, growing season, views, neighbours and noise, value trends, municipal outlook, online sentiment ===== -->
+  <page id="wildfire" order="12" category="hazard">
+    <title en="Wildfire &amp; fire weather" ja="山火事・火災気象"/>
+    <purpose>Japan's forest fires are small by world standards but getting bigger (Ōfunato, February 2025: 3,370 ha). They start in late winter and spring, when grass is dead, the air is dry and the wind is strong, and most begin with people burning fields or rubbish. A house at a forest edge on a windy slope is the exposed case.</purpose>
+    <questions>
+      <q>How many dry, windy fire-weather days does the site get, in which months, and how long are the dry spells?</q>
+      <q>What fuel surrounds the lot (forest edge, red pine, bamboo, dead grass on idle fields), and which slope and wind does it face?</q>
+      <q>Recent forest fires in the prefecture and municipality, their causes, and the open-burning rules (林野火災注意報・警報 since January 2026).</q>
+      <q>Defensible space: fire-station distance, water for fire-fighting (hydrants, ponds) and road access for a fire engine.</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.dailyExtras(lat, lon, 1995, 2024).fire_weather — ERA5 daily minimum humidity, rain and gusts (dry day: RHmin &lt; 30 %, &lt; 1 mm, &lt; 5 mm in the previous 5 days; windy: gust ≥ 40 km/h)"/>
+      <source url="https://www.rinya.maff.go.jp/j/hogo/yamakaji/con_5.htm" label="林野庁 — recent large forest fires (≥ 10 ha) with causes"/>
+      <source url="https://www.fdma.go.jp/mission/prevention/rinyakasai/post.html" label="消防庁 — forest-fire statistics and the new advisory / warning system"/>
+      <source access="websearch" query="{prefecture} 林野火災 件数 / {municipality} 山火事 / {prefecture} 林野火災注意報"/>
+    </sources>
+    <rating>5: few fire-weather days, no forest edge, hydrant and fire station close; 3: forest edge or dead-grass fields next to the lot and a spring fire season; 1: inside continuous pine forest on a windward slope, far from a fire station.</rating>
+    <glossary><term ja="林野火災" reading="りんや かさい" en="forest and grass fire"/><term ja="野焼き" reading="のやき" en="burning fields or dead grass"/><term ja="林野火災警報" reading="りんや かさい けいほう" en="forest-fire warning: no outdoor fires"/></glossary>
+  </page>
+
+  <page id="future_climate" order="16" category="living">
+    <title en="Climate in 2050" ja="2050年の気候"/>
+    <purpose>What the next 25 years are likely to bring at this spot: warmer summers, fewer frosts, less snow, and how sure that is. Use the delta method: take the change each climate model projects for the site and add it to the observed climate, then show the spread between models.</purpose>
+    <questions>
+      <q>Projected change by 2041–2050 (vs 1995–2014) in mean temperature, hot days (≥ 30 °C), frost nights, ice days and snowfall; range across models.</q>
+      <q>What it means for living here: cooling need, heating need, snow clearing, winter sports, pests, water.</q>
+      <q>Heavy rain: what national and regional assessments say about short, intense downpours (coarse models cannot resolve them).</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.futureClimate(lat, lon) — Open-Meteo climate API, CMIP6 HighResMIP (MRI-AGCM3-2-S, EC-Earth3P-HR, MPI-ESM1-2-XR, CMCC-CM2-VHR4), daily"/>
+      <source access="js" label="LR.climate / daily ERA5 for the observed baseline (hot days from daily maximum temperature)"/>
+      <source url="https://www.data.jma.go.jp/cpdinfo/ccj/index.html" label="JMA / MEXT 日本の気候変動2025 (regional outlook)"/>
+    </sources>
+    <rating>n/a (context); note when projected heat or loss of snow changes the case for buying.</rating>
+    <glossary><term ja="気候変動" reading="きこう へんどう" en="climate change"/><term ja="真夏日" reading="まなつび" en="day reaching 30 °C"/><term ja="冬日" reading="ふゆび" en="day with frost (low below 0 °C)"/></glossary>
+  </page>
+
+  <page id="growing" order="17" category="living">
+    <title en="Growing season &amp; gardening" ja="作物が育つ期間・家庭菜園"/>
+    <purpose>For a garden, orchard or small farm: when the last spring frost and first autumn frost usually come, how long the frost-free season is, how much summer heat there is for crops, and whether rain covers the plants' water need.</purpose>
+    <questions>
+      <q>Median last spring frost and first autumn frost (0 °C), the 1-in-10 late and early dates, and hard frosts (−2 °C).</q>
+      <q>Frost-free days and growing degree-days (base 10 °C, April–October); which crops suit that heat.</q>
+      <q>Water balance: rainfall vs reference evapotranspiration; months that need irrigation; soil (from the geology page).</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.dailyExtras(lat, lon, 1995, 2024).growing and .water_balance — ERA5 daily"/>
+      <source access="websearch" query="{municipality} 晩霜 時期 / {municipality} 家庭菜園 植え付け 時期"/>
+    </sources>
+    <rating>n/a, or 5: long season with low late-frost risk; 3: short season or regular late frosts; 1: frost possible in any month.</rating>
+    <glossary><term ja="晩霜" reading="ばんそう" en="late spring frost (also 遅霜, おそじも)"/><term ja="初霜" reading="はつしも" en="first frost of autumn"/><term ja="有効積算温度" reading="ゆうこう せきさん おんど" en="growing degree-days"/></glossary>
+  </page>
+
+  <page id="views" order="19" category="living">
+    <title en="Views &amp; skyline" ja="眺め・山なみ"/>
+    <purpose>What you can see from the lot: which mountains top the skyline (is Mt Fuji visible?), how open the view is in each direction, and where the sun rises and sets on the skyline through the year, including days when it sets exactly on a summit. Bare-earth analysis: trees and buildings are not included, so it shows what a cleared site or an upper floor would see.</purpose>
+    <questions>
+      <q>Which named peaks are visible above the skyline (bare earth), and is Mt Fuji or another landmark in view? How much of it shows?</q>
+      <q>How high is the skyline in each direction (open, framed or closed views)?</q>
+      <q>Where do the sun and the skyline meet at the solstices and equinoxes, and on which dates does the sun rise or set on a named summit?</q>
+      <q>What blocks the view in practice (trees on the lot, neighbours, power lines) and what height a deck or upper floor needs.</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.peaks(lat, lon, 150000, 800, eye) — OSM natural=peak (name + elevation) within 150 km rising above −1°"/>
+      <source access="js" label="LR.skyline(lat, lon, {eye, peaks}) — GSI DEM z10 rays to 150 km in five distance bands + each peak's visibility margin → data/skyline.json"/>
+      <source access="py" label="scripts/views.py — panorama.png, views.json, sun on the skyline (NOAA solar position)"/>
+    </sources>
+    <rating>n/a, or 5: wide open views with landmark peaks; 3: partial views; 1: enclosed site with no view.</rating>
+    <glossary><term ja="眺望" reading="ちょうぼう" en="view"/><term ja="山なみ" reading="やまなみ" en="line of mountains on the skyline"/><term ja="ダイヤモンド富士" reading="だいやもんど ふじ" en="the sun rising or setting exactly on Mt Fuji's top"/></glossary>
+  </page>
+
+  <page id="neighbours" order="21" category="living">
+    <title en="Neighbours, privacy &amp; noise" ja="近所・プライバシー・音"/>
+    <purpose>How private and how quiet the lot is: how many buildings stand within 50–500 m, which way they lie, and what you will hear (expressway, railway, parking areas, farm machinery). Includes a screening estimate of road noise; it is not a noise survey.</purpose>
+    <questions>
+      <q>Buildings within 50 / 100 / 250 / 500 m and the nearest ones (distance and direction), from the national base map.</q>
+      <q>Main noise sources within 2 km (expressways, railways, parking areas, factories) with distance, height difference and screening.</q>
+      <q>Estimated day and night road-noise levels at the lot against Japan's environmental standard and the WHO guideline.</q>
+      <q>Privacy: is the lot overlooked from roads or houses; what screening (trees, fence, orientation) would help.</q>
+    </questions>
+    <sources>
+      <source access="js" label="LR.buildingsFGD(lat, lon, 500) — GSI 基盤地図情報 building outlines (experimental_fgd z18): counts within 50–500 m, nearest, by sector"/>
+      <source access="js" label="LR.neighbours(lat, lon) — OSM buildings (incomplete in rural Japan) and mobile masts within 5 km"/>
+      <source access="js" label="LR.noiseSources(lat, lon) — nearest motorway / trunk / primary roads, railways and parking areas; GSI elevation profile toward the motorway"/>
+      <source access="py" label="scripts/noise.py RUN AADT HEAVY_SHARE DIST — simplified ASJ RTN-Model 2018 estimate"/>
+      <source access="websearch" query="{road} 交通量 道路交通センサス / {municipality} 騒音 苦情"/>
+    </sources>
+    <rating>5: no neighbour within 100 m and estimated road noise below 45 dB at night; 3: neighbours 50–100 m away or night road noise 45–55 dB; 1: overlooked on several sides or night noise above 55 dB.</rating>
+    <glossary><term ja="騒音" reading="そうおん" en="noise"/><term ja="環境基準" reading="かんきょう きじゅん" en="environmental quality standard"/><term ja="遮音壁" reading="しゃおんへき" en="noise barrier wall"/><term ja="交通量" reading="こうつうりょう" en="traffic volume"/></glossary>
+  </page>
+
+  <page id="civic" order="26" category="market">
+    <title en="Municipal outlook: people, money &amp; services" ja="市町村の将来：人・お金・サービス"/>
+    <purpose>Whether the municipality can keep roads, water, schools and ambulances going for the next 25 years: population projection, births, vacancy, finances, utility charges, emergency response, and big planned projects or rule changes that will shape the area.</purpose>
+    <questions>
+      <q>Population now and projected to 2050 (IPSS); births; share of empty homes (and how much of that is second homes).</q>
+      <q>Finances: fiscal strength index, current balance ratio, debt-service and future-burden ratios against the early-warning lines.</q>
+      <q>Services: water and sewer charges vs neighbours; ambulance response time; nearest fire station and emergency hospital.</q>
+      <q>Coming changes: expressways, rail (e.g. Linear Chūō Shinkansen), new planning controls, big developments.</q>
+    </questions>
+    <sources>
+      <source url="https://www.seikatsu-guide.com/" label="生活ガイド.com — municipal statistics with national ranks (population projection, vacancy, finances, utility charges)"/>
+      <source url="https://www.ipss.go.jp/pp-shicyoson/j/shicyoson23/t-page.asp" label="IPSS 2023 municipal population projections"/>
+      <source access="websearch" query="{municipality} 健全化判断比率 / {prefecture} 救急 現場到着所要時間 {消防本部} / {municipality} 水道料金 改定 / {prefecture} 都市計画 区域マスタープラン {municipality}"/>
+    </sources>
+    <rating>5: stable or growing population, strong finances, fast ambulance; 3: shrinking but solvent, average services; 1: steep decline, finances near the warning lines, slow emergency response.</rating>
+    <glossary><term ja="将来推計人口" reading="しょうらい すいけい じんこう" en="projected future population"/><term ja="財政力指数" reading="ざいせいりょく しすう" en="fiscal strength index (own revenue ÷ needs)"/><term ja="将来負担比率" reading="しょうらい ふたん ひりつ" en="future burden ratio (debts vs income)"/><term ja="空き家率" reading="あきや りつ" en="share of empty homes"/></glossary>
+  </page>
+
+  <page id="sentiment" order="32" category="society">
+    <title en="Online sentiment (social media sweep)" ja="ネットでの評判（SNS）"/>
+    <purpose>What people are saying in public posts right now about the district and town, compared with similar places: how much they post, how positive it is, and what they talk about. Public posts only, read in aggregate; never quote, name or link private individuals or handles, and summarise by theme.</purpose>
+    <questions>
+      <q>Post volume and positive/negative split for the town, the district and the wider area over the last 30 days, vs comparable places.</q>
+      <q>What the posts are about (themes such as scenery, food, events, wildlife, accidents, outages, property, politics).</q>
+      <q>What people who moved here say (forums, blogs, videos): recurring praise and complaints.</q>
+      <q>Any warning signs: repeated outages, crime waves, disputes, pollution or planning fights.</q>
+    </questions>
+    <sources>
+      <source url="https://search.yahoo.co.jp/realtime/" label="Yahoo!リアルタイム検索 (public X posts). From that origin: /realtime/api/v1/transition?p=Q&amp;interval=86400&amp;span=2592000 → daily counts and sentimentPieChart; /realtime/api/v1/pagination?p=Q&amp;rkf=3&amp;start=N → 10 posts per page"/>
+      <source access="websearch" query="{municipality} 移住 後悔 / {municipality} 住んでみて / {district} 知恵袋 / {municipality} site:note.com / reddit {municipality}"/>
+    </sources>
+    <rating>5: mostly positive, no recurring problems; 3: mixed, or one recurring complaint (outages, bears, traffic); 1: strongly negative or an active local conflict.</rating>
+    <glossary><term ja="口コミ" reading="くちこみ" en="word of mouth, reviews"/><term ja="移住" reading="いじゅう" en="moving to the countryside"/><term ja="炎上" reading="えんじょう" en="online outrage"/></glossary>
+  </page>
+
+  <page id="checklist" order="39" category="legal">
+    <title en="Acquisition checklist &amp; questions to ask" ja="購入前チェックリスト"/>
+    <purpose>Turn every "unknown"/"verify" into a concrete action: who to ask, what document, Japanese phrasing.</purpose>
+    <items>
+      <item ja="登記事項証明書（全部事項）" en="Registry certificate — owner, 地目 (land category), area, mortgages, easements" where="法務局 / 登記情報提供サービス"/>
+      <item ja="公図・地積測量図" en="Cadastral map and survey — boundaries; is the boundary fixed (境界確定)?" where="法務局"/>
+      <item ja="重要事項説明書" en="Agent's disclosure — zoning, hazard zones, road status" where="不動産会社"/>
+      <item ja="接道（建築基準法上の道路か）" en="Road access — is the frontage a legal road under the Building Standards Act (or outside a planning area)?" where="市 建築指導 / 県土木事務所"/>
+      <item ja="農地法・農振の確認" en="Farmland status and conversion feasibility" where="農業委員会"/>
+      <item ja="森林法の届出" en="Forest clearing notices / permits" where="県 林務環境事務所 / 市 林政"/>
+      <item ja="埋蔵文化財の照会" en="Archaeology check" where="市 教育委員会 文化財課"/>
+      <item ja="水道・井戸・浄化槽" en="Water and sewage options and subsidies" where="市 上下水道課"/>
+      <item ja="自治会・水利組合" en="Neighbourhood association and irrigation-water association duties" where="区長 / 近隣"/>
+      <item ja="国土利用計画法の届出" en="Land-use act notification (rural ≥10,000 m² outside planning areas; ≥5,000 m² non-線引き)" where="市 → 県"/>
+      <item ja="現地確認（雨の後・冬の朝・夜）" en="Site visits after heavy rain, on a winter morning, and at night (noise, light, ice)" where="—"/>
+    </items>
+  </page>
+
+  <page id="appendix" order="40" category="back">
+    <title en="Glossary, sources &amp; method" ja="用語集・出典・方法"/>
+    <purpose>Auto-built: every glossary term from all pages, every source URL used with access date, method notes, data licences (GSI: 出典明記で利用可; OSM: ODbL; Open-Meteo: CC BY 4.0; J-SHIS: NIED terms).</purpose>
+  </page>
+</landReport>
