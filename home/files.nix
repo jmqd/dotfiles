@@ -41,6 +41,7 @@ in
     ".claude/CLAUDE.md".source = agentInstructions;
     ".claude/commands/caveman.md".source = ./.pi/agent/skills/caveman.md;
     ".claude/skills/cleanup-review".source = ./.pi/agent/skills/cleanup-review;
+    ".claude/skills/japan-land-report".source = ./.pi/agent/skills/japan-land-report;
     ".claude/skills/japan-property-brochure".source = ./.pi/agent/skills/japan-property-brochure;
     ".claude/skills/japan-property-search".source = ./.pi/agent/skills/japan-property-search;
     ".claude/skills/leverage-review".source = ./.pi/agent/skills/leverage-review;
