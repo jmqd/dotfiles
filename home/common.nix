@@ -12,6 +12,8 @@ let
   enableTexliveOrgPdf = true;
 
   berkleyMono = pkgs.callPackage ../pkgs/berkley-mono { };
+  openscap = pkgs.callPackage ../pkgs/openscap { };
+  theharvester = pkgs.callPackage ../pkgs/theharvester { };
   texliveOrgPdf = pkgs.texliveSmall.withPackages (
     # Enough for normal Org LaTeX/PDF export, latexmk workflows, and CJK
     # documents via LuaLaTeX/XeLaTeX without pulling in scheme-full's multi-GB
